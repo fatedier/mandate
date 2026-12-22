@@ -8,11 +8,11 @@ import { calendarParams } from "./calendar-tools-schema.js";
 
 // Fixed wording the model reads: change it deliberately.
 const DESCRIPTION = [
-  "Your calendar, shown to the user on their Calendar page: what is planned for a time, once or on a repeat — a reminder for the user, or work you do yourself then. When an entry is due you are woken with its note. Actions:",
-  "- add: a new entry: title, note, and either at (once) or repeat. Returns its id.",
-  "- update: change an entry; what you give replaces that field. paused and skip apply to a repeat.",
-  "- remove: take an entry off the calendar.",
-  "- read: with id, one entry in full: its note, its rule, and the last times it was due. Without id, what is due day by day from `from` to `to`, with what was delivered on days already past."
+  "Calendar for one-time or repeating reminders/scheduled work (wakes you with `note` when due). Actions:",
+  "- `add`: `title`, `note`, and either `at` (once) or `repeat` (cron). Returns `id`.",
+  "- `update`: change fields on `id` (`paused`/`skip` for repeats).",
+  "- `remove`: delete entry `id`.",
+  "- `read`: one entry by `id`, or day-by-day schedule from `from` to `to`."
 ].join("\n");
 
 const NO_ENTRY = "No calendar entry with that id.";

@@ -7,14 +7,26 @@ import type { ModelPriceSetting, ProviderBilling } from "./api/pricing.js";
 
 export const PROVIDER_TYPE_VALUES = [
   "openai",
-  "openai-compatible",
+  "custom",
   "kilo",
+  "opencode-go",
+  "opencode",
   "codex",
-  "anthropic",
+  "cindy",
   "google",
   "acp"
 ] as const;
 export type ProviderType = (typeof PROVIDER_TYPE_VALUES)[number];
+
+/** Whether a provider type is an OpenCode inference gateway (`opencode-go` subscription or `opencode` Console). */
+export function isOpenCodeProviderType(type: string | undefined): type is "opencode-go" | "opencode" {
+  return type === "opencode-go" || type === "opencode";
+}
+
+/** Whether a provider type supports an optional organization ID header (`kilo`, `opencode-go`, `opencode`). */
+export function providerSupportsOrganizationId(type: string | undefined): boolean {
+  return type === "kilo" || isOpenCodeProviderType(type);
+}
 
 /** Maximum length for a provider's user-facing display name. */
 export const PROVIDER_DISPLAY_NAME_MAX = 60;
@@ -45,6 +57,12 @@ export const ACP_AGY_DEFAULT_APP_DATA_DIR = "mandate-acp";
 /** Default Codex `model_provider` id used by the `codex` app-server preset. */
 export const ACP_CODEX_DEFAULT_MODEL_PROVIDER = "openai";
 
+/** Default `clientInfo.name` sent during the Codex app-server `initialize` handshake. */
+export const ACP_CODEX_DEFAULT_CLIENT_NAME = "mandate";
+
+/** Maximum length for a custom Codex app-server Client ID (`clientInfo.name`). */
+export const ACP_CODEX_CLIENT_NAME_MAX = 128;
+
 export interface AcpProviderConfig {
   /** Built-in preset ("agy" | "droid" | "codex" | "grok") or custom command ("custom"). */
   preset?: AcpPreset;
@@ -56,6 +74,8 @@ export interface AcpProviderConfig {
   appDataDir?: string;
   /** Configured Codex `model_provider` id for the codex app-server preset (e.g. "openai" or a custom provider in ~/.codex/config.toml). */
   modelProvider?: string;
+  /** Optional custom `clientInfo.name` sent during the Codex app-server `initialize` handshake (defaults to `"mandate"`). */
+  clientName?: string;
   /** Optional non-sensitive environment variables merged into the spawned CLI process. */
   env?: Record<string, string>;
 }
@@ -67,6 +87,13 @@ export function isValidCodexIdentifier(value: string): boolean {
   return /^[A-Za-z0-9._-]+$/.test(trimmed);
 }
 
+/** Safe Codex app-server `clientInfo.name` identifier (single non-empty printable token, max 128 chars, no whitespace or control characters). */
+export function isValidCodexClientName(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > ACP_CODEX_CLIENT_NAME_MAX) return false;
+  return !/[\s\u0000-\u001f\u007f]/.test(trimmed);
+}
+
 /** Whether an ACP/CLI provider supports subscription quota lookup (Antigravity `agy`, Grok `grok`, or Codex `openai` ChatGPT account). */
 export function supportsAcpQuota(acp?: Partial<AcpProviderConfig> | null): boolean {
   if (!acp) return false;
@@ -76,6 +103,15 @@ export function supportsAcpQuota(acp?: Partial<AcpProviderConfig> | null): boole
     return !mp || mp === ACP_CODEX_DEFAULT_MODEL_PROVIDER;
   }
   return false;
+}
+
+/** Whether a provider supports live subscription quota lookup (`cindy`, `opencode-go`, or quota-capable ACP preset). */
+export function providerSupportsQuota(
+  provider?: { type?: string; acp?: Partial<AcpProviderConfig> | null } | null
+): boolean {
+  if (!provider) return false;
+  if (provider.type === "cindy" || provider.type === "opencode-go") return true;
+  return provider.type === "acp" && supportsAcpQuota(provider.acp);
 }
 
 /** Explicit proxy value that bypasses host/process proxy environment variables. */
@@ -253,7 +289,7 @@ export function defaultAcpConfigForPreset(preset: AcpPreset): AcpProviderConfig 
     return {
       preset: "droid",
       command: "droid",
-      args: ["exec", "--output-format", "acp"]
+      args: ["acp"]
     };
   }
   if (preset === "codex") {
@@ -396,11 +432,70 @@ export function isAllowedAcpModelId(preset: AcpPreset | undefined, modelId: stri
   return true;
 }
 
-export const VOICE_PROVIDER_TYPE_VALUES = ["openai"] as const;
+export const VOICE_PROVIDER_TYPE_VALUES = ["openai", "qwen"] as const;
 export type VoiceProviderType = (typeof VOICE_PROVIDER_TYPE_VALUES)[number];
 
-export const LOG_LEVEL_VALUES = ["silent", "error", "warn", "info", "debug"] as const;
-export type LogLevel = (typeof LOG_LEVEL_VALUES)[number];
+export const VOICE_QWEN_REGION_VALUES = ["cn-beijing", "ap-southeast-1", "custom"] as const;
+export type VoiceQwenRegion = (typeof VOICE_QWEN_REGION_VALUES)[number];
+
+/** DashScope Live WebSocket gateway model query parameter. */
+export const QWEN_LIVE_GATEWAY_MODEL = "qwen-audio-3.1-live";
+export const DEFAULT_OPENAI_VOICE_MODEL = "gpt-live-1";
+export const DEFAULT_OPENAI_VOICE_PRESET = "marin";
+export const DEFAULT_QWEN_VOICE_MODEL = "qwen-audio-4.0-realtime-preview";
+export const DEFAULT_QWEN_VOICE_PRESET = "yunshu";
+export const DEFAULT_QWEN_VOICE_DELEGATION_MODEL = "qwen3.8-flash";
+
+/** Safe single DNS label for a DashScope Model Studio workspace ID (e.g. "ws-..."). */
+export function isValidQwenWorkspaceId(value: string): boolean {
+  const trimmed = value.trim();
+  return /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(trimmed);
+}
+
+/** Resolves the Qwen Live region from an explicit persisted value or falls back
+ *  to `custom` when a custom WebSocket URL is set without a workspace ID. */
+export function inferQwenVoiceRegion(qwen: {
+  region?: string | null;
+  workspaceId?: string | null;
+  baseURL?: string | null;
+}): VoiceQwenRegion {
+  const explicit = typeof qwen.region === "string" ? qwen.region.trim().toLowerCase() : "";
+  if (explicit === "cn-beijing" || explicit === "ap-southeast-1" || explicit === "custom") {
+    return explicit;
+  }
+  const baseURL = typeof qwen.baseURL === "string" ? qwen.baseURL.trim() : "";
+  const workspaceId = typeof qwen.workspaceId === "string" ? qwen.workspaceId.trim() : "";
+  if (baseURL && !workspaceId) return "custom";
+  return "cn-beijing";
+}
+
+/** Resolves the Qwen Live WebSocket URL for a saved region/workspace or custom
+ *  endpoint, ensuring `?model=qwen-audio-3.1-live` is present on valid URLs.
+ *  Returns "" when required connection info is missing or invalid. */
+export function resolveQwenLiveWsUrl(qwen: {
+  region?: string | null;
+  workspaceId?: string | null;
+  baseURL?: string | null;
+}): string {
+  const region = inferQwenVoiceRegion(qwen);
+  if (region === "custom") {
+    const raw = typeof qwen.baseURL === "string" ? qwen.baseURL.trim() : "";
+    if (!raw) return "";
+    try {
+      const parsed = new URL(raw);
+      if ((parsed.protocol !== "wss:" && parsed.protocol !== "ws:") || !parsed.hostname) return "";
+      if (!parsed.searchParams.has("model")) {
+        parsed.searchParams.set("model", QWEN_LIVE_GATEWAY_MODEL);
+      }
+      return parsed.toString();
+    } catch {
+      return "";
+    }
+  }
+  const workspaceId = typeof qwen.workspaceId === "string" ? qwen.workspaceId.trim() : "";
+  if (!isValidQwenWorkspaceId(workspaceId)) return "";
+  return `wss://${workspaceId}.${region}.maas.aliyuncs.com/api-ws/v1/live?model=${QWEN_LIVE_GATEWAY_MODEL}`;
+}
 
 /** The service tiers a model call can ask for; "" asks for none. */
 export const SERVICE_TIER_VALUES = ["", "priority", "flex", "ultrafast"] as const;
@@ -410,8 +505,8 @@ export type ServiceTier = (typeof SERVICE_TIER_VALUES)[number];
 export const PROVIDER_SERVICE_TIER_VALUES = ["", "priority", "flex"] as const;
 
 /** Why the tool-call review cannot be turned on: it holds calls back only on
- *  a second look, which has no model. The server's refusal and Settings say it. */
-export const TOOL_REVIEW_UNAVAILABLE = "Set a model for the tool-call review's second look in Routing first.";
+ *  a second look, which requires a Judgement LLM. The server's refusal and Settings say it. */
+export const TOOL_REVIEW_UNAVAILABLE = "Set a Judgement LLM in Routing first.";
 
 export const REASONING_EFFORT_VALUES = [
   "provider-default",
@@ -427,10 +522,38 @@ export type ReasoningEffort = (typeof REASONING_EFFORT_VALUES)[number];
 
 export const MODEL_INPUT_TYPE_VALUES = ["text", "image", "audio", "video", "document"] as const;
 export type ModelInputType = (typeof MODEL_INPUT_TYPE_VALUES)[number];
-/** The API Mandate speaks to a custom (OpenAI-compatible) provider's model.
- *  Absent means "responses"; every other provider type has one fixed API. */
+/** The API Mandate speaks to a model when configurable (`openai-compatible`
+ *  or `cindy`). Absent means `"responses"` on `openai-compatible`, or automatic
+ *  detection on legacy `cindy` entries. */
 export const MODEL_PROTOCOL_VALUES = ["responses", "chat", "messages"] as const;
 export type ModelProtocol = (typeof MODEL_PROTOCOL_VALUES)[number];
+
+/** Maps a wire API (such as Cindy's catalog wire protocol) to a configurable
+ *  Settings protocol. Native `gemini` wire APIs fall back to `"messages"`. */
+export function cindyProtocolForWireApi(api: string | undefined): ModelProtocol | undefined {
+  if (api === "responses" || api === "chat" || api === "messages") return api;
+  if (api === "gemini") return "messages";
+  return undefined;
+}
+
+/** Fallback protocol for a Cindy chat model when no live wire API is known. */
+export function fallbackCindyModelProtocol(modelId: string): ModelProtocol {
+  const lower = modelId.trim().toLowerCase();
+  const bare = lower.includes("/") ? lower.slice(lower.lastIndexOf("/") + 1) : lower;
+  if (
+    bare.startsWith("claude-")
+    || bare.startsWith("opus")
+    || bare.startsWith("sonnet")
+    || bare.startsWith("haiku")
+    || bare.startsWith("gemini-")
+  ) {
+    return "messages";
+  }
+  if (bare.startsWith("gpt-") || /^o[134](?:$|[-.])/.test(bare)) {
+    return "responses";
+  }
+  return "chat";
+}
 
 /** Whether a route's step on this kind of connection takes a service tier of
  *  its own: the APIs that have the field (OpenAI's, a ChatGPT plan's, a custom
@@ -443,7 +566,7 @@ export function stepTakesServiceTier(
 ): boolean {
   if (providerType === "openai" || providerType === "codex" || providerType === "google") return true;
   if (providerType === "acp" && acpPreset === "codex") return true;
-  return providerType === "openai-compatible" && protocol !== "messages";
+  return providerType === "custom" && protocol !== "messages";
 }
 
 /** Whether this kind of connection has the tier: Ultrafast is OpenAI's own
@@ -464,30 +587,36 @@ export function serviceTierTaken(
  *  otherwise. */
 export const DEFAULT_MODEL_INPUTS: readonly ModelInputType[] = ["text", "image"];
 
-export const DEFAULT_VOICE_CONTEXT_MESSAGE_COUNT = 25;
-export const DEFAULT_COMPRESSION_THRESHOLD_TOKENS = 500000;
-/** Idle compaction runs this many minutes before a thread's cache expires. */
-export const DEFAULT_IDLE_COMPACTION_LEAD_MINUTES = 5;
+export const DEFAULT_COMPRESSION_THRESHOLD_TOKENS = 450000;
+/** Maximum share of a model's context window before automatic compaction runs
+ *  (leaves headroom for multi-step tool turns and compacts ahead of CLI/API limits). */
+export const MODEL_CONTEXT_WINDOW_COMPACTION_RATIO = 0.9;
 /** Idle compaction leaves threads smaller than this as they are. */
 export const DEFAULT_IDLE_COMPACTION_MIN_TOKENS = 200000;
 
 export const PROVIDER_BASE_URL_DEFAULTS: Record<ProviderType, { baseURL: string }> = {
   openai: { baseURL: "https://api.openai.com/v1" },
-  "openai-compatible": { baseURL: "" },
+  custom: { baseURL: "" },
   kilo: { baseURL: "https://api.kilo.ai/api/gateway" },
+  "opencode-go": { baseURL: "https://opencode.ai/inference/go" },
+  opencode: { baseURL: "https://opencode.ai/inference" },
   codex: { baseURL: "https://api.openai.com/v1" },
-  anthropic: { baseURL: "https://api.anthropic.com/v1" },
+  cindy: { baseURL: "" },
   google: { baseURL: "https://generativelanguage.googleapis.com/v1beta" },
   acp: { baseURL: "" }
 };
 
 export const PROVIDER_DEFAULT_MODEL_IDS: Record<ProviderType, string> = {
   openai: "gpt-4.1-mini",
-  "openai-compatible": "",
+  custom: "",
   kilo: "kilo-auto/balanced",
+  // OpenCode Go and Console models are fetched from /v1/models.
+  "opencode-go": "",
+  opencode: "",
   // A ChatGPT plan's models are the ones its sign-in lists.
   codex: "",
-  anthropic: "claude-haiku-4-5",
+  // Cindy's models are listed dynamically from the signed-in account.
+  cindy: "",
   google: "gemini-2.5-flash",
   // An ACP agent's models come from probing the CLI session.
   acp: ""
@@ -499,16 +628,14 @@ export const SETTINGS_NUMBER_LIMITS = {
   },
   agent: {
     compressionThresholdTokens: { min: 1000 },
-    idleCompactionLeadMinutes: { min: 1, max: 59 },
     idleCompactionMinTokens: { min: 1000 }
   },
   models: {
-    cacheLifetimeMinutes: { min: 0, max: 1440 }
+    contextWindowTokens: { min: 10_000, max: 100_000_000 },
+    quotaPauseBelowPercent: { min: 1, max: 99 }
   },
   voice: {
-    idleTimeoutMs: { min: 0 },
-    maxSessionMs: { min: 0 },
-    contextMessageCount: { min: 0, max: 100 }
+    maxSessionMs: { min: 0 }
   },
   retention: {
     // Under a megabyte every real database is over it for good, which turns
@@ -518,7 +645,7 @@ export const SETTINGS_NUMBER_LIMITS = {
 } as const;
 
 /** The chat history limit when the config file names none. */
-export const DEFAULT_CHAT_MAX_TABLE_BYTES = 1024 * 1024 * 1024;
+export const DEFAULT_CHAT_MAX_TABLE_BYTES = 2 * 1024 * 1024 * 1024;
 
 export const SERVICE_TIER_OPTIONS: ReadonlyArray<SettingOption<ServiceTier>> = [
   { value: "", label: "Default" },
@@ -547,12 +674,18 @@ export const REASONING_EFFORT_OPTIONS: ReadonlyArray<SettingOption<ReasoningEffo
   { value: "low", label: "Low" },
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
-  { value: "xhigh", label: "XHigh" },
+  { value: "xhigh", label: "Xhigh" },
   { value: "max", label: "Max" }
 ];
 
 export const VOICE_ENDPOINT_VALUES = ["openai", "azure", "custom"] as const;
 export type VoiceEndpointMode = (typeof VOICE_ENDPOINT_VALUES)[number];
+
+export const VOICE_DELEGATION_MODE_VALUES = ["client", "responses"] as const;
+export type VoiceDelegationMode = (typeof VOICE_DELEGATION_MODE_VALUES)[number];
+
+/** Default Responses delegation model suggested when enabling server-side delegation. */
+export const DEFAULT_VOICE_DELEGATION_MODEL = "gpt-6-luna";
 
 /** Resolves the voice endpoint mode from an explicit persisted value or falls
  *  back to legacy URL/deployment inference for older configs without `endpoint`. */
@@ -584,6 +717,29 @@ export const VOICE_PRESET_OPTIONS: ReadonlyArray<SettingOption> = [
   { value: "verse", label: "verse — conversational" }
 ];
 
+export const QWEN_VOICE_REGION_OPTIONS: ReadonlyArray<SettingOption<VoiceQwenRegion>> = [
+  { value: "cn-beijing", label: "Beijing (cn-beijing)" },
+  { value: "ap-southeast-1", label: "Singapore (ap-southeast-1)" },
+  { value: "custom", label: "Custom URL" }
+];
+
+export const QWEN_VOICE_MODEL_OPTIONS: ReadonlyArray<SettingOption> = [
+  { value: "qwen-audio-4.0-realtime-preview", label: "qwen-audio-4.0-realtime-preview — full-duplex (default)" },
+  { value: "qwen-audio-3.1-realtime-flash", label: "qwen-audio-3.1-realtime-flash — server VAD (stable)" }
+];
+
+export const QWEN_VOICE_PRESET_OPTIONS: ReadonlyArray<SettingOption> = [
+  { value: "yunshu", label: "yunshu — 云舒 (default)" },
+  { value: "zhixia", label: "zhixia — 知夏 (recommended)" },
+  { value: "xiaoman", label: "xiaoman — 小满" },
+  { value: "wanfeng", label: "wanfeng — 晚风" },
+  { value: "qingyou", label: "qingyou — 青柚" },
+  { value: "poxiao", label: "poxiao — 破晓" },
+  { value: "maiya", label: "maiya — 麦芽" },
+  { value: "wulong", label: "wulong — 乌龙" },
+  { value: "xuesong", label: "xuesong — 雪松" }
+];
+
 export const VOICE_LANGUAGE_OPTIONS: ReadonlyArray<SettingOption> = [
   { value: "auto", label: "Automatic" },
   { value: "English", label: "English" },
@@ -607,22 +763,119 @@ export const VOICE_LANGUAGE_OPTIONS: ReadonlyArray<SettingOption> = [
   { value: "Polish", label: "Polski (Polish)" }
 ];
 
+export const MODEL_KIND_VALUES = ["decision", "embedding"] as const;
+export type ModelKind = (typeof MODEL_KIND_VALUES)[number];
+
+export const DECISION_PROVIDER_TYPES = ["custom", "cindy"] as const satisfies readonly ProviderType[];
+export const EMBEDDING_PROVIDER_TYPES = ["openai", "custom", "google", "cindy", "opencode-go", "opencode"] as const satisfies readonly ProviderType[];
+
+const DECISION_PROVIDER_TYPE_SET: ReadonlySet<string> = new Set(DECISION_PROVIDER_TYPES);
+const EMBEDDING_PROVIDER_TYPE_SET: ReadonlySet<string> = new Set(EMBEDDING_PROVIDER_TYPES);
+
+export function providerSupportsDecision(providerType: string | undefined): boolean {
+  return Boolean(providerType && DECISION_PROVIDER_TYPE_SET.has(providerType));
+}
+
+export function providerSupportsEmbedding(providerType: string | undefined): boolean {
+  return Boolean(providerType && EMBEDDING_PROVIDER_TYPE_SET.has(providerType));
+}
+
+/** Conservative model-id heuristic for OpenAI-shaped `/models` endpoints that
+ *  do not return an explicit `mode` or `output_modalities` field. */
+const EMBEDDING_MODEL_ID_RE =
+  /(?:^|[/:_-])(?:text-)?embeddings?(?:$|[/:_.-])|(?:^|[/:_-])(?:nomic|mxbai|mistral|voyage|snowflake-arctic|cohere|jina)-embed(?:$|[/:_.-])|(?:^|[/:_-])embed-(?:english|multilingual|text)(?:$|[/:_.-])|(?:^|[/:_-])bge-m3(?:$|[/:_.-])/i;
+
+export function isLikelyEmbeddingModelId(modelId: string): boolean {
+  return EMBEDDING_MODEL_ID_RE.test(modelId);
+}
+
+export const DECISION_SCREEN_TASK_VALUES = ["monitor_check", "tool_review"] as const;
+export type DecisionScreenTask = (typeof DECISION_SCREEN_TASK_VALUES)[number];
+
+export function isValidProviderQuotaPausePercent(value: unknown): value is number {
+  const { min, max } = SETTINGS_NUMBER_LIMITS.models.quotaPauseBelowPercent;
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
+}
+
+/** Model-level override: `0` explicitly disables auto-pause (ignoring any account default),
+ *  while `1..99` overrides the threshold for this model. */
+export function isValidModelQuotaPausePercent(value: unknown): value is number {
+  const { max } = SETTINGS_NUMBER_LIMITS.models.quotaPauseBelowPercent;
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= max;
+}
+
+export interface EffectiveQuotaPauseThreshold {
+  threshold: number | null;
+  source: "account" | "model" | "off" | "none";
+}
+
+/** Resolves the active low-quota auto-pause threshold for a model:
+ *  model `0` disables even when an account default is set; model `1..99` overrides;
+ *  otherwise inherits provider default `1..99` when set. */
+export function effectiveQuotaPauseBelowPercent(
+  providerThreshold: number | undefined,
+  modelThreshold: number | undefined
+): EffectiveQuotaPauseThreshold {
+  if (modelThreshold === 0) return { threshold: null, source: "off" };
+  if (isValidProviderQuotaPausePercent(modelThreshold)) {
+    return { threshold: modelThreshold, source: "model" };
+  }
+  if (isValidProviderQuotaPausePercent(providerThreshold)) {
+    return { threshold: providerThreshold, source: "account" };
+  }
+  return { threshold: null, source: "none" };
+}
+
 export interface ModelCapabilitySettings {
   id: string;
   input: ModelInputType[];
+  /** Whether this model is enabled in chat/routing/memory pickers. Absent or
+   *  `true` means enabled; `false` disables it while keeping its saved settings. */
+  enabled?: boolean;
   supportsReasoning?: boolean;
-  /** Set only on a custom provider's model, and only when not "responses". */
-  protocol?: Exclude<ModelProtocol, "responses">;
-  /** A decision model: it answers typed questions over OpenRouter's Decisions
-   *  API instead of chatting. Set only on a custom provider's model; absent,
-   *  a chat model. */
-  kind?: "decision";
+  /** Set on an `openai-compatible` chat model when not `"responses"`, or on a
+   *  `cindy` chat model to override automatic protocol detection. */
+  protocol?: ModelProtocol;
+  /** A non-chat model: "decision" answers typed questions over OpenRouter's
+   *  Decisions API ("openai-compatible" or "cindy" only); "embedding" produces
+   *  vectors for Memory search ("openai", "openai-compatible", "google", or
+   *  "cindy" only). Absent means a chat model. */
+  kind?: ModelKind;
   /** What a call of this model costs; absent, Automatic (the price lists). */
   price?: ModelPriceSetting;
-  /** How many minutes its provider keeps a cached prompt after its last use,
-   *  for idle compaction; 0 is off. Absent, the family's default (Claude 60,
-   *  GPT 30, any other off). */
-  cacheLifetimeMinutes?: number;
+  /** Optional context window in tokens for a native chat model. When set,
+   *  automatic compaction triggers at `min(global threshold, floor(window * 0.9))`.
+   *  Absent uses the global compression threshold. */
+  contextWindowTokens?: number;
+  /** Optional per-model low-quota auto-pause override (quota-capable providers
+   *  only): absent inherits the provider default, `0` disables auto-pause, and
+   *  `1..99` pauses whenever any quota window drops below that percentage. */
+  quotaPauseBelowPercent?: number;
+}
+
+/** True unless the model is explicitly disabled (`enabled === false`). */
+export function isModelEnabled(model: { enabled?: boolean } | null | undefined): boolean {
+  return model?.enabled !== false;
+}
+
+/** Computes the effective automatic compaction threshold, capping the global
+ *  threshold at 90% of a model's context window when known. */
+export function effectiveCompressionThresholdTokens(
+  configuredThreshold: number,
+  contextWindowTokens: number | null | undefined
+): number {
+  if (
+    typeof contextWindowTokens !== "number" ||
+    !Number.isFinite(contextWindowTokens) ||
+    contextWindowTokens < SETTINGS_NUMBER_LIMITS.models.contextWindowTokens.min
+  ) {
+    return configuredThreshold;
+  }
+  const capped = Math.floor(contextWindowTokens * MODEL_CONTEXT_WINDOW_COMPACTION_RATIO);
+  return Math.max(
+    SETTINGS_NUMBER_LIMITS.agent.compressionThresholdTokens.min,
+    Math.min(configuredThreshold, capped)
+  );
 }
 
 export interface AgentModelSelection {
@@ -640,23 +893,8 @@ interface AgentModelOverrideSettings {
   personal: boolean;
   voiceAssistant: boolean;
   dream: boolean;
-  extraction: boolean;
-  /** The subagent route is set; unset, a subagent runs on the route of the agent that asks. */
-  subagent: boolean;
-  /** The page updates' route is set; unset, a page subagent runs as subagents do. */
-  page: boolean;
-  /** The skill review's route is set; unset, a review runs on the Dream's. */
-  skillReview: boolean;
-  /** Manager request check's own route is set; unset, it runs on Decisions while that is on. */
-  managerRequestCheck: boolean;
-  /** Manager stop check's own route is set; unset, it runs on Decisions while that is on. */
-  managerStopCheck: boolean;
-  /** Memory repeat check's own route is set; unset, it runs on Decisions while that is on. */
-  memoryRepeatCheck: boolean;
-  /** The tool-call review's screen has its own route; unset, it runs on Decisions while that is on. */
-  toolReviewScreen: boolean;
-  /** The second look has its own route; unset, it runs on Decisions' chat models while that is on. */
-  toolReviewSecondLook: boolean;
+  /** The shared fast-tasks tier is set; unset, it inherits models.default. */
+  fast: boolean;
 }
 
 interface DefaultModelSettings {
@@ -673,6 +911,21 @@ interface CodexAuthSettings {
   configured: boolean;
   accountId: string;
   email: string;
+}
+
+export type CindyAuthRealm = "cn" | "global";
+export type CindyAccountKind = "personal" | "org";
+export type CindyAuthState = "missing" | "reauth" | "authenticated";
+
+export interface CindyAuthSettings {
+  status: CindyAuthState;
+  configured: boolean;
+  realm?: CindyAuthRealm;
+  kind?: CindyAccountKind;
+  displayName?: string;
+  email?: string;
+  orgName?: string;
+  accountTier?: string;
 }
 
 export interface ProviderSettings {
@@ -692,21 +945,57 @@ export interface ProviderSettings {
   models: ModelCapabilitySettings[];
   apiKeyConfigured: boolean;
   auth?: CodexAuthSettings;
+  cindyAuth?: CindyAuthSettings;
   acp?: AcpProviderConfig;
+  /** Default low-quota auto-pause threshold (1..99%) for quota-capable
+   *  subscription providers (`agy`, `codex`, `grok`, `cindy`, `opencode-go`). Absent = off. */
+  quotaPauseBelowPercent?: number;
 }
 
 interface ModelsSettings {
   default: DefaultModelSettings;
   providers: Record<string, ProviderSettings>;
+  /** Explicit provider display order from SQLite; preserves order even for
+   *  numeric legacy provider IDs (e.g. "1", "2") that JS objects sort numerically. */
+  providerOrder?: string[];
   prices: { autoUpdate: boolean };
+}
+
+/** Iterates `providers` in explicit `providerOrder`, appending any remaining
+ *  entries in object order. Avoids JS integer-key numeric sorting for legacy
+ *  numeric provider IDs. */
+export function orderedProviderEntries<T>(
+  providers: Record<string, T>,
+  providerOrder?: readonly string[]
+): Array<[string, T]> {
+  if (!providerOrder || providerOrder.length === 0) return Object.entries(providers);
+  const seen = new Set<string>();
+  const out: Array<[string, T]> = [];
+  for (const id of providerOrder) {
+    if (Object.hasOwn(providers, id) && !seen.has(id)) {
+      seen.add(id);
+      out.push([id, providers[id]!]);
+    }
+  }
+  for (const [id, value] of Object.entries(providers)) {
+    if (!seen.has(id)) out.push([id, value]);
+  }
+  return out;
 }
 
 export const PROVIDER_BILLING_VALUES = ["usage", "plan", "free"] as const satisfies readonly ProviderBilling[];
 
 /** A connection's billing: what the user chose, else its type's default — a
- *  ChatGPT sign-in (Codex) or ACP CLI is a plan, every other type is paid per use. */
+ *  subscription plan (Codex, Cindy, OpenCode Go) or ACP CLI is a plan, every other type is paid per use. */
 export function providerBilling(provider: { type: string; billing?: ProviderBilling }): ProviderBilling {
-  return provider.billing ?? (provider.type === "codex" || provider.type === "acp" ? "plan" : "usage");
+  return provider.billing ?? (
+    provider.type === "codex"
+    || provider.type === "cindy"
+    || provider.type === "opencode-go"
+    || provider.type === "acp"
+      ? "plan"
+      : "usage"
+  );
 }
 
 const PRICE_KEY = /^(?:litellm:\S+|models\.dev:[^/\s]+\/\S+|openrouter:\S+)$/;
@@ -750,55 +1039,27 @@ interface AgentSettings {
   /** The dream's route; the default's while it has none of its own. */
   dreamModel: AgentModelSelection;
   dreamModelFallbacks: AgentModelSelection[];
-  /** Memory extraction's route; the default's while it has none of its own. */
-  extractionModel: AgentModelSelection;
-  extractionModelFallbacks: AgentModelSelection[];
-  /** The subagents' route; the default's chain while the file sets
-   *  none (`modelOverrides.subagent` false), when a subagent runs on the route
-   *  of the agent that asks instead. */
-  subagentModel: AgentModelSelection;
-  subagentModelFallbacks: AgentModelSelection[];
-  /** The page updates' route (Personal agent's page subagents); the default's
-   *  chain while the file sets none, when they run as subagents do. */
-  pageModel: AgentModelSelection;
-  pageModelFallbacks: AgentModelSelection[];
-  /** The skill review's route; the Dream's chain while the file sets none. */
-  skillReviewModel: AgentModelSelection;
-  skillReviewModelFallbacks: AgentModelSelection[];
-  /** Decisions: the models Mandate asks for quick judgements; its chain is
-   *  kept while it is switched off. Unset, empty (never the default's). */
-  decisionsEnabled: boolean;
-  decisionsModel: AgentModelSelection;
-  decisionsModelFallbacks: AgentModelSelection[];
-  /** Manager request check's own route; unset, empty (it runs on Decisions). */
-  managerRequestCheckModel: AgentModelSelection;
-  managerRequestCheckModelFallbacks: AgentModelSelection[];
-  /** Whether manager request check runs at all; on unless switched off. */
-  managerRequestCheckEnabled: boolean;
-  /** Manager stop check's own route; unset, empty (it runs on Decisions). */
-  managerStopCheckModel: AgentModelSelection;
-  managerStopCheckModelFallbacks: AgentModelSelection[];
-  /** Whether manager stop check runs at all; off until switched on. */
-  managerStopCheckEnabled: boolean;
-  /** Memory repeat check's own route; unset, empty (it runs on Decisions). */
-  memoryRepeatCheckModel: AgentModelSelection;
-  memoryRepeatCheckModelFallbacks: AgentModelSelection[];
-  /** Whether memory repeat check runs at all; off until switched on. */
-  memoryRepeatCheckEnabled: boolean;
+  /** Shared fast-tasks tier (memory extraction and page updates); the default's while it has none of its own. */
+  fastModel?: AgentModelSelection;
+  fastModelFallbacks?: AgentModelSelection[];
+  /** Optional fast classifier tried first for quick judgements and screening.
+   *  Unset, empty (never the default route). */
+  decisionModel: AgentModelSelection;
+  /** Optional fast non-ACP chat model (and fallbacks) used for quick-judgement
+   *  fallback and second-look reviews. Unset, empty (never the default route). */
+  judgementLlmModel: AgentModelSelection;
+  judgementLlmModelFallbacks: AgentModelSelection[];
+  /** When true (and no explicit judgementLlmModel is set), Judgement LLM
+   *  follows Fast tasks (filtered to non-ACP chat models at Low effort). */
+  judgementLlmFollowFast?: boolean;
   /** The tool-call review: off until the user turns it on; their rules for it. */
   toolReviewEnabled: boolean;
   toolReviewRules: string;
-  /** Its two stages' own routes; unset, empty (they run on Decisions). */
-  toolReviewScreenModel: AgentModelSelection;
-  toolReviewScreenModelFallbacks: AgentModelSelection[];
-  toolReviewSecondLookModel: AgentModelSelection;
-  toolReviewSecondLookModelFallbacks: AgentModelSelection[];
   modelOverrides: AgentModelOverrideSettings;
   compressionThresholdTokens: number;
   /** Idle compaction: on, how many minutes before the cache expires, and
    *  the smallest context it compacts. */
   idleCompactionEnabled: boolean;
-  idleCompactionLeadMinutes: number;
   idleCompactionMinTokens: number;
   /** The personal agent's name; "" until named. */
   personalAgentName: string;
@@ -813,11 +1074,47 @@ interface MemorySettingsConfig {
   };
 }
 
+export interface OpenAiVoiceProfileSettings {
+  endpoint: VoiceEndpointMode;
+  model: string;
+  voice: string;
+  baseURL: string;
+  deployment: string;
+  proxy?: string;
+  proxyAuthConfigured?: boolean;
+  delegationMode: VoiceDelegationMode;
+  delegationModel: string;
+  delegationReasoningEffort: ReasoningEffort;
+  delegationWebSearch: boolean;
+  apiKeyConfigured: boolean;
+}
+
+export interface QwenVoiceProfileSettings {
+  region: VoiceQwenRegion;
+  workspaceId: string;
+  baseURL: string;
+  model: string;
+  voice: string;
+  proxy?: string;
+  proxyAuthConfigured?: boolean;
+  delegationMode: VoiceDelegationMode;
+  delegationModel: string;
+  delegationWebSearch: boolean;
+  apiKeyConfigured: boolean;
+}
+
+export interface VoiceProfilesSettings {
+  openai: OpenAiVoiceProfileSettings;
+  qwen: QwenVoiceProfileSettings;
+}
+
 interface VoiceSettingsConfig {
-  provider: string;
+  provider: VoiceProviderType;
   providerName: string;
   providerType: VoiceProviderType;
   endpoint?: VoiceEndpointMode;
+  region?: VoiceQwenRegion;
+  workspaceId?: string;
   model: string;
   voice: string;
   language: string;
@@ -828,10 +1125,20 @@ interface VoiceSettingsConfig {
   proxy?: string;
   /** True when the stored voice proxy URL includes embedded username/password auth. */
   proxyAuthConfigured?: boolean;
-  idleTimeoutMs: number;
+  /** How live voice delegates reasoning and tool lookups: Mandate's own
+   *  `Voice assistant` route (`client`) or server-side Responses (`responses`). */
+  delegationMode?: VoiceDelegationMode;
+  /** Responses model ID used when `delegationMode` is `"responses"`. */
+  delegationModel?: string;
+  /** Optional reasoning effort passed to Responses delegation (OpenAI/Azure). */
+  delegationReasoningEffort?: ReasoningEffort;
+  /** Whether to attach server-side built-in `web_search` in Responses delegation. */
+  delegationWebSearch?: boolean;
   maxSessionMs: number;
-  contextMessageCount: number;
   apiKeyConfigured: boolean;
+  /** Per-provider saved voice profiles so switching between OpenAI Live and Qwen
+   *  Live keeps each provider's API key, endpoint, model, voice, and delegation settings. */
+  profiles?: VoiceProfilesSettings;
 }
 
 export type WebSearchFieldType = "model" | "provider" | "secret" | "url" | "choice";
@@ -896,11 +1203,6 @@ export interface NotificationChannelPatch {
   values: Record<string, string | null>;
 }
 
-export interface LoggingSettings {
-  level: LogLevel;
-  streamTrace: boolean;
-}
-
 export interface SchedulesSettings {
   enabled: boolean;
 }
@@ -925,7 +1227,6 @@ export interface SettingsConfigResponse {
   /** The chat history limit, and the head a shortened tool output keeps
    *  (the file's alone). */
   retention: { chatMaxTableBytes: number; chatToolResultHeadChars: number };
-  logging?: LoggingSettings;
   schedules?: SchedulesSettings;
   skills?: SkillsSettings;
 }
@@ -947,6 +1248,7 @@ export interface ProviderSettingsUpdate {
   apiKey?: string | null;
   clearApiKey?: boolean;
   acp?: Partial<AcpProviderConfig> | null;
+  quotaPauseBelowPercent?: number | null;
 }
 
 export interface SettingsConfigUpdate {
@@ -962,9 +1264,12 @@ export interface SettingsConfigUpdate {
       modelFallbacks?: AgentModelSelectionUpdate[] | null;
     };
     providers?: Record<string, ProviderSettingsUpdate>;
-    /** A ChatGPT sign-in's models, for its provider if it has none yet; the
-     *  first becomes the default model when none is set. */
-    planModels?: { provider: string; models: string[] };
+    /** A ChatGPT or Cindy sign-in's models, for its provider if it has none yet;
+     *  the first becomes the default model when none is set. */
+    planModels?: {
+      provider: string;
+      models: Array<string | Pick<ModelCapabilitySettings, "id" | "input" | "supportsReasoning">>;
+    };
     prices?: { autoUpdate?: boolean };
   };
   agent?: {
@@ -979,35 +1284,16 @@ export interface SettingsConfigUpdate {
     voiceAssistantModelFallbacks?: AgentModelSelectionUpdate[] | null;
     dreamModel?: AgentModelSelectionUpdate | null;
     dreamModelFallbacks?: AgentModelSelectionUpdate[] | null;
-    extractionModel?: AgentModelSelectionUpdate | null;
-    extractionModelFallbacks?: AgentModelSelectionUpdate[] | null;
-    subagentModel?: AgentModelSelectionUpdate | null;
-    subagentModelFallbacks?: AgentModelSelectionUpdate[] | null;
-    pageModel?: AgentModelSelectionUpdate | null;
-    pageModelFallbacks?: AgentModelSelectionUpdate[] | null;
-    skillReviewModel?: AgentModelSelectionUpdate | null;
-    skillReviewModelFallbacks?: AgentModelSelectionUpdate[] | null;
-    decisionsEnabled?: boolean | null;
-    decisionsModel?: AgentModelSelectionUpdate | null;
-    decisionsModelFallbacks?: AgentModelSelectionUpdate[] | null;
-    managerRequestCheckModel?: AgentModelSelectionUpdate | null;
-    managerRequestCheckModelFallbacks?: AgentModelSelectionUpdate[] | null;
-    managerRequestCheckEnabled?: boolean | null;
-    managerStopCheckModel?: AgentModelSelectionUpdate | null;
-    managerStopCheckModelFallbacks?: AgentModelSelectionUpdate[] | null;
-    managerStopCheckEnabled?: boolean | null;
-    memoryRepeatCheckModel?: AgentModelSelectionUpdate | null;
-    memoryRepeatCheckModelFallbacks?: AgentModelSelectionUpdate[] | null;
-    memoryRepeatCheckEnabled?: boolean | null;
+    fastModel?: AgentModelSelectionUpdate | null;
+    fastModelFallbacks?: AgentModelSelectionUpdate[] | null;
+    decisionModel?: AgentModelSelectionUpdate | null;
+    judgementLlmModel?: AgentModelSelectionUpdate | null;
+    judgementLlmModelFallbacks?: AgentModelSelectionUpdate[] | null;
+    judgementLlmFollowFast?: boolean | null;
     toolReviewEnabled?: boolean | null;
     toolReviewRules?: string | null;
-    toolReviewScreenModel?: AgentModelSelectionUpdate | null;
-    toolReviewScreenModelFallbacks?: AgentModelSelectionUpdate[] | null;
-    toolReviewSecondLookModel?: AgentModelSelectionUpdate | null;
-    toolReviewSecondLookModelFallbacks?: AgentModelSelectionUpdate[] | null;
     compressionThresholdTokens?: number | null;
     idleCompactionEnabled?: boolean | null;
-    idleCompactionLeadMinutes?: number | null;
     idleCompactionMinTokens?: number | null;
     personalAgentName?: string | null;
   };
@@ -1020,8 +1306,10 @@ export interface SettingsConfigUpdate {
     };
   };
   voice?: {
-    provider?: string | null;
+    provider?: VoiceProviderType | string | null;
     endpoint?: VoiceEndpointMode | null;
+    region?: VoiceQwenRegion | null;
+    workspaceId?: string | null;
     model?: string | null;
     voice?: string | null;
     language?: string | null;
@@ -1031,11 +1319,42 @@ export interface SettingsConfigUpdate {
      *  (including saved credentials), "" or null resets to system default,
      *  "direct" bypasses host proxy env vars, or an http(s)/socks5(h) URL. */
     proxy?: string | null;
-    idleTimeoutMs?: number | null;
+    delegationMode?: VoiceDelegationMode | null;
+    delegationModel?: string | null;
+    delegationReasoningEffort?: ReasoningEffort | null;
+    delegationWebSearch?: boolean | null;
     maxSessionMs?: number | null;
-    contextMessageCount?: number | null;
     apiKey?: string | null;
     clearApiKey?: boolean;
+    profiles?: {
+      openai?: {
+        endpoint?: VoiceEndpointMode | null;
+        model?: string | null;
+        voice?: string | null;
+        baseURL?: string | null;
+        deployment?: string | null;
+        proxy?: string | null;
+        delegationMode?: VoiceDelegationMode | null;
+        delegationModel?: string | null;
+        delegationReasoningEffort?: ReasoningEffort | null;
+        delegationWebSearch?: boolean | null;
+        apiKey?: string | null;
+        clearApiKey?: boolean;
+      };
+      qwen?: {
+        region?: VoiceQwenRegion | null;
+        workspaceId?: string | null;
+        baseURL?: string | null;
+        model?: string | null;
+        voice?: string | null;
+        proxy?: string | null;
+        delegationMode?: VoiceDelegationMode | null;
+        delegationModel?: string | null;
+        delegationWebSearch?: boolean | null;
+        apiKey?: string | null;
+        clearApiKey?: boolean;
+      };
+    };
   };
   /** A kind's values by field: a string sets one (a blank secret keeps the
    *  saved key), null removes it. Kinds left out are kept. */
@@ -1051,10 +1370,6 @@ export interface SettingsConfigUpdate {
     upsert?: NotificationChannelPatch[];
     /** Channel ids. */
     remove?: string[];
-  };
-  logging?: {
-    level?: LogLevel | null;
-    streamTrace?: boolean | null;
   };
   schedules?: {
     enabled?: boolean | null;

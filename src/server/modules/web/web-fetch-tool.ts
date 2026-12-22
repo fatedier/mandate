@@ -45,7 +45,8 @@ export function buildWebFetchTool(deps: {
     description:
       "Read a web page (http or https). Returns its main text as Markdown: short pages inline, longer pages saved to a local file with a preview and the file path (inspect with read/bash, or pass offset to read on).",
     parameters: params,
-    handler: async ({ url, offset = 0 }, ctx) => {
+    handler: async ({ url, offset: rawOffset }, ctx) => {
+      const offset = rawOffset ?? 0;
       if (ctx.signal?.aborted) throw new Error(TOOL_CALL_STOPPED);
       // Reading on comes from the copy read first; the start of a page is
       // always read afresh.

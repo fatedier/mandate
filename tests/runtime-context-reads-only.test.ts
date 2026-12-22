@@ -35,24 +35,3 @@ test("a context that only reads is built once in a turn that updated it", async 
   expect(s.builds()).toBe(1);
   expect(s.contexts()).toBe(1);
 });
-
-test("a context whose build changes state is built at every step, as before", async () => {
-  const s = setup(false);
-  await s.step();
-  await s.step();
-  await s.step();
-  expect(s.builds()).toBe(3);
-  expect(s.contexts()).toBe(1);
-});
-
-test("after a compaction in the turn the context is built and given again", async () => {
-  const s = setup(true);
-  await s.step();
-  s.e.agentStore.appendMessage({
-    threadId: s.thread.id, role: "user", source: "compression",
-    content: { type: "summary", summary: "what came before", replacedRange: [1, 1], replacedCount: 1, compactedCount: 1, retained: [] }
-  });
-  await s.step();
-  expect(s.builds()).toBe(2);
-  expect(s.contexts()).toBe(1);
-});

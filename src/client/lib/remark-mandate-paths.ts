@@ -18,11 +18,17 @@ const THREAD_REF = /\/threads\/thr_[A-Za-z0-9_-]{11}(?![A-Za-z0-9_-])|thr_[A-Za-
 const THREAD_PATH_WHOLE = /^\/threads\/(thr_[A-Za-z0-9_-]{11})$/;
 const THREAD_ID_WHOLE = /^(thr_[A-Za-z0-9_-]{11})$/;
 
+/** A duty schedule's bare id as agents write it: `sch_` and eleven letters,
+ *  digits, `-` or `_` (newId), nothing of the kind after it. */
+const SCHEDULE_REF = /sch_[A-Za-z0-9_-]{11}(?![A-Za-z0-9_-])/g;
+const SCHEDULE_PATH_WHOLE = /^\/duty\?schedule=(sch_[A-Za-z0-9_-]{11})$/;
+const SCHEDULE_ID_WHOLE = /^(sch_[A-Za-z0-9_-]{11})$/;
+
 /** What may stand right before a path or id that is part of something longer:
  *  a word (`docs/canvas/…`, `localhost:4175/canvas/…`), a path (`~/…`, `./…`,
- *  `x//…`). Other letters, such as Han, may: CJK text runs into the path
- *  without a space. */
-const PART_OF_SOMETHING_BEFORE = /[A-Za-z0-9_/.~-]/;
+ *  `x//…`), or a query assignment (`schedule=sch_…`). Other letters, such as
+ *  Han, may: CJK text runs into the path without a space. */
+const PART_OF_SOMETHING_BEFORE = /[A-Za-z0-9_/.~=-]/;
 
 const IGNORE_LINK_NODES = { ignore: ["link", "linkReference"] as const };
 
@@ -40,6 +46,16 @@ export function threadIdOfPath(href: string | undefined): string | null {
 export function threadIdOfCode(text: string): string | null {
   const trimmed = text.trim();
   return THREAD_PATH_WHOLE.exec(trimmed)?.[1] ?? THREAD_ID_WHOLE.exec(trimmed)?.[1] ?? null;
+}
+
+/** The schedule a link's address names (`/duty?schedule=sch_…`), or null. */
+export function scheduleIdOfPath(href: string | undefined): string | null {
+  return typeof href === "string" ? SCHEDULE_PATH_WHOLE.exec(href)?.[1] ?? null : null;
+}
+
+/** The schedule an inline-code span names (`sch_…`), or null. */
+export function scheduleIdOfCode(text: string): string | null {
+  return SCHEDULE_ID_WHOLE.exec(text.trim())?.[1] ?? null;
 }
 
 function isStandaloneRef(matched: string, match: RegExpMatchObject, stopQueryOrHash = false): boolean {
@@ -63,10 +79,16 @@ function linkThread(matched: string, match: RegExpMatchObject): Link | false {
   return { type: "link", url: `/threads/${id}`, title: null, children: [{ type: "text", value: matched }] };
 }
 
+function linkSchedule(matched: string, match: RegExpMatchObject): Link | false {
+  if (!isStandaloneRef(matched, match, true)) return false;
+  return { type: "link", url: `/duty?schedule=${matched}`, title: null, children: [{ type: "text", value: matched }] };
+}
+
 const AGENT_PATH_RULES: FindAndReplaceTuple[] = [
   [CANVAS_PATH, linkPath],
   [TASK_PATH, linkPath],
-  [THREAD_REF, linkThread]
+  [THREAD_REF, linkThread],
+  [SCHEDULE_REF, linkSchedule]
 ];
 
 /**
@@ -82,7 +104,7 @@ export function remarkCanvasPaths() {
 
 /**
  * Single-pass linkification for bare Mandate references written by agents:
- * canvas paths, task paths, and manager thread paths/ids.
+ * canvas paths, task paths, manager thread paths/ids, and duty schedule ids.
  */
 export function remarkAgentPaths() {
   return (tree: Root) => {

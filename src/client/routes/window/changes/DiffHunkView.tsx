@@ -1,7 +1,7 @@
 import { buildSplitRows, type DiffHunk, type DiffLine } from "@/lib/diff-parse";
 
 function sideClasses(line: DiffLine | null): string {
-  if (line === null) return "bg-panel";
+  if (line === null) return "bg-sidebar";
   if (line.kind === "add") return "bg-diff-add-bg text-diff-add-fg";
   if (line.kind === "del") return "bg-diff-del-bg text-diff-del-fg";
   return "text-foreground";
@@ -51,7 +51,7 @@ function UnifiedLine({ line }: { line: DiffLine }) {
 export function DiffHunkView({ hunks, unified = false }: { hunks: DiffHunk[]; unified?: boolean }) {
   if (unified) {
     return (
-      <div className="overflow-x-auto font-mono text-xs leading-5">
+      <div className="scrollbar-drag overflow-x-auto font-mono text-xs leading-5">
         {/* `min-w-max` is the whole point: it lets the content be wider than the
             scroller, which is what makes `overflow-x-auto` reachable. The split
             view below is `w-full table-fixed` inside the same wrapper, so it can
@@ -61,7 +61,7 @@ export function DiffHunkView({ hunks, unified = false }: { hunks: DiffHunk[]; un
         <div className="min-w-max whitespace-pre">
           {hunks.map((hunk, hi) => (
             <div key={hi}>
-              <div className="px-2 py-0.5 text-faint bg-panel select-none">{hunk.header}</div>
+              <div className="px-2 py-0.5 text-faint bg-sidebar select-none">{hunk.header}</div>
               {hunk.lines.map((line, li) => (
                 <UnifiedLine key={li} line={line} />
               ))}
@@ -76,7 +76,7 @@ export function DiffHunkView({ hunks, unified = false }: { hunks: DiffHunk[]; un
     <div className="overflow-x-auto font-mono text-xs leading-5">
       {hunks.map((hunk, hi) => (
         <div key={hi}>
-          <div className="px-2 py-0.5 text-faint bg-panel select-none">{hunk.header}</div>
+          <div className="px-2 py-0.5 text-faint bg-sidebar select-none">{hunk.header}</div>
           <table className="w-full table-fixed border-collapse">
             <tbody>
               {buildSplitRows(hunk.lines).map((row, ri) => (

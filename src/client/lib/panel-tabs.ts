@@ -1,4 +1,4 @@
-import { arrayMove } from "@dnd-kit/sortable";
+import { arrayMove } from "@/lib/array-move";
 
 /** A canvas's tab in a right panel (a thread's, the personal agent's), beside the
  *  workers' tabs (a worker id, or `archived:` and one). */

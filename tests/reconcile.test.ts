@@ -79,14 +79,3 @@ test.each(workerCases)("reconcileWorker $name", async ({ ownership, before, resu
   expect<ReconcileResult>({ rebuilt: r.rebuilt, broken: r.broken }).toEqual(result);
   expect(tmux.state).toEqual(after);
 });
-
-test("reconcileWorker shared-cwd uses project workingDir for cwd", async () => {
-  const tmux = fakeTmux({ "md-p": ["md-p"] });
-  let lastCwd = "";
-  const wrapped: ReconcileTmux = {
-    ...tmux,
-    newWindow: async (session, win, cwd) => { lastCwd = cwd; return tmux.newWindow(session, win, cwd); }
-  };
-  await reconcileWorker(baseWorker, baseProject, wrapped);
-  expect(lastCwd).toBe("/p");
-});

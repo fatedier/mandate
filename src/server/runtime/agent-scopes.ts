@@ -2,9 +2,14 @@ import type { TaskBoardService } from "../modules/task-board/task-board-service.
 import { buildTaskBoardTools } from "../modules/task-board/tools/task-board-tools.js";
 import type { StickyNotesService } from "../modules/sticky-notes/sticky-notes-service.js";
 import { buildStickyNotesTools } from "../modules/sticky-notes/tools/sticky-notes-tools.js";
+import type { BookmarksService } from "../modules/bookmarks/bookmarks-service.js";
+import { buildBookmarksTools } from "../modules/bookmarks/tools/bookmarks-tools.js";
 import type { SecretStore } from "../modules/secrets/secret-store.js";
 import type { SecretRequests } from "../modules/secrets/secret-requests.js";
 import { buildSecretsTool } from "../modules/secrets/secrets-tool.js";
+import { buildSettingsTool } from "../modules/settings/settings-tool.js";
+import type { SettingsService } from "../modules/settings/settings-service.js";
+import type { AppSettingsStore } from "../modules/settings/app-settings-store.js";
 import type { CalendarService } from "../modules/calendar/calendar-service.js";
 import { buildCalendarTools } from "../modules/calendar/tools/calendar-tools.js";
 import { localTimeZone } from "../platform/time/agent-time.js";
@@ -47,7 +52,8 @@ import { buildScopesFromPacks } from "./scope-packs.js";
 import { PERSONAL_FOREGROUND_MS, pickPersonalReusedTools } from "../modules/personal/personal-scope.js";
 import { buildSkillTools } from "../modules/skills/tool-packs.js";
 import { buildPersonalSubagentTool } from "../modules/agent/tools/subagent-tools.js";
-import { buildPersonalActionTools, buildPersonalReadTools, buildPersonalThreadsTool } from "../modules/personal/personal-tools.js";
+import { buildPersonalThreadsTool } from "../modules/personal/personal-tools.js";
+import { buildProjectsTool } from "../modules/projects/tools/projects-tools.js";
 import type { ThreadArchive } from "../modules/agent/thread-archive.js";
 import type { ThreadLabels } from "../modules/agent/thread-labels.js";
 import type { HandoffService } from "../modules/personal/handoff-service.js";
@@ -69,6 +75,8 @@ import type { BackgroundTaskStore } from "../modules/agent/background-task-store
 import { conversationScopeOf } from "../modules/agent/subagent-threads.js";
 import { pickPageSubagentTools, pickSubagentTools } from "./scopes/subagent-scope.js";
 import type { WebTools } from "../modules/web/web-tools.js";
+import type { McpService } from "../modules/mcp/mcp-service.js";
+import { buildMcpTool, PERSONAL_MCP_FOREGROUND_MS } from "../modules/mcp/mcp-tool.js";
 import type { CurrentVerdict } from "../../shared/api/thread-status.js";
 import type { ScheduleManager } from "../modules/schedules/schedule-manager.js";
 import { buildScheduleTools } from "../modules/schedules/tools/schedule-tools.js";
@@ -111,8 +119,15 @@ interface AgentRuntimeScopeDeps {
   taskBoard?: TaskBoardService;
   /** The sticky notes the personal agent leaves for the user: its tool, and its runtime section. */
   stickyNotes?: StickyNotesService;
+  /** The user's saved bookmarks on Desk -> Bookmarks: the personal agent's tool (and Voice read-only). */
+  bookmarks?: BookmarksService;
   /** The user's secrets: workers list them; managers and the personal agent also ask for one. */
   secrets?: { store: SecretStore; requests: SecretRequests };
+  /** Mandate settings & provider management: the personal agent's alone. */
+  settings?: {
+    service: SettingsService;
+    appSettingsStore?: Pick<AppSettingsStore, "getPinnedModels" | "setPinnedModel" | "setPinnedModels">;
+  };
   /** The personal agent's calendar: its tool, and its runtime section. */
   calendar?: CalendarService;
   /** Which manager threads are on duty, and their context. */
@@ -164,6 +179,8 @@ interface AgentRuntimeScopeDeps {
   shellRunner?: ShellCommandRunner;
   /** web_search and web_fetch for every agent. */
   web?: WebTools;
+  /** User-configured external MCP servers (`stdio` and Streamable HTTP). */
+  mcp?: McpService;
   /** Personal agent's page folder: with it, its `subagent` tool starts page
    *  subagents, which work there. */
   pageDir?: string;
@@ -219,6 +236,7 @@ export function createAgentRuntimeScopes(
     ...(deps.shellRunner ? { shellRunner: deps.shellRunner } : {}),
     ...(deps.taskList ? { taskList: deps.taskList } : {}),
     ...(deps.web ? { web: deps.web } : {}),
+    ...(deps.mcp ? { mcp: deps.mcp } : {}),
     supportsInputForScope,
     supportsInputForThread,
     supportsToolResultImagesForThread
@@ -273,25 +291,38 @@ export function createAgentRuntimeScopes(
   const personalBash = createBashTool({
     ...(deps.shellRunner ? { runner: deps.shellRunner } : {}),
     commands: deps.commands ?? null,
-    foregroundMs: PERSONAL_FOREGROUND_MS
+    foregroundMs: PERSONAL_FOREGROUND_MS,
+    scope: "personal"
   }) as ToolDefinition;
   const personalToolPacks = [
     pickPersonalReusedTools(managerToolPacks, [
       personalBash,
       ...buildSkillTools(deps.skillRegistry, "personal"),
+      buildProjectsTool({
+        projectsStore: deps.projectsStore,
+        workersStore: deps.workersStore,
+        tmuxClient: deps.tmuxClient,
+        gitClient: deps.gitClient,
+        sessionDataDir: deps.sessionDataDir,
+        broadcast: deps.publishLifecycle
+      }) as ToolDefinition,
       // Its own `subagent`, which also starts the page subagent.
       ...(deps.subagents ? [buildPersonalSubagentTool({
         service: deps.subagents,
         isSubagentThread: (threadId) => deps.agentStore.getThreadById(threadId)?.scope === "subagent",
         answeringUser: deps.answeringPerson
+      }) as ToolDefinition] : []),
+      // Personal-scoped `mcp` tool (checks `personal` scope, not `manager`);
+      // auto-backgrounds slow calls on the main personal thread, keeping side chats foreground-only.
+      ...(deps.mcp ? [buildMcpTool({
+        service: deps.mcp,
+        scope: "personal",
+        supportsToolResultImagesForThread,
+        commands: deps.commands ?? null,
+        foregroundMs: PERSONAL_MCP_FOREGROUND_MS,
+        canBackground: (threadId) => deps.agentStore.getThreadById(threadId)?.scope !== "side_chat"
       }) as ToolDefinition] : [])
     ]),
-    toolPack("personal.read", ["personal"], buildPersonalReadTools({
-      agentStore: deps.agentStore, workersStore: deps.workersStore, workStore: deps.workStore, projectsStore: deps.projectsStore,
-      planStore, isBusy: deps.threadActivity?.isBusy, waitKind: deps.threadActivity?.waitKind, heldBack: deps.threadActivity?.heldBack,
-      verdictOf: deps.verdictOf,
-      ...(deps.secrets ? { secretAsks: (threadId: string) => deps.secrets!.requests.openLines(threadId) } : {})
-    })),
     toolPack("personal.threads", ["personal"], [buildPersonalThreadsTool({
       agentStore: deps.agentStore, workersStore: deps.workersStore, workStore: deps.workStore, projectsStore: deps.projectsStore,
       planStore, isBusy: deps.threadActivity?.isBusy, waitKind: deps.threadActivity?.waitKind, heldBack: deps.threadActivity?.heldBack,
@@ -305,7 +336,6 @@ export function createAgentRuntimeScopes(
       ...(deps.threadArchive ? { threadArchive: deps.threadArchive } : {}),
       ...(deps.threadLabels ? { threadLabels: deps.threadLabels } : {})
     })]),
-    ...(deps.handoffs ? [toolPack("personal.act", ["personal"], buildPersonalActionTools({ handoffs: deps.handoffs }))] : []),
     // The task board is the personal agent's alone: managers never touch tasks.
     ...(deps.taskBoard ? [toolPack("personal.task-board", ["personal"], buildTaskBoardTools({
       taskBoard: deps.taskBoard, agentStore: deps.agentStore,
@@ -314,6 +344,12 @@ export function createAgentRuntimeScopes(
     // The sticky notes are the personal agent's alone: what it leaves for the user to read.
     ...(deps.stickyNotes ? [toolPack("personal.sticky-notes", ["personal"], buildStickyNotesTools({
       stickyNotes: deps.stickyNotes, agentStore: deps.agentStore, ...(deps.taskBoard ? { taskBoard: deps.taskBoard } : {})
+    }))] : []),
+    // The user's bookmarks are the personal agent's alone (Voice Layer 2 wraps list/read read-only).
+    ...(deps.bookmarks ? [toolPack("personal.bookmarks", ["personal"], buildBookmarksTools({
+      bookmarks: deps.bookmarks,
+      agentStore: deps.agentStore,
+      ...(deps.timeZone ? { timeZone: () => deps.timeZone! } : {})
     }))] : []),
     // The calendar is the personal agent's alone: what it planned for a time.
     ...(deps.calendar ? [toolPack("personal.calendar", ["personal"], buildCalendarTools({ calendar: deps.calendar, timeZone: deps.timeZone ?? localTimeZone() }))] : []),
@@ -332,18 +368,38 @@ export function createAgentRuntimeScopes(
     // Its own way to reach the user outside its conversation; not a subagent's.
     ...(deps.notifications ? [toolPack("personal.notify", ["personal"], [buildNotifyTool({
       service: deps.notifications, agentStore: deps.agentStore, workersStore: deps.workersStore
+    }) as ToolDefinition])] : []),
+    // Mandate settings & providers: the personal agent's alone (never managers, workers, duty threads, or subagents).
+    ...(deps.settings ? [toolPack("personal.settings", ["personal"], [buildSettingsTool({
+      settingsService: deps.settings.service,
+      appSettingsStore: deps.settings.appSettingsStore,
+      secretStore: deps.secrets?.store,
+      mcpService: deps.mcp,
+      getThreadModelRefs: (threadId) => {
+        const fallback = deps.agentStore.getThreadFallbackState(threadId);
+        return [
+          deps.agentStore.threadModelOverride(threadId),
+          fallback?.stickyModelRef ?? null,
+          fallback?.activeFallbackRef ?? null
+        ].filter((ref): ref is string => Boolean(ref?.trim()));
+      },
+      sse: deps.sse
     }) as ToolDefinition])] : [])
   ];
 
   // A subagent's tools: each kind of parent's own, picked by name, so a
   // subagent is offered what its parent's model is offered.
-  // Its shell runs in the foreground only, and its timeout kills: a command
-  // outliving its one answer would land on a task already reported done.
-  const subagentBash = createBashTool(deps.shellRunner ? { runner: deps.shellRunner } : {}) as ToolDefinition;
+  // Its shell and MCP calls run in the foreground only: a task outliving its
+  // one answer would land on a job already reported done.
+  const subagentBash = createBashTool({ ...(deps.shellRunner ? { runner: deps.shellRunner } : {}), scope: "subagent" }) as ToolDefinition;
+  const subagentMcpFor = (scope: ConversationScope): ToolDefinition[] =>
+    deps.mcp
+      ? [buildMcpTool({ service: deps.mcp, scope, supportsToolResultImagesForThread }) as ToolDefinition]
+      : [];
   const subagentToolPacks = {
-    worker: pickSubagentTools("worker", workerToolPacks, subagentBash),
-    manager: pickSubagentTools("manager", managerToolPacks, subagentBash),
-    personal: pickSubagentTools("personal", personalToolPacks, subagentBash)
+    worker: pickSubagentTools("worker", workerToolPacks, subagentBash, subagentMcpFor("worker")),
+    manager: pickSubagentTools("manager", managerToolPacks, subagentBash, subagentMcpFor("manager")),
+    personal: pickSubagentTools("personal", personalToolPacks, subagentBash, subagentMcpFor("personal"))
   };
   // Read when a subagent's call needs its parent's tool scope, by which time
   // every scope is built.
@@ -416,6 +472,7 @@ export function createAgentRuntimeScopes(
         backgroundTasks: deps.backgroundTasks,
         workersStore: deps.workersStore,
         projectsStore: deps.projectsStore,
+        skillRegistry: deps.skillRegistry,
         toolPacks: subagentToolPacks,
         ...(deps.pageDir ? { page: { dir: deps.pageDir, toolPack: pickPageSubagentTools(personalToolPacks, subagentBash) } } : {}),
         toolReviewRules: () => activeToolReviewRules((deps.getConfig ?? (() => deps.config))()),

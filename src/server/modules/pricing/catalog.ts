@@ -1,5 +1,13 @@
-import type { CustomPriceSetting, PriceRates } from "../../../shared/api/pricing.js";
-import { isFreeEntry, litellmEntry, litellmProviderName, litellmSuggestion, type LitellmEntry, type LitellmPrices } from "./litellm.js";
+import type { ContextWindowSuggestionDto, CustomPriceSetting, PriceRates } from "../../../shared/api/pricing.js";
+import {
+  isFreeEntry,
+  litellmContextWindowSuggestion,
+  litellmEntry,
+  litellmProviderName,
+  litellmSuggestion,
+  type LitellmEntry,
+  type LitellmPrices
+} from "./litellm.js";
 import { normalizedBaseURL, sameBaseURL, type ModelsDevPrices } from "./models-dev.js";
 import { OPENROUTER_API, openRouterEntry, type OpenRouterEntry, type OpenRouterPrices } from "./openrouter.js";
 import { isPrivateAddress } from "./private-address.js";
@@ -62,6 +70,8 @@ export interface PriceCatalog {
   match(model: string, baseURL: string, providerType: string): PriceMatch | null;
   /** A guess by name, for the user to confirm; never used to price. */
   suggest(model: string): PriceMatch | null;
+  /** Optional model context window suggestion for Settings, never applied automatically. */
+  suggestContextWindow(model: string, baseURL: string, providerType: string): ContextWindowSuggestionDto | null;
   search(query: string, limit: number): PriceMatch[];
   isPlanProvider(baseURL: string): boolean;
   dataInfo(): { litellmDate: string | null; modelsDevDate: string | null; openrouterDate: string | null; version: string };
@@ -251,6 +261,70 @@ export function createPriceCatalog(input: PriceSources): PriceCatalog {
       return toMatch(byName(model, { serviceTier: null, usage: PROBE }));
     },
 
+    suggestContextWindow(model, baseURL, providerType) {
+      const litellmProvider = litellmProviderOf(providerType, baseURL);
+      if (litellmProvider && litellm) {
+        const direct = litellmEntry(litellm, litellmProvider, model);
+        if (direct?.contextWindow !== undefined) {
+          const ref: PriceRef = {
+            origin: "litellm",
+            providerId: direct.provider,
+            providerName: litellmProviderName(direct.provider),
+            modelId: direct.key,
+            dataDate: litellm.date
+          };
+          return { tokens: direct.contextWindow, label: `${ref.providerName} ${shownModel(ref)}`, origin: "litellm" };
+        }
+      }
+      if (baseURL && !isPrivateAddress(baseURL)) {
+        const address = normalizedBaseURL(baseURL);
+        const provider = address === null
+          ? undefined
+          : providersAt.get(address)?.find((p) => p.models.some((m) => m.id === model && m.contextWindow !== undefined));
+        const found = provider?.models.find((m) => m.id === model && m.contextWindow !== undefined);
+        if (provider && found?.contextWindow !== undefined) {
+          return { tokens: found.contextWindow, label: `${provider.name} ${found.id}`, origin: "models.dev" };
+        }
+      }
+      if (litellm) {
+        const listed = litellmContextWindowSuggestion(litellm, model);
+        if (listed) {
+          const ref: PriceRef = {
+            origin: "litellm",
+            providerId: listed.provider,
+            providerName: litellmProviderName(listed.provider),
+            modelId: listed.key,
+            dataDate: litellm.date
+          };
+          return { tokens: listed.contextWindow, label: `${ref.providerName} ${shownModel(ref)}`, origin: "litellm" };
+        }
+      }
+      const slash = model.indexOf("/");
+      if (slash > 0) {
+        const found = modelsDevModel(model.slice(0, slash), model.slice(slash + 1));
+        if (found?.model.contextWindow !== undefined) {
+          return {
+            tokens: found.model.contextWindow,
+            label: `${found.provider.name} ${found.model.id}`,
+            origin: "models.dev"
+          };
+        }
+      }
+      if (openrouter) {
+        const routed = openRouterEntry(openrouter, model);
+        if (routed?.contextWindow !== undefined) {
+          return { tokens: routed.contextWindow, label: `OpenRouter ${model}`, origin: "openrouter" };
+        }
+      }
+      for (const provider of modelsDev?.providers ?? []) {
+        const found = provider.models.find((m) => m.id === model && m.contextWindow !== undefined);
+        if (found?.contextWindow !== undefined) {
+          return { tokens: found.contextWindow, label: `${provider.name} ${found.id}`, origin: "models.dev" };
+        }
+      }
+      return null;
+    },
+
     search(query, limit) {
       const words = query.toLowerCase().split(/\s+/).filter(Boolean);
       if (!words.length) return [];
@@ -305,11 +379,15 @@ export function createPriceCatalog(input: PriceSources): PriceCatalog {
 
 /** A list's prices as a short stamp, its download day left out and its
  *  keys in one order (a key moved upstream is no new price); "none" without one. */
-function contentStamp(list: { date: string } | null): string {
+function contentStamp(list: { date: string; format?: number } | null): string {
   if (!list) return "none";
-  const { date: _date, ...prices } = list;
-  const sorted = (_key: string, value: unknown) => (value && typeof value === "object" && !Array.isArray(value)
-    ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-    : value);
+  const { date: _date, format: _format, ...prices } = list;
+  const sorted = (_key: string, value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    const entries = Object.entries(value)
+      .filter(([k]) => k !== "contextWindow")
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return Object.fromEntries(entries);
+  };
   return sha256(JSON.stringify(prices, sorted)).slice(0, 12);
 }

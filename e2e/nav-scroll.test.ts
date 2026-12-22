@@ -66,8 +66,8 @@ function parts(root: Locator) {
   // Through the landmark: Settings stays one of the navigation links.
   const nav = root.getByRole("navigation");
   const settings = nav.getByRole("button", { name: "Settings" });
-  // The menu's first and last rows: the personal agent's pinned row leads it.
-  const menu = [root.locator('[data-slot="personal-agent"]'), nav.getByRole("button", { name: "Memory" })] as const;
+  // The menu's first and last rows: the personal agent's pinned row leads it, More closes it.
+  const menu = [root.locator('[data-slot="personal-agent"]'), nav.locator('[data-slot="nav-more-toggle"]')] as const;
   return { rows, settings, menu };
 }
 
@@ -176,10 +176,6 @@ test("on a short phone screen (640x190), Settings shows and every thread is a wh
     expect(await shown(menu[0])).toBe(true);
     expect(await shown(settings)).toBe(true);
     await wheelOver(page, menu[0]);
-    // The list ends with the row that leads to every thread; the last
-    // thread is the row above it, a nudge away in a window this short.
-    expect(await shown(page.getByRole("dialog").locator('button[data-slot="all-threads"]'), 3000)).toBe(true);
-    await rows.last().scrollIntoViewIfNeeded();
     expect(await shown(rows.last(), 3000)).toBe(true);
     expect(await shown(settings)).toBe(true);
     expect(errors).toEqual([]);

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router";
+import { toast } from "sonner";
 import { api } from "@/lib/api-paths";
 import { ListRowSkeleton } from "@/components/ui/skeleton";
 import { PaneHeaderActions } from "@/shell/pane-header-slots";
@@ -47,26 +48,51 @@ export function WindowDetailPage() {
   const windowId = params.windowId ?? "";
   const [detail, setDetail] = useState<WindowDetailDto | null>(null);
   const [status, setStatus] = useState<LoadStatus>("loading");
+  const [refreshing, setRefreshing] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
+  const loadedWindowRef = useRef<string | null>(null);
+  const reqSeqRef = useRef(0);
   const isPhone = useIsMobile();
   const snapshot = useSnapshotStore((s) => s.snapshot);
 
   const refresh = useCallback(async () => {
-    setStatus("loading");
+    const seq = ++reqSeqRef.current;
+    const sameWindow = loadedWindowRef.current === windowId;
+    if (!sameWindow) {
+      loadedWindowRef.current = null;
+      setDetail(null);
+      setStatus("loading");
+    }
+    setRefreshing(true);
     try {
       const r = await fetch(api.terminalWindow(windowId));
-      if (r.status === 404) { setDetail(null); setStatus("missing"); return; }
-      const body = await r.json().catch(() => null) as SessionWindowResponse | null;
-      if (!r.ok || !body || "error" in body) {
-        setFailure(body && "error" in body && body.error ? body.error : `request failed (${r.status})`);
-        setStatus("error");
+      if (seq !== reqSeqRef.current) return;
+      if (r.status === 404) {
+        loadedWindowRef.current = null;
+        setDetail(null);
+        setStatus("missing");
         return;
       }
+      const body = await r.json().catch(() => null) as SessionWindowResponse | null;
+      if (seq !== reqSeqRef.current) return;
+      if (!r.ok || !body || "error" in body) {
+        const message = body && "error" in body && body.error ? body.error : `request failed (${r.status})`;
+        setFailure(message);
+        if (!sameWindow) setStatus("error");
+        else toast.error(message);
+        return;
+      }
+      loadedWindowRef.current = windowId;
       setDetail(body.window);
       setStatus("found");
     } catch (error) {
-      setFailure(errorText(error));
-      setStatus("error");
+      if (seq !== reqSeqRef.current) return;
+      const message = errorText(error);
+      setFailure(message);
+      if (!sameWindow) setStatus("error");
+      else toast.error(message);
+    } finally {
+      if (seq === reqSeqRef.current) setRefreshing(false);
     }
   }, [windowId]);
 
@@ -91,16 +117,17 @@ export function WindowDetailPage() {
   return (
     <div className={cn("mx-auto flex w-full flex-col gap-4 px-4 pt-1 pb-6 md:px-8", showRows ? "max-w-[1040px]" : "max-w-[1280px]")}>
       <PaneHeaderActions>
-        <RefreshButton onRefresh={refresh} size="icon-xs" />
+        <RefreshButton refreshing={refreshing} onRefresh={refresh} size="icon-xs" />
       </PaneHeaderActions>
 
       {detail && (
-        <div data-slot="window-header" className="flex h-8 items-center gap-2">
-          <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">{detail.sessionName} › {detail.name}</span>
-          <span className="shrink-0 text-xs font-semibold text-foreground">Window {detail.index}</span>
+        <div
+          data-slot="window-header"
+          className="flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border border-border-soft bg-panel px-3.5 py-2.5"
+        >
+          <span title={`${detail.sessionName} › ${detail.name}`} className="min-w-0 truncate font-mono text-xs text-muted-foreground">{detail.sessionName} › {detail.name}</span>
+          <span className="shrink-0 rounded bg-sel px-1.5 py-px text-xs font-semibold text-foreground">Window {detail.index}</span>
           <span className="num text-2xs text-faint">{detail.panes.length} pane{detail.panes.length === 1 ? "" : "s"}</span>
-          <span className="flex-1" />
-          {isPhone && <span className="text-2xs text-faint">tap a pane to open its terminal</span>}
         </div>
       )}
 

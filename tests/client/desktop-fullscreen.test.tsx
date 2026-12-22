@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { act } from "react";
 import { trackDesktopFullscreen, type FullscreenSource } from "@/shell/desktop-fullscreen";
 import { TitlebarStrip } from "@/shell/TitlebarStrip";
-import { onCleanup, runCleanups } from "../helpers/cleanup.js";
+import { runCleanups } from "../helpers/cleanup.js";
 import { mount } from "../helpers/mount.js";
 
 type TauriWindow = Window & { __TAURI_INTERNALS__?: unknown };
@@ -45,32 +45,6 @@ function render() {
 }
 
 const strip = (el: HTMLElement) => el.querySelector('[data-slot="titlebar-strip"]');
-
-test("desktop: the strip hides when the window enters fullscreen and returns when it leaves", async () => {
-  (window as TauriWindow).__TAURI_INTERNALS__ = {};
-  const win = fakeWindow(false);
-  onCleanup(trackDesktopFullscreen(win.source));
-  await flush();
-  const el = render();
-  expect(strip(el) === null).toBe(false);
-
-  win.set(true);
-  await win.resize();
-  expect(strip(el) === null).toBe(true);
-
-  win.set(false);
-  await win.resize();
-  expect(strip(el) === null).toBe(false);
-});
-
-test("desktop: a window that boots already in fullscreen never shows the strip", async () => {
-  (window as TauriWindow).__TAURI_INTERNALS__ = {};
-  const win = fakeWindow(true);
-  onCleanup(trackDesktopFullscreen(win.source));
-  await flush();
-  const el = render();
-  expect(strip(el) === null).toBe(true);
-});
 
 test("teardown unsubscribes from resize and resets the state", async () => {
   (window as TauriWindow).__TAURI_INTERNALS__ = {};

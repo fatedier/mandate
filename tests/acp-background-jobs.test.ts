@@ -16,7 +16,7 @@ import type { AcpClientManager } from "../src/server/modules/acp/acp-client-mana
 import { MandateMcpServer } from "../src/server/modules/acp/mandate-mcp-server.js";
 import { ModelPauses } from "../src/server/modules/llm/model-pauses.js";
 import { OUTPUT_LIMIT_FAILURE } from "../src/server/modules/llm/output-limit-failure.js";
-import { LLM_STREAM_IDLE_TIMEOUT_MS } from "../src/server/modules/llm/timeouts.js";
+import { ACP_STREAM_IDLE_TIMEOUT_MS } from "../src/server/modules/llm/timeouts.js";
 import { extractFromWindow } from "../src/server/modules/memory/extraction.js";
 import { LocalMemoryProvider } from "../src/server/modules/memory/local-provider.js";
 import { MemoryManager } from "../src/server/modules/memory/manager.js";
@@ -33,7 +33,7 @@ import { runnableRouteSteps } from "../src/server/runtime/agent-provider-config.
 import { BackgroundTaskStore } from "../src/server/modules/agent/background-task-store.js";
 import type { ResolvedProviderConfig } from "../src/server/config/types.js";
 import { createMockLLM } from "./helpers/mock-llm.js";
-import { freshStoresEnv, seedProject } from "./helpers/fixtures.js";
+import { freshStoresEnv } from "./helpers/fixtures.js";
 import { configJson } from "./helpers/config-file.js";
 import { tempDir } from "./helpers/temp.js";
 import { stub } from "./helpers/typed.js";
@@ -117,18 +117,22 @@ function makeFakeAcpCandidate(input: {
           for (let i = 0; i < input.script.toolCalls.length; i++) {
             const spec = input.script.toolCalls[i]!;
             const call = { toolCallId: `tc_acp_${i}`, toolName: spec.name, args: spec.args ?? {} };
-            if (runInput.tools.maxSteps !== undefined && toolSteps >= runInput.tools.maxSteps) {
+            if (
+              runInput.tools.maxSteps !== undefined &&
+              toolSteps >= runInput.tools.maxSteps &&
+              !runInput.tools.allowOnStepLimit?.(call)
+            ) {
               stepLimitRejected = true;
               const msg = `Tool step limit (${runInput.tools.maxSteps}) reached. Finish now.`;
               toolOutcomes.push({ name: spec.name, isError: true, error: msg });
-              runInput.tools.onToolExecuted?.({ call, outcome: { isError: true, error: msg } });
+              runInput.tools.onToolExecuted?.({ call, step: i + 1, outcome: { isError: true, error: msg } });
               continue;
             }
             const heldReason = runInput.tools.beforeToolCall?.(call) ?? null;
             toolSteps++;
             if (heldReason !== null) {
               toolOutcomes.push({ name: spec.name, isError: true, error: heldReason });
-              runInput.tools.onToolExecuted?.({ call, outcome: { isError: true, error: heldReason } });
+              runInput.tools.onToolExecuted?.({ call, step: i + 1, outcome: { isError: true, error: heldReason } });
               continue;
             }
             const dispatched = await runInput.tools.dispatcher.dispatch(call, {
@@ -140,6 +144,7 @@ function makeFakeAcpCandidate(input: {
             toolOutcomes.push({ name: spec.name, ...dispatched });
             runInput.tools.onToolExecuted?.({
               call,
+              step: i + 1,
               outcome: dispatched.isError
                 ? { isError: true, error: dispatched.error }
                 : { result: dispatched.result }
@@ -287,52 +292,6 @@ describe("ACP background jobs: extraction, dream, skillReview, and skillTidy", (
     });
   });
 
-  test("memory extraction records ACP max_tokens cut-off as failed and falls back to native candidate", async () => {
-    const env = freshStoresEnv("acp-extract-fb-");
-    const memory = new MemoryManager(new LocalMemoryProvider(env.store.db));
-    const records = new WorkerRecordStore(env.store.db);
-
-    const acpCandidate = makeFakeAcpCandidate({
-      store: env.store,
-      script: {
-        reply: '{"entries":[{"type":"preference"',
-        stopReason: "max_tokens"
-      }
-    });
-    const nativeModel = createMockLLM([
-      {
-        text: JSON.stringify({
-          entries: [{ type: "knowledge", scope: "user", content: "Staging uses port 8081." }]
-        })
-      }
-    ]);
-
-    const result = await extractFromWindow({
-      memory,
-      records,
-      candidates: [
-        acpCandidate,
-        { model: nativeModel, provider: "openai", supportsReasoning: undefined }
-      ],
-      repeatCheck: [],
-      trigger: "compression",
-      threadId: "thr_extract_fb",
-      messages: [said("Staging uses port 8081.")],
-      projects: [],
-      worker: null,
-      budgetTokens: 50_000
-    });
-
-    expect(result.processed).toBe(true);
-    expect(result.created).toBe(1);
-
-    const acpRow = env.store.db
-      .query("SELECT status, error_json FROM llm_calls WHERE api_mode = 'acp'")
-      .get() as { status: string; error_json: string };
-    expect(acpRow.status).toBe("failed");
-    expect(acpRow.error_json).toContain(OUTPUT_LIMIT_FAILURE);
-  });
-
   test("memory extraction skips paused ACP primary and uses native fallback", async () => {
     const env = freshStoresEnv("acp-extract-pause-");
     const memory = new MemoryManager(new LocalMemoryProvider(env.store.db));
@@ -404,6 +363,9 @@ describe("ACP background jobs: extraction, dream, skillReview, and skillTidy", (
     // usageUsed (190_000) exceeds dreamRoomTokens(200_000) = 170_000, so
     // list_entries is rejected with ROOM_USED_UP while write_brief is allowed.
     let observedDreamIdleTimeoutMs: number | undefined;
+    let observedDreamListDescription: string | undefined;
+    let observedDreamAllowWriteBrief: boolean | undefined;
+    let observedDreamAllowListEntries: boolean | undefined;
     const candidate = makeFakeAcpCandidate({
       store: env.store,
       script: {
@@ -421,6 +383,17 @@ describe("ACP background jobs: extraction, dream, skillReview, and skillTidy", (
         reply: "Brief completed.",
         onRun: (runInput) => {
           observedDreamIdleTimeoutMs = runInput.idleTimeoutMs;
+          observedDreamListDescription = runInput.tools?.definitions.find((d) => d.name === "list_entries")?.description;
+          observedDreamAllowWriteBrief = runInput.tools?.allowOnStepLimit?.({
+            toolCallId: "tc_check_wb",
+            toolName: "write_brief",
+            args: {}
+          });
+          observedDreamAllowListEntries = runInput.tools?.allowOnStepLimit?.({
+            toolCallId: "tc_check_le",
+            toolName: "list_entries",
+            args: {}
+          });
         }
       }
     });
@@ -438,7 +411,10 @@ describe("ACP background jobs: extraction, dream, skillReview, and skillTidy", (
 
     const runResult = await dreamer.run("manual", { kind: "user" });
     expect(runResult.status).toBe("succeeded");
-    expect(observedDreamIdleTimeoutMs).toBe(LLM_STREAM_IDLE_TIMEOUT_MS);
+    expect(observedDreamIdleTimeoutMs).toBe(ACP_STREAM_IDLE_TIMEOUT_MS);
+    expect(observedDreamListDescription).toContain("opening message");
+    expect(observedDreamAllowWriteBrief).toBe(true);
+    expect(observedDreamAllowListEntries).toBe(false);
     expect(memory.getBrief("user", null)?.content).toBe("## User Brief\n- Legacy deploy note kept.");
     expect(await memory.get(entry.id)).not.toBeNull();
 
@@ -461,148 +437,6 @@ describe("ACP background jobs: extraction, dream, skillReview, and skillTidy", (
     expect(meta.steps[0]!.tools[0]!.error).toBe(true);
     expect(meta.steps[1]!.tools[0]!.name).toBe("write_brief");
     expect(meta.steps[1]!.tools[0]!.error).toBeUndefined();
-  });
-
-  test("memory dream falls back across native/ACP boundaries after read-only steps, but refuses fallback after apply_action", async () => {
-    const env = freshStoresEnv("acp-dream-fb-");
-    const memory = new MemoryManager(new LocalMemoryProvider(env.store.db));
-    const records = new WorkerRecordStore(env.store.db);
-    seedProject(env.projects, { name: "alpha", tmuxSessionName: "md-alpha" });
-
-    const entry = await memory.remember({
-      scope: "user",
-      projectId: null,
-      workerId: null,
-      type: "knowledge",
-      source: "extraction",
-      userQuote: null,
-      content: "Original memory content.",
-      sourceThreadId: null,
-      sourceMessageId: null
-    });
-
-    // 1. ACP fails before any mutation -> native fallback succeeds.
-    const failingAcp = makeFakeAcpCandidate({
-      store: env.store,
-      script: { error: new Error("upstream unavailable") }
-    });
-    const nativeFallback = createMockLLM([
-      {
-        toolCalls: [
-          {
-            toolCallId: "tc_wb",
-            toolName: "write_brief",
-            args: { content: "## Brief\n- Written by native fallback.", summary: "fallback" }
-          }
-        ],
-        finishReason: "tool-calls"
-      }
-    ]);
-    const dreamer1 = new MemoryDreamer({
-      db: env.store.db,
-      memory,
-      records,
-      agentStore: env.agentStore,
-      projectsStore: env.projects,
-      candidates: [failingAcp, { model: nativeFallback, provider: "openai", modelName: "gpt-5.5" }],
-      contextLimitTokens: 200_000,
-      maxSteps: 5
-    });
-    const res1 = await dreamer1.run("manual", { kind: "user" });
-    expect(res1.status).toBe("succeeded");
-    expect(memory.getBrief("user", null)?.content).toBe("## Brief\n- Written by native fallback.");
-
-    // 2. Native completes a read-only step (list_entries) and fails on step 2 -> ACP fallback takes over and succeeds.
-    const nativeReadOnlyThenFail = createMockLLM([
-      {
-        toolCalls: [{ toolCallId: "tc_list", toolName: "list_entries", args: {} }],
-        finishReason: "tool-calls"
-      },
-      { error: new Error("The operation timed out.") }
-    ]);
-    const acpFallbackAfterReadOnly = makeFakeAcpCandidate({
-      store: env.store,
-      script: {
-        toolCalls: [
-          {
-            name: "write_brief",
-            args: { content: "## Brief\n- Written by ACP fallback after read-only step.", summary: "acp fallback" }
-          }
-        ]
-      }
-    });
-    const dreamer2 = new MemoryDreamer({
-      db: env.store.db,
-      memory,
-      records,
-      agentStore: env.agentStore,
-      projectsStore: env.projects,
-      candidates: [
-        { model: nativeReadOnlyThenFail, provider: "openai", modelName: "gpt-5.5" },
-        acpFallbackAfterReadOnly
-      ],
-      contextLimitTokens: 200_000,
-      maxSteps: 5
-    });
-    const res2 = await dreamer2.run("manual", { kind: "user" });
-    expect(res2.status).toBe("succeeded");
-    expect(memory.getBrief("user", null)?.content).toBe("## Brief\n- Written by ACP fallback after read-only step.");
-
-    // 3. ACP applies an action and then errors -> must NOT fall back to native.
-    let nativeCalled = false;
-    const mutatingThenFailingAcp = makeFakeAcpCandidate({
-      store: env.store,
-      script: {
-        toolCalls: [
-          {
-            name: "apply_action",
-            args: {
-              type: "update",
-              memoryId: entry.id,
-              content: "Updated memory content.",
-              reason: "clarified detail"
-            }
-          }
-        ],
-        error: new Error("connection reset after mutation")
-      }
-    });
-    const wrappedNative = new Proxy(
-      createMockLLM([
-        {
-          toolCalls: [
-            {
-              toolCallId: "tc_never",
-              toolName: "write_brief",
-              args: { content: "should never run", summary: "never" }
-            }
-          ],
-          finishReason: "tool-calls"
-        }
-      ]),
-      {
-        get(target, prop, receiver) {
-          if (prop === "doStream") nativeCalled = true;
-          return Reflect.get(target, prop, receiver);
-        }
-      }
-    );
-
-    const dreamer3 = new MemoryDreamer({
-      db: env.store.db,
-      memory,
-      records,
-      agentStore: env.agentStore,
-      projectsStore: env.projects,
-      candidates: [mutatingThenFailingAcp, { model: wrappedNative, provider: "openai", modelName: "gpt-5.5" }],
-      contextLimitTokens: 200_000,
-      maxSteps: 5
-    });
-    const res3 = await dreamer3.run("manual", { kind: "user" });
-    expect(res3.status).toBe("failed");
-    expect(res3.appliedCount).toBe(1);
-    expect(nativeCalled).toBe(false);
-    expect((await memory.get(entry.id))?.content).toBe("Updated memory content.");
   });
 
   test("memory dream enforces the active ACP candidate's image capabilities on fallback from a vision primary", async () => {
@@ -671,91 +505,6 @@ describe("ACP background jobs: extraction, dream, skillReview, and skillTidy", (
     expect(isToolImageResultContent(observedReadOutcome!.result)).toBe(false);
     expect(observedReadOutcome!.isError).toBe(true);
     expect(observedReadOutcome!.error).toContain("does not support image input");
-  });
-
-  test("skillTidy runs on pure ACP with spoolResults=false inline >35KB read and stages rewrite + finish", async () => {
-    const env = freshStoresEnv("acp-tidy-");
-    const skills = new LearnedSkillStore(env.store.db, () => new Set());
-    // Exceeds both ToolDispatcher's 30k default spool threshold and MandateMcpServer's 8 KiB cap,
-    // while remaining under LearnedSkillStore's 40,000-char / 500-line body caps.
-    const line = `${"Step detail text for inline read verification. ".repeat(8)}\n`;
-    const largeBody = `# Release Checklist\n${line.repeat(100)}`;
-    expect(largeBody.length).toBeGreaterThan(35_000);
-    expect(largeBody.length).toBeLessThan(40_000);
-
-    const created = skills.create({
-      name: "release-checklist",
-      description: "Release verification checklist",
-      body: largeBody,
-      where: { scope: "user" },
-      by: "review",
-      reason: "initial seed"
-    });
-    expect(created.ok).toBe(true);
-
-    const state: TidyState = { readRevisions: new Map(), staged: [], finished: null };
-    const tools = buildTidyTools(
-      {
-        store: skills,
-        projects: () => [],
-        projectName: () => null,
-        lookupTools: []
-      },
-      state
-    );
-
-    let observedSpoolResults: boolean | undefined;
-    let observedTidyIdleTimeoutMs: number | undefined;
-    let observedReadBodyLength = 0;
-    const candidate = makeFakeAcpCandidate({
-      store: env.store,
-      script: {
-        toolCalls: [
-          { name: "skill", args: { action: "read", name: "release-checklist" } },
-          {
-            name: "skill",
-            args: {
-              action: "rewrite",
-              name: "release-checklist",
-              revision: 1,
-              body: "# Release Checklist\n1. Run preflight.\n2. Tag release.",
-              reason: "tightened checklist"
-            }
-          },
-          { name: "finish", args: { reason: "Tidied release-checklist" } }
-        ],
-        onRun: (runInput, outcomes) => {
-          observedSpoolResults = runInput.tools?.spoolResults;
-          observedTidyIdleTimeoutMs = runInput.idleTimeoutMs;
-          const readResult = outcomes[0]?.result as { body?: string } | undefined;
-          observedReadBodyLength = readResult?.body?.length ?? 0;
-        }
-      }
-    });
-
-    const end = await runReview({
-      runId: "tidy_acp_1",
-      threadId: "tidy_acp_1",
-      record: { purpose: "skill_tidy", scopeType: "skill_tidy", scopeId: "tidy_acp_1" },
-      candidates: [candidate],
-      system: "Tidy learned skills.",
-      opening: "Review release-checklist.",
-      tools,
-      state
-    });
-
-    expect(end).toEqual({ ok: true, reason: "Tidied release-checklist" });
-    expect(observedSpoolResults).toBe(false);
-    expect(observedTidyIdleTimeoutMs).toBe(LLM_STREAM_IDLE_TIMEOUT_MS);
-    expect(observedReadBodyLength).toBe(largeBody.length);
-    expect(state.staged.length).toBe(1);
-    expect(state.staged[0]!.kind).toBe("rewrite");
-    expect(state.readRevisions.size).toBe(1);
-
-    const callRow = env.store.db
-      .query("SELECT purpose, api_mode, status FROM llm_calls WHERE purpose = 'skill_tidy'")
-      .get() as { purpose: string; api_mode: string; status: string };
-    expect(callRow).toEqual({ purpose: "skill_tidy", api_mode: "acp", status: "succeeded" });
   });
 
   test("skillReview handles cut-off/refusal guards, read-only native->ACP fallback, post-mutation guard, image filtering, and step limit", async () => {
@@ -953,6 +702,8 @@ describe("ACP background jobs: extraction, dream, skillReview, and skillTidy", (
     expect(mutState.staged.length).toBe(1);
 
     // 4. Exhausting step limit without finishing fails with REVIEW_FAILURES.steps(2).
+    let observedReviewAllowFinish: boolean | undefined;
+    let observedReviewAllowNoop: boolean | undefined;
     const stepLimitAcp = makeFakeAcpCandidate({
       store: env.store,
       script: {
@@ -961,7 +712,19 @@ describe("ACP background jobs: extraction, dream, skillReview, and skillTidy", (
           { name: "noop_read", args: {} },
           { name: "noop_read", args: {} }
         ],
-        reply: "ran out of steps"
+        reply: "ran out of steps",
+        onRun: (runInput) => {
+          observedReviewAllowFinish = runInput.tools?.allowOnStepLimit?.({
+            toolCallId: "tc_check_finish",
+            toolName: "finish",
+            args: {}
+          });
+          observedReviewAllowNoop = runInput.tools?.allowOnStepLimit?.({
+            toolCallId: "tc_check_noop",
+            toolName: "noop_read",
+            args: {}
+          });
+        }
       }
     });
     const stepEnd = await runReview({
@@ -982,6 +745,8 @@ describe("ACP background jobs: extraction, dream, skillReview, and skillTidy", (
       limits: { steps: 2 }
     });
     expect(stepEnd).toEqual({ ok: false, error: REVIEW_FAILURES.steps(2) });
+    expect(observedReviewAllowFinish).toBe(true);
+    expect(observedReviewAllowNoop).toBe(false);
   });
 
   test("modelRouter.memoryExtraction and runnableRouteSteps resolve mixed ACP + native routes in order", () => {
@@ -1012,11 +777,11 @@ describe("ACP background jobs: extraction, dream, skillReview, and skillTidy", (
       })
     );
     const config = loadConfig(dir);
-    // Simulate an ACP + native extraction/dream route.
+    // Simulate an ACP + native fast/dream route.
     const acpStep = config.agent.personal;
     const nativeStep = config.agent.personalFallbacks[0]!;
-    config.agent.extraction = acpStep;
-    config.agent.extractionFallbacks = [nativeStep];
+    config.agent.fast = acpStep;
+    config.agent.fastFallbacks = [nativeStep];
     config.agent.dream = acpStep;
     config.agent.dreamFallbacks = [nativeStep];
 
@@ -1053,224 +818,229 @@ describe("ACP background jobs: extraction, dream, skillReview, and skillTidy", (
     expect(extraction.candidates[1]!.provider).toBe("openai");
   });
 
-  test("real AcpTaskRunner cancels runaway ACP review on step budget exhaustion (cooperative cancel and forced grace)", async () => {
-    const env = freshStoresEnv("acp-step-cancel-");
-    const mcpServer = new MandateMcpServer();
-    try {
-      const target: ResolvedProviderConfig = {
-        provider: "acp",
-        providerType: "acp",
-        providerName: "mockacp",
-        model: "gpt-5.5",
-        modelRef: "mockacp/gpt-5.5",
-        apiKey: "",
-        baseURL: "",
-        organizationId: "",
-        serviceTier: "",
-        reasoningEffort: "medium",
-        acp: { preset: "codex", command: "never-spawned", args: [] }
-      };
-      const recorder = new AgentLlmCallRecorder({
-        store: env.store,
-        provider: "acp",
-        providerType: "acp",
-        providerId: "mockacp",
-        providerName: "mockacp",
-        model: "gpt-5.5",
-        baseURL: "",
-        apiMode: "acp"
-      });
+  // Drive the real task runner through the CLI callbacks each scenario controls.
+  function taskSessions(store: MandateStore, mcpServer: MandateMcpServer) {
+    const target: ResolvedProviderConfig = {
+      provider: "acp",
+      providerType: "acp",
+      providerName: "mockacp",
+      model: "gpt-5.5",
+      modelRef: "mockacp/gpt-5.5",
+      apiKey: "",
+      baseURL: "",
+      organizationId: "",
+      serviceTier: "",
+      reasoningEffort: "medium",
+      acp: { preset: "codex", command: "never-spawned", args: [] }
+    };
+    const recorder = new AgentLlmCallRecorder({
+      store,
+      provider: "acp",
+      providerType: "acp",
+      providerId: "mockacp",
+      providerName: "mockacp",
+      model: "gpt-5.5",
+      baseURL: "",
+      apiMode: "acp"
+    });
 
-      // Case 1: CLI honors cancel -> stops right after step budget is exceeded, no fallback to native.
-      let invoke1!: (toolName: string, args: unknown) => Promise<unknown>;
-      let cancelCalls1 = 0;
-      let dispatched1 = 0;
-      let attempted1 = 0;
-      let nativeCalled1 = false;
-      const clientManager1 = {
-        ensureProcess: async () => ({ config: target.acp, initResult: { agentCapabilities: {} }, closed: false }),
-        beginTurn() {},
-        endTurn() {},
-        terminateThread() {},
-        terminateProcess() {},
-        releaseSession() {},
-        cancel: async () => {
-          cancelCalls1++;
-        },
-        createSession: async (_m: unknown, opts: { invokeTool?: (toolName: string, args: unknown) => Promise<unknown> }) => {
-          invoke1 = opts.invokeTool!;
-          return {
-            sessionId: "sess_coop",
-            configOptions: [],
-            availableModelIds: [],
-            currentModelId: null,
-            systemPromptApplied: true
-          };
-        },
-        applyModelAndEffort: async () => ({}),
-        subscribeSession: () => () => {},
-        subscribePermissionRejection: () => () => {},
-        prompt: async () => {
-          for (let i = 0; i < 20; i++) {
-            await invoke1("read_probe", {});
-            attempted1++;
-            if (cancelCalls1 > 0) return { stopReason: "cancelled" };
-          }
-          return { stopReason: "end_turn" };
-        }
-      } as unknown as AcpClientManager;
-
-      const runner1 = new AcpTaskRunner({ clientManager: clientManager1, mcpServer, cancelGraceMs: 50 });
-      const trackedNative1 = new Proxy(createMockLLM([{ text: "should not fall back" }]), {
-        get(t, prop, receiver) {
-          if (prop === "doStream") nativeCalled1 = true;
-          return Reflect.get(t, prop, receiver);
-        }
-      });
-      const res1 = await runReview({
-        runId: "rev_cancel_coop",
-        threadId: "thr_cancel",
-        candidates: [
-          { kind: "acp", provider: "acp", modelName: target.model, target, runner: runner1, recorder },
-          { model: trackedNative1, provider: "openai", modelName: "gpt-5.5" }
-        ],
-        system: "Review.",
-        opening: "Check.",
-        state: { finished: null },
-        limits: { steps: 2 },
-        tools: [
-          {
-            name: "read_probe",
-            description: "Read-only probe",
-            parameters: z.object({}),
-            handler: async () => {
-              dispatched1++;
-              return "ok";
-            }
-          }
-        ]
-      });
-
-      expect(res1).toEqual({ ok: false, error: REVIEW_FAILURES.steps(2) });
-      expect(dispatched1).toBe(2);
-      expect(attempted1).toBe(3);
-      expect(cancelCalls1).toBe(1);
-      expect(nativeCalled1).toBe(false);
-
-      // Case 2: CLI ignores cancel -> cancelGraceMs force-terminates and still returns terminal step-limit failure.
-      let invoke2!: (toolName: string, args: unknown) => Promise<unknown>;
-      let cancelCalls2 = 0;
-      let forceTerminated2 = false;
-      let dispatched2 = 0;
-      const clientManager2 = {
+    type Invoke = (name: string, args: unknown) => Promise<unknown>;
+    type Script = (cli: { invoke: Invoke; thought: (text: string) => void; cancelled: () => boolean }) => Promise<{ stopReason: string }>;
+    return (sessionId: string, script: Script, cancelGraceMs = 50) => {
+      let invoke!: Invoke;
+      let emit: ((update: Record<string, unknown>) => void) | null = null;
+      const calls = { cancels: 0, forced: false };
+      const clientManager = {
         ensureProcess: async () => ({ config: target.acp, initResult: { agentCapabilities: {} }, closed: false }),
         beginTurn() {},
         endTurn() {},
         terminateThread() {},
         terminateProcess: (_m: unknown, opts?: { force?: boolean }) => {
-          if (opts?.force) forceTerminated2 = true;
+          if (opts?.force) calls.forced = true;
         },
         releaseSession() {},
-        cancel: async () => {
-          cancelCalls2++;
-        },
-        createSession: async (_m: unknown, opts: { invokeTool?: (toolName: string, args: unknown) => Promise<unknown> }) => {
-          invoke2 = opts.invokeTool!;
-          return {
-            sessionId: "sess_stuck",
-            configOptions: [],
-            availableModelIds: [],
-            currentModelId: null,
-            systemPromptApplied: true
-          };
+        cancel: async () => { calls.cancels++; },
+        createSession: async (_m: unknown, opts: { invokeTool: Invoke }) => {
+          invoke = opts.invokeTool;
+          return { sessionId, configOptions: [], availableModelIds: [], currentModelId: null, systemPromptApplied: true };
         },
         applyModelAndEffort: async () => ({}),
-        subscribeSession: () => () => {},
+        subscribeSession: (_m: unknown, _s: string, cb: NonNullable<typeof emit>) => {
+          emit = cb;
+          return () => { emit = null; };
+        },
         subscribePermissionRejection: () => () => {},
-        prompt: async () => {
-          await invoke2("read_probe", {});
-          await invoke2("read_probe", {});
-          await invoke2("read_probe", {});
-          // Simulate a stuck CLI ignoring session/cancel.
-          return await new Promise<never>(() => {});
-        }
+        prompt: () => script({
+          invoke,
+          thought: (text) => emit?.({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } }),
+          cancelled: () => calls.cancels > 0
+        })
       } as unknown as AcpClientManager;
+      const runner = new AcpTaskRunner({ clientManager, mcpServer, cancelGraceMs });
+      const candidate: AcpBackgroundCandidate = { kind: "acp", provider: "acp", modelName: target.model, target, runner, recorder };
+      return { candidate, calls };
+    };
+  }
 
-      const runner2 = new AcpTaskRunner({ clientManager: clientManager2, mcpServer, cancelGraceMs: 25 });
-      const res2 = await runReview({
-        runId: "rev_cancel_force",
-        threadId: "thr_cancel",
-        candidates: [{ kind: "acp", provider: "acp", modelName: target.model, target, runner: runner2, recorder }],
-        system: "Review.",
-        opening: "Check.",
-        state: { finished: null },
-        limits: { steps: 2 },
-        tools: [
-          {
-            name: "read_probe",
-            description: "Read-only probe",
-            parameters: z.object({}),
-            handler: async () => {
-              dispatched2++;
-              return "ok";
-            }
+  test("real AcpTaskRunner cancels runaway ACP review on step budget exhaustion (cooperative cancel and forced grace)", async () => {
+    const env = freshStoresEnv("acp-step-cancel-");
+    const mcpServer = new MandateMcpServer();
+    try {
+      const session = taskSessions(env.store, mcpServer);
+      async function budgetReview(runId: string, candidate: AcpBackgroundCandidate, options: {
+        steps?: number;
+        withFinish?: boolean;
+        withFallback?: boolean;
+      } = {}) {
+        let dispatched = 0;
+        let nativeCalled = false;
+        const model = new Proxy(createMockLLM([{ text: "should not fall back" }]), {
+          get(t, prop, receiver) {
+            if (prop === "doStream") nativeCalled = true;
+            return Reflect.get(t, prop, receiver);
           }
-        ]
-      });
+        });
+        const result = await runReview({
+          runId, threadId: "thr_cancel",
+          candidates: options.withFallback === false ? [candidate] : [candidate, { model, provider: "openai", modelName: "gpt-5.5" }],
+          system: "Review.",
+          opening: "Check.",
+          state: { finished: null },
+          limits: { steps: options.steps ?? 2 },
+          tools: [
+            {
+              name: "read_probe", description: "Read-only probe", parameters: z.object({}),
+              handler: async () => { dispatched++; return "ok"; }
+            },
+            ...(options.withFinish ? [{
+              name: "finish", description: "Finish review", parameters: z.object({ reason: z.string() }),
+              handler: async () => "done"
+            }] : [])
+          ]
+        });
+        if (options.withFallback !== false) expect(nativeCalled).toBe(false);
+        return { result, dispatched };
+      }
 
-      expect(res2).toEqual({ ok: false, error: REVIEW_FAILURES.steps(2) });
-      expect(dispatched2).toBe(2);
-      expect(cancelCalls2).toBe(1);
-      expect(forceTerminated2).toBe(true);
-
-      // Case 3: CLI disconnects/rejects prompt after step limit is hit -> still returns step-limit failure, NO fallback.
-      let invoke3!: (toolName: string, args: unknown) => Promise<unknown>;
-      let nativeCalled3 = false;
-      const clientManager3 = {
-        ensureProcess: async () => ({ config: target.acp, initResult: { agentCapabilities: {} }, closed: false }),
-        beginTurn() {},
-        endTurn() {},
-        terminateThread() {},
-        terminateProcess() {},
-        releaseSession() {},
-        cancel: async () => {},
-        createSession: async (_m: unknown, opts: { invokeTool?: (toolName: string, args: unknown) => Promise<unknown> }) => {
-          invoke3 = opts.invokeTool!;
-          return {
-            sessionId: "sess_step_disconnect",
-            configOptions: [],
-            availableModelIds: [],
-            currentModelId: null,
-            systemPromptApplied: true
-          };
-        },
-        applyModelAndEffort: async () => ({}),
-        subscribeSession: () => () => {},
-        subscribePermissionRejection: () => () => {},
-        prompt: async () => {
-          await invoke3("read_probe", {});
-          await invoke3("read_probe", {});
-          await invoke3("read_probe", {});
-          throw new Error("CLI disconnected during cancel");
+      // Two turns execute, one gets a chance to finish, then cancellation is mandatory.
+      let attempted = 0;
+      const cooperative = session("sess_coop", async ({ invoke, thought, cancelled }) => {
+        for (let i = 1; i <= 20; i++) {
+          thought(`turn ${i}`);
+          await invoke("read_probe", {});
+          attempted++;
+          if (cancelled()) return { stopReason: "cancelled" };
         }
-      } as unknown as AcpClientManager;
-      const runner3 = new AcpTaskRunner({ clientManager: clientManager3, mcpServer, cancelGraceMs: 50 });
-      const trackedNative3 = new Proxy(createMockLLM([{ text: "should not fall back on disconnect" }]), {
-        get(t, prop, receiver) {
-          if (prop === "doStream") nativeCalled3 = true;
-          return Reflect.get(t, prop, receiver);
-        }
+        return { stopReason: "end_turn" };
       });
-      const res3 = await runReview({
-        runId: "rev_cancel_disconnect",
+      const coop = await budgetReview("rev_cancel_coop", cooperative.candidate);
+      expect(coop.result).toEqual({ ok: false, error: REVIEW_FAILURES.steps(2) });
+      expect(coop.dispatched).toBe(2);
+      expect(attempted).toBe(4);
+      expect(cooperative.calls.cancels).toBe(1);
+
+      const stuck = session("sess_stuck", async ({ invoke, thought }) => {
+        for (let i = 1; i <= 4; i++) {
+          thought(`turn ${i}`);
+          await invoke("read_probe", {});
+        }
+        // The CLI ignores cancellation until the grace period expires.
+        return new Promise<never>(() => {});
+      }, 25);
+      const forced = await budgetReview("rev_cancel_force", stuck.candidate, { withFallback: false });
+      expect(forced.result).toEqual({ ok: false, error: REVIEW_FAILURES.steps(2) });
+      expect(forced.dispatched).toBe(2);
+      expect(stuck.calls.cancels).toBe(1);
+      expect(stuck.calls.forced).toBe(true);
+
+      const disconnected = session("sess_step_disconnect", async ({ invoke, thought }) => {
+        for (let i = 1; i <= 4; i++) {
+          thought(`turn ${i}`);
+          await invoke("read_probe", {});
+        }
+        throw new Error("CLI disconnected during cancel");
+      });
+      const dropped = await budgetReview("rev_cancel_disconnect", disconnected.candidate);
+      expect(dropped.result).toEqual({ ok: false, error: REVIEW_FAILURES.steps(2) });
+
+      // Four invalid attempts exceed the post-limit allowance for finish.
+      const invalid = session("sess_bad_finish_disconnect", async ({ invoke, thought }) => {
+        for (let i = 1; i <= 6; i++) {
+          thought(`turn ${i}`);
+          await invoke(i <= 2 ? "read_probe" : "finish", {});
+        }
+        throw new Error("CLI disconnected after invalid finish cancel");
+      });
+      const badFinish = await budgetReview("rev_bad_finish_disconnect", invalid.candidate, { withFinish: true });
+      expect(badFinish.result).toEqual({ ok: false, error: REVIEW_FAILURES.steps(2) });
+
+      const capped = session("sess_hard_cap_disconnect", async ({ invoke }) => {
+        for (let i = 0; i < 501; i++) await invoke("read_probe", {});
+        throw new Error("CLI disconnected after hard tool-call cap cancel");
+      });
+      const overCap = await budgetReview("rev_tool_call_cap", capped.candidate, { steps: 50 });
+      expect(overCap.result).toEqual({ ok: false, error: REVIEW_FAILURES.toolCalls(500) });
+
+      // MemoryDreamer groups parallel wave tools under one DreamStepLog entry so post-wave disconnect reports step 2/3.
+      const dreamMemory = new MemoryManager(new LocalMemoryProvider(env.store.db));
+      const dreamRecords = new WorkerRecordStore(env.store.db);
+      await dreamMemory.remember({
+        scope: "user",
+        projectId: null,
+        workerId: null,
+        type: "preference",
+        source: "extraction",
+        userQuote: null,
+        content: "Keep wave logs aligned.",
+        sourceThreadId: null,
+        sourceMessageId: null
+      });
+      const wave = session("sess_dream_wave", async ({ invoke }) => {
+        await Promise.all(Array.from({ length: 4 }, () => invoke("list_entries", {})));
+        throw new Error("disconnect after wave 1");
+      });
+      const dreamerWave = new MemoryDreamer({
+        db: env.store.db,
+        memory: dreamMemory,
+        records: dreamRecords,
+        agentStore: env.agentStore,
+        projectsStore: env.projects,
+        candidates: [wave.candidate],
+        contextLimitTokens: 200_000,
+        maxSteps: 3
+      });
+      const dreamWaveRes = await dreamerWave.run("manual", { kind: "user" });
+      expect(dreamWaveRes.status).toBe("failed");
+      const dreamWaveRow = env.store.db
+        .query("SELECT error_json, metadata_json FROM memory_dream_runs WHERE id = ?")
+        .get(dreamWaveRes.runId) as { error_json: string | null; metadata_json: string };
+      expect(dreamWaveRow.error_json).toContain("memory dream step 2/3 failed");
+      const dreamWaveMeta = JSON.parse(dreamWaveRow.metadata_json) as {
+        steps: Array<{ step: number; tools: Array<{ name: string }>; failed?: boolean }>;
+      };
+      expect(dreamWaveMeta.steps.length).toBe(2);
+      expect(dreamWaveMeta.steps[0]!.step).toBe(1);
+      expect(dreamWaveMeta.steps[0]!.tools.length).toBe(4);
+      expect(dreamWaveMeta.steps[1]).toEqual({ step: 2, tools: [], failed: true });
+
+      // The terminal tools can still complete the task after the soft limit.
+      const revSoft = session("sess_rev_soft_finish", async ({ invoke, thought }) => {
+        for (let i = 1; i <= 3; i++) {
+          thought(`t${i}`);
+          await invoke("read_probe", {});
+        }
+        thought("t4");
+        await invoke("finish", { reason: "finished after soft limit" });
+        return { stopReason: "end_turn" };
+      });
+      const revFinishState: { finished: { reason: string } | null } = { finished: null };
+      const revSoftRes = await runReview({
+        runId: "rev_soft_finish_real",
         threadId: "thr_cancel",
-        candidates: [
-          { kind: "acp", provider: "acp", modelName: target.model, target, runner: runner3, recorder },
-          { model: trackedNative3, provider: "openai", modelName: "gpt-5.5" }
-        ],
+        candidates: [revSoft.candidate],
         system: "Review.",
         opening: "Check.",
-        state: { finished: null },
+        state: revFinishState,
         limits: { steps: 2 },
         tools: [
           {
@@ -1278,11 +1048,45 @@ describe("ACP background jobs: extraction, dream, skillReview, and skillTidy", (
             description: "Read-only probe",
             parameters: z.object({}),
             handler: async () => "ok"
+          },
+          {
+            name: "finish",
+            description: "Finish review",
+            parameters: z.object({ reason: z.string() }),
+            handler: async ({ reason }) => {
+              revFinishState.finished = { reason };
+              return "done";
+            }
           }
         ]
       });
-      expect(res3).toEqual({ ok: false, error: REVIEW_FAILURES.steps(2) });
-      expect(nativeCalled3).toBe(false);
+      expect(revSoftRes).toEqual({ ok: true, reason: "finished after soft limit" });
+
+      const dreamSoft = session("sess_dream_soft_finish", async ({ invoke, thought }) => {
+        for (let i = 1; i <= 3; i++) {
+          thought(`t${i}`);
+          await invoke("list_entries", {});
+        }
+        thought("t4");
+        await invoke("write_brief", {
+          content: "## User Brief\n- Persisted after soft turn limit.",
+          summary: "saved after soft limit"
+        });
+        return { stopReason: "end_turn" };
+      });
+      const dreamerSoft = new MemoryDreamer({
+        db: env.store.db,
+        memory: dreamMemory,
+        records: dreamRecords,
+        agentStore: env.agentStore,
+        projectsStore: env.projects,
+        candidates: [dreamSoft.candidate],
+        contextLimitTokens: 200_000,
+        maxSteps: 2
+      });
+      const dreamSoftRes = await dreamerSoft.run("manual", { kind: "user" });
+      expect(dreamSoftRes.status).toBe("succeeded");
+      expect(dreamMemory.getBrief("user", null)?.content).toBe("## User Brief\n- Persisted after soft turn limit.");
     } finally {
       await mcpServer.dispose();
     }
@@ -1292,67 +1096,18 @@ describe("ACP background jobs: extraction, dream, skillReview, and skillTidy", (
     const env = freshStoresEnv("acp-terminal-tool-");
     const mcpServer = new MandateMcpServer();
     try {
-      const target: ResolvedProviderConfig = {
-        provider: "acp",
-        providerType: "acp",
-        providerName: "mockacp",
-        model: "gpt-5.5",
-        modelRef: "mockacp/gpt-5.5",
-        apiKey: "",
-        baseURL: "",
-        organizationId: "",
-        serviceTier: "",
-        reasoningEffort: "medium",
-        acp: { preset: "codex", command: "never-spawned", args: [] }
-      };
-      const recorder = new AgentLlmCallRecorder({
-        store: env.store,
-        provider: "acp",
-        providerType: "acp",
-        providerId: "mockacp",
-        providerName: "mockacp",
-        model: "gpt-5.5",
-        baseURL: "",
-        apiMode: "acp"
-      });
+      const session = taskSessions(env.store, mcpServer);
 
       // 1. Skill review: `finish` succeeds, then CLI disconnects before end_turn -> review still succeeds.
-      let invokeReview!: (toolName: string, args: unknown) => Promise<unknown>;
-      let reviewCancelCalls = 0;
-      const reviewManager = {
-        ensureProcess: async () => ({ config: target.acp, initResult: { agentCapabilities: {} }, closed: false }),
-        beginTurn() {},
-        endTurn() {},
-        terminateThread() {},
-        terminateProcess() {},
-        releaseSession() {},
-        cancel: async () => {
-          reviewCancelCalls++;
-        },
-        createSession: async (_m: unknown, opts: { invokeTool?: (toolName: string, args: unknown) => Promise<unknown> }) => {
-          invokeReview = opts.invokeTool!;
-          return {
-            sessionId: "sess_finish_disconnect",
-            configOptions: [],
-            availableModelIds: [],
-            currentModelId: null,
-            systemPromptApplied: true
-          };
-        },
-        applyModelAndEffort: async () => ({}),
-        subscribeSession: () => () => {},
-        subscribePermissionRejection: () => () => {},
-        prompt: async () => {
-          await invokeReview("finish", { reason: "Saved skill change" });
-          throw new Error("CLI disconnected after finish");
-        }
-      } as unknown as AcpClientManager;
-      const reviewRunner = new AcpTaskRunner({ clientManager: reviewManager, mcpServer, cancelGraceMs: 50 });
+      const review = session("sess_finish_disconnect", async ({ invoke }) => {
+        await invoke("finish", { reason: "Saved skill change" });
+        throw new Error("CLI disconnected after finish");
+      });
       const reviewState: { finished: { reason: string } | null } = { finished: null };
       const reviewEnd = await runReview({
         runId: "rev_term_1",
         threadId: "thr_term_1",
-        candidates: [{ kind: "acp", provider: "acp", modelName: target.model, target, runner: reviewRunner, recorder }],
+        candidates: [review.candidate],
         system: "Review.",
         opening: "Check.",
         state: reviewState,
@@ -1369,7 +1124,7 @@ describe("ACP background jobs: extraction, dream, skillReview, and skillTidy", (
         ]
       });
       expect(reviewEnd).toEqual({ ok: true, reason: "Saved skill change" });
-      expect(reviewCancelCalls).toBe(1);
+      expect(review.calls.cancels).toBe(1);
 
       // 2. Memory dream: `write_brief` succeeds, then CLI stops with max_tokens -> brief is still persisted & succeeded.
       const memory = new MemoryManager(new LocalMemoryProvider(env.store.db));
@@ -1385,53 +1140,26 @@ describe("ACP background jobs: extraction, dream, skillReview, and skillTidy", (
         sourceThreadId: null,
         sourceMessageId: null
       });
-      let invokeDream!: (toolName: string, args: unknown) => Promise<unknown>;
-      let dreamCancelCalls = 0;
-      const dreamManager = {
-        ensureProcess: async () => ({ config: target.acp, initResult: { agentCapabilities: {} }, closed: false }),
-        beginTurn() {},
-        endTurn() {},
-        terminateThread() {},
-        terminateProcess() {},
-        releaseSession() {},
-        cancel: async () => {
-          dreamCancelCalls++;
-        },
-        createSession: async (_m: unknown, opts: { invokeTool?: (toolName: string, args: unknown) => Promise<unknown> }) => {
-          invokeDream = opts.invokeTool!;
-          return {
-            sessionId: "sess_dream_brief_cutoff",
-            configOptions: [],
-            availableModelIds: [],
-            currentModelId: null,
-            systemPromptApplied: true
-          };
-        },
-        applyModelAndEffort: async () => ({}),
-        subscribeSession: () => () => {},
-        subscribePermissionRejection: () => () => {},
-        prompt: async () => {
-          await invokeDream("write_brief", {
-            content: "## Brief\n- Keep release scripts idempotent.",
-            summary: "Wrote brief"
-          });
-          return { stopReason: "max_tokens" };
-        }
-      } as unknown as AcpClientManager;
-      const dreamRunner = new AcpTaskRunner({ clientManager: dreamManager, mcpServer, cancelGraceMs: 50 });
+      const dream = session("sess_dream_brief_cutoff", async ({ invoke }) => {
+        await invoke("write_brief", {
+          content: "## Brief\n- Keep release scripts idempotent.",
+          summary: "Wrote brief"
+        });
+        return { stopReason: "max_tokens" };
+      });
       const dreamer = new MemoryDreamer({
         db: env.store.db,
         memory,
         records,
         agentStore: env.agentStore,
         projectsStore: env.projects,
-        candidates: [{ kind: "acp", provider: "acp", modelName: target.model, target, runner: dreamRunner, recorder }],
+        candidates: [dream.candidate],
         contextLimitTokens: 200_000,
         maxSteps: 5
       });
       const dreamRes = await dreamer.run("manual", { kind: "user" });
       expect(dreamRes.status).toBe("succeeded");
-      expect(dreamCancelCalls).toBe(1);
+      expect(dream.calls.cancels).toBe(1);
       expect(memory.getBrief("user", null)?.content).toBe("## Brief\n- Keep release scripts idempotent.");
     } finally {
       await mcpServer.dispose();

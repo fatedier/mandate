@@ -1,135 +1,188 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import type { BrowserContextOptions } from "playwright";
 import { startServer, type RunningServer } from "./helpers/server.js";
 import { browserForFile } from "./helpers/browser.js";
 import { trackPageErrors } from "./helpers/page-diagnostics.js";
+import { pageOverflow } from "./helpers/page-overflow.js";
 import { waitFor } from "./helpers/wait.js";
 
-// Browse's filters on a phone took four rows: five selects wrapped 2+2+1 and
-// the search sat half-width on a row of its own. They keep to one row now,
-// scrolling sideways and fading at the edge that has more, and the search
-// fills the row under them. Where there is room nothing changes: one line,
-// the search at its end.
+// Memory → Browse filters: `+ Filter` cascading popover on desktop (with
+// right-side flyout and in-place editable active pill bar), BottomSheet
+// drill-down on phones, and compact inline Sort + Search without overflow.
 const browser = browserForFile();
 let server: RunningServer;
 beforeAll(async () => { server = await startServer({ configured: true }); }, 60_000);
 afterAll(async () => { server?.cleanup(); });
 
-async function filters(options: BrowserContextOptions) {
-  const context = await browser.newContext(options);
+test("desktop + Filter cascades Scope/Type/Source, updates URL, edits active pills in place, and constrains flyout height at 1280×400", async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 400 } });
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
   const errors = trackPageErrors(page);
-  await page.goto(`${server.baseUrl}/memory?view=browse`);
-  await waitFor(page.locator('input[aria-label="Search memories"]'));
-  const shape = await page.evaluate(() => {
-    const row = document.querySelector<HTMLElement>('[data-slot="memory-filters"]')!;
-    const selects = [...row.querySelectorAll<HTMLElement>('[data-slot="select-trigger"]')].map((el) => el.getBoundingClientRect());
-    const search = document.querySelector<HTMLElement>('input[aria-label="Search memories"]')!.getBoundingClientRect();
-    const box = row.getBoundingClientRect();
-    const style = getComputedStyle(row);
-    return {
-      tops: [...new Set(selects.map((r) => Math.round(r.top)))],
-      selectsBottom: Math.max(...selects.map((r) => r.bottom)),
-      overflows: row.scrollWidth > row.clientWidth + 0.5,
-      more: row.dataset.more ?? null,
-      mask: style.maskImage || style.webkitMaskImage,
-      rowLeft: box.left,
-      rowRight: box.right,
-      search: { top: search.top, left: search.left, right: search.right, width: search.width },
-      lastSelectRight: Math.max(...selects.map((r) => r.right)),
-      // A touch 4px above and below the first select, inside its 44px touch
-      // area: the row's overflow must not cut that area off.
-      touchEdges: (() => {
-        const first = row.querySelector<HTMLElement>('[data-slot="select-trigger"]')!;
-        const r = first.getBoundingClientRect();
-        const x = r.left + r.width / 2;
-        const lands = (y: number) => document.elementFromPoint(x, y)?.closest('[data-slot="select-trigger"]') === first;
-        return { above: lands(r.top - 4), below: lands(r.bottom + 4) };
-      })()
-    };
-  });
-  await context.close();
-  return { shape, errors };
-}
+  try {
+    await page.goto(`${server.baseUrl}/memory?view=browse`);
+    await waitFor(page.locator('[data-slot="memory-filter-trigger"]'));
 
-test("on a phone the four filters are one sideways-scrolling row that fades at its right edge, and the search fills the row below", async () => {
-  const { shape, errors } = await filters({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-  expect(shape.tops).toHaveLength(1);
-  expect(shape.overflows).toBe(true);
-  expect(shape.more).toBe("right");
-  expect(shape.mask).toContain("linear-gradient");
-  expect(shape.touchEdges).toEqual({ above: true, below: true });
-  // Under the selects, as wide as the content: from the row's left edge to
-  // its right (the row reaches 4px past each side for the focus rings).
-  expect(shape.search.top).toBeGreaterThan(shape.selectsBottom);
-  expect(Math.abs(shape.search.left - (shape.rowLeft + 4))).toBeLessThan(1);
-  expect(Math.abs(shape.search.right - (shape.rowRight - 4))).toBeLessThan(1);
-  expect(errors).toEqual([]);
-});
+    // Unfiltered: toolbar fits on one line with no pill bar.
+    expect(await page.locator('[data-slot="memory-filter-bar"]').count()).toBe(0);
+    expect(await pageOverflow(page)).toEqual([]);
 
-test("on a wide screen the filters and the search share one line, the search at its end, nothing faded", async () => {
-  const { shape, errors } = await filters({ viewport: { width: 1440, height: 900 } });
-  expect(shape.tops).toHaveLength(1);
-  expect(shape.overflows).toBe(false);
-  expect(shape.more).toBe(null);
-  expect(shape.mask === "none" || shape.mask === "").toBe(true);
-  expect(Math.abs(shape.search.top - shape.tops[0]!)).toBeLessThan(2);
-  expect(shape.search.left).toBeGreaterThan(shape.lastSelectRight);
-  expect(errors).toEqual([]);
-});
+    // Open + Filter -> Scope flyout stays within the 400px viewport.
+    await page.locator('[data-slot="memory-filter-trigger"]').click();
+    await waitFor(page.locator('[data-slot="memory-filter-menu"]'));
+    await page.locator('[data-filter-field="scope"]').click();
+    const flyout = page.locator('[data-slot="memory-filter-flyout"]');
+    await waitFor(flyout);
+    const box = await flyout.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.y).toBeGreaterThanOrEqual(0);
+    expect(box!.y + box!.height).toBeLessThanOrEqual(400.5);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(1280.5);
 
-// Between the two (an 870px window, the content about 570px), nothing changes
-// either: the selects and the search wrap as one line of items, the search
-// beside Sort on the second line, as before the narrow row existed.
-test("in a window just wide enough, the selects and the search wrap together, the search beside the last select", async () => {
-  // 870, not 900: four selects (Status went) fit one line at
-  // 900; the content is about 570px here, still above the 34rem narrow row.
-  const context = await browser.newContext({ viewport: { width: 870, height: 900 } });
-  const page = await context.newPage();
-  page.setDefaultTimeout(5000);
-  const errors = trackPageErrors(page);
-  await page.goto(`${server.baseUrl}/memory?view=browse`);
-  await waitFor(page.locator('input[aria-label="Search memories"]'));
-  const shape = await page.evaluate(() => {
-    const selects = [...document.querySelectorAll<HTMLElement>('[data-slot="memory-filters"] [data-slot="select-trigger"]')];
-    const search = document.querySelector<HTMLElement>('input[aria-label="Search memories"]')!.getBoundingClientRect();
-    const sort = selects[selects.length - 1]!.getBoundingClientRect();
-    return { lines: new Set(selects.map((el) => Math.round(el.getBoundingClientRect().top))).size, sortTop: sort.top, searchTop: search.top, searchLeft: search.left, sortRight: sort.right };
-  });
-  await context.close();
-  expect(shape.lines).toBe(2);
-  expect(Math.abs(shape.searchTop - shape.sortTop)).toBeLessThan(2);
-  expect(shape.searchLeft).toBeGreaterThan(shape.sortRight);
-  expect(errors).toEqual([]);
-});
+    // Select "Yours" -> URL updates and unified pill bar appears.
+    await flyout.getByText("Yours", { exact: true }).click();
+    await waitFor(page.locator('[data-slot="memory-filter-bar"]'));
+    expect(page.url()).toContain("scope=user");
+    expect(await page.locator('[data-filter-pill="scope"]').textContent()).toContain("Yours");
 
-// Tabbing along the phone's row brings each select clear of the fade, ring
-// and all, rather than leaving it half under the edge.
-test("on a phone, tabbing along the filters scrolls each select clear of the fade", async () => {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-  const page = await context.newPage();
-  page.setDefaultTimeout(5000);
-  const errors = trackPageErrors(page);
-  await page.goto(`${server.baseUrl}/memory?view=browse`);
-  await waitFor(page.locator('input[aria-label="Search memories"]'));
-  await page.locator('[data-slot="memory-filters"] [data-slot="select-trigger"]').first().focus();
-  const clear = () => page.evaluate(() => {
-    const row = document.querySelector<HTMLElement>('[data-slot="memory-filters"]')!;
-    const focused = document.activeElement as HTMLElement;
-    const box = row.getBoundingClientRect();
-    const r = focused.getBoundingClientRect();
-    const atStart = row.scrollLeft <= 0.5;
-    const atEnd = row.scrollLeft + row.clientWidth >= row.scrollWidth - 0.5;
-    // Clear of a fade on each side that has one (24px), inside the row.
-    return { label: focused.getAttribute("aria-label"), left: r.left >= box.left + (atStart ? 0 : 24) - 0.5, right: r.right <= box.right - (atEnd ? 0 : 24) + 0.5 };
-  });
-  const seen: Array<{ label: string | null; left: boolean; right: boolean }> = [];
-  for (let i = 0; i < 3; i += 1) {
-    await page.keyboard.press("Tab");
-    seen.push(await clear());
+    // Edit active pill in place -> switch to "Any project".
+    await page.locator('[data-filter-pill="scope"]').click();
+    const pillEditor = page.locator('[data-slot="memory-filter-pill-editor"]');
+    await waitFor(pillEditor);
+    await pillEditor.getByText("Any project", { exact: true }).click();
+    await waitFor(page.locator('[data-filter-pill="scope"]', { hasText: "Any project" }));
+    expect(page.url()).toContain("scope=project");
+
+    // Clear all hides the pill bar and removes URL filter params.
+    await page.locator('[data-slot="memory-filter-bar"]').getByRole("button", { name: "Clear all" }).click();
+    await waitFor(page.locator('[data-slot="memory-filter-bar"]'), { state: "detached" });
+    expect(page.url()).not.toContain("scope=");
+    expect(await pageOverflow(page)).toEqual([]);
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close();
   }
-  await context.close();
-  expect(seen).toEqual(["Type", "Source", "Sort"].map((label) => ({ label, left: true, right: true })));
-  expect(errors).toEqual([]);
+});
+
+test("phone + Filter uses BottomSheet drill-down cleanly inside short keyboard viewports (390×400) and keeps Search full-width", async () => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 400 }, isMobile: true, hasTouch: true });
+  const page = await context.newPage();
+  page.setDefaultTimeout(5000);
+  const errors = trackPageErrors(page);
+  try {
+    await page.goto(`${server.baseUrl}/memory?view=browse`);
+    await waitFor(page.locator('[data-slot="memory-filter-trigger"]'));
+
+    // Search sits on its own full-width row below Filter + Sort.
+    const layout = await page.evaluate(() => {
+      const trigger = document.querySelector<HTMLElement>('[data-slot="memory-filter-trigger"]')!.getBoundingClientRect();
+      const sort = document.querySelector<HTMLElement>('[data-slot="memory-filters"] [data-slot="select-trigger"]')!.getBoundingClientRect();
+      const search = document.querySelector<HTMLElement>('input[aria-label="Search memories"]')!.getBoundingClientRect();
+      return {
+        sameTop: Math.abs(trigger.top - sort.top) < 2,
+        searchBelow: search.top >= Math.max(trigger.bottom, sort.bottom) - 1,
+        searchFullWidth: search.width >= 340
+      };
+    });
+    expect(layout).toEqual({ sameTop: true, searchBelow: true, searchFullWidth: true });
+
+    // Open mobile filter sheet -> drill into Type -> select Knowledge.
+    await page.locator('[data-slot="memory-filter-trigger"]').tap();
+    const sheet = page.locator('[data-slot="memory-filter-sheet"]');
+    await waitFor(sheet);
+    await sheet.locator('[data-filter-field="type"]').tap();
+    await waitFor(sheet.getByRole("button", { name: "Knowledge" }));
+    await sheet.getByRole("button", { name: "Knowledge" }).tap();
+    await waitFor(page.locator('[data-filter-pill="type"]', { hasText: "Knowledge" }));
+    expect(page.url()).toContain("type=knowledge");
+    expect(await pageOverflow(page)).toEqual([]);
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+test("320px narrow phone keeps long project filter pill remove button visible with zero overflow", async () => {
+  const context = await browser.newContext({ viewport: { width: 320, height: 568 }, isMobile: true, hasTouch: true });
+  const page = await context.newPage();
+  page.setDefaultTimeout(5000);
+  const errors = trackPageErrors(page);
+  try {
+    await page.route("**/api/memory/stats", async (route) => {
+      const response = await route.fetch();
+      const body = await response.json() as { byProject: Array<{ projectId: string; name: string; count: number }>; projectNames?: Record<string, string> };
+      const longName = "project-1-extremely-long-release-automation-tools-workspace";
+      await route.fulfill({
+        response,
+        json: {
+          ...body,
+          byProject: [{ projectId: "prj_long_1", name: longName, count: 4 }],
+          projectNames: { ...body.projectNames, prj_long_1: longName }
+        }
+      });
+    });
+
+    await page.goto(`${server.baseUrl}/memory?view=browse&project=prj_long_1`);
+    const removeBtn = page.getByRole("button", { name: "Remove Scope filter" });
+    await waitFor(removeBtn);
+    const box = await removeBtn.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.x + box!.width).toBeLessThanOrEqual(320.5);
+    expect(await pageOverflow(page)).toEqual([]);
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+test("short landscape touch sheet (667×300) scrolls Source options cleanly and narrow desktop with wide sidebar falls back to inline drill-down inside viewport", async () => {
+  // 1. Short touch sheet: every Source option including "Extracted" stays reachable via scrolling.
+  const touchCtx = await browser.newContext({ viewport: { width: 667, height: 300 }, isMobile: true, hasTouch: true });
+  const touchPage = await touchCtx.newPage();
+  touchPage.setDefaultTimeout(5000);
+  const touchErrors = trackPageErrors(touchPage);
+  try {
+    await touchPage.goto(`${server.baseUrl}/memory?view=browse`);
+    await waitFor(touchPage.locator('[data-slot="memory-filter-trigger"]'));
+    await touchPage.locator('[data-slot="memory-filter-trigger"]').tap();
+    const sheet = touchPage.locator('[data-slot="memory-filter-sheet"]');
+    await waitFor(sheet);
+    await sheet.locator('[data-filter-field="source"]').tap();
+    const extracted = sheet.getByRole("button", { name: "Extracted" });
+    await waitFor(extracted);
+    await extracted.scrollIntoViewIfNeeded();
+    const box = await extracted.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.y + box!.height).toBeLessThanOrEqual(300.5);
+    await extracted.tap();
+    await waitFor(touchPage.locator('[data-filter-pill="source"]', { hasText: "Extracted" }));
+    expect(touchErrors).toEqual([]);
+  } finally {
+    await touchCtx.close();
+  }
+
+  // 2. 870px desktop with 420px sidebar: insufficient room to the right of + Filter
+  //    switches automatically to inline drill-down so the editor never clips off-screen.
+  const narrowCtx = await browser.newContext({ viewport: { width: 870, height: 700 } });
+  const narrowPage = await narrowCtx.newPage();
+  narrowPage.setDefaultTimeout(5000);
+  const narrowErrors = trackPageErrors(narrowPage);
+  try {
+    await narrowPage.addInitScript(() => {
+      window.localStorage.setItem("mandate.ui", JSON.stringify({ state: { sidebarWidth: 420 }, version: 0 }));
+    });
+    await narrowPage.goto(`${server.baseUrl}/memory?view=browse`);
+    await waitFor(narrowPage.locator('[data-slot="memory-filter-trigger"]'));
+    await narrowPage.locator('[data-slot="memory-filter-trigger"]').click();
+    const menu = narrowPage.locator('[data-slot="memory-filter-menu"]');
+    await waitFor(menu);
+    await menu.locator('[data-filter-field="scope"]').click();
+    await waitFor(menu.getByPlaceholder("Search scope or project…"));
+    const menuBox = await menu.boundingBox();
+    expect(menuBox).not.toBeNull();
+    expect(menuBox!.x + menuBox!.width).toBeLessThanOrEqual(870.5);
+    expect(await narrowPage.locator('[data-slot="memory-filter-flyout"]').count()).toBe(0);
+    expect(narrowErrors).toEqual([]);
+  } finally {
+    await narrowCtx.close();
+  }
 });

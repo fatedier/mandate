@@ -1,4 +1,5 @@
 import { isRecord } from "../../../shared/guards.js";
+import { SETTINGS_NUMBER_LIMITS } from "../../../shared/settings.js";
 import { isPrivateAddress } from "./private-address.js";
 import type { ModelRates, RateSet, RateTier } from "./rates.js";
 
@@ -9,7 +10,7 @@ export interface ModelsDevProvider {
   id: string;
   name: string;
   api: string;
-  models: Array<{ id: string; rates: ModelRates }>;
+  models: Array<{ id: string; rates: ModelRates; contextWindow?: number }>;
 }
 
 /** The part of models.dev Mandate prices with: providers at a public base
@@ -19,9 +20,15 @@ export interface ModelsDevProvider {
  *  price of a pay-per-use API on the same host. */
 export interface ModelsDevPrices {
   date: string;
+  /** Which trim made it; absent in a copy from before trims were numbered. */
+  format?: number;
   providers: ModelsDevProvider[];
   plans: Array<{ id: string; api: string }>;
 }
+
+/** Raised when the trim keeps more of an entry, so a saved copy cut by an
+ *  older one is downloaded again in full rather than kept by a 304. */
+export const MODELS_DEV_FORMAT = 2;
 
 /** models.dev names an AI SDK package instead of a base URL for some
  *  providers; these are the packages' default endpoints. */
@@ -50,7 +57,7 @@ const COST_KEYS = [
 export function trimModelsDev(apiJson: unknown, date: string): ModelsDevPrices {
   const providers: ModelsDevProvider[] = [];
   const plans: Array<{ id: string; api: string }> = [];
-  if (!isRecord(apiJson)) return { date, providers, plans };
+  if (!isRecord(apiJson)) return { date, format: MODELS_DEV_FORMAT, providers, plans };
   const seen: Array<ModelsDevProvider & { plan: boolean }> = [];
   for (const [key, raw] of Object.entries(apiJson)) {
     if (!isRecord(raw)) continue;
@@ -68,7 +75,13 @@ export function trimModelsDev(apiJson: unknown, date: string): ModelsDevPrices {
       if (!rates) continue;
       priced += 1;
       if (rates.base.input === 0 && rates.base.output === 0) continue;
-      models.push({ id: typeof rawModel.id === "string" && rawModel.id ? rawModel.id : modelKey, rates });
+      const limit = isRecord(rawModel.limit) ? rawModel.limit : null;
+      const contextWindow = contextWindowOf(limit?.context ?? limit?.input);
+      models.push({
+        id: typeof rawModel.id === "string" && rawModel.id ? rawModel.id : modelKey,
+        rates,
+        ...(contextWindow !== undefined ? { contextWindow } : {})
+      });
     }
     seen.push({ id, name, api, models, plan: /plan/i.test(id) || (priced > 0 && models.length === 0) });
   }
@@ -83,7 +96,7 @@ export function trimModelsDev(apiJson: unknown, date: string): ModelsDevPrices {
     }
     if (provider.models.length > 0) providers.push(provider);
   }
-  return { date, providers, plans };
+  return { date, format: MODELS_DEV_FORMAT, providers, plans };
 }
 
 function rateSetOf(raw: Record<string, unknown>): Partial<RateSet> {
@@ -117,6 +130,13 @@ function ratesOf(raw: Record<string, unknown>): ModelRates | null {
 
 function rate(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function contextWindowOf(value: unknown): number | undefined {
+  const limits = SETTINGS_NUMBER_LIMITS.models.contextWindowTokens;
+  return typeof value === "number" && Number.isInteger(value) && value >= limits.min && value <= limits.max
+    ? value
+    : undefined;
 }
 
 /** Scheme, host and path of a base URL, without trailing slashes or a final

@@ -12,7 +12,7 @@ const RULES = "Agents may push their own feature branches.\nAsk me before anythi
 const chat = { provider: "gw", model: "deepseek/deepseek-flash" } as ResolvedProviderConfig;
 
 function config(agent: Partial<Config["agent"]>): Config {
-  return { ...DEFAULT_CONFIG, agent: { ...DEFAULT_CONFIG.agent, decisionsEnabled: true, decisions: chat, decisionsFallbacks: [], ...agent } };
+  return { ...DEFAULT_CONFIG, agent: { ...DEFAULT_CONFIG.agent, judgementLlm: chat, judgementLlmFallbacks: [], ...agent } };
 }
 
 const SECTION = [
@@ -31,7 +31,7 @@ const worker = {
 test("agents read the user's rules only while the review is on", () => {
   // Off, on without a second look (so not running), or on with no rules: nothing to read.
   expect(activeToolReviewRules(config({ toolReviewEnabled: false, toolReviewRules: RULES }))).toBe("");
-  expect(activeToolReviewRules(config({ toolReviewEnabled: true, toolReviewRules: RULES, decisionsEnabled: false }))).toBe("");
+  expect(activeToolReviewRules(config({ toolReviewEnabled: true, toolReviewRules: RULES, judgementLlm: DEFAULT_CONFIG.agent.judgementLlm }))).toBe("");
   expect(activeToolReviewRules(config({ toolReviewEnabled: true, toolReviewRules: "  " }))).toBe("");
   const on = activeToolReviewRules(config({ toolReviewEnabled: true, toolReviewRules: `  ${RULES}\n` }));
   expect(on).toBe(RULES);

@@ -41,7 +41,7 @@ function PanelButton({ threadId, open, messageId, text }: { threadId: string; op
         // 18px more apart on a touch screen: Copy's 44px touch area and this
         // one's would otherwise overlap.
         "hit relative inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm transition-colors hover:bg-foreground/10 pointer-coarse:ml-4.5",
-        tab ? "text-primary" : "text-chrome hover:text-foreground"
+        tab ? "text-primary-soft" : "text-chrome hover:text-foreground"
       )}
     >
       <PanelRight aria-hidden className="h-3.5 w-3.5" />

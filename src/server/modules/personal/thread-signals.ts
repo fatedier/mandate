@@ -1,6 +1,6 @@
-import type { AgentStore } from "../agent/agent-store.js";
+import type { AgentStore, AgentThread } from "../agent/agent-store.js";
 import type { WorkersStore } from "../workers/workers-store.js";
-import type { WorkItemStore } from "../agent/work-item-store.js";
+import type { WorkItem, WorkItemStore } from "../agent/work-item-store.js";
 import { ManagerThreadService } from "../agent/manager-threads.js";
 import { hasStepInProgress, isAsking, waitingOnYou } from "../../../shared/worker-state.js";
 import type { PlanStateView, PlanStore } from "../plans/plan-store.js";
@@ -30,10 +30,11 @@ export function workerSignal(
   deps: Pick<ThreadSignalDeps, "workStore" | "isBusy" | "waitKind" | "heldBack"> & { agentStore: Pick<AgentStore, "getThreadByScope"> },
   workerId: string,
   /** Its plan, as its state reads it. */
-  plan: PlanStateView
+  plan: PlanStateView,
+  preloaded?: { item?: WorkItem | null; thread?: Pick<AgentThread, "id"> | null }
 ): ThreadWorkerSignal {
-  const item = deps.workStore.getByWorker(workerId);
-  const thread = deps.agentStore.getThreadByScope("worker", workerId);
+  const item = preloaded && "item" in preloaded ? (preloaded.item ?? null) : deps.workStore.getByWorker(workerId);
+  const thread = preloaded && "thread" in preloaded ? (preloaded.thread ?? null) : deps.agentStore.getThreadByScope("worker", workerId);
   const asking = isAsking(plan);
   return {
     waiting: waitingOnYou(item?.failedAt ?? null, item?.failedKind ?? null),

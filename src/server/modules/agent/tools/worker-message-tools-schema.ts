@@ -7,5 +7,5 @@ export const sendParams = z.object({
     .trim()
     .min(1)
     .max(20_000)
-    .describe("The message for the worker.")
+    .describe("The message for the worker (<=20,000 chars).")
 });

@@ -1,6 +1,6 @@
 import type { AgentMessage } from "./agent-chat";
-import type { ChatThreadScope, PendingMessage, ThreadState } from "./agent-chat-types";
-import type { AgentActiveWakeDto, AgentMonitorsRevision, AgentPendingMonitorDto, AgentWakeReason } from "@shared/api-contracts";
+import type { AgentContextUsage, ChatThreadScope, PendingMessage, ThreadState } from "./agent-chat-types";
+import type { AgentActiveWakeDto, AgentMonitorsRevision, AgentPendingMonitorDto, AgentQueuedMessageDto, AgentWakeReason } from "@shared/api-contracts";
 
 const MAX_MESSAGES_PER_THREAD = 500;
 
@@ -67,6 +67,13 @@ export function genLocalId(): string {
 
 export function lastSeq(thread: ThreadState): number {
   return thread.messages.length > 0 ? thread.messages[thread.messages.length - 1]!.seq : 0;
+}
+
+/** Whether two server ISO timestamps parse cleanly and `later` is strictly after `earlier`. */
+export function isoAfter(later: string, earlier: string): boolean {
+  const laterMs = Date.parse(later);
+  const earlierMs = Date.parse(earlier);
+  return Number.isFinite(laterMs) && Number.isFinite(earlierMs) && laterMs > earlierMs;
 }
 
 export function compareTimelineMessages(a: AgentMessage, b: AgentMessage): number {
@@ -137,6 +144,149 @@ export function reconcilePendingWithMessages(
   return next;
 }
 
+let localQueueSeq = 0;
+
+/** Advances and returns the client-side queue sequence for both GET snapshots
+ *  and local queue additions/cancellations so stale or out-of-order GET
+ *  responses never clobber newer local queue state. */
+export function nextQueueSeq(): number {
+  return ++localQueueSeq;
+}
+
+let localContextUsageSeq = 0;
+
+/** Advances and returns the client-side sequence for contextUsage reads and
+ *  live SSE updates so an in-flight GET snapshot never clobbers newer SSE usage. */
+export function nextContextUsageSeq(): number {
+  return ++localContextUsageSeq;
+}
+
+/** Merges an HTTP snapshot's `contextUsage` into `current`, keeping any newer
+ *  live SSE update that arrived after `readSeq` was captured. */
+export function applyContextUsageRead(
+  current: Pick<ThreadState, "contextUsage" | "contextUsageSeq">,
+  incoming: AgentContextUsage | null,
+  readSeq: number,
+  { allowNull = false }: { allowNull?: boolean } = {}
+): Pick<ThreadState, "contextUsage" | "contextUsageSeq"> {
+  if ((current.contextUsageSeq ?? 0) > readSeq) {
+    return { contextUsage: current.contextUsage, contextUsageSeq: current.contextUsageSeq };
+  }
+  if (!allowNull && incoming === null) {
+    return { contextUsage: current.contextUsage, contextUsageSeq: current.contextUsageSeq };
+  }
+  return { contextUsage: incoming, contextUsageSeq: readSeq };
+}
+
+/** Merges authoritative server-queued user messages into `pendingUserMessages`,
+ *  keeping local in-flight/failed entries intact, preserving newly queued items
+ *  recorded after `snapshotSeq`, ignoring items cancelled after `snapshotSeq`,
+ *  adding server-queued entries (such as Side Chat sends or items from another
+ *  tab/reload), and pruning stale `queued` entries no longer on the server. */
+export function reconcileServerQueued(
+  pending: Map<string, PendingMessage>,
+  messages: AgentMessage[],
+  serverQueued: readonly AgentQueuedMessageDto[] | undefined,
+  snapshotSeq?: number,
+  cancelledQueuedIds?: ReadonlyMap<string, number>
+): Map<string, PendingMessage> {
+  const reconciled = reconcilePendingWithMessages(pending, messages);
+  if (serverQueued === undefined) return reconciled;
+
+  const landedRequestIds = new Set<string>();
+  for (const msg of messages) {
+    if (msg.role === "user" && msg.content.type === "text" && msg.content.clientRequestId) {
+      landedRequestIds.add(msg.content.clientRequestId);
+    }
+  }
+
+  const next = new Map<string, PendingMessage>();
+  const retainedNewerQueued: Array<[string, PendingMessage]> = [];
+  for (const [localId, item] of reconciled) {
+    if (item.status !== "queued") {
+      next.set(localId, item);
+    } else if (
+      snapshotSeq !== undefined &&
+      item.queuedEpoch !== undefined &&
+      item.queuedEpoch > snapshotSeq
+    ) {
+      retainedNewerQueued.push([localId, item]);
+    }
+  }
+  for (const item of serverQueued) {
+    if (landedRequestIds.has(item.id)) continue;
+    const cancelSeq = cancelledQueuedIds?.get(item.id);
+    if (cancelSeq !== undefined && (snapshotSeq === undefined || cancelSeq > snapshotSeq)) continue;
+    const existing = reconciled.get(item.id);
+    next.set(item.id, {
+      localId: item.id,
+      content: existing?.content || item.content,
+      ...(existing?.attachments ? { attachments: existing.attachments } : {}),
+      ...(item.attachmentCount ? { attachmentCount: item.attachmentCount } : {}),
+      status: "queued",
+      createdAt: existing?.createdAt || item.createdAt,
+      ...(existing?.answers ? { answers: existing.answers } : item.answers ? { answers: item.answers } : {}),
+      ...(existing?.mentions ? { mentions: existing.mentions } : {}),
+      ...(existing?.pageQuotes ? { pageQuotes: existing.pageQuotes } : item.pageQuotes ? { pageQuotes: item.pageQuotes } : {}),
+      ...(item.sideChat || existing?.sideChat ? { sideChat: true } : {}),
+      cancellable: item.cancellable,
+      ...(existing?.queuedEpoch !== undefined ? { queuedEpoch: existing.queuedEpoch } : {})
+    });
+  }
+  // Place locally queued items recorded after `snapshotSeq` AFTER older
+  // server-queued items so FIFO delivery order is preserved.
+  for (const [localId, item] of retainedNewerQueued) {
+    if (!next.has(localId)) {
+      next.set(localId, item);
+    }
+  }
+  return next;
+}
+
+/** Drops cancellation tombstones already superseded by `snapshotSeq`. */
+export function pruneCancelledQueued(
+  cancelled: ReadonlyMap<string, number> | undefined,
+  snapshotSeq: number | undefined
+): ReadonlyMap<string, number> | undefined {
+  if (!cancelled || cancelled.size === 0 || snapshotSeq === undefined) return cancelled;
+  let changed = false;
+  const next = new Map<string, number>();
+  for (const [id, seq] of cancelled) {
+    if (seq > snapshotSeq) next.set(id, seq);
+    else changed = true;
+  }
+  if (!changed) return cancelled;
+  return next.size > 0 ? next : undefined;
+}
+
+/** Applies a server `queuedMessages` snapshot to `thread`, rejecting snapshots
+ *  older than one already applied so out-of-order GETs cannot revive items. */
+export function applyQueuedSnapshot(
+  thread: ThreadState,
+  messages: AgentMessage[],
+  serverQueued: readonly AgentQueuedMessageDto[] | undefined,
+  snapshotSeq: number
+): Pick<ThreadState, "pendingUserMessages" | "cancelledQueuedIds" | "queuedSnapshotSeq"> {
+  if (serverQueued === undefined || (thread.queuedSnapshotSeq !== undefined && snapshotSeq < thread.queuedSnapshotSeq)) {
+    return {
+      pendingUserMessages: reconcilePendingWithMessages(thread.pendingUserMessages, messages),
+      cancelledQueuedIds: thread.cancelledQueuedIds,
+      queuedSnapshotSeq: thread.queuedSnapshotSeq
+    };
+  }
+  return {
+    pendingUserMessages: reconcileServerQueued(
+      thread.pendingUserMessages,
+      messages,
+      serverQueued,
+      snapshotSeq,
+      thread.cancelledQueuedIds
+    ),
+    cancelledQueuedIds: pruneCancelledQueued(thread.cancelledQueuedIds, snapshotSeq),
+    queuedSnapshotSeq: snapshotSeq
+  };
+}
+
 export function appendMessageToThread(
   thread: ThreadState,
   message: AgentMessage,
@@ -155,6 +305,7 @@ export function appendMessageToThread(
 
   let pendingUserMessages = thread.pendingUserMessages;
   let wakePhase = thread.wakePhase;
+  let compressionPhase = thread.compressionPhase;
 
   if (message.role === "user") {
     let foundLocalId: string | null = null;
@@ -167,6 +318,13 @@ export function appendMessageToThread(
     if (foundLocalId !== null) {
       pendingUserMessages = new Map(pendingUserMessages);
       pendingUserMessages.delete(foundLocalId);
+    }
+    if (
+      message.source === "compression" &&
+      compressionPhase &&
+      isoAfter(message.createdAt, compressionPhase.startedAt)
+    ) {
+      compressionPhase = null;
     }
   }
 
@@ -191,6 +349,7 @@ export function appendMessageToThread(
     pendingUserMessages,
     wakeReasonsById: mergeWakeReasons(thread.wakeReasonsById, [message]),
     wakePhase,
+    compressionPhase,
     ...oldestLoadedAfterAppend(thread, messages)
   };
 }
@@ -231,7 +390,7 @@ export function reconcileMonitorsRead(thread: ThreadState, read: MonitorsRead): 
 /** What a read of a thread's page says of its wakes, on the server's clock. */
 interface WakeRead {
   activeWake: AgentActiveWakeDto | null;
-  /** A compaction started by hand is in flight; absent from a read that does not say. */
+  /** Any compaction is in flight on the thread; absent from a read that does not say. */
   compacting?: boolean;
   readAt: string | null;
 }
@@ -247,12 +406,13 @@ export function reconcileWakeRead(thread: ThreadState, read: WakeRead): ThreadSt
 
 /** A compaction leaves the store by its finished or failed event, and one
  *  missed (the page asleep for the minute it takes, the stream down) would
- *  leave the thread compacting for good. A read that found nothing holding
- *  the thread, no wake and no compaction started by hand, ends one that
- *  began before the read. */
+ *  leave the thread compacting for good. A read taken after the compaction
+ *  began that explicitly reports `compacting: false` ends it, even when a
+ *  wake is running now (whether a new wake started right after manual
+ *  compaction or the current wake moved past its gate compaction). */
 function endMissedCompaction(thread: ThreadState, read: WakeRead): ThreadState {
   const phase = thread.compressionPhase;
-  if (!phase || read.activeWake || read.compacting !== false || !read.readAt || phase.startedAt >= read.readAt) return thread;
+  if (!phase || read.compacting !== false || !read.readAt || !isoAfter(read.readAt, phase.startedAt)) return thread;
   return { ...thread, compressionPhase: null };
 }
 

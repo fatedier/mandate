@@ -170,5 +170,43 @@ export const CANVAS_MENTIONS_MAX = 20;
  *  or `_`. Nothing else names a canvas whose title can be read. */
 export const CANVAS_ID = /^cnv_[A-Za-z0-9_-]{11}$/;
 
+/** Sentinel `projectId` filter value matching canvases not attached to any project. */
+export const CANVAS_PROJECT_NONE = "__none__";
+
+export const CANVASES_LIST_DEFAULT_LIMIT = 20;
+export const CANVASES_LIST_MAX_LIMIT = 100;
+
+/** One canvas entry returned by `GET /api/canvases` for Desk → Canvases. */
+export interface CanvasBrowseItemDto extends CanvasListItemDto {
+  /** Human-readable origin label: worker name, thread title, or Personal agent. */
+  origin: CanvasOriginDto | null;
+  /** Route path to the source conversation (worker tab, thread, or /agent), or null if deleted. */
+  originPath: string | null;
+}
+
+/** A project option in Desk → Canvases, listing only projects with canvases. */
+export interface CanvasBrowseProjectOptionDto {
+  id: string;
+  name: string;
+  count: number;
+}
+
+/** GET /api/canvases?q=…&kind=…&projectId=…&limit=…&offset=… */
+export interface CanvasesListResponse {
+  canvases: CanvasBrowseItemDto[];
+  /** Total canvases matching the active query, project, and kind filters. */
+  total: number;
+  /** Counts per kind matching the active query and project filters (before kind). */
+  counts: {
+    all: number;
+    report: number;
+    design: number;
+  };
+  /** Distinct projects that have canvases (for the project filter dropdown). */
+  projects: CanvasBrowseProjectOptionDto[];
+  /** Total canvases not belonging to any project. */
+  unscopedCount: number;
+}
+
 /** DELETE /api/canvas/:id: the canvas and its files are gone, for good. */
 export type DeleteCanvasResponse = { ok: true } | ApiErrorResponse;

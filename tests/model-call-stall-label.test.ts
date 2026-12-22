@@ -25,7 +25,7 @@ async function labelsOf(worker: boolean) {
   const host = new ModelCallHost();
   cleanups.push(() => stub.stop(), () => store.db.close(), () => host.dispose());
   mockFetch((call) => stub.fetchHere(call.url, call.init));
-  const built = createAgentProvider({ provider: "openai-compatible", providerType: "openai-compatible", providerName: "proxy", model: "m-chat", apiKey: "k", baseURL: `${stub.url}/v1`, openaiModelApi: "chat", reasoningEffort: "provider-default" });
+  const built = createAgentProvider({ provider: "openai-compatible", providerType: "custom", providerName: "proxy", model: "m-chat", apiKey: "k", baseURL: `${stub.url}/v1`, openaiModelApi: "chat", reasoningEffort: "provider-default" });
   const candidate: WakeLlmCandidate = {
     model: built.model, meta: built.meta, construction: built.construction,
     llmCallRecorder: new AgentLlmCallRecorder({ store, provider: built.meta.provider, model: built.meta.model, baseURL: built.meta.baseURL, apiMode: "streamText" })

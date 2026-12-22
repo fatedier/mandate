@@ -1,15 +1,13 @@
 import { z } from "zod";
 
 const READ_FIELDS = {
-  query: z.string().nullable().optional().describe("For search: natural language or keywords."),
-  target: z.enum(["memory", "project", "user"]).nullable().optional().describe("For read: what to read — one memory or task record by id, a project's brief, or the user brief."),
-  id: z.string().nullable().optional().describe("For read (target \"memory\"), update, or forget: the memory's or task record's id."),
-  project: z.string().nullable().optional().describe("A project's name or id: for search (optional filter), read (target \"project\"), or remember (scope \"project\")."),
-  type: z.enum(["preference", "knowledge"]).nullable().optional().describe(
-    "preference: how the user wants things done — a working rule. knowledge: a fact the project's files and their history do not show."
-  ),
-  includeArchived: z.boolean().nullable().optional().describe("For search: include archived memories."),
-  maxResults: z.number().int().min(1).max(20).nullable().optional().describe("For search: maximum results to return (1-20).")
+  query: z.string().nullable().optional().describe("Search query."),
+  target: z.enum(["memory", "project", "user", ""]).nullable().optional().describe("Read target: memory/task record, project brief, or user brief."),
+  id: z.string().nullable().optional().describe("Memory or task record id (read/update/forget)."),
+  project: z.string().nullable().optional().describe("Project name or id (search filter, read target=project, or remember scope=project — required for non-workers; ignored on update)."),
+  type: z.enum(["preference", "knowledge", ""]).nullable().optional().describe("Search filter or remember (required): preference (user rule) or knowledge (non-repo fact); ignored on update."),
+  includeArchived: z.boolean().nullable().optional().describe("Search: include archived."),
+  maxResults: z.number().int().min(1).max(20).nullable().optional().describe("Search: max results (default 8, 1-20).")
 };
 
 /** One tool with an action. Only the chosen action's fields are read, so
@@ -17,10 +15,10 @@ const READ_FIELDS = {
 export const memoryParams = z.object({
   action: z.enum(["search", "read", "remember", "update", "forget"]),
   ...READ_FIELDS,
-  scope: z.enum(["user", "project"]).nullable().optional().describe("For remember: user (true everywhere) or project (true for one project)."),
-  content: z.string().nullable().optional().describe("For remember (one durable thing, in a few sentences, in the language it was said in) or update (the corrected memory, whole)."),
-  userQuote: z.string().nullable().optional().describe("For remember or update when recording what the user told you: their exact words from this conversation. Checked against the user's messages."),
-  reason: z.string().nullable().optional().describe("For forget: why, in a sentence — what the user said, or what proved it wrong.")
+  scope: z.enum(["user", "project", ""]).nullable().optional().describe("Remember (required): user (everywhere) or project; ignored on update."),
+  content: z.string().nullable().optional().describe("Remember/update: full concise text in original language."),
+  userQuote: z.string().nullable().optional().describe("Remember/update: >=4 exact verbatim chars from a direct user/voice message in this thread (verified; never relayed agent text). Omitting on update clears user attribution."),
+  reason: z.string().nullable().optional().describe("Forget: one-sentence reason.")
 }).strict();
 
 /** Read-only subset (`search` and `read`) for subagents and other read-only scopes. */
@@ -28,8 +26,8 @@ export const readOnlyMemoryParams = z.object({
   action: z.enum(["search", "read"]),
   query: READ_FIELDS.query,
   target: READ_FIELDS.target,
-  id: z.string().nullable().optional().describe("For read (target \"memory\"): the memory's or task record's id."),
-  project: z.string().nullable().optional().describe("A project's name or id: for search (optional filter) or read (target \"project\")."),
+  id: z.string().nullable().optional().describe("Read (target=memory): memory or task record id."),
+  project: z.string().nullable().optional().describe("Project name or id (search filter or read target=project)."),
   type: READ_FIELDS.type,
   includeArchived: READ_FIELDS.includeArchived,
   maxResults: READ_FIELDS.maxResults
@@ -40,8 +38,8 @@ export const reviewMemoryParams = z.object({
   action: z.enum(["search", "read"]),
   query: READ_FIELDS.query,
   target: READ_FIELDS.target,
-  id: z.string().nullable().optional().describe("For read (target \"memory\"): the memory's or task record's id."),
-  project: z.string().nullable().optional().describe("For read (target \"project\"): the project's name or id. Ignored for search so preferences across every project are found."),
+  id: z.string().nullable().optional().describe("Read (target=memory): memory or task record id."),
+  project: z.string().nullable().optional().describe("Read (target=project): project name or id (ignored for search)."),
   type: READ_FIELDS.type,
   includeArchived: READ_FIELDS.includeArchived,
   maxResults: READ_FIELDS.maxResults

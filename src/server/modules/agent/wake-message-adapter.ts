@@ -75,6 +75,10 @@ interface PrepareAiSdkMessageOptions extends ReplayTarget {
    *  after the user's own: a duty thread's rule for the reply that ends its
    *  turn. Added as the history is built, never stored. */
   inputNote?: string;
+  /** Per-call model-only notes (such as personal-chat lookup nudges) appended
+   *  to matching tool_result outputs for the duration of the active wake.
+   *  Added as the history is built, never stored. */
+  toolResultNotes?: ReadonlyMap<string, string>;
 }
 
 /** The inputs an input note follows: what wakes a thread, besides the user. */
@@ -198,21 +202,23 @@ function withTime(message: ModelMessage, stamp: string): ModelMessage {
   if (message.role === "tool") {
     return {
       ...message,
-      content: message.content.map((part) => part.type === "tool-result" ? { ...part, output: outputWithTime(part.output, stamp) } : part)
+      content: message.content.map((part) => part.type === "tool-result" ? { ...part, output: appendTextToToolOutput(part.output, stamp) } : part)
     };
   }
   return message;
 }
 
-function outputWithTime(output: ToolResultPart["output"], stamp: string): ToolResultPart["output"] {
+function appendTextToToolOutput(output: ToolResultOutput, text: string): ToolResultOutput;
+function appendTextToToolOutput(output: ToolResultPart["output"], text: string): ToolResultPart["output"];
+function appendTextToToolOutput(output: ToolResultPart["output"], text: string): ToolResultPart["output"] {
   switch (output.type) {
     case "text":
     case "error-text":
-      return { ...output, value: `${output.value}\n\n${stamp}` };
+      return { ...output, value: `${output.value}\n\n${text}` };
     case "json":
-      return { type: "text", value: `${JSON.stringify(output.value)}\n\n${stamp}` };
+      return { type: "text", value: `${JSON.stringify(output.value)}\n\n${text}` };
     case "content":
-      return { ...output, value: [...output.value, { type: "text", text: stamp }] };
+      return { ...output, value: [...output.value, { type: "text", text }] };
     default:
       return output;
   }
@@ -367,11 +373,13 @@ function toToolResultOutput(
   messageId: string,
   threadId: string
 ): ToolResultOutput {
-  if (content.isError) return { type: "error-text", value: limitModelVisibleToolText(content.error ?? "error") };
-  if (isToolImageResultContent(content.result)) {
-    return toolImageResultToOutput(content.result, opts.includeToolResultImages ?? opts.includeImages, imagesOf(opts, messageId), threadId, opts.imageDataDir);
-  }
-  return toSuccessToolResultOutput(content.result);
+  const base: ToolResultOutput = content.isError
+    ? { type: "error-text", value: limitModelVisibleToolText(content.error ?? "error") }
+    : isToolImageResultContent(content.result)
+      ? toolImageResultToOutput(content.result, opts.includeToolResultImages ?? opts.includeImages, imagesOf(opts, messageId), threadId, opts.imageDataDir)
+      : toSuccessToolResultOutput(content.result);
+  const note = opts.toolResultNotes?.get(content.toolCallId);
+  return note ? appendTextToToolOutput(base, note) : base;
 }
 
 /** An image a tool returned, as one model takes it: the picture (`fitted`
@@ -393,9 +401,12 @@ function toolImageResultToOutput(
   imageDataDir: string | null | undefined
 ): ToolResultOutput {
   if (!includeImages) {
+    const notice = `[Image omitted because the current model path does not support image tool-result input: ${formatToolImageLabel(result)}]`;
+    const trimmed = result.message.trim();
+    const isFileViewLabel = trimmed === `Viewed image: ${result.image.displayPath}`;
     return {
       type: "text",
-      value: `[Image omitted because the current model path does not support image tool-result input: ${formatToolImageLabel(result)}]`
+      value: trimmed && !isFileViewLabel ? `${result.message}\n${notice}` : notice
     };
   }
   const sent = sentImage(result.image, imageForModel, threadId, imageDataDir);
@@ -482,7 +493,7 @@ function textContentToUserParts(
   const parts: NonNullable<Extract<ModelMessage, { role: "user" }>["content"]> extends infer Content
     ? Content extends unknown[] ? Content : never
     : never = [];
-  const text = formatUserTextForModel(content).trim();
+  const text = (relayLine(content) + formatUserTextForModel(content)).trim();
   if (text) parts.push({ type: "text", text });
 
   const attachments = content.attachments ?? [];

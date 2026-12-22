@@ -99,7 +99,7 @@ function Body({ facts }: { facts: CauseFacts }) {
         <div key={block.label} data-slot="cause-details-block" className="flex flex-col gap-1">
           <span data-slot="cause-details-block-label" className="label-micro text-faint">{block.label}</span>
           {/* As it came: output never wraps; it scrolls in its box. */}
-          <pre tabIndex={0} className="max-h-48 overflow-auto rounded-md bg-muted/60 px-2.5 py-2 font-mono text-xs leading-relaxed text-muted-foreground">{block.text}</pre>
+          <pre tabIndex={0} className="scrollbar-drag max-h-48 overflow-auto rounded-md bg-muted/60 px-2.5 py-2 font-mono text-xs leading-relaxed text-muted-foreground">{block.text}</pre>
         </div>
       ))}
     </div>

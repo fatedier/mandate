@@ -12,13 +12,12 @@ import { fileFromFlat, flatFromFile } from "../src/server/config/file-layout.js"
 import { waitFor } from "./helpers/wait.js";
 
 /**
- * Every scrollbar runs at the edge of the region it scrolls, and every one is
- * the same faint thumb. A manager thread wrapped its whole conversation in a
- * centred 55rem box and Settings capped its frame, so their scrollers were the
- * reading column itself and the bar floated beside the text, some 170px in from
- * the pane's edge. The thumb was the border colour, far louder than a
- * scrollbar should be. Classic scrollbars, so
- * the bars take width as they do with a mouse or "always show".
+ * Scrollbars never flash on mount, route switch, or programmatic scrollTop:
+ * native vertical bars are hidden globally (`scrollbar-width: none`), the
+ * sidebar stays quiet (`data-scrollbar="none"`), and desktop main vertical
+ * scrollers reveal the zero-layout OverlayScrollbar at the pane's right edge
+ * only on user scroll or edge hover. Horizontal drag regions keep
+ * `.scrollbar-drag` (tested in `e2e/chat-table-scrollbar.test.ts`).
  */
 
 const browser = browserForFile({ ignoreDefaultArgs: ["--hide-scrollbars"] });
@@ -65,35 +64,47 @@ function edgeOf(page: Page, scroller: string) {
           return ["auto", "scroll"].includes(style.overflowY) && node.scrollHeight > node.clientHeight;
         }))!;
     const box = el.getBoundingClientRect();
+    const track = document.querySelector<HTMLElement>('[data-slot="overlay-scrollbar"]');
+    const thumb = document.querySelector<HTMLElement>('[data-slot="overlay-scrollbar-thumb"]');
     return {
       paneRight: Math.round(main.getBoundingClientRect().left + main.clientLeft + main.clientWidth),
       right: Math.round(box.right),
       bar: el.offsetWidth - el.clientWidth - el.clientLeft * 2,
       scrolls: el.scrollHeight > el.clientHeight,
-      color: getComputedStyle(el).scrollbarColor
+      nativeWidth: getComputedStyle(el).scrollbarWidth,
+      overlayVisible: thumb?.dataset.visible ?? null,
+      overlayRight: track ? Math.round(track.getBoundingClientRect().right) : null,
+      overlayColor: thumb ? getComputedStyle(thumb).backgroundColor : null
     };
   }, scroller);
 }
 
 for (const [scheme, thumb] of [["dark", "rgba(255, 255, 255, 0.06)"], ["light", "rgba(0, 0, 0, 0.07)"]] as const) {
-  test(`a thread's chat bar runs at the pane's edge, a faint thumb on a clear track (${scheme})`, async () => {
+  test(`a thread's chat stays quiet on load and shows the overlay thumb at the pane's edge on wheel scroll (${scheme})`, async () => {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, colorScheme: scheme });
     const errors = trackPageErrors(page);
     try {
       await page.goto(`${server.baseUrl}/threads/${threadId}`);
       await waitFor(page.locator('[data-slot="transcript-row"]').last());
-      const seen = await edgeOf(page, "transcript");
+      const initial = await edgeOf(page, "transcript");
       await look(page, `thread-${scheme}`);
-      // A real bar, taking width: the case the edge is about.
-      expect([seen.scrolls, seen.bar > 0]).toEqual([true, true]);
-      expect(seen.right).toBe(seen.paneRight);
-      expect(seen.color).toBe(`${thumb} rgba(0, 0, 0, 0)`);
-      // One rule for every scroller: the sidebar's list and the page's own too.
-      const others = await page.evaluate(() => [
-        getComputedStyle(document.querySelector("[data-slot='app-nav'] [class*='overflow-y-auto']")!).scrollbarColor,
-        getComputedStyle(document.querySelector("main")!).scrollbarColor
-      ]);
-      expect(others).toEqual([seen.color, seen.color]);
+      // Zero native gutter and no flash on initial programmatic scroll-to-bottom.
+      expect([initial.scrolls, initial.bar, initial.nativeWidth, initial.overlayVisible]).toEqual([true, 0, "none", "false"]);
+      expect(initial.right).toBe(initial.paneRight);
+      // User wheel scroll reveals the overlay thumb aligned to the pane's right edge in the unified thumb colour.
+      await page.mouse.move(720, 450);
+      await page.mouse.wheel(0, -180);
+      await page.waitForFunction(() => document.querySelector<HTMLElement>('[data-slot="overlay-scrollbar-thumb"]')?.dataset.visible === "true");
+      const active = await edgeOf(page, "transcript");
+      expect(active.overlayVisible).toBe("true");
+      expect(active.overlayRight).toBe(active.paneRight);
+      expect(active.overlayColor).toBe(thumb);
+      // Sidebar stays quiet with native scrollbar hidden.
+      const sidebar = await page.evaluate(() => {
+        const nav = document.querySelector<HTMLElement>("[data-slot='app-nav'] [class*='overflow-y-auto']")!;
+        return { width: getComputedStyle(nav).scrollbarWidth, optOut: nav.dataset.scrollbar ?? null };
+      });
+      expect(sidebar).toEqual({ width: "none", optOut: "none" });
       expect(errors).toEqual([]);
     } finally {
       await page.close();
@@ -101,7 +112,7 @@ for (const [scheme, thumb] of [["dark", "rgba(255, 255, 255, 0.06)"], ["light", 
   }, 30_000);
 }
 
-test("Settings' bar runs at the pane's edge, its search box over the same column as its sections", async () => {
+test("Settings' scroller runs at the pane's edge with its search box aligned over its sections", async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
   const errors = trackPageErrors(page);
   try {
@@ -109,7 +120,7 @@ test("Settings' bar runs at the pane's edge, its search box over the same column
     await waitFor(page.locator('[data-slot="settings-section"]').first());
     const seen = await edgeOf(page, "settings");
     await look(page, "settings");
-    expect([seen.scrolls, seen.bar > 0]).toEqual([true, true]);
+    expect([seen.scrolls, seen.bar, seen.nativeWidth]).toEqual([true, 0, "none"]);
     expect(seen.right).toBe(seen.paneRight);
     const columns = await page.evaluate(() => {
       const box = (el: Element) => { const r = el.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.right)]; };
@@ -118,8 +129,8 @@ test("Settings' bar runs at the pane's edge, its search box over the same column
         section: box(document.querySelector('[data-slot="settings-section"]')!)
       };
     });
-    // Still a reading column, not the full pane.
-    expect(columns.section[1]! - columns.section[0]!).toBeLessThan(900);
+    // Still a reading column (1120px max-width), not the full 1440px pane.
+    expect(columns.section[1]! - columns.section[0]!).toBeLessThanOrEqual(1120);
     expect(columns.search).toEqual(columns.section);
     expect(errors).toEqual([]);
   } finally {
@@ -127,44 +138,40 @@ test("Settings' bar runs at the pane's edge, its search box over the same column
   }
 }, 30_000);
 
-// Every scroller in the app draws the same thin bar (or none, where a row
-// fades instead): the sidebar drew the browser's own wide bar with its track.
-// The bar's width is a style, the same with classic scrollbars as without.
-
-/** Every element that can scroll, with how its bar is drawn. */
+// Native scrollbars stay hidden everywhere except explicit horizontal drag regions.
 const scrollers = (page: Page) => page.evaluate(() => [...document.querySelectorAll<HTMLElement>("body *")]
   .filter((el) => {
     const style = getComputedStyle(el);
     return ["auto", "scroll"].includes(style.overflowY) || ["auto", "scroll"].includes(style.overflowX);
   })
-  .map((el) => ({ at: `${el.tagName.toLowerCase()}${el.dataset.slot ? `[data-slot=${el.dataset.slot}]` : ""}.${[...el.classList].slice(0, 3).join(".")}`, width: getComputedStyle(el).scrollbarWidth })));
+  .map((el) => ({ at: `${el.tagName.toLowerCase()}${el.dataset.slot ? `[data-slot=${el.dataset.slot}]` : ""}.${[...el.classList].slice(0, 3).join(".")}`, drag: el.classList.contains("scrollbar-drag") || el.classList.contains("scrollbar-drag-desktop"), width: getComputedStyle(el).scrollbarWidth })));
 
 /** What each page draws once its own code (which can come after the load)
  *  is in. */
 const READY: Record<string, string> = {
   "/": "text=What should I be called?",
-  "/settings?tab=providers": '[data-slot="settings-section"]',
+  "/settings?tab=providers": '[data-slot="providers-pane"]',
   "/memory": 'nav[aria-label="Memory views"]'
 };
 
-test("every scroller on the main pages draws a thin bar or none", async () => {
+test("every non-drag scroller on the main pages suppresses native scrollbars", async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
   const requests = await trackRequests(page);
   try {
-    const wide: Array<{ at: string; width: string }> = [];
+    const unexpected: Array<{ at: string; drag: boolean; width: string }> = [];
     for (const path of Object.keys(READY)) {
       await page.goto(`${server.baseUrl}${path}`);
       await waitFor(page.locator(READY[path]!).first());
       await requests.idle();
       const found = await scrollers(page);
       expect(found.length).toBeGreaterThan(0);
-      wide.push(...found.filter((s) => s.width !== "thin" && s.width !== "none"));
+      unexpected.push(...found.filter((s) => !s.drag && s.width !== "none"));
     }
-    // The sidebar's nav list is among them.
+    // The sidebar's nav list hides native scrollbars too.
     await page.goto(`${server.baseUrl}/`);
     await requests.idle();
-    expect(await page.evaluate(() => getComputedStyle(document.querySelector("[data-slot='app-nav'] [class*='overflow-y-auto']")!).scrollbarWidth)).toBe("thin");
-    expect(wide).toEqual([]);
+    expect(await page.evaluate(() => getComputedStyle(document.querySelector("[data-slot='app-nav'] [class*='overflow-y-auto']")!).scrollbarWidth)).toBe("none");
+    expect(unexpected).toEqual([]);
   } finally {
     await page.close();
   }

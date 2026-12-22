@@ -8,6 +8,7 @@ import type {
 import { redactForReader as redactText } from "./reader-redaction.js";
 import { deleteWordsRow, writeWordsRow } from "./history-words.js";
 import { isModelOnlySource } from "../../../shared/agent-message-types.js";
+import { unwrapDeferredToolCall } from "../../../shared/deferred-tools.js";
 
 export interface RawMessageRow {
   id: string;
@@ -44,8 +45,9 @@ export interface ThreadScopeRow {
  *  (what it was told and found are in its parent's). */
 export const SEARCHED_SCOPES = new Set(["worker", "manager", "personal"]);
 
-const BACKFILL_BATCH_SIZE = 500;
+const BACKFILL_BATCH_SIZE = 100;
 const BACKFILL_MAX_ROWS = 5_000;
+const BACKFILL_ASYNC_TICK_MS = 25;
 
 /** The databases whose every message this process knows to be indexed: a
  *  backfill ran to its end and no indexing failed since. */
@@ -125,22 +127,68 @@ export function isHistoryIndexComplete(db: Database): boolean {
 
 /** Runs a bounded backfill pass and records process-local completeness when
  *  no unindexed messages remain. */
-export function runHistoryBackfill(db: Database): number {
-  const { processed, complete } = backfillAgentHistoryIndex(db);
+export function runHistoryBackfill(db: Database, maxRows = BACKFILL_MAX_ROWS): number {
+  const { processed, complete } = backfillAgentHistoryIndex(db, maxRows);
   if (complete) historyIndexComplete.add(db);
   return processed;
 }
 
+/** Async, event-loop-friendly backfill for `searchAway()`: runs small batched
+ *  chunks and yields between ticks so a post-restart catch-up never stalls HTTP/SSE. */
+export async function runHistoryBackfillAsync(
+  db: Database,
+  opts: { maxRows?: number; tickBudgetMs?: number } = {}
+): Promise<number> {
+  const maxRows = opts.maxRows ?? BACKFILL_MAX_ROWS;
+  const tickBudgetMs = opts.tickBudgetMs ?? BACKFILL_ASYNC_TICK_MS;
+  let total = 0;
+  while (total < maxRows && !historyIndexComplete.has(db)) {
+    const started = Date.now();
+    let tickDone = false;
+    while (total < maxRows && !tickDone) {
+      const { processed, complete, stoppedEarly } = backfillAgentHistoryIndex(
+        db,
+        Math.min(BACKFILL_BATCH_SIZE, maxRows - total)
+      );
+      total += processed;
+      if (complete) {
+        historyIndexComplete.add(db);
+        return total;
+      }
+      if (stoppedEarly || processed === 0) return total;
+      if (Date.now() - started >= tickBudgetMs) tickDone = true;
+    }
+    if (total < maxRows) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+  return total;
+}
+
+function indexSingleRowInTx(db: Database, message: AgentMessage): void {
+  const projection = projectMessageForHistory(db, message);
+  if (!projection) {
+    deleteIndexedMessage(db, message.id);
+    markSkippedMessage(db, message.id);
+    return;
+  }
+  unmarkSkippedMessage(db, message.id);
+  upsertProjection(db, projection);
+}
+
 /** Indexes unindexed messages after the last complete backfill's mark,
- *  newest first, in bounded batches; complete when a batch found none left,
- *  and then the mark moves to where this one began. */
-function backfillAgentHistoryIndex(db: Database): { processed: number; complete: boolean } {
+ *  newest first, in batched `.immediate()` transactions; complete when a batch
+ *  found none left, and then the mark moves to where this one began. */
+function backfillAgentHistoryIndex(
+  db: Database,
+  maxRows: number
+): { processed: number; complete: boolean; stoppedEarly: boolean } {
   const mark = db.prepare("select value from agent_message_search_words_state where key = ?").get(BACKFILL_CHECKED_KEY) as { value: string } | null;
   const checked = Number(mark?.value ?? 0) || 0;
   // A message written while this runs is past it: looked for next time.
   const top = (db.prepare("select coalesce(max(rowid), 0) as top from agent_messages").get() as { top: number }).top;
   let processed = 0;
-  while (processed < BACKFILL_MAX_ROWS) {
+  while (processed < maxRows) {
     const rows = db.prepare(`
     select ${RAW_MESSAGE_COLUMNS}
     from agent_messages m
@@ -151,26 +199,33 @@ function backfillAgentHistoryIndex(db: Database): { processed: number; complete:
       and s.message_id is null
     order by m.rowid desc
     limit ?
-  `).all(checked, top, Math.min(BACKFILL_BATCH_SIZE, BACKFILL_MAX_ROWS - processed)) as RawMessageRow[];
+  `).all(checked, top, Math.min(BACKFILL_BATCH_SIZE, maxRows - processed)) as RawMessageRow[];
     if (rows.length === 0) {
       db.prepare("insert into agent_message_search_words_state (key, value) values (?, ?) on conflict(key) do update set value = excluded.value")
         .run(BACKFILL_CHECKED_KEY, String(top));
-      return { processed, complete: true };
+      return { processed, complete: true, stoppedEarly: false };
     }
-    for (const row of rows) {
-      const message = rawRowToMessage(row);
-      try {
-        indexAgentHistoryMessage(db, message);
-      } catch (error) {
-        // A full or locked database is not the message's fault: the next
-        // search tries it again. Anything else, it is passed over for good.
-        if (isTransientSqliteError(error)) return { processed, complete: false };
-        markSkippedMessage(db, message.id);
+    try {
+      db.transaction(() => {
+        for (const row of rows) {
+          indexSingleRowInTx(db, rawRowToMessage(row));
+        }
+      }).immediate();
+    } catch (batchError) {
+      if (isTransientSqliteError(batchError)) return { processed, complete: false, stoppedEarly: true };
+      // Fall back row-by-row so a single malformed row is skipped without dropping valid siblings.
+      for (const row of rows) {
+        try {
+          indexAgentHistoryMessage(db, rawRowToMessage(row));
+        } catch (error) {
+          if (isTransientSqliteError(error)) return { processed, complete: false, stoppedEarly: true };
+          markSkippedMessage(db, row.id);
+        }
       }
     }
     processed += rows.length;
   }
-  return { processed, complete: false };
+  return { processed, complete: false, stoppedEarly: false };
 }
 
 /** Moves the backfill's mark to the newest message while this process knows
@@ -314,7 +369,7 @@ function extractHistoryText(message: AgentMessage): {
     case "assistant":
       return {
         text: content.text ?? "",
-        toolNames: (content.toolCalls ?? []).map((call) => call.toolName),
+        toolNames: (content.toolCalls ?? []).map((call) => unwrapDeferredToolCall(call).toolName),
         redactions: content.toolCalls?.length ? ["tool_args_filtered"] : []
       };
     case "summary":

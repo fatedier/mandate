@@ -1,4 +1,4 @@
-import { afterEach, expect, jest, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { act } from "react";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router";
 import { ProjectPage } from "@/routes/projects/ProjectPage";
@@ -11,9 +11,10 @@ import { useTaskBoardStore } from "@/store/task-board";
 import { useThreadStatusStore } from "@/store/thread-status";
 import type { ArchivedThreadDto, ManagerThreadDto } from "@shared/api/agents";
 import type { TaskDto } from "@shared/api/task-board";
-import { runCleanups } from "../helpers/cleanup.js";
+import type { ThreadDot } from "@shared/thread-dot";
+import { onCleanup, runCleanups } from "../helpers/cleanup.js";
 import { clientProject, clientWorker, managerThreadDto, taskDto } from "../helpers/client-builders.js";
-import { fakeClock } from "../helpers/fake-clock.js";
+import { fakePhoneWidth } from "../helpers/fake-phone-width.js";
 import { jsonResponse, mockFetch, type FetchCall } from "../helpers/fetch.js";
 import { mountAsync, settleUntil } from "../helpers/mount.js";
 import { resetTaskBoardStore } from "../helpers/task-board.js";
@@ -60,7 +61,7 @@ async function render({ projects = [atlas()], open = [], archived = [], tasks = 
   projects?: Project[]; open?: ManagerThreadDto[]; archived?: ArchivedThreadDto[]; tasks?: TaskDto[]; at?: string;
   /** A page the history holds before `at`. */
   from?: string;
-  dots?: Array<{ threadId: string; state: "failed" | "needs_you" | "working" }>;
+  dots?: Array<{ threadId: string; state: ThreadDot }>;
   /** Whether the projects have come from the stream. */
   arrived?: boolean;
   answer?: (call: FetchCall) => Response | Promise<Response> | undefined;
@@ -109,34 +110,12 @@ const REPORTS = [
 const texts = (root: ParentNode, selector: string) => [...root.querySelectorAll<HTMLElement>(selector)].map((n) => n.textContent?.trim());
 const block = (host: HTMLElement, name: string) => host.querySelector<HTMLElement>(`[data-slot="project-block"][data-block="${name}"]`)!;
 const link = (root: ParentNode, name: string) => [...root.querySelectorAll<HTMLButtonElement>("button[data-nav-to]")].find((b) => b.textContent?.trim() === name);
-const menuItems = () => texts(document, '[role="menuitem"]');
 const press = async (el: HTMLElement) => {
   await act(async () => {
     el.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
     await new Promise((r) => setTimeout(r, 0));
   });
 };
-
-test("the page names the project and its folder, counts what is there and lists its workers", async () => {
-  const { host } = await render({
-    open: [managerThreadDto("thr_a", { projects: ["atlas-api"], lastActivityAt: ago(1) }), managerThreadDto("thr_b", { projects: ["atlas-api"], lastActivityAt: ago(2) })],
-    archived: [{ id: "thr_c", title: "Old", archivedAt: ago(30), lastActivityAt: ago(30), workers: 1, canvases: 0, labels: [], projects: ["atlas-api"] }],
-    tasks: [taskDto("tsk_a", { status: "todo", labels: label("atlas-api") }), taskDto("tsk_b", { status: "review", labels: label("atlas-api") })]
-  });
-  const header = host.querySelector<HTMLElement>('[data-slot="project-header"]')!;
-  expect(header.querySelector("h1")?.textContent).toBe("atlas-api");
-  expect(header.querySelector('[data-slot="project-folder"]')?.textContent).toBe("/work/atlas-api");
-  expect(texts(host, '[data-slot="project-figure"]').slice(0, 3)).toEqual(["2 working", "2 open tasks", "3 threads"]);
-  expect(texts(host, '[data-slot="project-block"] h2')).toEqual(["Working now", "What the agents know", "Threads", "Open tasks", "Recent reports"]);
-  expect(block(host, "workers").querySelectorAll('[data-slot="worker-row"]').length).toBe(2);
-});
-
-test("the band reads Projects, then the project's name, Projects leading to the list", async () => {
-  const { host } = await render();
-  const title = host.querySelector<HTMLElement>('[data-slot="pane-header"] nav[aria-label="Breadcrumb"]')!;
-  expect(title.textContent?.replace(/\s+/g, "")).toBe("Projects/atlas-api");
-  expect(link(title, "Projects")?.getAttribute("data-nav-to")).toBe("/projects");
-});
 
 test("threads list what wants you first, five at most, and All threads opens the Threads page filtered", async () => {
   const open = ["thr_1", "thr_2", "thr_3", "thr_4", "thr_5", "thr_6"].map((id, i) => managerThreadDto(id, { title: `Thread ${i + 1}`, projects: ["atlas-api"], lastActivityAt: ago(i + 1) }));
@@ -148,7 +127,26 @@ test("threads list what wants you first, five at most, and All threads opens the
   const rows = [...block(host, "threads").querySelectorAll<HTMLButtonElement>('[data-slot="project-thread-row"]')];
   expect(rows.map((r) => r.getAttribute("data-nav-to"))).toEqual(["/threads/thr_6", "/threads/thr_4", "/threads/thr_1", "/threads/thr_2", "/threads/thr_3"]);
   expect(rows[0]!.textContent).toContain("Thread 6");
+  // Active rows use the compact 10px state slot (matching archived rows' 10px spacer).
+  expect(rows[0]!.querySelector<HTMLElement>('[role="img"]')!.className.split(/\s+/)).toContain("size-2.5");
   expect(link(block(host, "threads"), "All threads →")?.getAttribute("data-nav-to")).toBe("/threads?project=atlas-api");
+});
+
+test("duty threads normalized to idle by dutyMark do not crowd out a needs_you thread", async () => {
+  const duty = Array.from({ length: 5 }, (_, i) => managerThreadDto(`thr_d${i}`, {
+    title: `Duty ${i}`,
+    projects: ["atlas-api"],
+    lastActivityAt: ago(0.1 * (i + 1)),
+    duty: { level: "investigate", schedules: [], schedulesOff: false, reportedSeq: 5, sidebarAddedAt: null }
+  }));
+  const asking = managerThreadDto("thr_ask", { title: "Needs answer", projects: ["atlas-api"], lastActivityAt: ago(10) });
+  const { host } = await render({
+    open: [...duty, asking],
+    dots: [...duty.map((t) => ({ threadId: t.id, state: "result" as const })), { threadId: "thr_ask", state: "needs_you" }]
+  });
+  const rows = [...block(host, "threads").querySelectorAll<HTMLButtonElement>('[data-slot="project-thread-row"]')];
+  expect(rows[0]!.getAttribute("data-thread-id")).toBe("thr_ask");
+  expect(rows[1]!.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("state: idle");
 });
 
 test("All threads opens the Archived tab when every thread of the project is archived", async () => {
@@ -168,17 +166,11 @@ test("open tasks list five at most, a row opens the task, and Board opens the bo
   expect(where).toBe("/agent?task=tsk_b");
 });
 
-test("empty blocks say so", async () => {
-  const { host } = await render({ projects: [atlas({ workers: [] })], answer: (call) => reads(call, { brief: null, memories: 0, reports: [] }) });
-  await settleUntil(() => texts(host, '[data-slot="project-figure"]').length === 5, "the reads");
-  expect(texts(host, '[data-slot="project-block-empty"]')).toEqual(["No workers right now.", "No brief yet.", "No threads yet.", "No open tasks.", "No reports yet."]);
-  expect(texts(host, '[data-slot="project-figure"]')).toEqual(["0 working", "0 open tasks", "0 threads", "0 memories", "0 reports"]);
-});
-
 test("a missing session shows on the header with Restore", async () => {
   const { host, calls } = await render({ projects: [atlas({ tmuxStatus: "gone" })] });
-  const header = host.querySelector<HTMLElement>('[data-slot="project-header"]')!;
+  const header = host.querySelector<HTMLElement>('[data-slot="pane-header"]')!;
   expect(header.textContent).toContain("session missing");
+  expect(header.querySelector('nav[aria-label="Breadcrumb"]')?.textContent?.replace(/\s+/g, "")).toBe("Projects/atlas-api");
   const restore = [...header.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Restore")!;
   act(() => restore.click());
   expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/api/projects/prj_atlas/reconcile"))).toBe(true);
@@ -186,15 +178,9 @@ test("a missing session shows on the header with Restore", async () => {
   await settleUntil(() => restore.textContent?.trim() === "Restore", "the answer");
 });
 
-test("the header's menu has no ordering", async () => {
-  const { host } = await render();
-  await press(host.querySelector<HTMLElement>('[data-slot="project-header"] [aria-label="Project actions"]')!);
-  expect(menuItems()).toEqual(["Change working directory…", "Archive project"]);
-});
-
 test("archiving from the page goes to the list", async () => {
   const { host, calls } = await render({ answer: (call) => (call.method === "DELETE" ? jsonResponse({ ok: true }) : undefined) });
-  await press(host.querySelector<HTMLElement>('[data-slot="project-header"] [aria-label="Project actions"]')!);
+  await press(host.querySelector<HTMLElement>('[data-slot="pane-header"] [aria-label="Project actions"]')!);
   await act(async () => { [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((m) => m.textContent?.trim() === "Archive project")!.click(); });
   expect(useConfirmStore.getState().pending?.title).toBe('Archive project "atlas-api"?');
   await act(async () => { useConfirmStore.getState().resolve(true); });
@@ -208,7 +194,7 @@ test("archiving from the page never says No such project. on the way, and Back s
   let answered: () => void = () => {};
   const held = new Promise<void>((resolve) => { answered = resolve; });
   const { host } = await render({ from: "/threads", answer: (call) => (call.method === "DELETE" ? held.then(() => jsonResponse({ ok: true })) : undefined) });
-  await press(host.querySelector<HTMLElement>('[data-slot="project-header"] [aria-label="Project actions"]')!);
+  await press(host.querySelector<HTMLElement>('[data-slot="pane-header"] [aria-label="Project actions"]')!);
   await act(async () => { [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((m) => m.textContent?.trim() === "Archive project")!.click(); });
   await act(async () => { useConfirmStore.getState().resolve(true); });
   await settleUntil(() => useConfirmStore.getState().pending?.title === "Also kill the tmux session?", "the tmux question");
@@ -222,44 +208,12 @@ test("archiving from the page never says No such project. on the way, and Back s
   expect(where).toBe("/threads");
 });
 
-test("before the projects arrive the page says Loading…, never No such project.", async () => {
-  fakeClock();
-  const { host } = await render({ arrived: false });
-  expect(host.querySelector('[data-slot="loading-line"]')?.textContent).toBe("Loading…");
-  expect(host.textContent).not.toContain("No such project.");
-  act(() => { jest.advanceTimersByTime(1_000); });
-  act(() => useProjectsStore.getState().setProjectsState([atlas()]));
-  expect(host.querySelector('[data-slot="project-header"] h1')?.textContent).toBe("atlas-api");
-  // The page's reads start now; they land inside act (the clock is fake: no timer to wait on).
-  await act(async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); });
-});
-
 test("a slug that is a name every object has says No such project. too", async () => {
   for (const slug of ["constructor", "toString", "__proto__"]) {
     const { host } = await render({ at: `/projects/${slug}` });
     expect(host.querySelector('[data-slot="state-message"]')?.textContent).toContain("No such project.");
     runCleanups();
   }
-});
-
-test("a slug no project has says No such project. with All projects", async () => {
-  const { host } = await render({ at: "/projects/md-gone" });
-  expect(host.querySelector('[data-slot="state-message"]')?.textContent).toContain("No such project.");
-  expect(link(host, "All projects")?.getAttribute("data-nav-to")).toBe("/projects");
-});
-
-test("the brief shows with Memory, and the counts gain memories and reports once read", async () => {
-  let release: () => void = () => {};
-  const held = new Promise<void>((resolve) => { release = resolve; });
-  const { host } = await render({ answer: (call) => held.then(() => reads(call)) });
-  expect(block(host, "brief").querySelector('[data-slot="loading-line"]')?.textContent).toBe("Loading…");
-  expect(texts(host, '[data-slot="project-figure"]')).toEqual(["2 working", "0 open tasks", "0 threads"]);
-  release();
-  await settleUntil(() => texts(host, '[data-slot="project-figure"]').length === 5, "the reads");
-  expect(texts(host, '[data-slot="project-figure"]').slice(3)).toEqual(["12 memories", "2 reports"]);
-  expect(block(host, "brief").querySelector('[data-slot="project-brief"]')?.textContent).toContain("Takes bakery orders by the dozen.");
-  expect(link(block(host, "brief"), "Memory →")?.getAttribute("data-nav-to")).toBe("/memory?view=browse&project=prj_atlas");
-  expect(texts(block(host, "reports"), '[data-slot="project-report-row"] [data-slot="project-report-title"]')).toEqual(["Rollout report", "Price audit"]);
 });
 
 test("the memory count is the one the Memory page lists for the project: live memories", async () => {
@@ -319,4 +273,19 @@ test("moving to another project drops what was on its way for the first", async 
   await act(async () => { release(); await new Promise((r) => setTimeout(r, 10)); });
   expect(block(host, "brief").textContent).toContain("Search notes.");
   expect(block(host, "brief").textContent).not.toContain("Takes bakery orders by the dozen.");
+});
+
+test("desktop deduplicates project header into PaneHeader and merges folder into stats; phone keeps body header", async () => {
+  const { host } = await render();
+  expect(host.querySelector('[data-slot="project-header"]') === null).toBe(true);
+  expect(host.querySelector('[data-slot="project-page"] h1')?.className).toContain("sr-only");
+  expect(host.querySelector('[data-slot="project-stats"] [data-slot="project-folder"]')?.textContent?.trim()).toBe("/work/atlas-api");
+  expect(host.querySelector('[data-slot="pane-actions"] [aria-label="Project actions"]') !== null).toBe(true);
+
+  runCleanups();
+  onCleanup(fakePhoneWidth());
+  const mobile = await render();
+  expect(mobile.host.querySelector('[data-slot="project-header"]') !== null).toBe(true);
+  expect(mobile.host.querySelector('[data-slot="project-header"] [data-slot="project-folder"]')?.textContent?.trim()).toBe("/work/atlas-api");
+  expect(mobile.host.querySelector('[data-slot="project-header"] [aria-label="Project actions"]') !== null).toBe(true);
 });

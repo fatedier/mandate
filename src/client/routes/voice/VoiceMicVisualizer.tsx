@@ -1,30 +1,127 @@
 import { Mic, MicOff } from "lucide-react";
 import { useVoiceStore } from "@/store/voice";
 import { cn } from "@/lib/utils";
+import { voiceDisplayState } from "./voice-state-label";
 
-export function VoiceMicVisualizer({ className }: { className?: string } = {}) {
+const BAR_WEIGHTS = [0.55, 0.9, 1, 0.78, 0.5] as const;
+const BAR_DELAYS = ["0ms", "130ms", "260ms", "95ms", "210ms"] as const;
+
+export function VoiceWaveform({
+  compact = false,
+  className
+}: {
+  compact?: boolean;
+  className?: string;
+}) {
   const micLevel = useVoiceStore((s) => s.micLevel);
   const micMuted = useVoiceStore((s) => s.micMuted);
-  const toggleMicMuted = useVoiceStore((s) => s.toggleMicMuted);
-  const state = useVoiceStore((s) => s.connectionState);
+  const connectionState = useVoiceStore((s) => s.connectionState);
+  const assistantState = useVoiceStore((s) => s.assistantState);
+  const liveActivity = useVoiceStore((s) => s.liveActivity);
 
-  const color = micMuted ? "text-amber"
-    : state === "error" ? "text-destructive"
-    : state === "listening" || state === "speaking" ? "text-live"
-    : "text-muted-foreground";
+  const displayState = voiceDisplayState({ connectionState, assistantState, micMuted, liveActivity });
+  const isMuted = displayState === "muted" || micMuted;
+  const isSpeaking = displayState === "speaking";
+  const isWorking = displayState === "checking";
+  const isListening = displayState === "listening";
+  const isError = displayState === "error";
+  const hasMicEnergy = isListening && micLevel > 0.04;
 
-  const bgColor = micMuted ? "bg-amber"
-    : state === "error" ? "bg-destructive"
-    : state === "listening" || state === "speaking" ? "bg-live"
-    : "bg-muted-foreground";
+  const barTone = isMuted
+    ? "bg-amber"
+    : isError
+      ? "bg-destructive"
+      : isSpeaking || isWorking
+        ? "bg-status-review"
+        : isListening
+          ? "bg-live"
+          : "bg-muted-foreground";
+
+  const animGroup = isMuted || isError
+    ? ""
+    : isSpeaking
+      ? "voice-wave-speaking"
+      : isWorking
+        ? "voice-wave-working"
+        : !hasMicEnergy && isListening
+          ? "voice-wave-idle"
+          : "";
+
+  const heightClass = compact ? "h-3.5" : "h-4.5";
 
   return (
-    <div className={cn("flex items-center gap-3 py-2", className)}>
+    <span
+      aria-hidden
+      data-slot="voice-waveform"
+      className={cn("inline-flex shrink-0 items-center gap-[2.5px] px-0.5", heightClass, animGroup, className)}
+    >
+      {BAR_WEIGHTS.map((weight, idx) => {
+        const scale = isMuted
+          ? 0.22
+          : hasMicEnergy
+            ? Math.max(0.26, Math.min(1, 0.24 + micLevel * weight * 0.95))
+            : undefined;
+        return (
+          <span
+            key={idx}
+            className={cn(
+              "voice-wave-bar block h-full w-[2.5px] rounded-full transition-colors",
+              barTone,
+              isMuted && "opacity-75"
+            )}
+            style={
+              scale !== undefined
+                ? { transform: `scaleY(${scale.toFixed(2)})`, transition: "transform 80ms ease-out" }
+                : { animationDelay: BAR_DELAYS[idx] }
+            }
+          />
+        );
+      })}
+    </span>
+  );
+}
+
+export function VoiceMicVisualizer({
+  className,
+  showWave = true,
+  size = "md"
+}: {
+  className?: string;
+  showWave?: boolean;
+  size?: "sm" | "md";
+} = {}) {
+  const micMuted = useVoiceStore((s) => s.micMuted);
+  const toggleMicMuted = useVoiceStore((s) => s.toggleMicMuted);
+  const connectionState = useVoiceStore((s) => s.connectionState);
+  const assistantState = useVoiceStore((s) => s.assistantState);
+  const liveActivity = useVoiceStore((s) => s.liveActivity);
+
+  const displayState = voiceDisplayState({ connectionState, assistantState, micMuted, liveActivity });
+  const isError = displayState === "error";
+  const isActive = displayState === "listening" || displayState === "speaking" || displayState === "checking";
+
+  const circleTone = micMuted
+    ? "border-amber/35 bg-amber/15 text-amber hover:bg-amber/20"
+    : isError
+      ? "border-destructive/35 bg-destructive/15 text-destructive hover:bg-destructive/20"
+      : isActive
+        ? "border-live/35 bg-live/15 text-live hover:bg-live/20"
+        : "border-border bg-background text-muted-foreground hover:bg-sel";
+
+  const sizeClass = size === "sm"
+    ? "size-7"
+    : "size-9";
+  const iconClass = size === "sm" ? "size-3.5" : "size-4";
+
+  return (
+    <div className={cn("inline-flex shrink-0 items-center gap-2", className)}>
       <button
         type="button"
         className={cn(
-          "hit relative grid h-8 w-8 shrink-0 place-items-center rounded-md transition-colors",
-          "hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          "hit relative grid shrink-0 place-items-center rounded-full border transition-colors",
+          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          sizeClass,
+          circleTone
         )}
         aria-label={micMuted ? "Unmute microphone" : "Mute microphone"}
         aria-pressed={micMuted}
@@ -35,17 +132,12 @@ export function VoiceMicVisualizer({ className }: { className?: string } = {}) {
         }}
       >
         {micMuted ? (
-          <MicOff className={cn("h-5 w-5", color)} aria-hidden />
+          <MicOff className={iconClass} aria-hidden />
         ) : (
-          <Mic className={cn("h-5 w-5", color)} aria-hidden />
+          <Mic className={iconClass} aria-hidden />
         )}
       </button>
-      <div className="h-2 flex-1 overflow-hidden rounded-full bg-sel">
-        <div
-          className={cn("h-full transition-[width] duration-75", bgColor)}
-          style={{ width: `${Math.round((micMuted ? 0 : micLevel) * 100)}%` }}
-        />
-      </div>
+      {showWave && <VoiceWaveform compact={size === "sm"} />}
     </div>
   );
 }

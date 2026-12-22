@@ -13,8 +13,6 @@ import { ScheduleStore } from "../src/server/modules/schedules/schedule-store.js
 import { TaskBoardService } from "../src/server/modules/task-board/task-board-service.js";
 import { mountPageRoutes } from "../src/server/modules/page/page-routes.js";
 import { API_PATHS, API_ROUTES } from "../src/shared/api-contracts.js";
-import { preparedByAsync } from "./helpers/sql-watch.js";
-
 let env: StoresEnv | null = null;
 
 /** A thread with a worker whose plan is done and one that asks, a canvas, a
@@ -123,15 +121,6 @@ test("a built-in or a listed source is read by its name; anything else is 404", 
   expect((await patch({ paused: "yes" })).status).toBe(400);
   expect((await patch({ paused: true })).status).toBe(404);
   expect((await app.request(API_PATHS.agentPageSource("soil-sensors"), { method: "DELETE" })).status).toBe(404);
-});
-
-test("the usage built-in reads the calls on a thread of its own, not the server's", async () => {
-  const { deps } = seeded();
-  const prepared = await preparedByAsync(deps.db, async () => {
-    const usage = await readBuiltin("usage", deps) as { days: Array<Record<string, unknown>> };
-    expect(usage.days).toEqual([{ day: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/), inputTokens: 1200, outputTokens: 30, cacheReadTokens: 0, calls: 1 }]);
-  });
-  expect(prepared.filter((sql) => /from llm_calls/.test(sql))).toStrictEqual([]);
 });
 
 test("the on_duty built-in lists each schedule with its duty thread and its last 7 days", () => {

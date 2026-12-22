@@ -193,6 +193,9 @@ export function startFakeTmuxServer(): FakeTmuxServer {
         return session ? OK : fail(`can't find session: ${target}`);
       }
 
+      case "-V":
+        return out("tmux 3.4\n");
+
       case "new-session": {
         const name = flagValue(rest, "-s") ?? "";
         // Real tmux refuses rather than silently adopting the existing one,

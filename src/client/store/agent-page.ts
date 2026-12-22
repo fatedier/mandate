@@ -196,30 +196,40 @@ export const useAgentPageStore = create<AgentPageStore>()((set, get) => {
         }
       })().catch(() => {});
       const stateStarted = tick();
-      const state = await readJson<AgentPageStateDto>(await fetch(api.agentPage));
-      if (stateStarted > stateMarks.event && stateStarted > stateMarks.read) {
-        stateMarks.read = stateStarted;
-        commitState(state);
-      }
       const listStarted = tick();
-      const { sources } = await readJson<{ sources?: AgentPageSourceDto[] }>(await fetch(api.agentPageSources));
-      if (listStarted > listRead) {
-        listRead = listStarted;
-        // The list as read, except the sources an event changed after the
-        // read began: those stay as the event left them.
-        const read = Array.isArray(sources) ? sources : [];
-        const current = new Map(get().sources.map((source) => [source.name, source]));
-        const changed = (name: string) => Math.max(sourceEvents.get(name) ?? 0, changesTaken.get(name) ?? 0) > listStarted;
-        const next: AgentPageSourceDto[] = [];
-        for (const source of read) {
-          if (!changed(source.name)) next.push(source);
-          else if (current.has(source.name)) next.push(current.get(source.name)!);
+      // Fetch state and sources concurrently, committing each independently as
+      // soon as it resolves so a slower or failing `/sources` read never blocks
+      // or prevents `commitState` from loading the page version.
+      const stateRead = (async () => {
+        const state = await readJson<AgentPageStateDto>(await fetch(api.agentPage));
+        if (stateStarted > stateMarks.event && stateStarted > stateMarks.read) {
+          stateMarks.read = stateStarted;
+          commitState(state);
         }
-        for (const source of current.values()) {
-          if (changed(source.name) && !read.some((x) => x.name === source.name)) next.push(source);
+      })();
+      const sourcesRead = (async () => {
+        const { sources } = await readJson<{ sources?: AgentPageSourceDto[] }>(await fetch(api.agentPageSources));
+        if (listStarted > listRead) {
+          listRead = listStarted;
+          // The list as read, except the sources an event changed after the
+          // read began: those stay as the event left them.
+          const read = Array.isArray(sources) ? sources : [];
+          const current = new Map(get().sources.map((source) => [source.name, source]));
+          const changed = (name: string) => Math.max(sourceEvents.get(name) ?? 0, changesTaken.get(name) ?? 0) > listStarted;
+          const next: AgentPageSourceDto[] = [];
+          for (const source of read) {
+            if (!changed(source.name)) next.push(source);
+            else if (current.has(source.name)) next.push(current.get(source.name)!);
+          }
+          for (const source of current.values()) {
+            if (changed(source.name) && !read.some((x) => x.name === source.name)) next.push(source);
+          }
+          set({ sources: next });
         }
-        set({ sources: next });
-      }
+      })();
+      const [stateResult, sourcesResult] = await Promise.allSettled([stateRead, sourcesRead]);
+      if (stateResult.status === "rejected") throw stateResult.reason;
+      if (sourcesResult.status === "rejected") throw sourcesResult.reason;
       await Promise.all([...get().followed].map((name) => get().fetchData(name)));
       await updatesRead;
     },

@@ -26,7 +26,7 @@ test("the binary stops at start on a config.json it cannot use, saying which fil
     expect(await new Response(server.stderr).text()).toBe([
       `mandate: ${file} has 2 errors:`,
       "  panes.pollIntervalMs: must be a whole number from 500 to 2147483647 (it is 100)",
-      '  models.providers.gw.type: must be one of openai, openai-compatible, kilo, codex, anthropic, google, acp (it is "smoke-signals")',
+      '  models.providers.gw.type: must be one of openai, custom, kilo, opencode-go, opencode, codex, cindy, google, acp (it is "smoke-signals")',
       ""
     ].join("\n"));
     expect(await new Response(server.stdout).text()).not.toContain("Mandate listening on");

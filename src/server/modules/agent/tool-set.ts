@@ -1,5 +1,45 @@
 import type { z } from "zod";
-import { asSchema, tool as aiTool, type Tool, type ToolSet } from "ai";
+import { asSchema, jsonSchema, tool as aiTool, type Tool, type ToolSet } from "ai";
+
+/** Removes empty-string sentinel values from JSON Schema `enum` arrays.
+ *  Some Zod tool schemas include `""` in optional enums so models that fill
+ *  omitted fields with `""` still pass runtime validation, while strict
+ *  OpenAPI / Gemini function-declaration converters reject empty strings
+ *  inside `enum`. */
+export function sanitizeToolJsonSchema(node: unknown): void {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) sanitizeToolJsonSchema(item);
+    return;
+  }
+  const obj = node as Record<string, unknown>;
+  if (Array.isArray(obj.enum)) {
+    const filtered = obj.enum.filter((value) => value !== "");
+    if (filtered.length > 0) obj.enum = filtered;
+    else delete obj.enum;
+  }
+  for (const value of Object.values(obj)) sanitizeToolJsonSchema(value);
+}
+
+function sanitizedSdkInputSchema(schema: z.ZodType<unknown>) {
+  const base = asSchema(schema);
+  const raw = base.jsonSchema;
+  if (raw && typeof (raw as PromiseLike<unknown>).then === "function") {
+    return {
+      ...base,
+      jsonSchema: Promise.resolve(raw).then((resolved) => {
+        const cloned = structuredClone(resolved);
+        sanitizeToolJsonSchema(cloned);
+        return cloned;
+      })
+    };
+  }
+  const cloned = structuredClone(raw);
+  sanitizeToolJsonSchema(cloned);
+  return jsonSchema(cloned, {
+    validate: base.validate ? (value) => base.validate!(value) : undefined
+  });
+}
 
 /** A tool as a model call offers it, by name, description and the catalog
  *  key of its input schema (tool-schema-catalog.ts): what another thread
@@ -20,7 +60,7 @@ export interface OfferedToolSpec {
 export function sdkTool(description: string, schema: z.ZodType<unknown>): Tool {
   return aiTool({
     description,
-    inputSchema: asSchema(schema),
+    inputSchema: sanitizedSdkInputSchema(schema),
     strict: false,
   }) as Tool;
 }

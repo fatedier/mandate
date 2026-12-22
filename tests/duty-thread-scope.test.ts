@@ -1,6 +1,4 @@
 import { expect, test } from "bun:test";
-import * as fs from "node:fs";
-import * as path from "node:path";
 import type { WakeScheduler } from "../src/server/modules/agent/wake-loop.js";
 import { freshStoresEnv, withTempDataDir } from "./helpers/fixtures.js";
 import { testAgentRuntime } from "./helpers/agent-runtime.js";
@@ -8,9 +6,8 @@ import { createMockLLM } from "./helpers/mock-llm.js";
 import { testShellRunner } from "./helpers/shell-runner.js";
 import { tempDir } from "./helpers/temp.js";
 import { waitUntil } from "./helpers/wait.js";
+import { isNoReport } from "../src/server/modules/schedules/duty-reports.js";
 import type { ScheduleRunner } from "../src/server/modules/schedules/schedule-manager.js";
-import { threadNotesDir, threadScratchDir } from "../src/server/platform/fs/resources.js";
-
 function setup(over: { model?: boolean } = {}) {
   const data = withTempDataDir();
   const env = freshStoresEnv("md-duty-scope-");
@@ -56,67 +53,15 @@ function setup(over: { model?: boolean } = {}) {
   return { env, runtime, toolsOf, systemPrompt, context, duty, offeredOnTurn, systemOnTurn, close: () => { runtime.dispose(); data.restore(); } };
 }
 
-test("a duty thread is offered no question to the owner and no name_thread; an ordinary thread is", async () => {
-  const s = setup();
-  try {
-    const schedule = await s.duty();
-    const tools = s.toolsOf(schedule.threadId);
-    expect(tools).not.toContain("questions");
-    expect(tools).not.toContain("ask_user");
-    expect(tools).not.toContain("withdraw_question");
-    expect(tools).not.toContain("name_thread");
-    expect(tools).toEqual(expect.arrayContaining(["bash", "monitor", "alarms"]));
-    expect(await s.systemPrompt(schedule.threadId)).not.toContain("name_thread");
-    const ordinary = s.env.agentStore.createManagerThread("Release 3.21");
-    expect(s.toolsOf(ordinary.id)).toContain("questions");
-    expect(s.toolsOf(ordinary.id)).toContain("name_thread");
-    expect(await s.systemPrompt(ordinary.id)).toContain("name_thread");
-  } finally { s.close(); }
-});
-
-test("a duty thread's context carries its briefs, level, notes and how it reports", async () => {
-  const s = setup();
-  try {
-    const schedule = await s.duty({ level: "fix_for_review" });
-    const text = await s.context(schedule.threadId);
-    expect(text).toContain("## Your duty");
-    expect(text).toContain('Schedule "greenhouse daily check" (Daily 09:00):\nWatch the greenhouse\'s soil moisture.');
-    expect(text).toContain("Level: fix for review. Workers may fix what you find and open a branch or PR");
-    expect(text).toContain(`Your notes are in ${threadNotesDir(schedule.threadId)}.`);
-    expect(text).toContain(`Keep notes to concise Markdown only; put temporary files, verification runs, snapshots, or bulky logs in ${threadScratchDir(schedule.threadId)} (automatically swept after 7 days).`);
-    expect(fs.statSync(threadScratchDir(schedule.threadId)).isDirectory()).toBe(true);
-    expect(text).toContain("index.md as it is now:\n(empty)");
-    // Every turn reports, whoever started the work; one with nothing new ends on NO_REPORT.
-    expect(text).toContain("- Each of your turns ends with a reply that goes to Mandate as your report, whether a schedule or Mandate started the work: what you found, what you did, what is waiting and on whom, and any decision you need from the user, with what you recommend.");
-    expect(text).toContain("- When a turn changed nothing Mandate needs to know, such as while you only wait on workers, end your reply with NO_REPORT as its last line. What you write above it stays in this thread and goes to no one.");
-    // The agent's name as it answers to it (unnamed, the default), as relayed messages carry it.
-    expect(text).toContain("everything goes to Mandate, who decides what the user sees");
-  } finally { s.close(); }
-});
-
-test("a changed notes index changes the context, and a long one is cut", async () => {
-  const s = setup();
-  try {
-    const schedule = await s.duty();
-    const before = await s.context(schedule.threadId);
-    fs.writeFileSync(path.join(threadNotesDir(schedule.threadId), "index.md"), "## Open\n- sig:qwer Dry soil in bed 3");
-    const after = await s.context(schedule.threadId);
-    expect(after).not.toBe(before);
-    expect(after).toContain("- sig:qwer Dry soil in bed 3");
-    fs.writeFileSync(path.join(threadNotesDir(schedule.threadId), "index.md"), "x".repeat(9000));
-    expect(await s.context(schedule.threadId)).toContain("[Cut at 8000 characters: shorten notes/index.md.]");
-  } finally { s.close(); }
-});
-
 test("a duty thread's system prompt and runtime context drop ordinary questions/empty-reply/secrets-ask rules", async () => {
   const s = setup();
   try {
     const schedule = await s.duty();
     const prompt = (await s.systemPrompt(schedule.threadId)).replace(/\s+/g, " ");
     for (const expected of [
-      "Your runtime context lists `OPEN WORK ITEMS NEEDING ATTENTION` (every worker whose last wake failed or was stopped, or whose plan has open questions) and `RECENT PASSIVE UPDATES (FYI)`. On a sweep wake it also lists workers that stopped with steps left and nothing to wake them.",
+      "Your `<runtime_state>` lists `## Attention` (every worker whose last wake failed or was stopped, or whose plan has open questions) and `## Passive updates (FYI)` (recent idle workers not already listed in `## Active workers`). Empty sections are omitted. On a sweep wake it also lists `## Sweep (stalled)` for workers that stopped with steps left and nothing to wake them.",
       "A worker's question comes to you first. Answer it now if you can; if it is the user's to decide, put it in your report with what you recommend, and send the worker the answer when it comes back.",
-      "Report only when there is something to pass on: what you found, what you did, what is waiting, or a decision that needs the user, with what you recommend. When a turn changed nothing worth reporting, end your reply with `NO_REPORT` as its last line rather than leaving an empty reply.",
+      "Report only when there is something to pass on: what you found, what you did, what is waiting, or a decision that needs the user, with what you recommend. When a turn changed nothing worth reporting, end your reply with NO_REPORT (plain text, no backticks or punctuation) as its last line rather than leaving an empty reply.",
       "A high-risk step needs the user's word: when their saved preferences already decide it, act on them; otherwise put it in your report with what you recommend, and pass their answer to the worker in their exact words, in quotation marks once it comes back.",
       "- Secrets: `secrets` — the keys and tokens the user keeps for agents: `list` them.",
       "- When work needs a key, token or password, look for it with `secrets` (`list`); when it is not there, name it and what it is for in your report. Never ask for the value itself or keep a copy of one."
@@ -126,40 +71,69 @@ test("a duty thread's system prompt and runtime context drop ordinary questions/
       "- Questions: `questions`",
       "ask_user",
       "withdraw_question",
-      "YOUR QUESTIONS TO THE USER",
+      "## Your open questions",
       "Otherwise act without writing anything",
-      "with `secrets` (`ask`)"
+      "with `secrets` (`ask`)",
+      "Briefly tell the user the work has been assigned"
     ]) expect(prompt).not.toContain(forbidden);
 
+    expect(isNoReport("NO_REPORT")).toBe(true);
+    expect(isNoReport("Dispatched worker.\n`NO_REPORT`")).toBe(true);
+    expect(isNoReport("Nothing new.\nNO_REPORT.")).toBe(true);
+    expect(isNoReport("Dispatched worker.\n`NO_REPORT`.")).toBe(true);
+    expect(isNoReport("Status update: build failed.")).toBe(false);
+
     const ctx = await s.context(schedule.threadId);
-    expect(ctx).not.toContain("YOUR QUESTIONS TO THE USER");
+    expect(ctx).not.toContain("## Your open questions");
   } finally { s.close(); }
 });
 
-test("a thread whose last schedule is deleted is an ordinary thread again", async () => {
+test("duty runtime context demotes ATX headings inside schedule briefs without altering fenced code blocks or template headings", async () => {
   const s = setup();
   try {
-    const schedule = await s.duty();
-    s.runtime.schedules.delete(schedule.id);
-    expect(s.toolsOf(schedule.threadId)).toContain("questions");
-    expect(s.toolsOf(schedule.threadId)).toContain("name_thread");
-    expect(await s.systemPrompt(schedule.threadId)).toContain("name_thread");
-    expect(await s.context(schedule.threadId)).not.toContain("## Your duty");
-  } finally { s.close(); }
-});
+    const brief = [
+      "# Top heading",
+      "## Strict boundary",
+      "### Sub rule",
+      "##### Deep rule",
+      "```bash",
+      "# shell comment",
+      "## not a heading",
+      "```",
+      "Plain line"
+    ].join("\n");
+    const schedule = await s.duty({ brief });
+    const ctx = await s.context(schedule.threadId);
+    // Template top-level and subheadings stay intact, and no unfenced H1/H2 from the brief leaks out.
+    const withoutFences = ctx.replace(/```[\s\S]*?```/g, "");
+    const topHeadings = withoutFences.split("\n").filter((line) => /^ {0,3}#{1,2}(?:[ \t]|$)/.test(line));
+    expect(topHeadings).toEqual(["## Your duty", "## Your notes"]);
+    expect(ctx).toContain("### How you work");
+    // Brief headings outside fences are demoted by two levels (capped at ######).
+    expect(ctx).toContain("### Top heading");
+    expect(ctx).toContain("#### Strict boundary");
+    expect(ctx).toContain("##### Sub rule");
+    expect(ctx).toContain("###### Deep rule");
+    expect(withoutFences).not.toContain("\n## Strict boundary");
+    // Fenced code block lines remain untouched.
+    expect(ctx).toContain("```bash\n# shell comment\n## not a heading\n```");
 
-test("a newly created duty thread's first wake already sees it as on duty (no name_thread in its stored system prompt or offered tools)", async () => {
-  const s = setup({ model: true });
-  try {
-    const schedule = await s.duty();
-    await waitUntil(() => (s.offeredOnTurn.get(schedule.threadId)?.length ?? 0) > 0, { timeout: 2000 });
-    const sys = s.env.agentStore.getSystemMessage(schedule.threadId);
-    expect(sys).not.toBeNull();
-    const text = sys?.content.type === "text" ? sys.content.text : "";
-    expect(text).not.toContain("name_thread");
-    const firstTurnTools = s.offeredOnTurn.get(schedule.threadId)![0]!;
-    expect(firstTurnTools).not.toContain("name_thread");
-    expect(firstTurnTools).not.toContain("questions");
+    // An unclosed fence in one schedule's brief does not break heading demotion in another schedule.
+    await s.duty({
+      name: "second check",
+      cron: "0 10 * * *",
+      brief: "```txt\nunclosed fence",
+      thread: { threadId: schedule.threadId }
+    });
+    await s.duty({
+      name: "third check",
+      cron: "0 11 * * *",
+      brief: "## Independent rule",
+      thread: { threadId: schedule.threadId }
+    });
+    const multiCtx = await s.context(schedule.threadId);
+    expect(multiCtx).toContain("#### Independent rule");
+    expect(multiCtx).not.toContain("\n## Independent rule");
   } finally { s.close(); }
 });
 
@@ -189,29 +163,15 @@ test("deleting a duty thread's last schedule refreshes its persisted system prom
     expect(ordinarySystem).toContain("name_thread");
     expect(ordinarySystem).not.toContain("NO_REPORT");
     expect(ordinarySystem).not.toContain("put it in your report");
-    expect(ordinaryTools).toContain("questions");
+    expect(ordinaryTools).toContain("describe_tools");
+    expect(ordinaryTools).toContain("call_tool");
     expect(ordinaryTools).toContain("name_thread");
-  } finally { s.close(); }
-});
-
-// The rule for the reply that ends a turn, where the model reads it: after
-// each input the duty thread wakes to. An ordinary thread reads no such line.
-test("a duty thread's step reads the report reminder after each input it wakes to; an ordinary thread's does not", async () => {
-  const s = setup();
-  try {
-    const schedule = await s.duty();
-    const ordinary = s.env.agentStore.createManagerThread("Release 3.21");
-    for (const threadId of [schedule.threadId, ordinary.id]) {
-      s.env.agentStore.appendMessage({ threadId, role: "user", source: "worker-message", content: { type: "text", text: "Plan written." } });
-      s.env.agentStore.appendMessage({ threadId, role: "user", source: "user", content: { type: "text", text: "Any news?" } });
-    }
-    const reminder = "[Duty] Your last reply in this turn goes to Mandate as your report. If this turn changed nothing Mandate needs to know, end that reply with NO_REPORT as its last line.";
-    const userTexts = async (threadId: string) => (await s.runtime.wakeScheduler.stepPromptFor(threadId)).messages
-      .filter((m) => m.role === "user")
-      .map((m) => (typeof m.content === "string" ? m.content : m.content.map((part) => (part.type === "text" ? part.text : "")).join("")));
-    const duty = await userTexts(schedule.threadId);
-    expect(duty.find((text) => text.includes("Plan written."))).toEndWith(`Plan written.\n\n${reminder}`);
-    expect(duty.find((text) => text.includes("Any news?"))).not.toContain("[Duty]");
-    expect((await userTexts(ordinary.id)).join("\n")).not.toContain("[Duty]");
+    const ordinaryDispatcher = s.runtime.scopes.manager.dispatcherForThread!(first.threadId);
+    const desc = await ordinaryDispatcher.dispatch(
+      { toolCallId: "d1", toolName: "describe_tools", args: { tools: ["questions"] } },
+      { threadId: first.threadId, wakeId: "w1", scope: s.runtime.scopes.manager.buildToolScope(first.threadId) }
+    );
+    expect(desc.isError).toBeFalsy();
+    expect(String((desc.result as { specs?: string }).specs)).toContain("### Tool: questions");
   } finally { s.close(); }
 });

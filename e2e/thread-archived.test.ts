@@ -67,11 +67,14 @@ afterAll(() => server?.cleanup());
 
 // Exact: the Threads page's menu is "Archived thread actions".
 const threadMenu = (page: Page) => page.getByRole("button", { name: "Thread actions", exact: true });
-const allThreads = (page: Page) => page.locator('button[data-slot="all-threads"]');
-const allThreadsCount = (page: Page) => allThreads(page).locator('[data-slot="all-threads-count"]');
 const archivedTab = (page: Page) => page.getByRole("tab", { name: /^Archived/ });
 const rows = (page: Page) => page.locator('[data-slot="thread-row"]');
 const rowTitles = (page: Page) => rows(page).locator('[data-slot="thread-row-title"]').allTextContents();
+
+async function openThreadsFromSidebar(page: Page): Promise<void> {
+  await page.locator('[data-slot="nav-more-toggle"]').click();
+  await page.locator('[data-slot="nav-more-popover"] button[data-slot="threads-nav"]').click();
+}
 
 async function archivedOnServer(): Promise<string[]> {
   const response = await fetch(`${server.baseUrl}/api/agents/manager/threads?archived=1`);
@@ -86,19 +89,18 @@ test("archive, read, delete one, delete the rest: the Archived tab, the read-onl
   try {
     await page.goto(`${server.baseUrl}/threads/${openId}`);
     await waitFor(page.getByPlaceholder("Message the manager…"));
-    // The sidebar counts every thread, and has no archived row of its own.
-    await waitFor(allThreads(page));
-    expect(await allThreadsCount(page).textContent()).toBe("3");
+    // The sidebar lists only active threads; archived threads live on /threads under More.
     expect(await page.locator("aside").getByText("project-1 cache expiry").count()).toBe(0);
+    expect(await page.locator('button[data-slot="all-threads"]').count()).toBe(0);
 
     // Archiving the open one moves it to the Archived tab.
     await threadMenu(page).click();
     await page.getByRole("menuitem", { name: "Archive thread" }).click();
     expect(await page.getByRole("dialog").locator('[data-slot="dialog-description"]').textContent())
-      .toBe("It moves to the Archived tab of Threads, where you can still read it.");
+      .toBe("Remains readable in Archived.");
     await page.getByRole("dialog").getByRole("button", { name: "Archive", exact: true }).click();
     await page.waitForURL(`${server.baseUrl}/agent`);
-    await allThreads(page).click();
+    await openThreadsFromSidebar(page);
     await page.waitForURL(`${server.baseUrl}/threads`);
     await waitFor(page.locator('[data-slot="threads-empty"]', { hasText: "No active threads." }));
     await archivedTab(page).click();
@@ -107,8 +109,10 @@ test("archive, read, delete one, delete the rest: the Archived tab, the read-onl
     expect(await rowTitles(page)).toEqual(["project-1 release notes", "project-1 cache expiry", "project-2 flaky upload"]);
     expect(await pageOverflow(page)).toEqual([]);
 
-    // An archived thread opens read-only, with the workers it had.
+    // An archived thread previews in the split pane and opens read-only with the workers it had.
     await rows(page).nth(1).locator('[data-slot="thread-row-title"]').click();
+    await waitFor(page.locator(`[data-slot="thread-preview"][data-thread-id="${cacheId}"]`));
+    await page.locator('[data-slot="thread-preview-open"]').click();
     await page.waitForURL(`${server.baseUrl}/threads/${cacheId}`);
     await waitFor(page.locator('[data-slot="archived-note"]'));
     expect(await page.locator('[data-slot="archived-title"]').textContent()).toBe("project-1 cache expiry");
@@ -129,7 +133,6 @@ test("archive, read, delete one, delete the rest: the Archived tab, the read-onl
       .toEqual(["the thread’s conversation", "its 2 workers, with their chats and plans"]);
     await dialog.getByRole("button", { name: "Delete permanently" }).click();
     await page.waitForURL(`${server.baseUrl}/agent`);
-    await waitFor(allThreadsCount(page).filter({ hasText: /^2$/ }));
     expect(await archivedOnServer()).toEqual(["project-1 release notes", "project-2 flaky upload"]);
     // Its address now finds nothing.
     await page.goto(`${server.baseUrl}/threads/${cacheId}`);
@@ -147,8 +150,6 @@ test("archive, read, delete one, delete the rest: the Archived tab, the read-onl
     await dialog.getByRole("button", { name: "Delete 2 threads" }).click();
     await waitFor(page.locator('[data-slot="threads-empty"]', { hasText: "No archived threads." }));
     expect(await archivedOnServer()).toEqual([]);
-    // No thread is left: the sidebar's row to this page goes too.
-    await waitFor(allThreads(page), { state: "detached" });
     expect(await page.locator("[data-thread-title]").count()).toBe(0);
     expect(errors).toEqual([]);
   } finally {
@@ -173,7 +174,8 @@ test("a phone: the drawer leads to the Threads page, whose Archived tab opens an
     await page.goto(`${server.baseUrl}/home`);
     await page.getByRole("button", { name: "Open navigation" }).tap();
     const drawer = page.getByRole("dialog");
-    await drawer.locator('button[data-slot="all-threads"]').tap();
+    await drawer.locator('[data-slot="nav-more-toggle"]').tap();
+    await drawer.locator('[data-slot="nav-more-list"] button[data-slot="threads-nav"]').tap();
     await page.waitForURL(`${server.baseUrl}/threads`);
     await archivedTab(page).tap();
     const row = rows(page).filter({ hasText: "project-3 docs pass" });

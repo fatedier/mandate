@@ -9,6 +9,7 @@ import { describeOutputChanges, normalizeMonitorOutput, quoteUntrusted } from ".
 import { deliverWakeMessage, eventField, type WakeDeliveryDeps } from "./wake-delivery.js";
 import { limitToolText } from "./tool-result-format.js";
 import { stallWatch } from "../../platform/diagnostics/stall-watch.js";
+import type { CommandMonitorReviewInput } from "./command-monitor-review.js";
 
 type CommandWakeWhen = "changed" | "succeeds";
 type CommandMonitorResult = "changed" | "succeeded" | "timeout" | "failing";
@@ -87,6 +88,9 @@ interface CommandMonitorManagerDeps extends WakeDeliveryDeps {
   /** A delivery outside a release the database refused: its row stays fired,
    *  and the thread's follow-up, which delivers it, is tried again. */
   retryRefused?: (threadId: string, who: string, err: unknown) => void;
+  /** Optional advisory review run after a monitor's first probe registers or
+   *  updates it. Returns a warning string or null; never blocks registration. */
+  reviewRegistration?: (input: CommandMonitorReviewInput) => Promise<string | null>;
 }
 
 export const COMMAND_MONITOR_LIMITS = {
@@ -287,7 +291,12 @@ export class CommandMonitorManager {
       ).run(input.everyMs, input.wakeWhen, note, input.timeoutMs, timeoutAt, nextRunAt, iso(now), baseline, description, last.exitCode, lastStderr, existing.id).changes;
       if (updated > 0) {
         this.pendingChanged(input.ownerThreadId);
-        return { status: "updated", monitorId: existing.id, timeoutAt, nextRunAt, exitCode: last.exitCode, output: baseline, ...notes };
+        const reviewedNotes = await this.withReviewWarning(notes, {
+          threadId: input.ownerThreadId, monitorId: existing.id, command, cwd: input.cwd, description, note,
+          wakeWhen: input.wakeWhen, everyMs: input.everyMs, timeoutMs: input.timeoutMs,
+          firstRun: { exitCode: last.exitCode, output: baseline, stderr: lastStderr }
+        });
+        return { status: "updated", monitorId: existing.id, timeoutAt, nextRunAt, exitCode: last.exitCode, output: baseline, ...reviewedNotes };
       }
       const count = this.rows(`thread_id = ? and fired_result is null`, input.ownerThreadId).length;
       if (count >= COMMAND_MONITOR_LIMITS.perThread) {
@@ -300,7 +309,27 @@ export class CommandMonitorManager {
        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(id, input.ownerThreadId, command, input.cwd, input.everyMs, input.wakeWhen, note, input.timeoutMs, iso(now), timeoutAt, nextRunAt, iso(now), baseline, description, last.exitCode, lastStderr);
     this.pendingChanged(input.ownerThreadId);
-    return { status: "registered", monitorId: id, timeoutAt, nextRunAt, exitCode: last.exitCode, output: baseline, ...notes };
+    const reviewedNotes = await this.withReviewWarning(notes, {
+      threadId: input.ownerThreadId, monitorId: id, command, cwd: input.cwd, description, note,
+      wakeWhen: input.wakeWhen, everyMs: input.everyMs, timeoutMs: input.timeoutMs,
+      firstRun: { exitCode: last.exitCode, output: baseline, stderr: lastStderr }
+    });
+    return { status: "registered", monitorId: id, timeoutAt, nextRunAt, exitCode: last.exitCode, output: baseline, ...reviewedNotes };
+  }
+
+  private async withReviewWarning(notes: FirstRunNotes, input: CommandMonitorReviewInput): Promise<FirstRunNotes> {
+    if (!this.deps.reviewRegistration || this.disposed) return notes;
+    try {
+      const reviewWarning = (await this.deps.reviewRegistration(input))?.trim();
+      if (!reviewWarning) return notes;
+      return {
+        ...notes,
+        warning: notes.warning ? `${notes.warning}\n\n${reviewWarning}` : reviewWarning
+      };
+    } catch (err) {
+      logError(`monitor ${input.monitorId}: registration review failed`, err);
+      return notes;
+    }
   }
 
   /** The threads with a monitor still waiting on its command (one that
@@ -308,6 +337,13 @@ export class CommandMonitorManager {
   threadIds(): string[] {
     return (this.deps.db.prepare(`select distinct thread_id from agent_monitors where fired_result is null`).all() as Array<{ thread_id: string }>)
       .map((row) => row.thread_id);
+  }
+
+  /** Whether the thread has any active command monitor (without reading run history). */
+  hasOpen(threadId: string): boolean {
+    return Boolean(
+      this.deps.db.prepare(`select 1 from agent_monitors where thread_id = ? and fired_result is null limit 1`).get(threadId)
+    );
   }
 
   list(threadId: string): CommandMonitorRecord[] {

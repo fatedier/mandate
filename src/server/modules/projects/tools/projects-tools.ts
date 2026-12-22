@@ -6,7 +6,7 @@ import type { WorkersStore } from "../../workers/workers-store.js";
 import type { LifecyclePublisher } from "../../../runtime/events.js";
 import type { TmuxClient } from "../../../platform/tmux/tmux.js";
 import type { GitClient } from "../../../platform/git/git.js";
-import { projectsParams } from "./projects-tools-schema.js";
+import { projectsParams, readOnlyProjectsParams } from "./projects-tools-schema.js";
 
 const DESCRIPTION = [
   "Manage local projects registered in this Mandate instance. Actions:",
@@ -14,6 +14,8 @@ const DESCRIPTION = [
   "- create: register a new local project (`name`, `workingDir`) and create a tmux session for its windows.",
   "- archive: archive a project (`projectId`) and cascade-archive all its workers; set `killTmux: true` to also kill its tmux session."
 ].join("\n");
+
+const READONLY_DESCRIPTION = "List active local projects registered in this Mandate instance (working directories, git metadata, and worker counts).";
 
 /** A value the model gave, or undefined for a blank or null one. */
 const given = (value: string | null | undefined): string | undefined => (value?.trim() ? value.trim() : undefined);
@@ -48,10 +50,12 @@ export interface ProjectsToolDeps {
   gitClient?: GitClient;
   sessionDataDir?: string;
   broadcast: LifecyclePublisher;
+  /** Expose only `list` in schema and runtime handler. */
+  readOnly?: boolean;
 }
 
 export function buildProjectsTool(deps: ProjectsToolDeps): ToolDefinition<z.infer<typeof projectsParams>, ProjectsToolResult> {
-  return {
+  const full: ToolDefinition<z.infer<typeof projectsParams>, ProjectsToolResult> = {
     name: "projects",
     description: DESCRIPTION,
     parameters: projectsParams,
@@ -115,6 +119,26 @@ export function buildProjectsTool(deps: ProjectsToolDeps): ToolDefinition<z.infe
           return { ok: true, projectId };
         }
       }
+    }
+  };
+  return deps.readOnly
+    ? (wrapReadOnlyProjectsTool(full) as ToolDefinition<z.infer<typeof projectsParams>, ProjectsToolResult>)
+    : full;
+}
+
+/** Wraps a `projects` tool with a narrowed read-only schema and runtime guard
+ *  so manager threads can only run `list`. */
+export function wrapReadOnlyProjectsTool(tool: ToolDefinition): ToolDefinition {
+  return {
+    name: "projects",
+    description: READONLY_DESCRIPTION,
+    parameters: readOnlyProjectsParams,
+    handler: async (args, ctx) => {
+      const action = args && typeof args === "object" ? (args as { action?: unknown }).action : undefined;
+      if (action !== "list") {
+        throw new Error(`action "${typeof action === "string" ? action : "(none)"}" is not permitted for read-only project access`);
+      }
+      return tool.handler(args as never, ctx);
     }
   };
 }

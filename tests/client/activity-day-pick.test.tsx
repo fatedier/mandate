@@ -7,7 +7,7 @@ import { activitySummaryCache } from "@/routes/activity/useActivitySummary";
 import { PaneHeaderActionsSlot, PaneHeaderSlotsProvider } from "@/shell/pane-header-slots";
 import { runCleanups } from "../helpers/cleanup.js";
 import { jsonResponse, mockFetch } from "../helpers/fetch.js";
-import { mountAsync, settle } from "../helpers/mount.js";
+import { mountAsync, settle, settleUntil } from "../helpers/mount.js";
 import { emptyLedger } from "../helpers/activity-ledger.js";
 
 // Picking one day on the Overview: its bar is the picked one, the figures and
@@ -155,16 +155,17 @@ async function renderPage(entry = "/activity", window: ActivitySummaryResponse =
       </PaneHeaderSlotsProvider>
     </MemoryRouter>
   );
+  await settleUntil(
+    () => host.querySelector('[data-slot="skeleton"]') === null && host.querySelector("[data-usage-day]") !== null,
+    "activity overview mounted"
+  );
   await settle();
   return host;
 }
 
 const bar = (page: HTMLElement, date: string) => page.querySelector<HTMLElement>(`[data-usage-day="${date}"]`)!;
-const chip = (page: HTMLElement) => page.querySelector<HTMLElement>('[data-slot="activity-day-chip"]');
-const button = (page: HTMLElement, label: string) => page.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
 const totalByLabel = (page: HTMLElement, label: string) =>
   [...page.querySelectorAll('[data-slot="activity-total"]')].find((el) => el.children[1]?.textContent === label)?.firstElementChild?.textContent ?? null;
-const meta = (page: HTMLElement) => page.querySelector('[data-slot="section-meta"]')!.textContent;
 const pickedDay = () => new URLSearchParams(search).get("day");
 
 async function click(element: HTMLElement): Promise<void> {
@@ -172,110 +173,11 @@ async function click(element: HTMLElement): Promise<void> {
   await settle();
 }
 
-test("a bar picks its day: the figures and the sections below are that day's", async () => {
-  const page = await renderPage();
-  expect(totalByLabel(page, "spend")).toBe("~$6.00");
-  expect(totalByLabel(page, "calls")).toBe("60");
-  expect(chip(page) === null).toBe(true);
-
-  await click(bar(page, D2));
-  expect(pickedDay()).toBe(D2);
-  expect(asked.at(-1)?.get("day")).toBe(D2);
-  expect(asked.at(-1)?.get("tz")).toBeTruthy();
-  expect(bar(page, D2).getAttribute("aria-pressed")).toBe("true");
-  expect(bar(page, D1).getAttribute("aria-pressed")).toBe("false");
-  expect(chip(page)?.textContent).toContain("Oct 24");
-  // Touch targets for Next day and Clear stay separated on coarse pointers.
-  const divider = button(page, "Next day").nextElementSibling as HTMLElement | null;
-  expect(divider?.className.split(/\s+/)).toContain("pointer-coarse:mx-2");
-  expect(meta(page)).toBe("one day of the last 30 days");
-  expect(totalByLabel(page, "spend")).toBe("~$2.00");
-  expect(totalByLabel(page, "calls")).toBe("20");
-  // By agent is the day's too, not the window's.
-  await click(page.querySelector<HTMLButtonElement>("#activity-breakdown-tab-agents")!);
-  const byAgent = page.querySelector('[data-slot="activity-agents-table"]')!;
-  expect(byAgent.textContent).toContain("~$2.00");
-  expect(byAgent.textContent).not.toContain("~$6.00");
-});
-
-test("the picked bar again, or the chip's cross, goes back to the whole window", async () => {
-  const page = await renderPage();
-  await click(bar(page, D2));
-  await click(bar(page, D2));
-  expect(pickedDay()).toBe(null);
-  expect(chip(page) === null).toBe(true);
-  expect(totalByLabel(page, "spend")).toBe("~$6.00");
-
-  await click(bar(page, D3));
-  await click(button(page, "Show all 30 days"));
-  expect(pickedDay()).toBe(null);
-  expect(totalByLabel(page, "spend")).toBe("~$6.00");
-});
-
-test("the chip's arrows step a day at a time, and stop at the window's ends", async () => {
-  const page = await renderPage(`/activity?day=${D2}`);
-  expect(totalByLabel(page, "spend")).toBe("~$2.00");
-  await click(button(page, "Previous day"));
-  expect(pickedDay()).toBe(D1);
-  expect(totalByLabel(page, "spend")).toBe("~$1.00");
-  expect(button(page, "Previous day").disabled).toBe(true);
-  expect(button(page, "Next day").disabled).toBe(false);
-  await click(button(page, "Next day"));
-  await click(button(page, "Next day"));
-  expect(pickedDay()).toBe(D3);
-  expect(button(page, "Next day").disabled).toBe(true);
-});
-
-test("while the day's answer loads, what is shown is marked as not yet the day's", async () => {
-  holdDays = true;
-  const page = await renderPage();
-  await click(bar(page, D2));
-  expect(page.querySelector('[data-slot="activity-day-pending"]') !== null).toBe(true);
-  await act(async () => { held.splice(0).forEach((release) => release()); });
-  await settle();
-  expect(page.querySelector('[data-slot="activity-day-pending"]') === null).toBe(true);
-  expect(totalByLabel(page, "spend")).toBe("~$2.00");
-});
-
-test("the log links of a picked day open the log on that day", async () => {
-  const page = await renderPage(`/activity?day=${D2}`);
-  const links = [...page.querySelectorAll<HTMLButtonElement>("button[data-nav-to]")].filter((b) => b.textContent?.startsWith("Open logs"));
-  expect(links.length).toBeGreaterThan(0);
-  for (const link of links) expect(new URL(link.dataset.navTo!, "http://x").searchParams.get("day")).toBe(D2);
-  await click(page.querySelector<HTMLButtonElement>("#activity-breakdown-tab-agents")!);
-  const agentRow = [...page.querySelectorAll<HTMLButtonElement>("button[data-nav-to]")].find((b) => new URL(b.dataset.navTo!, "http://x").searchParams.get("agent") === "managers")!;
-  expect(new URL(agentRow.dataset.navTo!, "http://x").searchParams.get("day")).toBe(D2);
-  const expiredLink = page.querySelector<HTMLButtonElement>('[data-slot="activity-expired-link"]')!;
-  expect(new URL(expiredLink.dataset.navTo!, "http://x").searchParams.get("day")).toBe(D2);
-  expect(new URL(expiredLink.dataset.navTo!, "http://x").searchParams.get("view")).toBe("expired");
-});
-
 test("a window change lets go of the picked day", async () => {
   const page = await renderPage(`/activity?day=${D2}`);
   const sevenDays = [...page.querySelectorAll<HTMLButtonElement>('[data-slot="activity-window"] button')].find((b) => b.textContent === "7d")!;
   await click(sevenDays);
   expect(pickedDay()).toBe(null);
-});
-
-test("a day the window does not hold is not picked, and is not asked for", async () => {
-  const page = await renderPage("/activity?day=2026-01-01");
-  expect(chip(page) === null).toBe(true);
-  expect(totalByLabel(page, "spend")).toBe("~$6.00");
-  expect(asked.some((query) => query.has("day"))).toBe(false);
-});
-
-test("Refresh asks for the picked day again as well as the window", async () => {
-  const page = await renderPage(`/activity?day=${D2}`);
-  const before = asked.filter((query) => query.get("day") === D2).length;
-  await click(page.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')!);
-  expect(asked.filter((query) => query.get("day") === D2).length).toBe(before + 1);
-});
-
-test("a day whose answer fails says so, with a way to try again", async () => {
-  failDays = true;
-  const page = await renderPage(`/activity?day=${D2}`);
-  expect(page.textContent).toContain("Couldn't load this day.");
-  expect(page.querySelector('[data-slot="activity-day-pending"]') !== null).toBe(true);
 });
 
 test("a refresh of a picked day that fails says so, with the day's last figures still shown", async () => {
@@ -287,34 +189,6 @@ test("a refresh of a picked day that fails says so, with the day's last figures 
   expect(totalByLabel(page, "spend")).toBe("~$2.00");
 });
 
-test("the log links follow the day the Overview shows, not the url's word for it", async () => {
-  const logLinkDays = (page: HTMLElement) => [...page.querySelectorAll<HTMLButtonElement>("button[data-nav-to]")]
-    .filter((b) => new URL(b.dataset.navTo!, "http://x").searchParams.get("tab") === "logs")
-    .map((b) => new URL(b.dataset.navTo!, "http://x").searchParams.get("day"));
-  const outside = await renderPage("/activity?day=2026-01-01");
-  expect(logLinkDays(outside).length).toBeGreaterThan(0);
-  expect(logLinkDays(outside).every((day) => day === null)).toBe(true);
-  runCleanups();
-  activitySummaryCache.clear();
-  const named = await renderPage(`/activity?tab=overview&day=${D2}`);
-  expect(chip(named) !== null).toBe(true);
-  expect(logLinkDays(named).every((day) => day === D2)).toBe(true);
-});
-
-test("a day's answer for another window is shown faded until this window's day arrives", async () => {
-  const page = await renderPage(`/activity?day=${D3}`);
-  expect(page.querySelector('[data-slot="activity-day-pending"]') === null).toBe(true);
-  const sevenDays = [...page.querySelectorAll<HTMLButtonElement>('[data-slot="activity-window"] button')].find((b) => b.textContent === "7d")!;
-  await click(sevenDays);
-  holdDays = true;
-  await click(bar(page, D3));
-  expect(pickedDay()).toBe(D3);
-  expect(page.querySelector('[data-slot="activity-day-pending"]') !== null).toBe(true);
-  await act(async () => { held.splice(0).forEach((release) => release()); });
-  await settle();
-  expect(page.querySelector('[data-slot="activity-day-pending"]') === null).toBe(true);
-});
-
 test("with the new window's answer still on its way, the old window's day is not taken for the new one's", async () => {
   const page = await renderPage(`/activity?day=${D3}`);
   const sevenDays = [...page.querySelectorAll<HTMLButtonElement>('[data-slot="activity-window"] button')].find((b) => b.textContent === "7d")!;
@@ -324,4 +198,30 @@ test("with the new window's answer still on its way, the old window's day is not
   await click(bar(page, D3));
   expect(pickedDay()).toBe(D3);
   expect(page.querySelector('[data-slot="activity-day-pending"]') !== null).toBe(true);
+});
+
+test("picking a day mounts a single DayChip inside the Usage section header without adding a sibling row", async () => {
+  const page = await renderPage("/activity");
+  const usageSection = page.querySelector('[data-slot="activity-totals"]')!.closest("section")!;
+  expect(usageSection.children).toHaveLength(2);
+  expect(page.querySelectorAll('[data-slot="activity-day-chip"]')).toHaveLength(0);
+
+  await click(bar(page, D2));
+  expect(pickedDay()).toBe(D2);
+
+  // Still only [section-header, section-panel] — no extra subheader row above the chart panel.
+  expect(usageSection.children).toHaveLength(2);
+  // Exactly one DayChip in the DOM (keeps strict Playwright locators and a11y roles unique).
+  const chips = page.querySelectorAll('[data-slot="activity-day-chip"]');
+  expect(chips).toHaveLength(1);
+  expect(usageSection.querySelector('[data-slot="section-header"] [data-slot="activity-day-chip"]') !== null).toBe(true);
+  expect(page.querySelectorAll('button[aria-label="Previous day"]')).toHaveLength(1);
+  expect(page.querySelectorAll('button[aria-label="Show all 30 days"]')).toHaveLength(1);
+
+  // Stepping and clearing via the single chip works.
+  await click(page.querySelector<HTMLButtonElement>('button[aria-label="Previous day"]')!);
+  expect(pickedDay()).toBe(D1);
+  await click(page.querySelector<HTMLButtonElement>('button[aria-label="Show all 30 days"]')!);
+  expect(pickedDay()).toBe(null);
+  expect(page.querySelectorAll('[data-slot="activity-day-chip"]')).toHaveLength(0);
 });

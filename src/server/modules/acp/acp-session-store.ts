@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
-import type { AcpProviderConfig } from "../../../shared/settings.js";
+import { ACP_CODEX_DEFAULT_CLIENT_NAME, type AcpProviderConfig } from "../../../shared/settings.js";
 
 export interface AcpSessionRecord {
   threadId: string;
@@ -13,6 +13,12 @@ export interface AcpSessionRecord {
   modelId: string | null;
   thoughtLevel: string | null;
   defaultThoughtLevel: string | null;
+  /** Whether the backend advertised `loadSession` (and Mandate allows resuming
+   *  it across idle eviction / restarts). Null on rows written before this field. */
+  supportsLoadSession: boolean | null;
+  /** Latest measured single-step context size on this exact ACP session, used
+   *  to seed silent-compaction detection after `session/load`. */
+  lastContextTokens: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -26,6 +32,8 @@ interface AcpSessionRow {
   model_id: string | null;
   thought_level: string | null;
   default_thought_level: string | null;
+  supports_load_session: number | null;
+  last_context_tokens: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -37,6 +45,10 @@ export function acpBackendKey(providerName: string, config: AcpProviderConfig): 
   const sortedEnv = config.env && Object.keys(config.env).length > 0
     ? Object.fromEntries(Object.entries(config.env).sort(([a], [b]) => a.localeCompare(b)))
     : undefined;
+  const normalizedClientName =
+    config.clientName?.trim() && config.clientName.trim() !== ACP_CODEX_DEFAULT_CLIENT_NAME
+      ? config.clientName.trim()
+      : undefined;
   const payload = JSON.stringify({
     providerName,
     preset: config.preset ?? "custom",
@@ -44,7 +56,8 @@ export function acpBackendKey(providerName: string, config: AcpProviderConfig): 
     args: config.args,
     ...(sortedEnv ? { env: sortedEnv } : {}),
     appDataDir: config.appDataDir ?? null,
-    ...(config.modelProvider ? { modelProvider: config.modelProvider } : {})
+    ...(config.modelProvider ? { modelProvider: config.modelProvider } : {}),
+    ...(normalizedClientName ? { clientName: normalizedClientName } : {})
   });
   return `${providerName}:${createHash("sha256").update(payload).digest("hex").slice(0, 16)}`;
 }
@@ -56,7 +69,8 @@ export class AcpSessionStore {
     const row = this.db
       .prepare(
         `select thread_id, backend_key, acp_session_id, last_synced_seq, synced_digest,
-                model_id, thought_level, default_thought_level, created_at, updated_at
+                model_id, thought_level, default_thought_level,
+                supports_load_session, last_context_tokens, created_at, updated_at
          from agent_acp_sessions where thread_id = ?`
       )
       .get(threadId) as AcpSessionRow | null;
@@ -70,6 +84,14 @@ export class AcpSessionStore {
       modelId: row.model_id,
       thoughtLevel: row.thought_level,
       defaultThoughtLevel: row.default_thought_level,
+      supportsLoadSession:
+        row.supports_load_session === null || row.supports_load_session === undefined
+          ? null
+          : row.supports_load_session === 1,
+      lastContextTokens:
+        typeof row.last_context_tokens === "number" && Number.isFinite(row.last_context_tokens) && row.last_context_tokens > 0
+          ? Math.floor(row.last_context_tokens)
+          : null,
       createdAt: row.created_at,
       updatedAt: row.updated_at
     };
@@ -84,14 +106,23 @@ export class AcpSessionStore {
     modelId?: string | null;
     thoughtLevel?: string | null;
     defaultThoughtLevel?: string | null;
+    supportsLoadSession?: boolean | null;
+    lastContextTokens?: number | null;
   }): void {
     const now = new Date().toISOString();
+    const supportsLoad =
+      typeof input.supportsLoadSession === "boolean" ? (input.supportsLoadSession ? 1 : 0) : null;
+    const lastTokens =
+      typeof input.lastContextTokens === "number" && Number.isFinite(input.lastContextTokens) && input.lastContextTokens > 0
+        ? Math.floor(input.lastContextTokens)
+        : null;
     this.db
       .prepare(
         `insert into agent_acp_sessions (
            thread_id, backend_key, acp_session_id, last_synced_seq, synced_digest,
-           model_id, thought_level, default_thought_level, created_at, updated_at
-         ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           model_id, thought_level, default_thought_level,
+           supports_load_session, last_context_tokens, created_at, updated_at
+         ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          on conflict(thread_id) do update set
            backend_key = excluded.backend_key,
            acp_session_id = excluded.acp_session_id,
@@ -100,6 +131,8 @@ export class AcpSessionStore {
            model_id = excluded.model_id,
            thought_level = excluded.thought_level,
            default_thought_level = excluded.default_thought_level,
+           supports_load_session = excluded.supports_load_session,
+           last_context_tokens = excluded.last_context_tokens,
            updated_at = excluded.updated_at`
       )
       .run(
@@ -111,6 +144,8 @@ export class AcpSessionStore {
         input.modelId ?? null,
         input.thoughtLevel ?? null,
         input.defaultThoughtLevel ?? null,
+        supportsLoad,
+        lastTokens,
         now,
         now
       );
@@ -119,8 +154,27 @@ export class AcpSessionStore {
   updateSyncedSeq(
     threadId: string,
     lastSyncedSeq: number,
-    syncedDigest?: string | null
+    syncedDigest?: string | null,
+    lastContextTokens?: number | null
   ): void {
+    const tokens =
+      typeof lastContextTokens === "number" && Number.isFinite(lastContextTokens) && lastContextTokens > 0
+        ? Math.floor(lastContextTokens)
+        : null;
+    if (lastContextTokens !== undefined) {
+      this.db
+        .prepare(
+          "update agent_acp_sessions set last_synced_seq = ?, synced_digest = ?, last_context_tokens = ?, updated_at = ? where thread_id = ?"
+        )
+        .run(
+          lastSyncedSeq,
+          syncedDigest ?? null,
+          tokens,
+          new Date().toISOString(),
+          threadId
+        );
+      return;
+    }
     this.db
       .prepare(
         "update agent_acp_sessions set last_synced_seq = ?, synced_digest = ?, updated_at = ? where thread_id = ?"
@@ -133,7 +187,26 @@ export class AcpSessionStore {
       );
   }
 
-  updateModel(threadId: string, modelId: string | null, thoughtLevel: string | null): void {
+  markSupportsLoadSession(threadId: string, supportsLoadSession: boolean): void {
+    this.db
+      .prepare("update agent_acp_sessions set supports_load_session = ?, updated_at = ? where thread_id = ?")
+      .run(supportsLoadSession ? 1 : 0, new Date().toISOString(), threadId);
+  }
+
+  updateModel(
+    threadId: string,
+    modelId: string | null,
+    thoughtLevel: string | null,
+    defaultThoughtLevel?: string | null
+  ): void {
+    if (defaultThoughtLevel !== undefined) {
+      this.db
+        .prepare(
+          "update agent_acp_sessions set model_id = ?, thought_level = ?, default_thought_level = ?, updated_at = ? where thread_id = ?"
+        )
+        .run(modelId, thoughtLevel, defaultThoughtLevel, new Date().toISOString(), threadId);
+      return;
+    }
     this.db
       .prepare("update agent_acp_sessions set model_id = ?, thought_level = ?, updated_at = ? where thread_id = ?")
       .run(modelId, thoughtLevel, new Date().toISOString(), threadId);

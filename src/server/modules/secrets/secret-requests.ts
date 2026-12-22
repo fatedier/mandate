@@ -232,4 +232,21 @@ export class SecretRequests {
     return (this.deps.db.prepare(`select name from secret_requests where thread_id = ? and status = 'open' order by created_at`).all(threadId) as Array<{ name: string }>)
       .map((row) => secretAskLine(row.name));
   }
+
+  /** All open secret requests grouped by thread id, oldest first per thread. */
+  openLinesByThread(): Map<string, string[]> {
+    const rows = this.deps.db
+      .prepare(`select thread_id, name from secret_requests where status = 'open' order by created_at`)
+      .all() as Array<{ thread_id: string; name: string }>;
+    const byThread = new Map<string, string[]>();
+    for (const row of rows) {
+      let lines = byThread.get(row.thread_id);
+      if (!lines) {
+        lines = [];
+        byThread.set(row.thread_id, lines);
+      }
+      lines.push(secretAskLine(row.name));
+    }
+    return byThread;
+  }
 }

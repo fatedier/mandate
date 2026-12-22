@@ -7,6 +7,7 @@ import { canvasIdOfTab, canvasTabId, fileTabId, filePathOfTab, NOTES_TAB, CALEND
 import { activeAfterTabGone, appendTab, closeTabPatch, hasNewerTabOrder, isValidTabOrder, recordFileLines, reopenTabPatch, trackRecentActive, type PanelFileLineState } from "@/lib/panel-tab-engine";
 import { useReplyTabsStore } from "./reply-tabs";
 import { useThreadTabsStore } from "./thread-tabs";
+import { usePersonalAgentStore } from "./personal-agent";
 import type { FileTarget } from "@/lib/file-link";
 import type { TranscriptPlace } from "@/routes/window/chat/useTranscriptViewport";
 
@@ -119,6 +120,15 @@ interface AgentPageUiState {
 
 /** How Personal agent's page sits beside its chat. Open, full screen and its
  *  share of the row are remembered; which side a narrow row shows is not. */
+/** Kept outside the persisted Zustand state so HistoryTab scroll updates
+ *  never trigger `persist` middleware / synchronous `localStorage` writes. */
+let liveHistoryPlace: TranscriptPlace | null = null;
+
+/** Latest scroll position recorded for the open History tab. */
+export function getHistoryPlace(): TranscriptPlace | null {
+  return useAgentPageUi.getState().history ? liveHistoryPlace : null;
+}
+
 export const useAgentPageUi = create<AgentPageUiState>()(
   persist(
     (setState) => {
@@ -137,7 +147,7 @@ export const useAgentPageUi = create<AgentPageUiState>()(
       setMaximized: (maximized) => set({ maximized }),
       setRatio: (ratio) => set({ ratio: clampRatio(ratio) }),
       setNarrow: (narrow) => set({ narrow }),
-      setNarrowView: (narrowView) => set({ narrowView }),
+      setNarrowView: (narrowView) => set((s) => (narrowView === "chat" && s.maximized ? { narrowView, maximized: false } : { narrowView })),
       tabs: [],
       active: "page",
       recent: [],
@@ -145,13 +155,22 @@ export const useAgentPageUi = create<AgentPageUiState>()(
       setPagePath: (pagePath) => set({ pagePath }),
       openCanvas: (canvasId) => {
         const id = canvasTabId(canvasId);
-        set((s) => ({ open: true, tabs: appendTab(s.tabs, id), active: id, ...(s.narrow ? { narrowView: "side" as const } : {}) }));
+        set((s) => ({
+          open: true,
+          ...appendRightPatch(s, id),
+          active: id,
+          // Asked for from other routes (CanvasPage, Desk), so a narrow row
+          // turns to the side whether or not it has measured narrow yet.
+          narrowView: "side" as const
+        }));
       },
       fileLines: {},
       openFile: (target) => {
         const id = fileTabId(target.path);
         set((s) => ({
-          open: true, tabs: appendTab(s.tabs, id), active: id,
+          open: true,
+          ...appendRightPatch(s, id),
+          active: id,
           fileLines: recordFileLines(s.fileLines, id, target),
           ...(s.narrow ? { narrowView: "side" as const } : {})
         }));
@@ -209,27 +228,36 @@ export const useAgentPageUi = create<AgentPageUiState>()(
       setTasksView: (change) => set((s) => ({ tasksView: { ...s.tasksView, ...change } })),
       openTask: (taskId) => {
         const id = taskTabId(taskId);
-        set((s) => ({ open: true, tabs: appendTab(s.tabs, id), active: id, narrowView: "side" as const }));
+        set((s) => ({ open: true, ...appendRightPatch(s, id), active: id, narrowView: "side" as const }));
       },
       openTerminal: (paneId, pid) => {
         const id = terminalTabId(paneId, pid);
-        set((s) => ({ open: true, tabs: appendTab(s.tabs, id), active: id, narrowView: "side" as const }));
+        set((s) => ({ open: true, ...appendRightPatch(s, id), active: id, narrowView: "side" as const }));
       },
       history: false,
       historyPlace: null,
       historyOpened: 0,
-      openHistory: (place) => set((s) => ({
-        open: true, history: true, active: "history",
-        ...(place !== undefined ? { historyPlace: place, historyOpened: s.historyOpened + 1 } : {}),
-        // As a thread tab: a narrow row turns to the side, narrow yet or not.
-        narrowView: "side" as const
-      })),
-      closeHistory: (shown, before) => set((s) => ({
-        history: false, historyPlace: null,
-        ...(s.order ? { order: s.order.filter((t) => t !== "history") } : {}),
-        active: s.active === "history" ? tabAfterClose(s.recent, "history", (t) => inRow({ ...s, history: false }, t, shown), before ?? "page") : s.active
-      })),
-      setHistoryPlace: (historyPlace) => set({ historyPlace })
+      openHistory: (place) => set((s) => {
+        if (place !== undefined) liveHistoryPlace = place;
+        else if (!s.history) liveHistoryPlace = null;
+        return {
+          open: true, history: true, active: "history",
+          ...(place !== undefined ? { historyPlace: place, historyOpened: s.historyOpened + 1 } : {}),
+          // As a thread tab: a narrow row turns to the side, narrow yet or not.
+          narrowView: "side" as const
+        };
+      }),
+      closeHistory: (shown, before) => {
+        liveHistoryPlace = null;
+        set((s) => ({
+          history: false, historyPlace: null,
+          ...(s.order ? { order: s.order.filter((t) => t !== "history") } : {}),
+          active: s.active === "history" ? tabAfterClose(s.recent, "history", (t) => inRow({ ...s, history: false }, t, shown), before ?? "page") : s.active
+        }));
+      },
+      setHistoryPlace: (historyPlace) => {
+        liveHistoryPlace = historyPlace;
+      }
       };
     },
     {
@@ -270,6 +298,46 @@ export const useAgentPageUi = create<AgentPageUiState>()(
     }
   )
 );
+
+/** Default row order before the user has established an explicit `order`,
+ *  matching AgentPagePane's initial bucket layout so opening a new tab can
+ *  freeze existing tabs in place and place the newly opened tab at the far right. */
+function personalReplyTabIds(): string[] {
+  const byThread = useReplyTabsStore.getState().byThread;
+  const personalThreadId = usePersonalAgentStore.getState().agent?.threadId;
+  if (personalThreadId) {
+    return (byThread.get(personalThreadId) ?? []).map((tab) => replyTabId(tab.id));
+  }
+  if (byThread.size === 1) {
+    const only = byThread.values().next().value;
+    return (only ?? []).map((tab) => replyTabId(tab.id));
+  }
+  return [];
+}
+
+function defaultRowBefore(s: Pick<AgentPageUiState, "tabs" | "history">): string[] {
+  const lead = [
+    ...(s.history ? ["history"] : []),
+    ...([TASKS_TAB, NOTES_TAB, CALENDAR_TAB].filter((id) => s.tabs.includes(id))),
+    ...s.tabs.filter((id) => taskIdOfTab(id) !== null)
+  ];
+  const threads = (useThreadTabsStore.getState().tabs ?? []).map((tab) => threadTabId(tab.threadId));
+  const ownAfterThreads = s.tabs.filter(
+    (id) => id !== TASKS_TAB && id !== NOTES_TAB && id !== CALENDAR_TAB && taskIdOfTab(id) === null
+  );
+  const replies = personalReplyTabIds();
+  return [...lead, ...threads, ...ownAfterThreads, ...replies];
+}
+
+function appendRightPatch(
+  s: Pick<AgentPageUiState, "tabs" | "history" | "order">,
+  id: string
+): { tabs: string[]; order?: string[] } {
+  const tabs = appendTab(s.tabs, id);
+  if (s.tabs.includes(id) || s.order) return { tabs };
+  const before = defaultRowBefore(s);
+  return before.length > 0 ? { tabs, order: [...before, id] } : { tabs };
+}
 
 /** Whether the personal agent's row has this tab: Page, History while open,
  *  a canvas or file among `tabs`, a thread's or reply's tab while the

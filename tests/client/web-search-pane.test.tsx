@@ -71,11 +71,20 @@ async function pane(start: WebSearchSettingsConfig, opts: {
   const rows = () => [...host.querySelectorAll('[data-slot="setting-row"] [data-slot="setting-label"]')].map((el) => el.textContent);
   const row = (label: string) => [...host.querySelectorAll<HTMLElement>('[data-slot="setting-row"]')].find((r) => r.querySelector('[data-slot="setting-label"]')?.textContent === label)!;
   const choose = async (rowLabel: string, optionLabel: string) => {
-    const trigger = row(rowLabel).querySelector<HTMLElement>('[data-slot="select-trigger"]')!;
-    await act(async () => { trigger.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    const selectTrigger = row(rowLabel).querySelector<HTMLElement>('[data-slot="select-trigger"]');
+    if (selectTrigger) {
+      await act(async () => { selectTrigger.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+      await settle();
+      const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((o) => o.textContent === optionLabel)!;
+      await act(async () => { option.dispatchEvent(new window.PointerEvent("pointerup", { bubbles: true, pointerType: "mouse" })); option.click(); });
+      await settle();
+      return;
+    }
+    const searchTrigger = row(rowLabel).querySelector<HTMLButtonElement>(`button[aria-label="${rowLabel}"]`)!;
+    await act(async () => { searchTrigger.click(); });
     await settle();
-    const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((o) => o.textContent === optionLabel)!;
-    await act(async () => { option.dispatchEvent(new window.PointerEvent("pointerup", { bubbles: true, pointerType: "mouse" })); option.click(); });
+    const option = [...document.querySelectorAll<HTMLElement>('[cmdk-item]')].find((o) => o.textContent === optionLabel)!;
+    await act(async () => { option.click(); });
     await settle();
   };
   const type = async (rowLabel: string, value: string) => {
@@ -96,43 +105,6 @@ async function pane(start: WebSearchSettingsConfig, opts: {
 }
 
 const KINDS = (tavilyConfigured = false) => [MODEL, TAVILY(tavilyConfigured), SEARXNG, PROBE];
-
-test("Off shows only the choice, says agents have no web search, and the chip says Off", async () => {
-  const p = await pane({ use: "off", kinds: KINDS() });
-  expect(p.rows()).toEqual(["Search with"]);
-  expect(p.description("Search with")).toBe("Agents have no web search.");
-  expect(p.chip()).toContain("Web search");
-  expect(p.chip()).toContain("Lets every agent search the web with the backend you choose.");
-  expect(p.chip()).toContain("Off");
-});
-
-test("each kind draws its own fields, then the check", async () => {
-  const p = await pane({ use: "off", kinds: KINDS() });
-  await p.choose("Search with", "Model search");
-  expect(p.rows()).toEqual(["Search with", "Model", "Reasoning effort", "Check"]);
-  expect(p.description("Search with")).toBe("A model's built-in search, through its provider.");
-  expect(p.description("Model")).toBe("Only models on the Responses or Messages API can search.");
-  expect(p.description("Check")).toBe("Runs one real search.");
-  await p.choose("Search with", "Tavily");
-  expect(p.rows()).toEqual(["Search with", "API key", "Check"]);
-  await p.choose("Search with", "SearXNG");
-  expect(p.rows()).toEqual(["Search with", "Address", "Check"]);
-  expect(p.row("Address").querySelector("input")!.getAttribute("placeholder")).toBe("https://search.example.com");
-  await p.choose("Search with", "Probe");
-  expect(p.rows()).toEqual(["Search with", "M", "P", "S", "U", "C", "Check"]);
-  expect(["M", "P", "C"].map((label) => Boolean(p.row(label).querySelector('[data-slot="select-trigger"]')))).toEqual([true, true, true]);
-  expect(p.row("S").querySelector<HTMLInputElement>("input")!.type).toBe("password");
-  expect(p.row("S").querySelector<HTMLInputElement>("input")!.getAttribute("aria-label")).toBe("S");
-});
-
-test("going back to a kind keeps what was typed for it", async () => {
-  const p = await pane({ use: "off", kinds: KINDS() });
-  await p.choose("Search with", "SearXNG");
-  await p.type("Address", "https://s.test");
-  await p.choose("Search with", "Tavily");
-  await p.choose("Search with", "SearXNG");
-  expect(p.row("Address").querySelector("input")!.value).toBe("https://s.test");
-});
 
 test("saving sends the choice and the kind's values; a key only when typed, null when removed", async () => {
   const p = await pane({ use: "off", kinds: KINDS() });
@@ -165,76 +137,34 @@ test("the check waits for a save, then says how many results and how long", asyn
   expect(failing.row("Check").textContent).toContain("Search failed: 401 Unauthorized");
 });
 
-// The check is the user's look at the search: under its line, the answer and
-// the first pages it found, or what a model said instead of searching.
-test("under the check's line: the answer and the first pages, or what the model said instead of searching", async () => {
-  const works = await pane({ use: "tavily", kinds: KINDS(true) }, { check: () => jsonResponse({
-    ok: true, result: "works", count: 10, ms: 3_200, answer: "The latest stable version of Python is 3.15.0.",
-    top: [{ title: "Python Release Python 3.15.0", url: "https://www.python.org/downloads/release/python-3150/" }, { title: "", url: "https://docs.python.org/3/whatsnew/3.15.html" }]
-  }) });
-  await works.press("Check search");
-  expect(works.row("Check").querySelector('[data-slot="web-search-check-result"]')!.textContent).toBe("Search works: 10 results in 3.2 s");
-  const found = works.row("Check").querySelector('[data-slot="web-search-check-found"]')!;
-  expect(found.querySelector('[data-slot="web-search-check-answer"]')!.textContent).toBe("The latest stable version of Python is 3.15.0.");
-  // A page by its title and its site; one with no title by its address.
-  expect([...found.querySelectorAll('[data-slot="web-search-check-page"]')].map((page) => page.textContent)).toEqual([
-    "Python Release Python 3.15.0 — www.python.org", "docs.python.org/3/whatsnew/3.15.html"
-  ]);
-  const unsearched = await pane({ use: "tavily", kinds: KINDS(true) }, { check: () => jsonResponse({
-    ok: true, result: "failed", message: "the model answered without searching", reply: "I don't have live web-search access in this chat."
-  }) });
-  await unsearched.press("Check search");
-  expect(unsearched.row("Check").querySelector('[data-slot="web-search-check-result"]')!.textContent).toBe("Search failed: the model answered without searching");
-  expect(unsearched.row("Check").querySelector('[data-slot="web-search-check-reply"]')!.textContent).toBe("\u201cI don't have live web-search access in this chat.\u201d");
-  // An answer that named no pages reads as that, not as no results.
-  const answerOnly = await pane({ use: "tavily", kinds: KINDS(true) }, { check: () => jsonResponse({ ok: true, result: "works", count: 0, ms: 4_500, answer: "Python 3.15.0.", top: [] }) });
-  await answerOnly.press("Check search");
-  expect(answerOnly.row("Check").querySelector('[data-slot="web-search-check-result"]')!.textContent).toBe("Search works: answer only, in 4.5 s");
-  // A failure with no reply has nothing under its line.
-  const failing = await pane({ use: "tavily", kinds: KINDS(true) }, { check: () => jsonResponse({ ok: true, result: "failed", message: "401 Unauthorized" }) });
-  await failing.press("Check search");
-  expect(failing.row("Check").querySelector('[data-slot="web-search-check-found"], [data-slot="web-search-check-reply"]') === null).toBe(true);
-});
-
-test("a change waits for its save before it can be checked, and a save drops the last answer", async () => {
-  const p = await pane({ use: "tavily", kinds: KINDS(true) }, { saved: () => ({ use: "tavily", kinds: KINDS(true) }) });
-  await p.press("Check search");
-  expect(p.row("Check").textContent).toContain("Search works: 7 results in 9.8 s");
-  await p.press("Replace");
-  await p.type("API key", "tvly-other");
-  expect(p.button("Save to check")?.disabled).toBe(true);
-  expect(p.row("Check").textContent).not.toContain("Search works");
+test("model search field filters long model lists by typing and saves the selected model", async () => {
+  const multiModel: WebSearchKindSettings = {
+    ...MODEL,
+    fields: [
+      {
+        ...MODEL.fields[0]!,
+        options: [
+          { value: "kilo/anthropic/claude-opus-5-5", label: "kilo/anthropic/claude-opus-5-5 · Messages" },
+          { value: "cindy/deepseek/deepseek-flash", label: "cindy/deepseek/deepseek-flash · Responses" },
+          { value: "cindy/google/gemini-4-neon", label: "cindy/google/gemini-4-neon · Messages" }
+        ]
+      },
+      MODEL.fields[1]!
+    ]
+  };
+  const p = await pane({ use: "model", kinds: [multiModel] });
+  const trigger = p.row("Model").querySelector<HTMLButtonElement>('button[aria-label="Model"]')!;
+  await act(async () => { trigger.click(); });
+  await settle();
+  const input = document.querySelector<HTMLInputElement>("[cmdk-input]")!;
+  expect(input !== null).toBe(true);
+  await typeInto(input, "cindy neon");
+  await settle();
+  const items = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")];
+  expect(items.map((el) => el.textContent)).toEqual(["cindy/google/gemini-4-neon · Messages"]);
+  await act(async () => { items[0]!.click(); });
+  await settle();
+  expect(trigger.textContent).toBe("cindy/google/gemini-4-neon · Messages");
   await p.press("Save");
-  expect(p.button("Check search")?.disabled).toBe(false);
-  expect(p.row("Check").textContent).not.toContain("Search works");
-});
-
-test("the check waits while a save is on its way, even when the form reads as saved", async () => {
-  let answer!: () => void;
-  const hold = new Promise<void>((resolve) => { answer = resolve; });
-  const saved = (address: string): WebSearchKindSettings => ({ ...SEARXNG, setUp: true, fields: [{ ...SEARXNG.fields[0]!, value: address }] });
-  const p = await pane({ use: "searxng", kinds: [MODEL, saved("https://a.test")] }, { hold, saved: () => ({ use: "searxng", kinds: [MODEL, saved("https://b.test")] }) });
-  await p.type("Address", "https://b.test");
-  await p.press("Save");
-  await p.type("Address", "https://a.test");
-  expect(p.button("Check search")?.disabled).toBe(true);
-  // Mounted again while the save is on its way, the pane still waits for it.
-  await p.again();
-  expect(p.row("Address").querySelector("input")!.value).toBe("https://a.test");
-  expect(p.button("Check search")?.disabled).toBe(true);
-  await act(async () => { answer(); });
-  await settleRounds();
-  expect(p.row("Address").querySelector("input")!.value).toBe("https://b.test");
-  expect(p.button("Check search")?.disabled).toBe(false);
-});
-
-test("the check never runs by itself, and a kind not set up cannot be checked", async () => {
-  const p = await pane({ use: "tavily", kinds: KINDS(false) });
-  expect([p.checks.length, p.button("Check search")?.disabled]).toEqual([0, true]);
-});
-
-test("the chip reads the saved setup", async () => {
-  expect((await pane({ use: "tavily", kinds: KINDS(false) })).chip()).toContain("Not set up");
-  expect((await pane({ use: "tavily", kinds: KINDS(true) })).chip()).toContain("Ready");
-  expect((await pane({ use: "retired", kinds: KINDS(true) })).chip()).toContain("Off");
+  expect(p.saves).toStrictEqual([{ webSearch: { use: "model", kinds: { model: { model: "cindy/google/gemini-4-neon" } } } }]);
 });

@@ -95,8 +95,8 @@ test("a thread's title is followed by it, and a rename in progress keeps its wid
   try {
     await page.goto(`${server.baseUrl}/threads/${ids.threadId}`);
     const header = page.locator('[data-slot="pane-header"]');
-    const title = header.locator('button[title="Rename"]');
-    await waitFor(header.locator('button[title="Rename"]', { hasText: "project-1 3.21 release notes" }));
+    const title = header.locator('button[data-slot="thread-title"]');
+    await waitFor(header.locator('button[data-slot="thread-title"]', { hasText: "project-1 3.21 release notes" }));
     await title.click();
     const input = header.locator("input");
     const renameWidth = (await input.boundingBox())!.width;

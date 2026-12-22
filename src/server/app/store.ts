@@ -3,6 +3,7 @@ import path from "node:path";
 import { Database } from "bun:sqlite";
 import {
   LlmCallStore,
+  type LlmCallFinishedEvent,
   type FinishLlmCallInput,
   type LlmCallFilters,
   type StartLlmCallInput
@@ -95,12 +96,20 @@ export class MandateStore {
     return this.llmCalls.finishLlmCall(id, input);
   }
 
+  onLlmCallFinished(listener: (event: LlmCallFinishedEvent) => void): () => void {
+    return this.llmCalls.onCallFinished(listener);
+  }
+
   mergeLlmCallMetadata(id: string, patch: unknown) {
     return this.llmCalls.mergeLlmCallMetadata(id, patch);
   }
 
   listLlmCallSummaries(limit = 20, options: LlmCallFilters = {}) {
     return this.llmCalls.listLlmCallSummaries(limit, options);
+  }
+
+  listLlmCallSummariesWithAnnotationPreload(limit = 20, options: LlmCallFilters = {}) {
+    return this.llmCalls.listLlmCallSummariesWithAnnotationPreload(limit, options);
   }
 
   matchingLlmCallIds(options: LlmCallFilters = {}) {

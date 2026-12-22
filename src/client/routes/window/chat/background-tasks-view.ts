@@ -31,6 +31,7 @@ export function taskOutcomeLabel(task: Pick<BackgroundTaskDto, "status"> & Parti
   if (task.kind === "command") {
     if ((task.status === "finished" || task.status === "failed") && typeof task.exitCode === "number") return `Exit ${task.exitCode}`;
     if (task.status === "stopped" && task.stoppedBy === "output") return OUTPUT_STOP;
+    if (task.status === "stopped" && task.stoppedBy === "timeout") return TIMEOUT_STOP;
   }
   switch (task.status) {
     case "finished": return "Finished";
@@ -43,6 +44,7 @@ export function taskOutcomeLabel(task: Pick<BackgroundTaskDto, "status"> & Parti
 }
 
 const OUTPUT_STOP = "Stopped · output over 1 GB";
+const TIMEOUT_STOP = "Stopped · timed out";
 
 /** A command's result where it landed, in the words its task's row uses. */
 export function commandOutcomeLabel(result: Pick<CommandResultMetadata, "outcome" | "exitCode">): string {
@@ -51,6 +53,7 @@ export function commandOutcomeLabel(result: Pick<CommandResultMetadata, "outcome
     case "signal": return "Failed";
     case "user": return "Stopped";
     case "output": return OUTPUT_STOP;
+    case "timeout": return TIMEOUT_STOP;
     case "interrupted": return "Interrupted";
   }
 }
@@ -61,7 +64,8 @@ export function commandOutcomeStatus(result: Pick<CommandResultMetadata, "outcom
     case "exited": return result.exitCode === 0 ? "finished" : "failed";
     case "signal": return "failed";
     case "user":
-    case "output": return "stopped";
+    case "output":
+    case "timeout": return "stopped";
     case "interrupted": return "interrupted";
   }
 }

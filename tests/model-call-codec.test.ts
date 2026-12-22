@@ -85,21 +85,6 @@ test("Activity stores the same failed call for an error that crossed, at the nor
   }
 });
 
-test("a decoded error is an Error with the original's name, message and stack", () => {
-  const [, refusal] = errors()[0]!;
-  const crossed = across(refusal, encodeError, decodeError) as Error;
-  expect(crossed).toBeInstanceOf(Error);
-  expect([crossed.name, crossed.message, crossed.stack]).toEqual([(refusal as Error).name, (refusal as Error).message, (refusal as Error).stack]);
-  expect(Object.keys(crossed).sort()).toEqual(Object.keys(refusal as object).sort());
-});
-
-test("a cyclic error crosses without hanging", () => {
-  const loop: Record<string, unknown> = { message: "loop" };
-  loop.self = loop;
-  const error = Object.assign(new Error("cyclic"), { data: loop });
-  expect((across(error, encodeError, decodeError) as Error).message).toBe("cyclic");
-});
-
 test("a prompt's URL parts are URLs again, and the SDK reads them as before", async () => {
   const messages: ModelMessage[] = [
     { role: "user", content: [

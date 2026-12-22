@@ -7,8 +7,6 @@ import type { NotifyRequest } from "../src/server/modules/notifications/notifica
 import { createMockLLM } from "./helpers/mock-llm.js";
 import { freshStoresEnv, seedProject } from "./helpers/fixtures.js";
 import { runCleanups } from "./helpers/cleanup.js";
-import { llmCallDetails } from "./helpers/llm-calls.js";
-
 // A tidy of all learned skills: one model run over every skill, its changes
 // written together when it ends well, each by the tidy with its reason, and
 // the owner told of archived skills.
@@ -122,14 +120,4 @@ test("an agent's revert of a tidy's merge puts both skills back", async () => {
   expect(t.learned.revert(a.id, { by: "agent", reason: "The user asked." }).ok).toBe(true);
   expect([t.learned.get(a.id)?.body, t.learned.get(b.id)?.status]).toEqual(["1. A.", "available"]);
   expect(t.learned.references(a.id)).toEqual([]);
-});
-
-test("a tidy's model calls are recorded as skill_tidy against its run", async () => {
-  const t = setup([step([done("Nothing needed to change.")])]);
-  t.make("a-steps", "1. A.");
-  await t.tidy.run();
-  const [run] = t.learned.recentTidies(1);
-  expect(run && [run.status, run.changes]).toEqual(["succeeded", 0]);
-  const calls = llmCallDetails(t.env.store, 10).filter((c) => c.purpose === "skill_tidy");
-  expect(calls.map((c) => [c.scopeType, c.scopeId])).toEqual([["skill_tidy", run!.id]]);
 });

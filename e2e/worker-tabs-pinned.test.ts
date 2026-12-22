@@ -62,8 +62,8 @@ async function pinned(page: Page, scope: string) {
       screen: scroller!.clientHeight,
       before, after,
       chatHit: hits(middle),
-      // A touch screen's 44px around the tab's centre, its edges included.
-      touchEdgesHit: [hits(middle - 21), hits(middle + 21)],
+      // A touch screen's 36px around the tab's centre, its edges included.
+      touchEdgesHit: [hits(middle - 17), hits(middle + 17)],
       fade: getComputedStyle(row, "::after").backgroundImage
     };
   }, scope);
@@ -234,7 +234,7 @@ test("on a phone, deep in an opened file's diff, its bar stays under the worker'
         rowBottom: Math.round(row.getBoundingClientRect().bottom),
         barTop: Math.round(bar.getBoundingClientRect().top),
         chatHit: hits(middle),
-        touchEdgesHit: [hits(middle - 21), hits(middle + 21)]
+        touchEdgesHit: [hits(middle - 17), hits(middle + 17)]
       };
     }, scope);
     await look(page, "changes-deep-sheet");

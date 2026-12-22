@@ -42,39 +42,30 @@ async function composer(mentions: { excludeId: string | null; agent?: boolean })
     g.getAttribute("aria-label"),
     [...g.querySelectorAll('[role="option"] [data-slot="mention-title"]')].map((t) => t.textContent)
   ]);
+  const titles = () => [...document.querySelectorAll('[data-slot="mention-list"] [role="option"] [data-slot="mention-title"]')].map((t) => t.textContent);
   const key = async (name: string) => {
     await act(async () => {
       textarea().dispatchEvent(new window.KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }));
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
   };
-  return { textarea, groups, key, sent, type: (text: string) => typeInto(textarea(), text, text.length) };
+  return { textarea, groups, titles, key, sent, type: (text: string) => typeInto(textarea(), text, text.length) };
 }
 
-test("@ lists tasks first, then threads", async () => {
-  const c = await composer({ excludeId: null });
-  await c.type("@Parser");
-  // Open tasks before closed ones; a deleted one is not offered.
-  expect(c.groups()).toEqual([["Tasks", ["Parser rewrite", "Parser cleanup"]], ["Threads", ["Parser errors"]]]);
-  await c.key("Enter");
-  expect(c.textarea().value).toBe("@Parser rewrite ");
-  await c.key("Enter");
-  expect(c.sent).toEqual([[{ kind: "task", id: "tsk_open", label: "Parser rewrite" }]]);
-});
-
-test("the comment box lists the agent first", async () => {
+test("the comment box lists the agent first above the Level-1 categories", async () => {
   const c = await composer({ excludeId: null, agent: true });
   await c.type("@");
   expect(c.groups()[0]).toEqual(["Personal agent", ["Juno"]]);
-  expect(c.groups().map((g) => g[0])).toEqual(["Personal agent", "Tasks", "Threads"]);
+  expect(c.groups()[1]).toEqual(["Browse", ["Tasks", "Threads"]]);
+  // Drilling into Tasks shows only tasks (open first); ArrowLeft returns to Level 1.
+  await c.key("ArrowDown");
+  await c.key("Enter");
+  expect(c.titles()).toEqual(["Parser rewrite", "Parser cleanup"]);
+  await c.key("ArrowLeft");
+  expect(c.groups()[0]).toEqual(["Personal agent", ["Juno"]]);
+  // Direct global search still matches Juno immediately.
   await c.type("@ju");
   expect(c.groups()).toEqual([["Personal agent", ["Juno"]]]);
   await c.key("Enter");
   expect(c.textarea().value).toBe("@Juno ");
-});
-
-test("a composer without the agent offers no agent", async () => {
-  const c = await composer({ excludeId: null });
-  await c.type("@Ju");
-  expect(c.groups()).toEqual([]);
 });

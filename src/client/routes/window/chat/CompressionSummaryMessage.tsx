@@ -66,8 +66,8 @@ export function CompressionSummaryMessage({ message }: CompressionSummaryMessage
           <div className="min-h-0 overflow-auto px-5 py-4">
             {/* The model writes the summary in Markdown, as its replies. */}
             {summary
-              ? <MarkdownView text={summary} dense />
-              : <p className="text-sm text-foreground">No summary text was produced.</p>}
+              ? <MarkdownView text={summary} dense chatProse />
+              : <p data-chat-prose="text" className="text-sm text-foreground">No summary text was produced.</p>}
           </div>
         </DialogContent>
       </Dialog>

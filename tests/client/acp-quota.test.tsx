@@ -2,15 +2,17 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { MemoryRouter } from "react-router";
 import type { AcpProviderQuotaEntry, ThreadModelDto } from "../../src/shared/api-contracts.js";
-import { AcpQuotaMenuBadge, AcpQuotaProviderCard, ActivityAcpQuotaStrip } from "../../src/client/components/AcpQuota.js";
+import { AcpQuotaMenuBadge, AcpQuotaProviderCard, AcpQuotaRailText, AcpQuotaToolbarPill, ActivityAcpQuotaStrip } from "../../src/client/components/AcpQuota.js";
 import { ActivityPage } from "../../src/client/routes/activity/ActivityPage.js";
 import { ThreadModelControl } from "../../src/client/routes/window/chat/ThreadModelControl.js";
 import { PaneHeaderActionsSlot, PaneHeaderSlotsProvider } from "../../src/client/shell/pane-header-slots.js";
-import { ACP_QUOTA_AUTO_REFRESH_COOLDOWN_MS, useAcpQuotaStore } from "../../src/client/store/acp-quotas.js";
+import {
+  ACP_QUOTA_STALE_REFRESH_MS, useAcpQuotaStore
+} from "../../src/client/store/acp-quotas.js";
+import { useAcpQuotaAutoRefresh } from "../../src/client/hooks/useAcpQuotaAutoRefresh.js";
 import { useThreadModelsStore } from "../../src/client/store/thread-models.js";
 import { useWakeRuntimeStore } from "../../src/client/store/wake-runtime.js";
 import { onCleanup, runCleanups } from "../helpers/cleanup.js";
-import { fakePhoneWidth } from "../helpers/fake-phone-width.js";
 import { jsonResponse, mockFetch } from "../helpers/fetch.js";
 import { mount, settleRounds, settleUntil } from "../helpers/mount.js";
 
@@ -57,137 +59,6 @@ afterEach(() => {
 });
 
 describe("ACP quota UI across Chat, Settings, and Activity", () => {
-  test("ThreadModelControl shows toolbar pill for active agy model, menu badge in dropdown, and refreshes after an agy wake ends", async () => {
-    let quotaCalls = 0;
-    const state: ThreadModelDto = {
-      default: ref("agy", "gemini-4-neon"),
-      override: null,
-      choices: [
-        { providerName: "openai", models: [ref("openai", "gpt-5")] },
-        { providerName: "agy", acpQuota: true, models: [ref("agy", "gemini-4-neon")] }
-      ],
-      reasoningEffort: null,
-      serviceTier: null,
-      routeReasoningEffort: "high",
-      routeServiceTier: "",
-      serviceTiers: []
-    };
-
-    const calls = mockFetch((call) => {
-      if (call.url.includes("/api/settings/acp/quotas")) {
-        quotaCalls++;
-        return jsonResponse({
-          ok: true,
-          providers: [
-            {
-              ...AGY_QUOTA_OK,
-              buckets: AGY_QUOTA_OK.buckets.map((b) =>
-                b.window === "5h" ? { ...b, remainingPercent: quotaCalls > 1 ? 68 : 71 } : b
-              )
-            }
-          ]
-        });
-      }
-      return jsonResponse({ model: state });
-    });
-
-    const m = mount(<ThreadModelControl threadId="thr_p1" wakeId="wk_1" />);
-    await settleUntil(
-      () => m.host.querySelector('[data-slot="acp-quota-pill"]')?.textContent?.includes("5h 71%") ?? false,
-      "quota pill renders"
-    );
-    expect(m.host.querySelector('[data-slot="acp-quota-pill"]')?.textContent).toContain("5h 71% · 7d 70%");
-
-    // Opening the model picker shows the quota badge next to the active `agy` provider header.
-    const modelBtn = m.host.querySelector<HTMLButtonElement>('[data-slot="thread-model"]')!;
-    act(() => {
-      modelBtn.click();
-    });
-    await settleUntil(() => document.querySelector('[data-slot="acp-quota-menu-badge"]') !== null, "menu badge opens");
-    expect(document.querySelector('[data-slot="acp-quota-menu-badge"]')?.textContent).toBe("5h 71% · 7d 70%");
-
-    // Finishing an agy wake within the 2-minute cooldown does NOT force another refresh.
-    m.rerender(<ThreadModelControl threadId="thr_p1" wakeId={null} />);
-    await settleRounds(3);
-    expect(quotaCalls).toBe(1);
-    expect(m.host.querySelector('[data-slot="acp-quota-pill"]')?.textContent).toContain("5h 71%");
-
-    // Once the 2-minute cooldown elapses, finishing an agy wake forces a refresh (refresh=1).
-    useAcpQuotaStore.setState((s) => ({
-      providerFetchedAtMs: { ...s.providerFetchedAtMs, agy: Date.now() - ACP_QUOTA_AUTO_REFRESH_COOLDOWN_MS - 1_000 }
-    }));
-    m.rerender(<ThreadModelControl threadId="thr_p1" wakeId="wk_2" />);
-    m.rerender(<ThreadModelControl threadId="thr_p1" wakeId={null} />);
-    await settleUntil(
-      () => m.host.querySelector('[data-slot="acp-quota-pill"]')?.textContent?.includes("5h 68%") ?? false,
-      "quota refreshes after wake ends past cooldown"
-    );
-    expect(quotaCalls).toBe(2);
-    expect(calls.some((c) => c.url.includes("/api/settings/acp/quotas?provider=agy&refresh=1"))).toBe(true);
-
-    // Manual refreshProvider() still bypasses the 2-minute cooldown immediately.
-    await act(async () => {
-      await useAcpQuotaStore.getState().refreshProvider("agy");
-    });
-    expect(quotaCalls).toBe(3);
-
-    // After markStale() + a fresh provider refresh, cooldown still holds even while full-list stale=true.
-    useAcpQuotaStore.getState().markStale();
-    await act(async () => {
-      await useAcpQuotaStore.getState().refreshProvider("agy");
-    });
-    expect(quotaCalls).toBe(4);
-    expect(useAcpQuotaStore.getState().stale).toBe(true);
-    await act(async () => {
-      await useAcpQuotaStore.getState().refreshProvider("agy", { minAgeMs: ACP_QUOTA_AUTO_REFRESH_COOLDOWN_MS });
-    });
-    expect(quotaCalls).toBe(4);
-  });
-
-  test("ThreadModelControl omits toolbar pill on non-agy active model while still showing agy menu badge, and compact mobile pill shows min %", async () => {
-    const state: ThreadModelDto = {
-      default: ref("openai", "gpt-5"),
-      override: null,
-      choices: [
-        { providerName: "openai", models: [ref("openai", "gpt-5")] },
-        { providerName: "agy", acpQuota: true, models: [ref("agy", "gemini-4-neon")] }
-      ],
-      reasoningEffort: null,
-      serviceTier: null,
-      routeReasoningEffort: "high",
-      routeServiceTier: "",
-      serviceTiers: []
-    };
-
-    mockFetch((call) => {
-      if (call.url.includes("/api/settings/acp/quotas")) {
-        return jsonResponse({ ok: true, providers: [AGY_QUOTA_OK] });
-      }
-      return jsonResponse({ model: state });
-    });
-
-    const m = mount(<ThreadModelControl threadId="thr_non_agy" wakeId={null} />);
-    await settleUntil(() => m.host.querySelector('[data-slot="thread-model"]') !== null, "model renders");
-    await settleRounds(3);
-    // Active model is openai/gpt-5 -> no toolbar pill clutter.
-    expect(m.host.querySelector('[data-slot="acp-quota-pill"]') === null).toBe(true);
-
-    // Mobile width with active agy model renders compact min-% pill.
-    onCleanup(fakePhoneWidth());
-    const agyState: ThreadModelDto = { ...state, default: ref("agy", "gemini-4-neon") };
-    mockFetch((call) => {
-      if (call.url.includes("/api/settings/acp/quotas")) {
-        return jsonResponse({ ok: true, providers: [AGY_QUOTA_OK] });
-      }
-      return jsonResponse({ model: agyState });
-    });
-    const mPhone = mount(<ThreadModelControl threadId="thr_phone" wakeId={null} />);
-    await settleUntil(
-      () => mPhone.host.querySelector('[data-slot="acp-quota-pill"]')?.textContent === "70%",
-      "mobile pill renders compact percentage"
-    );
-  });
-
   test("AcpQuotaProviderCard supports manual refresh and ActivityAcpQuotaStrip hides when no agy provider exists", async () => {
     mockFetch(() => jsonResponse({ ok: true, providers: [] }));
     const empty = mount(<ActivityAcpQuotaStrip />);
@@ -258,7 +129,44 @@ describe("ACP quota UI across Chat, Settings, and Activity", () => {
     await useAcpQuotaStore.getState().ensureLoaded();
     expect(useAcpQuotaStore.getState().loaded).toBe(true);
     expect(useAcpQuotaStore.getState().providerNames).toEqual(["agy1", "agy2"]);
-    expect(urls.some((u) => u.endsWith("/api/settings/acp/quotas"))).toBe(true);
+    expect(urls.some((u) => u.endsWith("/api/settings/acp/quotas?cachedOnly=1"))).toBe(true);
+
+    // Progressive SSE updates via applyEntry update the store mid-refreshAll and are not clobbered by stale results.
+    useAcpQuotaStore.getState().reset();
+    let releaseRefreshAll!: () => void;
+    const refreshAllGate = new Promise<void>((r) => {
+      releaseRefreshAll = r;
+    });
+    mockFetch(async () => {
+      await refreshAllGate;
+      return jsonResponse({
+        ok: true,
+        providers: [
+          { ...AGY_QUOTA_OK, providerId: "agy1", providerName: "agy1" },
+          { ...AGY_QUOTA_OK, providerId: "agy2", providerName: "agy2" }
+        ]
+      });
+    });
+    const pendingAll = useAcpQuotaStore.getState().refreshAll();
+    const freshViaSse: AcpProviderQuotaEntry = {
+      ...AGY_QUOTA_OK,
+      providerId: "agy1",
+      providerName: "agy1",
+      buckets: AGY_QUOTA_OK.buckets.map((b) => (b.window === "5h" ? { ...b, remainingPercent: 42 } : b))
+    };
+    useAcpQuotaStore.getState().applyEntry(freshViaSse);
+    const mid = useAcpQuotaStore.getState().byProvider.agy1;
+    expect(mid?.status).toBe("ok");
+    if (mid?.status === "ok") {
+      expect(mid.buckets[0]?.remainingPercent).toBe(42);
+    }
+    releaseRefreshAll();
+    await pendingAll;
+    const after = useAcpQuotaStore.getState().byProvider.agy1;
+    if (after?.status === "ok") {
+      expect(after.buckets[0]?.remainingPercent).toBe(42);
+    }
+    expect(useAcpQuotaStore.getState().providerNames).toEqual(["agy1", "agy2"]);
 
     // An older full-list response finishing AFTER a newer single-provider refresh must not revert the newer quota.
     useAcpQuotaStore.getState().reset();
@@ -325,7 +233,7 @@ describe("ACP quota UI across Chat, Settings, and Activity", () => {
     });
 
     const m = mount(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={["/activity?tab=quotas"]}>
         <PaneHeaderSlotsProvider>
           <PaneHeaderActionsSlot />
           <ActivityPage />
@@ -334,7 +242,7 @@ describe("ACP quota UI across Chat, Settings, and Activity", () => {
     );
     await settleUntil(() => quotaCalls === 1 && !useAcpQuotaStore.getState().loading, "initial failed quota call settled");
     expect(useAcpQuotaStore.getState().loaded).toBe(false);
-    expect(m.host.querySelector('[data-slot="activity-acp-quotas"]') === null).toBe(true);
+    expect(m.host.querySelector('[data-slot="quota-pool-card"]') === null).toBe(true);
 
     failQuota = false;
     const refreshBtn = m.host.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')!;
@@ -342,8 +250,8 @@ describe("ACP quota UI across Chat, Settings, and Activity", () => {
       refreshBtn.click();
     });
     await settleUntil(
-      () => m.host.querySelector('[data-slot="activity-acp-quotas"]')?.textContent?.includes("71% remaining") ?? false,
-      "quota strip recovers after Activity Refresh"
+      () => m.host.querySelector('[data-slot="quota-pool-card"]')?.textContent?.includes("71%") ?? false,
+      "quotas tab recovers after Activity Refresh"
     );
     expect(quotaCalls).toBe(2);
     expect(useAcpQuotaStore.getState().loaded).toBe(true);
@@ -365,7 +273,7 @@ describe("ACP quota UI across Chat, Settings, and Activity", () => {
     });
 
     const m2 = mount(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={["/activity?tab=quotas"]}>
         <PaneHeaderSlotsProvider>
           <PaneHeaderActionsSlot />
           <ActivityPage />
@@ -373,7 +281,8 @@ describe("ACP quota UI across Chat, Settings, and Activity", () => {
       </MemoryRouter>
     );
     await settleUntil(() => emptyCalls === 1 && useAcpQuotaStore.getState().loaded, "empty quota list loaded");
-    expect(m2.host.querySelector('[data-slot="activity-acp-quotas"]') === null).toBe(true);
+    expect(m2.host.querySelector('[data-slot="quota-pool-card"]') === null).toBe(true);
+    expect(m2.host.querySelector('[data-slot="activity-quotas-empty"]') !== null).toBe(true);
 
     configured = true;
     const refreshBtn2 = m2.host.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')!;
@@ -381,80 +290,10 @@ describe("ACP quota UI across Chat, Settings, and Activity", () => {
       refreshBtn2.click();
     });
     await settleUntil(
-      () => m2.host.querySelector('[data-slot="activity-acp-quotas"]')?.textContent?.includes("71% remaining") ?? false,
-      "quota strip appears after rediscovery on Refresh"
+      () => m2.host.querySelector('[data-slot="quota-pool-card"]')?.textContent?.includes("71%") ?? false,
+      "quotas tab appears after rediscovery on Refresh"
     );
     expect(emptyCalls).toBe(2);
-  });
-
-  test("renders dynamic provider group heading for Codex quota instead of Gemini label", async () => {
-    const codexQuota: AcpProviderQuotaEntry = {
-      providerName: "codex-pro",
-      status: "ok",
-      groupName: "Codex Pro",
-      buckets: [
-        {
-          id: "codex-5h",
-          name: "5-hour limit",
-          window: "5h",
-          remainingFraction: 0.65,
-          remainingPercent: 65,
-          resetAt: "2026-12-06T12:00:00.000Z"
-        }
-      ],
-      fetchedAt: new Date().toISOString(),
-      cached: false
-    };
-
-    const state: ThreadModelDto = {
-      default: ref("codex-pro", "gpt-6.2-sol"),
-      override: null,
-      choices: [{ providerName: "codex-pro", acpQuota: true, models: [ref("codex-pro", "gpt-6.2-sol")] }],
-      reasoningEffort: null,
-      serviceTier: null,
-      routeReasoningEffort: "high",
-      routeServiceTier: "",
-      serviceTiers: ["priority", "flex", "ultrafast"]
-    };
-
-    mockFetch((call) => {
-      if (call.url.includes("/api/settings/acp/quotas")) {
-        return jsonResponse({ ok: true, providers: [codexQuota] });
-      }
-      return jsonResponse({ model: state });
-    });
-
-    const card = mount(<AcpQuotaProviderCard providerName="codex-pro" />);
-    await settleUntil(() => card.host.textContent?.includes("Codex Pro quota") ?? false, "Codex heading renders");
-    expect(card.host.textContent).not.toContain("Gemini quota");
-    card.unmount();
-
-    const control = mount(<ThreadModelControl threadId="thr_codex_quota" wakeId={null} />);
-    await settleUntil(
-      () => control.host.querySelector('[data-slot="acp-quota-pill"]')?.getAttribute("title") === "Codex Pro quota (codex-pro)",
-      "Codex toolbar pill uses dynamic title"
-    );
-    expect(control.host.querySelector('[data-slot="acp-quota-pill"]')?.getAttribute("aria-label")).toContain(
-      "Codex Pro quota for codex-pro"
-    );
-    control.unmount();
-
-    // Error state falls back to generic "Subscription quota" heading and error text.
-    useAcpQuotaStore.getState().reset();
-    mockFetch(() =>
-      jsonResponse({
-        ok: true,
-        providers: [{ providerName: "codex-pro", status: "error", error: "", fetchedAt: new Date().toISOString() }]
-      })
-    );
-    const errCard = mount(<AcpQuotaProviderCard providerName="codex-pro" />);
-    await settleUntil(
-      () => errCard.host.textContent?.includes("Could not load subscription quota from CLI.") ?? false,
-      "generic error fallback renders"
-    );
-    expect(errCard.host.textContent).toContain("Subscription quota");
-    expect(errCard.host.textContent).not.toContain("Gemini quota");
-    expect(errCard.host.textContent).not.toContain("agy CLI");
   });
 
   test("error pills use destructive styling, Refresh keeps coarse hit target, footer omits duplicate groupName, and Activity strip wraps in Section and follows providerFilter", async () => {
@@ -530,5 +369,103 @@ describe("ACP quota UI across Chat, Settings, and Activity", () => {
     strip.rerender(<ActivityAcpQuotaStrip providerFilter="" />);
     expect(strip.host.querySelector('[data-slot="activity-acp-quotas"]') === null).toBe(true);
     expect(strip.host.querySelector('[data-slot="section-title"]') === null).toBe(true);
+  });
+
+  test("compact quota pill and rail text label the tightest window (5h vs 7d) and tie-break by fraction", () => {
+    const setBuckets = (b5h: [number, number], b7d: [number, number]) => {
+      useAcpQuotaStore.setState({
+        loaded: true,
+        loading: false,
+        providerNames: ["agy"],
+        byProvider: {
+          agy: {
+            ...AGY_QUOTA_OK,
+            buckets: [
+              { ...AGY_QUOTA_OK.buckets[0]!, remainingFraction: b5h[0], remainingPercent: b5h[1] },
+              { ...AGY_QUOTA_OK.buckets[1]!, remainingFraction: b7d[0], remainingPercent: b7d[1] }
+            ]
+          }
+        }
+      });
+    };
+
+    // 5h is tighter -> shows "5h 24%"
+    setBuckets([0.24, 24], [0.7, 70]);
+    const pill = mount(<AcpQuotaToolbarPill providerName="agy" compact />);
+    const rail = mount(<AcpQuotaRailText providerName="agy" />);
+    expect(pill.host.querySelector('[data-slot="acp-quota-pill"]')?.textContent).toBe("5h 24%");
+    expect(rail.host.textContent).toBe("5h 24%");
+
+    // 7d is tighter -> shows "7d 12%"
+    setBuckets([0.85, 85], [0.12, 12]);
+    pill.rerender(<AcpQuotaToolbarPill providerName="agy" compact />);
+    rail.rerender(<AcpQuotaRailText providerName="agy" />);
+    expect(pill.host.querySelector('[data-slot="acp-quota-pill"]')?.textContent).toBe("7d 12%");
+    expect(rail.host.textContent).toBe("7d 12%");
+
+    // Same rounded percent -> lower remainingFraction wins ("7d 70%")
+    setBuckets([0.704, 70], [0.696, 70]);
+    pill.rerender(<AcpQuotaToolbarPill providerName="agy" compact />);
+    expect(pill.host.querySelector('[data-slot="acp-quota-pill"]')?.textContent).toBe("7d 70%");
+
+    // Exact tie -> preserves bucket order (shortest window first: "5h 100%")
+    setBuckets([1, 100], [1, 100]);
+    pill.rerender(<AcpQuotaToolbarPill providerName="agy" compact />);
+    expect(pill.host.querySelector('[data-slot="acp-quota-pill"]')?.textContent).toBe("5h 100%");
+  });
+
+  test("useAcpQuotaAutoRefresh and mount-triggered views skip refreshStale=1 while hidden and refresh when visible", async () => {
+    const urls: string[] = [];
+    const liveNow = Date.now();
+    const staleEntry: AcpProviderQuotaEntry = {
+      ...AGY_QUOTA_OK,
+      fetchedAt: new Date(liveNow - ACP_QUOTA_STALE_REFRESH_MS - 10_000).toISOString(),
+      buckets: [{ ...AGY_QUOTA_OK.buckets[0]!, remainingPercent: 55, resetAt: new Date(liveNow + 60 * 60_000).toISOString() }]
+    };
+    const refreshedEntry: AcpProviderQuotaEntry = {
+      ...staleEntry,
+      fetchedAt: new Date(liveNow).toISOString(),
+      buckets: [{ ...staleEntry.buckets[0]!, remainingPercent: 88 }]
+    };
+    mockFetch((call) => {
+      urls.push(call.url);
+      if (call.url.includes("refreshStale=1")) {
+        return jsonResponse({ ok: true, providers: [refreshedEntry] });
+      }
+      return jsonResponse({ ok: true, providers: [staleEntry] });
+    });
+
+    const origDescriptor = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    let visState: DocumentVisibilityState = "hidden";
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visState });
+    onCleanup(() => {
+      if (origDescriptor) Object.defineProperty(document, "visibilityState", origDescriptor);
+      else delete (document as unknown as Record<string, unknown>).visibilityState;
+    });
+
+    function Host() {
+      useAcpQuotaAutoRefresh();
+      return <AcpQuotaProviderCard providerName="agy" />;
+    }
+
+    // Mounted while hidden: only cachedOnly=1 hydrates UI; no upstream refreshStale=1 fires.
+    mount(<Host />);
+    await settleRounds(3);
+    expect(urls.some((u) => u.includes("refreshStale=1"))).toBe(false);
+
+    // Switching back to visible triggers refreshStale=1 for stale entries.
+    visState = "visible";
+    act(() => {
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    await settleUntil(() => urls.some((u) => u.includes("refreshStale=1")), "refreshStale runs when visible");
+    expect(urls.some((u) => u.includes("cachedOnly=1"))).toBe(true);
+    await settleUntil(
+      () => {
+        const cur = useAcpQuotaStore.getState().byProvider.agy;
+        return cur?.status === "ok" && cur.buckets[0]?.remainingPercent === 88;
+      },
+      "store updated with refreshed quota"
+    );
   });
 });

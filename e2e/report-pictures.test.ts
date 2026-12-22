@@ -13,7 +13,7 @@ import { waitFor } from "./helpers/wait.js";
 /**
  * A report's pictures through the compiled server: on a desktop a picture in
  * the report's panel tab opens over the whole page, pages with the arrow keys
- * (round to the first), and Esc closes it leaving the report's tab; a picture
+ * (stopping at the ends), and Esc closes it leaving the report's tab; a picture
  * in a link to a picture opens there too; on a phone the report comes up over
  * the chat and a picture over it, which × closes, leaving the report.
  */
@@ -81,10 +81,10 @@ async function open(viewport: { width: number; height: number }): Promise<Page> 
 const report = (page: Page) => page.frameLocator('iframe[title="Garden planner screens"]');
 const lightbox = (page: Page) => page.locator('[role="dialog"]').filter({ has: page.locator('[data-slot="lightbox-count"]') });
 const counter = (page: Page) => page.locator('[data-slot="lightbox-count"]');
-const shownSrc = (page: Page) => lightbox(page).locator("img").getAttribute("src");
+const shownSrc = (page: Page) => lightbox(page).locator('img[data-slot="lightbox-image"]').getAttribute("src");
 const still = (page: Page) => page.waitForFunction(() => document.getAnimations().every((a) => a.playState !== "running"), undefined, { timeout: 5_000 });
 
-test("desktop: a report's picture opens over the whole page, pages round with the arrow keys, and Esc leaves the report's tab", async () => {
+test("desktop: a report's picture opens over the whole page, pages with the arrow keys stopping at the ends, and Esc leaves the report's tab", async () => {
   const page = await open({ width: 1440, height: 900 });
   try {
     await waitFor(report(page).locator("#a"), { timeout: 15_000 });
@@ -109,8 +109,14 @@ test("desktop: a report's picture opens over the whole page, pages round with th
     expect(await shownSrc(page)).toContain("shots/b-full.png");
     await page.keyboard.press("ArrowRight");
     expect(await counter(page).textContent()).toBe("3 / 3 · c Bad sowing date blocked");
+    // Stops at the last picture; clicking the disabled Next arrow leaves the lightbox open.
     await page.keyboard.press("ArrowRight");
-    expect(await counter(page).textContent()).toBe("1 / 3 · a Bed added and saved");
+    expect(await counter(page).textContent()).toBe("3 / 3 · c Bad sowing date blocked");
+    const nextBtn = lightbox(page).getByRole("button", { name: "Next picture" });
+    expect(await nextBtn.isDisabled()).toBe(true);
+    const nextBox = await nextBtn.boundingBox();
+    await page.mouse.click(nextBox!.x + nextBox!.width / 2, nextBox!.y + nextBox!.height / 2);
+    expect(await counter(page).textContent()).toBe("3 / 3 · c Bad sowing date blocked");
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => document.querySelector('[data-slot="lightbox-count"]') === null, undefined, { timeout: 5_000 });
     // The report's tab is still open, beside the chat.

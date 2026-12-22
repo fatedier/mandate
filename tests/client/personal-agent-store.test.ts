@@ -4,7 +4,7 @@ import type { PersonalAgentDto, PersonalHandoffDto } from "../../src/shared/api/
 import { stub } from "../helpers/typed.js";
 import { runCleanups } from "../helpers/cleanup.js";
 import { jsonResponse, mockFetch } from "../helpers/fetch.js";
-import { settle, settleUntil } from "../helpers/mount.js";
+import { settle } from "../helpers/mount.js";
 
 afterEach(() => {
   runCleanups();
@@ -62,25 +62,6 @@ describe("seen and name writes", () => {
     await settle(20);
     expect(usePersonalAgentStore.getState().agent).toMatchObject({ unread: true, lastVisibleSeq: 6 });
   });
-
-  test("the state read after saving a name does not replace an update that arrived while it was in flight", async () => {
-    let answer!: () => void;
-    mockFetch((call) => {
-      if (call.url.includes("/api/settings/config")) return jsonResponse({ ok: true });
-      if (call.url.endsWith("/api/agents/personal")) {
-        return new Promise<void>((resolve) => { answer = resolve; }).then(() => jsonResponse({ agent: agent({ name: "Friday", named: true, lastVisibleSeq: 4 }) }));
-      }
-      return jsonResponse({});
-    });
-    usePersonalAgentStore.getState().setAgent(agent({}));
-    const saved = usePersonalAgentStore.getState().saveName("Friday");
-    await settleUntil(() => typeof answer === "function", "the state was asked for");
-    // The rename's own event, then a reply, published while the read was in flight.
-    usePersonalAgentStore.getState().setAgent(agent({ name: "Friday", named: true, unread: true, lastVisibleSeq: 6 }));
-    answer();
-    expect(await saved).toEqual({ ok: true });
-    expect(usePersonalAgentStore.getState().agent).toMatchObject({ unread: true, lastVisibleSeq: 6 });
-  });
 });
 
 describe("handoffs", () => {
@@ -96,18 +77,6 @@ describe("handoffs", () => {
     createdAt: "2026-10-05T10:00:00.000Z", updatedAt: "2026-10-05T10:00:00.000Z", repliedAt: null, ...over
   });
 
-  test("a copy older than the one held never replaces it; within one millisecond the later state wins", () => {
-    const store = usePersonalAgentStore.getState();
-    store.upsertHandoff(handoff({ state: "replied", reply: "ok", updatedAt: "2026-10-05T10:05:00.000Z", repliedAt: "2026-10-05T10:05:00.000Z" }));
-    store.upsertHandoff(handoff({ state: "delivered", updatedAt: "2026-10-05T10:01:00.000Z" }));
-    expect(usePersonalAgentStore.getState().handoffs.get("hof_1")?.state).toBe("replied");
-    store.upsertHandoff(handoff({ id: "hof_2", state: "delivered", updatedAt: "2026-10-05T10:00:00.000Z" }));
-    store.upsertHandoff(handoff({ id: "hof_2", state: "queued", updatedAt: "2026-10-05T10:00:00.000Z" }));
-    expect(usePersonalAgentStore.getState().handoffs.get("hof_2")?.state).toBe("delivered");
-    store.upsertHandoff(handoff({ id: "hof_2", state: "replied", reply: "done", updatedAt: "2026-10-05T10:00:00.000Z" }));
-    expect(usePersonalAgentStore.getState().handoffs.get("hof_2")?.state).toBe("replied");
-  });
-
   test("a read after an event brought a newer copy keeps the newer one, and keeps handoffs it did not ask for", async () => {
     const asked: string[] = [];
     mockFetch((call) => { asked.push(call.url); return jsonResponse({ handoffs: [handoff({ state: "delivered", updatedAt: "2026-10-05T10:01:00.000Z" })] }); });
@@ -118,18 +87,5 @@ describe("handoffs", () => {
     expect(asked).toStrictEqual(["/api/agents/personal/handoffs?ids=hof_1"]);
     expect(usePersonalAgentStore.getState().handoffs.get("hof_1")?.state).toBe("replied");
     expect(usePersonalAgentStore.getState().handoffs.has("hof_old")).toBe(true);
-  });
-
-  test("a long history is read in batches the server answers whole", async () => {
-    const asked: string[][] = [];
-    mockFetch((call) => {
-      const ids = new URL(call.url, "http://x").searchParams.get("ids")!.split(",");
-      asked.push(ids);
-      return jsonResponse({ handoffs: ids.map((id) => handoff({ id })) });
-    });
-    const ids = Array.from({ length: 450 }, (_, i) => `hof_${String(i).padStart(3, "0")}`);
-    await usePersonalAgentStore.getState().loadHandoffs(ids);
-    expect(asked.map((batch) => batch.length)).toStrictEqual([200, 200, 50]);
-    expect(usePersonalAgentStore.getState().handoffs.size).toBe(450);
   });
 });

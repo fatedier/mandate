@@ -1,5 +1,6 @@
 import { toolReviewAvailable } from "../../config/model-resolution.js";
 import { getCodexAuthStatus, type CodexAuthStorage } from "../codex/codex-auth-store.js";
+import { getCindyAuthStatus, type CindyAuthStorage } from "../cindy/cindy-auth-store.js";
 import { loadConfig, type AgentRoute, type Config, type JsonObject } from "../../config.js";
 import type { JsonStore } from "../../platform/storage/json-store.js";
 import type {
@@ -8,14 +9,19 @@ import type {
   SettingsConfigPayload,
   VoiceProviderType
 } from "../../../shared/settings.js";
-import { providerBilling, sanitizeProviderProxy } from "../../../shared/settings.js";
+import {
+  cindyProtocolForWireApi,
+  fallbackCindyModelProtocol,
+  orderedProviderEntries,
+  providerBilling,
+  providerSupportsOrganizationId,
+  sanitizeProviderProxy
+} from "../../../shared/settings.js";
+import { cindyModelApi } from "../../config/cindy-model-apis.js";
 import { hasExplicitAgentSelection } from "../../config/model-resolution.js";
 import { isRecord } from "../../../shared/guards.js";
 import { webSearchSettings } from "../web/web-search-settings.js";
 import { notificationsSettings } from "../notifications/notifications-settings.js";
-import { DEFAULT_CONFIG } from "../../config/defaults.js";
-import { startOverrides } from "../../config/start-overrides.js";
-import { normalizeLogLevel } from "../../platform/logger.js";
 import { flatFromFile } from "../../config/file-layout.js";
 import type { AppSettingsStore } from "./app-settings-store.js";
 
@@ -24,6 +30,7 @@ interface SettingsPayloadDeps {
   configStore?: JsonStore<JsonObject>;
   appSettingsStore?: Pick<AppSettingsStore, "getSection">;
   codexAuthStore?: CodexAuthStorage;
+  cindyAuthStore?: CindyAuthStorage;
 }
 
 export function buildSettingsConfigPayload(
@@ -35,32 +42,46 @@ export function buildSettingsConfigPayload(
   // Which routes and persisted settings the store sets, in flat keys (file-layout.ts).
   // SQLite app_settings takes precedence over config.json once present.
   const dbAgent = deps.appSettingsStore?.getSection("agent") ?? null;
-  const dbLogging = deps.appSettingsStore?.getSection("logging") ?? null;
-  const rawConfig = (!dbAgent || !dbLogging) ? flatFromFile(deps.configStore?.read() ?? {}) : {};
+  const rawConfig = !dbAgent ? flatFromFile(deps.configStore?.read() ?? {}) : {};
   const rawAgent = dbAgent ?? (isRecord(rawConfig.agent) ? rawConfig.agent : {});
-  const rawLogging = dbLogging ?? (isRecord(rawConfig.logging) ? rawConfig.logging : {});
-  const persistedLogLevel = normalizeLogLevel(
-    rawLogging.level,
-    startOverrides().logLevel ? DEFAULT_CONFIG.logging.level : config.logging.level
-  );
   const modelOverrides = agentModelOverrides(config, rawAgent);
+  const orderedProviders = orderedProviderEntries(config.models.providers, config.models.providerOrder);
+  const providerOrder = orderedProviders.map(([provider]) => provider);
   const providers: Record<string, ProviderSettings> = Object.fromEntries(
-    Object.entries(config.models.providers).map(([provider, cfg]) => {
+    orderedProviders.map(([provider, cfg]) => {
       const auth =
         cfg.type === "codex"
           ? getCodexAuthStatus(provider, deps.codexAuthStore ?? undefined)
           : null;
+      const cindyAuth =
+        cfg.type === "cindy"
+          ? getCindyAuthStatus(provider, deps.cindyAuthStore ?? undefined)
+          : null;
+      const models = cfg.type === "cindy"
+        ? cfg.models.map((model) =>
+            model.kind || model.protocol
+              ? model
+              : {
+                  ...model,
+                  protocol:
+                    cindyProtocolForWireApi(cindyModelApi(provider, model.id))
+                    ?? fallbackCindyModelProtocol(model.id)
+                }
+          )
+        : cfg.models;
       const providerPayload: ProviderSettings = {
         name: cfg.name ?? provider,
         type: cfg.type as ProviderType,
         baseURL: cfg.baseURL,
         billing: providerBilling(cfg),
-        models: cfg.models,
+        models,
         apiKeyConfigured: cfg.type === "codex"
           ? (auth?.configured ?? false)
-          : cfg.type === "acp"
-            ? Boolean(cfg.acp?.command)
-            : Boolean(cfg.apiKey)
+          : cfg.type === "cindy"
+            ? (cindyAuth?.configured ?? false)
+            : cfg.type === "acp"
+              ? Boolean(cfg.acp?.command)
+              : Boolean(cfg.apiKey)
       };
       if (cfg.type !== "acp") {
         const sanitized = sanitizeProviderProxy(cfg.proxy);
@@ -71,7 +92,10 @@ export function buildSettingsConfigPayload(
         providerPayload.serviceTier = cfg.serviceTier ?? "";
         providerPayload.auth = auth ?? undefined;
       }
-      if (cfg.type === "kilo") {
+      if (cfg.type === "cindy") {
+        providerPayload.cindyAuth = cindyAuth ?? undefined;
+      }
+      if (providerSupportsOrganizationId(cfg.type)) {
         providerPayload.organizationId = cfg.organizationId ?? "";
       }
       if (cfg.type === "acp" && cfg.acp) {
@@ -79,6 +103,9 @@ export function buildSettingsConfigPayload(
         if (cfg.acp.preset === "codex") {
           providerPayload.serviceTier = cfg.serviceTier ?? "";
         }
+      }
+      if (typeof cfg.quotaPauseBelowPercent === "number") {
+        providerPayload.quotaPauseBelowPercent = cfg.quotaPauseBelowPercent;
       }
       return [provider, providerPayload];
     })
@@ -97,6 +124,7 @@ export function buildSettingsConfigPayload(
         modelFallbacks: config.models.default.modelFallbacks
       },
       providers,
+      providerOrder,
       prices: { autoUpdate: config.models.prices.autoUpdate }
     },
     agent: {
@@ -111,37 +139,18 @@ export function buildSettingsConfigPayload(
       voiceAssistantModelFallbacks: config.agent.voiceAssistantModelFallbacks,
       dreamModel: config.agent.dreamModel,
       dreamModelFallbacks: config.agent.dreamModelFallbacks,
-      extractionModel: config.agent.extractionModel,
-      extractionModelFallbacks: config.agent.extractionModelFallbacks,
-      subagentModel: config.agent.subagentModel,
-      subagentModelFallbacks: config.agent.subagentModelFallbacks,
-      pageModel: config.agent.pageModel,
-      pageModelFallbacks: config.agent.pageModelFallbacks,
-      skillReviewModel: config.agent.skillReviewModel,
-      skillReviewModelFallbacks: config.agent.skillReviewModelFallbacks,
-      decisionsEnabled: config.agent.decisionsEnabled,
-      decisionsModel: config.agent.decisionsModel,
-      decisionsModelFallbacks: config.agent.decisionsModelFallbacks,
-      managerRequestCheckModel: config.agent.managerRequestCheckModel,
-      managerRequestCheckModelFallbacks: config.agent.managerRequestCheckModelFallbacks,
-      managerRequestCheckEnabled: config.agent.managerRequestCheckEnabled,
-      managerStopCheckModel: config.agent.managerStopCheckModel,
-      managerStopCheckModelFallbacks: config.agent.managerStopCheckModelFallbacks,
-      managerStopCheckEnabled: config.agent.managerStopCheckEnabled,
-      memoryRepeatCheckModel: config.agent.memoryRepeatCheckModel,
-      memoryRepeatCheckModelFallbacks: config.agent.memoryRepeatCheckModelFallbacks,
-      memoryRepeatCheckEnabled: config.agent.memoryRepeatCheckEnabled,
+      fastModel: config.agent.fastModel,
+      fastModelFallbacks: config.agent.fastModelFallbacks,
+      decisionModel: config.agent.decisionModel,
+      judgementLlmModel: config.agent.judgementLlmModel,
+      judgementLlmModelFallbacks: config.agent.judgementLlmModelFallbacks,
+      judgementLlmFollowFast: config.agent.judgementLlmFollowFast,
       // On only while it can run: what the next save will keep.
       toolReviewEnabled: config.agent.toolReviewEnabled && toolReviewAvailable(config),
       toolReviewRules: config.agent.toolReviewRules,
-      toolReviewScreenModel: config.agent.toolReviewScreenModel,
-      toolReviewScreenModelFallbacks: config.agent.toolReviewScreenModelFallbacks,
-      toolReviewSecondLookModel: config.agent.toolReviewSecondLookModel,
-      toolReviewSecondLookModelFallbacks: config.agent.toolReviewSecondLookModelFallbacks,
       modelOverrides,
       compressionThresholdTokens: config.agent.compressionThresholdTokens,
       idleCompactionEnabled: config.agent.idleCompactionEnabled,
-      idleCompactionLeadMinutes: config.agent.idleCompactionLeadMinutes,
       idleCompactionMinTokens: config.agent.idleCompactionMinTokens,
       personalAgentName: config.agent.personalAgentName
     },
@@ -155,11 +164,17 @@ export function buildSettingsConfigPayload(
     },
     voice: (() => {
       const sanitizedProxy = sanitizeProviderProxy(config.voice.proxy);
+      const openAiProfile = config.voice.profiles.openai;
+      const qwenProfile = config.voice.profiles.qwen;
+      const sanitizedOpenAiProxy = sanitizeProviderProxy(openAiProfile.proxy);
+      const sanitizedQwenProxy = sanitizeProviderProxy(qwenProfile.proxy);
       return {
         provider: config.voice.provider,
         providerName: config.voice.providerName,
         providerType: config.voice.providerType as VoiceProviderType,
         endpoint: config.voice.endpoint,
+        region: config.voice.region,
+        workspaceId: config.voice.workspaceId,
         model: config.voice.model,
         voice: config.voice.voice,
         language: config.voice.language,
@@ -167,10 +182,41 @@ export function buildSettingsConfigPayload(
         deployment: config.voice.deployment,
         ...(sanitizedProxy.proxy ? { proxy: sanitizedProxy.proxy } : {}),
         ...(sanitizedProxy.proxyAuthConfigured ? { proxyAuthConfigured: true } : {}),
-        idleTimeoutMs: config.voice.idleTimeoutMs,
+        delegationMode: config.voice.delegationMode,
+        delegationModel: config.voice.delegationModel,
+        delegationReasoningEffort: config.voice.delegationReasoningEffort,
+        delegationWebSearch: config.voice.delegationWebSearch,
         maxSessionMs: config.voice.maxSessionMs,
-        contextMessageCount: config.voice.contextMessageCount,
-        apiKeyConfigured: Boolean(config.voice.apiKey)
+        apiKeyConfigured: Boolean(config.voice.apiKey),
+        profiles: {
+          openai: {
+            endpoint: openAiProfile.endpoint,
+            model: openAiProfile.model,
+            voice: openAiProfile.voice,
+            baseURL: openAiProfile.baseURL,
+            deployment: openAiProfile.deployment,
+            ...(sanitizedOpenAiProxy.proxy ? { proxy: sanitizedOpenAiProxy.proxy } : {}),
+            ...(sanitizedOpenAiProxy.proxyAuthConfigured ? { proxyAuthConfigured: true } : {}),
+            delegationMode: openAiProfile.delegationMode,
+            delegationModel: openAiProfile.delegationModel,
+            delegationReasoningEffort: openAiProfile.delegationReasoningEffort,
+            delegationWebSearch: openAiProfile.delegationWebSearch,
+            apiKeyConfigured: Boolean(openAiProfile.apiKey)
+          },
+          qwen: {
+            region: qwenProfile.region,
+            workspaceId: qwenProfile.workspaceId,
+            baseURL: qwenProfile.baseURL,
+            model: qwenProfile.model,
+            voice: qwenProfile.voice,
+            ...(sanitizedQwenProxy.proxy ? { proxy: sanitizedQwenProxy.proxy } : {}),
+            ...(sanitizedQwenProxy.proxyAuthConfigured ? { proxyAuthConfigured: true } : {}),
+            delegationMode: qwenProfile.delegationMode,
+            delegationModel: qwenProfile.delegationModel,
+            delegationWebSearch: qwenProfile.delegationWebSearch,
+            apiKeyConfigured: Boolean(qwenProfile.apiKey)
+          }
+        }
       };
     })(),
     webSearch: webSearchSettings(config),
@@ -178,10 +224,6 @@ export function buildSettingsConfigPayload(
     retention: {
       chatMaxTableBytes: config.retention.chatMaxTableBytes,
       chatToolResultHeadChars: config.retention.chatToolResultHeadChars
-    },
-    logging: {
-      level: persistedLogLevel,
-      streamTrace: config.logging.streamTrace
     },
     schedules: {
       enabled: config.schedules.enabled
@@ -215,21 +257,7 @@ function agentModelOverrides(config: Config, rawAgent: JsonObject) {
     // so its override flag is read from the file rather than comparing against default.
     voiceAssistant: config.agent.voiceAssistantRouteSet,
     dream: own("dream"),
-    extraction: own("extraction"),
-    // A chain equal to the default's cannot tell set from unset, and a read
-    // of the settings holds no file (rawAgent is {} on GET, settings-routes
-    // builds its service without a store); for this route the two differ —
-    // unset, a subagent runs on the asking agent's route.
-    subagent: config.agent.subagentRouteSet,
-    // The same holds for the page updates' route.
-    page: config.agent.pageRouteSet,
-    skillReview: config.agent.skillReviewRouteSet,
-    // And for Manager request check's and Manager stop check's: unset, each runs on Decisions.
-    managerRequestCheck: config.agent.managerRequestCheckRouteSet,
-    managerStopCheck: config.agent.managerStopCheckRouteSet,
-    memoryRepeatCheck: config.agent.memoryRepeatCheckRouteSet,
-    toolReviewScreen: config.agent.toolReviewScreenRouteSet,
-    toolReviewSecondLook: config.agent.toolReviewSecondLookRouteSet
+    fast: config.agent.fastRouteSet
   };
 }
 

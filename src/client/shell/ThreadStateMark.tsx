@@ -20,7 +20,7 @@ function onBeat(event: React.AnimationEvent<SVGSVGElement>) {
  *  which sat 0.07 from the review dot (OKLab). Idle draws nothing; the slot
  *  stays, so the titles line up. A mark that comes later fades in, and a
  *  change of colour moves gently. */
-export function ThreadStateMark({ dot, idleRing = false }: { dot: ThreadDot; idleRing?: boolean }) {
+export function ThreadStateMark({ dot, idleRing = false, compact = false }: { dot: ThreadDot; idleRing?: boolean; compact?: boolean }) {
   const mark = dot === "failed" || dot === "needs_you" || dot === "decision" || dot === "result"
     ? "dot" : dot === "working" ? "pulse" : dot === "watching" ? "clock" : undefined;
   // A mark that comes later fades in; one there as the sidebar opened is
@@ -28,14 +28,14 @@ export function ThreadStateMark({ dot, idleRing = false }: { dot: ThreadDot; idl
   const [fadesIn, setFadesIn] = useState(!mark);
   if (!mark && !fadesIn) setFadesIn(true);
   return (
-    <span role="img" aria-label={`state: ${DOT_ARIA[dot]}`} data-mark={mark} className="relative inline-flex size-2.5 shrink-0 items-center justify-center">
+    <span role="img" aria-label={`state: ${DOT_ARIA[dot]}`} data-mark={mark} className={cn("relative inline-flex shrink-0 items-center justify-center", compact ? "size-2.5" : "size-4")}>
       {!mark && idleRing && (
-        <span aria-hidden data-slot="idle-ring" className="size-1.5 rounded-full border-[1.25px] border-border" />
+        <span aria-hidden data-slot="idle-ring" className="size-1.5 rounded-full border-[1.25px] border-faint/60 dark:border-border" />
       )}
       {mark && (
         // The fade is its own box's: the working dot's breath is the mark's
         // animation, and one element runs one.
-        <span className={cn("absolute inset-0", fadesIn && "animate-in fade-in-0 duration-200")}>
+        <span className={cn("relative size-2.5", fadesIn && "animate-in fade-in-0 duration-200")}>
           <svg
             viewBox="0 0 8 8"
             aria-hidden

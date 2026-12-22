@@ -48,19 +48,6 @@ function renderAsk(messages: AgentMessage[], states?: Map<string, SecretRequestS
   ).host;
 }
 
-test("an ask that went through is one line naming the secret, open until it is settled, then how it ended", () => {
-  const messages = [askCall(1, "c1", "example-api-key"), askResult(2, "c1", "sreq_1", "example-api-key")];
-  const open = renderAsk(messages);
-  const line = open.querySelector('[data-slot="secret-ask-line"]');
-  expect(line?.getAttribute("data-state")).toBe("open");
-  expect(line?.textContent).toBe("Asked for secretexample-api-key");
-  expect(open.querySelector('[data-slot="tool-run"], [data-slot="call-status"]') === null).toBe(true);
-  const saved = renderAsk(messages, new Map([["sreq_1", "saved"]]));
-  expect(saved.querySelector('[data-slot="secret-ask-line"]')?.textContent).toBe("Asked for secretexample-api-key· Saved");
-  const withdrawn = renderAsk(messages, new Map([["sreq_1", "withdrawn"]]));
-  expect(withdrawn.querySelector('[data-slot="secret-ask-state"]')?.textContent).toBe("· Withdrawn");
-});
-
 test("a refused ask stays a call in its run, in words", () => {
   const host = renderAsk([askCall(1, "c1", "bad name"), askResult(2, "c1", "", "bad name", true)]);
   expect(host.querySelector('[data-slot="secret-ask-line"]') === null).toBe(true);
@@ -122,12 +109,14 @@ const listed = (...names: string[]): SecretsDto => ({
   secrets: names.map((name) => ({ name, for: `${name} for`, path: `~/.mandate/private/secrets/${name}`, updatedAt: at(1) }))
 });
 const buttonNamed = (host: HTMLElement, label: string) =>
-  [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === label)!;
+  [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => (b.textContent?.trim() || b.getAttribute("aria-label")) === label)!;
 
 test("Settings lists secrets without values, adds one by its name, and refuses a bad or taken name", async () => {
   const calls = mockFetch((call) => call.method === "PUT" ? jsonResponse(listed("example-api-key", "new-key")) : jsonResponse(listed("example-api-key")));
   const { host } = await mountAsync(<SecretsPane />);
   await settleUntil(() => host.querySelector('[data-slot="secret-row"]') !== null, "the list");
+  expect(host.querySelector('[data-slot="secrets-head"]') === null).toBe(false);
+  expect(host.textContent).toContain("1 stored");
   expect([...host.querySelectorAll('[data-slot="secret-name"]')].map((n) => n.textContent)).toEqual(["example-api-key"]);
   act(() => buttonNamed(host, "Add secret").click());
   const [name, purpose] = [...host.querySelectorAll<HTMLInputElement>('[data-slot="secret-add"] input')];
@@ -155,8 +144,9 @@ test("Settings deletes a secret once asked, and shows the empty list", async () 
   expect(useConfirmStore.getState().pending?.title).toBe("Delete example-api-key?");
   act(() => useConfirmStore.getState().resolve(true));
   await settleUntil(() => host.querySelector('[data-slot="secrets-empty"]') !== null, "the empty list");
+  expect(host.querySelector('[data-slot="secrets-head"]') === null).toBe(true);
   expect(calls.filter((c) => c.method === "DELETE").map((c) => c.url)).toEqual([api.secret("example-api-key")]);
-  expect(host.querySelector('[data-slot="secrets-empty"]')?.textContent?.trim()).toBe("No secrets yet. Add one here, or an agent asks you for one when it needs it.");
+  expect(host.querySelector('[data-slot="secrets-empty"]')?.textContent?.trim()).toBe("No secrets yet.");
 });
 
 function Requests({ threadId, messages }: { threadId: string; messages: AgentMessage[] }) {

@@ -59,6 +59,7 @@ afterAll(() => { server?.cleanup(); });
 
 const chip = (page: Page) => page.locator(`[data-slot="task-chip"][data-task-id="${ids.task}"]`).first();
 const menu = (page: Page) => page.locator('[data-slot="chip-menu"]');
+const statusSubmenu = (page: Page) => page.locator('[data-slot="task-status-submenu"]');
 const composer = (page: Page) => page.locator("textarea").first();
 
 test("on a desktop a right-click on a task opens its menu at the pointer, and Mention writes it where the cursor was", async () => {
@@ -74,11 +75,18 @@ test("on a desktop a right-click on a task opens its menu at the pointer, and Me
     const point = { x: box.x + 8, y: box.y + box.height / 2 };
     await page.mouse.click(point.x, point.y, { button: "right" });
     await waitFor(menu(page));
-    expect(await menu(page).locator('[role="menuitem"]').allTextContents()).toEqual(["Mention", "Open"]);
+    expect(await menu(page).locator('[role="menuitem"]').allTextContents()).toEqual(["Mention", "Open", "Bookmark", "Status"]);
+    expect(await statusSubmenu(page).count()).toBe(0);
     // Where it was asked for, and all of it on the screen.
     const at = (await menu(page).boundingBox())!;
     expect(Math.abs(at.x - point.x)).toBeLessThan(12);
     expect(at.x + at.width <= 1280 && at.y + at.height <= 800).toBe(true);
+    await menu(page).locator('[data-slot="task-status-trigger"]').hover();
+    await waitFor(statusSubmenu(page));
+    expect(await statusSubmenu(page).locator('[role="menuitemradio"]').allTextContents()).toEqual([
+      "Backlog", "Todo", "In progress", "In review", "Done", "Cancelled"
+    ]);
+    expect(await statusSubmenu(page).locator('[data-slot="task-status-item"][data-status="todo"]').getAttribute("aria-checked")).toBe("true");
     await look(page, "chip-menu-desktop");
     await menu(page).locator('[role="menuitem"]', { hasText: "Mention" }).click();
     await waitUntil(async () => (await composer(page).inputValue()) === `Ask about @${TASK} first`, { label: "the task was written at the cursor" });
@@ -127,16 +135,62 @@ test("on a phone a long press opens the same menu with rows a finger can take, a
     await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     // Its layout height: the menu opens from 95% scale, which a bounding box would measure.
     const rows = await menu(page).locator('[role="menuitem"]').evaluateAll((items) => items.map((item) => [item.textContent, (item as HTMLElement).offsetHeight]));
-    expect(rows.map(([words]) => words)).toEqual(["Mention", "Open"]);
+    expect(rows.map(([words]) => words)).toEqual(["Mention", "Open", "Bookmark", "Status"]);
     expect(rows.every(([, height]) => Number(height) >= 44)).toBe(true);
+    expect(await statusSubmenu(page).count()).toBe(0);
     const at = (await menu(page).boundingBox())!;
     expect(at.x >= 0 && at.x + at.width <= 390 && at.y + at.height <= 844).toBe(true);
     expect(new URL(page.url()).pathname).toBe(`/threads/${ids.thread}`);
     await look(page, "chip-menu-phone");
     await menu(page).locator('[role="menuitem"]', { hasText: "Mention" }).tap();
     await waitUntil(async () => (await composer(page).inputValue()) === `@${TASK} `, { label: "the task was written in the composer" });
+    await waitFor(menu(page), { state: "detached" });
     expect(new URL(page.url()).pathname).toBe(`/threads/${ids.thread}`);
+
+    // Re-open on phone with an off-center press (where neither left nor right
+    // of the parent menu alone fits a 142px submenu), tap Status, and verify
+    // the submenu stays completely inside the viewport before tapping a status.
+    const box2 = (await chip(page).boundingBox())!;
+    const point2 = { x: Math.min(115, box2.x + box2.width - 8), y: box2.y + box2.height / 2 };
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point2] });
+    await waitFor(menu(page).and(page.locator('[data-state="open"]')));
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await menu(page).locator('[data-slot="task-status-trigger"]').tap();
+    await waitFor(statusSubmenu(page));
+    await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => {}))));
+    const statusRows = await statusSubmenu(page).locator('[role="menuitemradio"]').evaluateAll((items) => items.map((item) => [item.textContent, (item as HTMLElement).offsetHeight]));
+    expect(statusRows.map(([words]) => words)).toEqual(["Backlog", "Todo", "In progress", "In review", "Done", "Cancelled"]);
+    expect(statusRows.every(([, height]) => Number(height) >= 44)).toBe(true);
+    const subBox = (await statusSubmenu(page).boundingBox())!;
+    expect(subBox.x >= 0 && subBox.x + subBox.width <= 390 && subBox.y + subBox.height <= 844).toBe(true);
+    await statusSubmenu(page).locator('[role="menuitemradio"]', { hasText: "In progress" }).tap();
+    await waitUntil(async () => (await chip(page).locator('[data-slot="task-status-icon"]').getAttribute("data-status")) === "progress", {
+      label: "the task chip updated its status to progress"
+    });
+    expect(new URL(page.url()).pathname).toBe(`/threads/${ids.thread}`);
+
+    // Narrow 320px phone viewport with an off-center press near x=80 keeps the submenu onscreen too.
+    await page.setViewportSize({ width: 320, height: 844 });
+    const box3 = (await chip(page).boundingBox())!;
+    const point3 = { x: Math.min(80, box3.x + box3.width - 8), y: box3.y + box3.height / 2 };
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point3] });
+    await waitFor(menu(page).and(page.locator('[data-state="open"]')));
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await menu(page).locator('[data-slot="task-status-trigger"]').tap();
+    await waitFor(statusSubmenu(page));
+    await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => {}))));
+    const subBox320 = (await statusSubmenu(page).boundingBox())!;
+    expect(subBox320.x >= 0 && subBox320.x + subBox320.width <= 320 && subBox320.y + subBox320.height <= 844).toBe(true);
+    await statusSubmenu(page).locator('[role="menuitemradio"]', { hasText: "Done" }).tap();
+    await waitUntil(async () => (await chip(page).locator('[data-slot="task-status-icon"]').getAttribute("data-status")) === "done", {
+      label: "the task chip updated its status to done on a 320px viewport"
+    });
   } finally {
+    await fetch(`${server.baseUrl}/api/task-board/tasks/${ids.task}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ status: "todo" })
+    }).catch(() => {});
     await context.close();
   }
 }, 20_000);
@@ -205,7 +259,7 @@ test("sidebar thread row menu offers Mention instead of Compact now on conversat
     await otherTrigger.focus();
     await page.keyboard.press("ArrowDown");
     const items = page.locator('[role="menu"][data-state="open"] [role="menuitem"]');
-    expect(await items.allTextContents()).toEqual(["Open beside Juno", "Rename", "Mention", "Archive thread"]);
+    expect(await items.allTextContents()).toEqual(["Bookmark", "Open beside Juno", "Rename", "Mark as long-lived", "Mention", "Archive thread"]);
     await items.filter({ hasText: "Mention" }).focus();
     await page.keyboard.press("Enter");
     await waitUntil(async () => (await composer(page).inputValue()) === `@${OTHER_THREAD} `, { label: "the sidebar thread was mentioned" });
@@ -218,7 +272,7 @@ test("sidebar thread row menu offers Mention instead of Compact now on conversat
     const selfTrigger = page.getByRole("button", { name: "Actions for Weekend bake" });
     await selfTrigger.focus();
     await page.keyboard.press("ArrowDown");
-    expect(await items.allTextContents()).toEqual(["Open beside Juno", "Rename", "Archive thread"]);
+    expect(await items.allTextContents()).toEqual(["Bookmark", "Open beside Juno", "Rename", "Mark as long-lived", "Archive thread"]);
     await page.keyboard.press("Escape");
 
     // Thread page header ⋯ still keeps Compact now.
@@ -231,7 +285,7 @@ test("sidebar thread row menu offers Mention instead of Compact now on conversat
     await waitFor(otherTrigger);
     await otherTrigger.focus();
     await page.keyboard.press("ArrowDown");
-    expect(await items.allTextContents()).toEqual(["Open beside Juno", "Rename", "Archive thread"]);
+    expect(await items.allTextContents()).toEqual(["Bookmark", "Open beside Juno", "Rename", "Mark as long-lived", "Archive thread"]);
   } finally {
     await page.close();
   }
@@ -248,11 +302,22 @@ test("on a phone, Mention from the mobile nav drawer closes the drawer, inserts 
     await page.getByRole("button", { name: "Open navigation" }).tap();
     const drawer = page.locator('[data-slot="sheet-content"]');
     await waitFor(drawer);
-    const more = drawer.getByRole("button", { name: `Actions for ${OTHER_THREAD}` });
-    await waitFor(more);
-    await more.tap();
+    const rowLink = drawer.locator(`[data-thread-title="${OTHER_THREAD}"]`);
+    await waitFor(rowLink);
+    expect(await drawer.locator('[data-slot="nav-row-menu"]').first().evaluate((el) => getComputedStyle(el).display)).toBe("none");
+    const box = (await rowLink.boundingBox())!;
+    const cx = Math.round(box.x + box.width / 2);
+    const cy = Math.round(box.y + box.height / 2);
+    await rowLink.evaluate((el, pt) => {
+      el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 13, pointerType: "touch", clientX: pt.cx, clientY: pt.cy }));
+    }, { cx, cy });
     const items = page.locator('[role="menu"][data-state="open"] [role="menuitem"]');
-    expect(await items.allTextContents()).toEqual(["Open beside Juno", "Rename", "Mention", "Archive thread"]);
+    await waitFor(items.first(), { timeout: 2_000 });
+    await rowLink.evaluate((el, pt) => {
+      el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 13, pointerType: "touch", clientX: pt.cx, clientY: pt.cy }));
+      (el as HTMLElement).click();
+    }, { cx, cy });
+    expect(await items.allTextContents()).toEqual(["Bookmark", "Open beside Juno", "Rename", "Mark as long-lived", "Mention", "Archive thread"]);
     await items.filter({ hasText: "Mention" }).tap();
     await waitUntil(async () => (await drawer.count()) === 0, { label: "mobile nav drawer closed" });
     await waitUntil(async () => (await composer(page).inputValue()) === `@${OTHER_THREAD} `, { label: "thread mentioned from phone drawer" });

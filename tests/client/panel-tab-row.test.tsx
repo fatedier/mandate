@@ -45,8 +45,6 @@ function overflow(host: HTMLElement) {
 }
 
 const allTabs = (host: HTMLElement) => host.querySelector<HTMLElement>('[aria-label="All tabs"]');
-const plus = (host: HTMLElement) => host.querySelector<HTMLElement>('[aria-label="Open a thread beside Juno"]')!;
-
 async function openList(host: HTMLElement) {
   await act(async () => {
     allTabs(host)!.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
@@ -54,48 +52,6 @@ async function openList(host: HTMLElement) {
   });
   return document.querySelector<HTMLElement>('[data-slot="all-tabs-menu"]')!;
 }
-
-test("a second fixed tab follows the first, is chosen as \"second\", and is listed after it, counted", async () => {
-  const onSelect = mock((_id: string) => {});
-  const { host } = mount(
-    <PanelTabRow
-      first={{ label: "Workers", count: 2 }}
-      second={{ label: "Tasks", count: 4, dataTasksTab: true }}
-      tabs={TABS}
-      active="second"
-      onSelect={onSelect}
-      tools={null}
-      ariaLabel="Worker tabs"
-    />
-  );
-  const tabs = [...host.querySelectorAll<HTMLElement>('[role="tab"]')];
-  expect(tabs.slice(0, 2).map((tab) => [tab.textContent, tab.getAttribute("aria-selected"), tab.hasAttribute("data-tasks-tab")])).toEqual([["Workers2", "false", false], ["Tasks4", "true", true]]);
-  // Fixed: no Close.
-  expect(tabs[1]!.querySelector('[aria-label^="Close "]') === null).toBe(true);
-  act(() => { tabs[1]!.click(); });
-  expect(onSelect.mock.calls).toEqual([["second"]]);
-  overflow(host);
-  expect(allTabs(host)!.textContent).toBe(String(TABS.length + 2));
-  const menu = await openList(host);
-  expect([...menu.querySelectorAll('[role="menuitem"]')].slice(0, 2).map((el) => el.textContent)).toEqual(["Workers", "Tasks"]);
-});
-
-test("a row that fits has no list button, and its + follows the last tab", () => {
-  const { host } = render(TABS);
-  expect(allTabs(host) === null).toBe(true);
-  expect(plus(host).closest('[role="tablist"]')).not.toBeNull();
-});
-
-test("a row with more than fits gets the list button, counting its tabs, and its + leaves the scrolled tabs for the row's end", () => {
-  const { host } = render(TABS);
-  const row = overflow(host);
-  expect(allTabs(host)?.textContent).toBe("5");
-  expect(row.contains(allTabs(host))).toBe(false);
-  expect(row.contains(plus(host))).toBe(false);
-  // Before the panel's own tools.
-  const order = [...host.querySelectorAll("button")].map((b) => b.getAttribute("aria-label") ?? b.textContent);
-  expect(order.slice(-3)).toEqual(["All tabs", "Open a thread beside Juno", "Hide panel"]);
-});
 
 test("the list names every tab in full, the first and then each kind under its name, the shown one marked; choosing one shows it", async () => {
   const { host, onSelect } = render(TABS, "canvas:cnv_log");
@@ -107,7 +63,8 @@ test("the list names every tab in full, the first and then each kind under its n
     "Page",
     "# Threads", "Read replica switch",
     "# Canvases", "Payment callback retries", "Log sampling rules (shown)",
-    "# Replies", "Priorities for this week: payment retries first"
+    "# Replies", "Priorities for this week: payment retries first",
+    "Close all tabs"
   ]);
   await act(async () => { [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent === "Payment callback retries")!.click(); });
   expect(onSelect.mock.calls).toEqual([["canvas:cnv_pay"]]);
@@ -175,18 +132,6 @@ test("closing tabs from the list until the rest fit keeps the list open until it
   expect(document.activeElement?.textContent).toBe("Page");
 });
 
-test("a long name in the list wraps rather than being cut, its whole name on hover too", async () => {
-  const long = item("reply:rtab_2", "Priorities for this week: feeding the sourdough starter first, then the oven rota, then the spring menu tasting list", "Replies");
-  const { host } = render([...TABS, long]);
-  overflow(host);
-  const menu = await openList(host);
-  const name = menu.querySelector<HTMLElement>(`[data-slot="all-tabs-name"][title="${long.label}"]`)!;
-  expect(name.textContent).toBe(long.label);
-  expect(name.className.split(/\s+/)).not.toContain("truncate");
-});
-
-// Chosen with a pointer, the list leaves the focus where the pointer put it,
-// as every menu here does: no ring on its button after a click.
 test("a tab chosen from the list with a pointer leaves the focus off the list's button", async () => {
   const { host } = render(TABS);
   overflow(host);
@@ -233,14 +178,6 @@ async function openReopen(host: HTMLElement) {
   return document.querySelector<HTMLElement>('[data-slot="recently-closed-menu"]')!;
 }
 
-test("with nothing closed the row has no Reopen; with something closed it sits before the panel's tools, after the +", () => {
-  expect(reopenButton(renderReopen([]).host) === null).toBe(true);
-  const { host } = renderReopen([closedTab("canvas:cnv_pay", "Payment callback retries", 2 * MINUTE)]);
-  expect(reopenButton(host)?.getAttribute("title")).toBe("Reopen a closed tab");
-  const order = [...host.querySelectorAll("button")].map((b) => b.getAttribute("aria-label") ?? b.textContent);
-  expect(order.slice(-3)).toEqual(["Open a thread beside Juno", "Reopen a closed tab", "Hide panel"]);
-});
-
 test("Reopen lists the recently closed tabs in the order given, each with its icon, name and age; choosing one reopens it", async () => {
   const { host, onReopen } = renderReopen([
     closedTab("canvas:cnv_pay", "Payment callback retries", 2.5 * MINUTE),
@@ -279,26 +216,11 @@ function renderOrdered(tabs: PanelTabItem[], onReorder?: (id: string, overId: st
 const ordered = (id: string, label: string, order: string | undefined): PanelTabItem => ({ id, label, icon: <span />, order });
 const tabNamed = (host: HTMLElement, name: string) => [...host.querySelectorAll<HTMLElement>('[role="tab"]')].find((t) => t.textContent === name)!;
 
-test("without onReorder a row draws as before: no tab carries an order or the hold-to-drag classes", () => {
-  const { host } = renderOrdered([ordered("a", "Alpha", "pins"), ordered("b", "Beta", "open")]);
-  expect(host.querySelectorAll("[data-sort-order]")).toHaveLength(0);
-  expect(host.querySelector(".touch-manipulation") === null).toBe(true);
-});
-
-test("with onReorder each tab of an order carries it and is held, not swiped, to drag; All and a tab with no order are not", () => {
-  const { host } = renderOrdered([ordered("a", "Alpha", "pins"), ordered("b", "Beta", "open"), ordered("c", "Gamma", undefined)], () => {});
-  expect(tabNamed(host, "Alpha").dataset.sortOrder).toBe("pins");
-  expect(tabNamed(host, "Beta").dataset.sortOrder).toBe("open");
-  expect(tabNamed(host, "Gamma").dataset.sortOrder).toBeUndefined();
-  expect(tabNamed(host, "All").dataset.sortOrder).toBeUndefined();
-  for (const name of ["Alpha", "Beta"]) expect(tabNamed(host, name).className).toContain("touch-manipulation");
-  expect(tabNamed(host, "Gamma").className).not.toContain("touch-manipulation");
-});
-
 test("tabs that change while one is carried (a list read, another device) end the drag with no move", async () => {
   const onReorder = mock((_id: string, _over: string) => {});
   const tabs = [ordered("a", "Alpha", "open"), ordered("b", "Beta", "open")];
   const { host, rerender } = renderOrdered(tabs, onReorder);
+  await settle(20);
   const alpha = tabNamed(host, "Alpha");
   act(() => {
     alpha.dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 10, clientY: 10 }));
@@ -355,26 +277,8 @@ test("two tabs other than the shown one swapped round leave the row's scroll whe
   expect(row.scrollLeft).toBe(500);
 });
 
-// A pin unpinned (its tab moved among the open ones, a Close gained) can leave
-// a row that fit too wide; the row says so at once.
-test("a tab that gains a Close as it moves, with the first shown, makes the row read as overflowing at once", () => {
-  const pinned = (id: string, onClose?: () => void): PanelTabItem => ({ id, label: `term ${id}`, icon: <span />, order: onClose ? "open" : "pins", onClose });
-  const draw = (list: PanelTabItem[]) => <PanelTabRow first={{ label: "All" }} tabs={list} active="first" onSelect={() => {}} tools={null} ariaLabel="Terminals" onReorder={() => {}} />;
-  const { host, rerender } = mount(draw([pinned("b"), pinned("a", () => {})]));
-  const row = host.querySelector<HTMLElement>('[role="tablist"]')!;
-  let wide = 400;
-  Object.defineProperty(row, "clientWidth", { configurable: true, get: () => 400 });
-  Object.defineProperty(row, "scrollWidth", { configurable: true, get: () => wide });
-  act(() => { row.dispatchEvent(new window.Event("scroll")); });
-  expect(allTabs(host) === null).toBe(true);
-  wide = 900;
-  act(() => { rerender(draw([pinned("a", () => {}), pinned("b", () => {})])); });
-  expect(allTabs(host) === null).toBe(false);
-});
-
-// A right panel's tabs moved without dragging: a right-click on a tab offers
-// Move left and Move right, a place at a time within its group. Not on a
-// coarse pointer, where holding a tab starts a drag.
+// A right panel's tab context menu (Close, Mention, Bookmark): only a mouse
+// opens it, never a coarse pointer where holding a tab starts a drag.
 function radixAnchors() {
   // Radix anchors the menu at the press with a DOMRect, which the test DOM
   // keeps on its window only.
@@ -384,9 +288,14 @@ function radixAnchors() {
     onCleanup(() => { delete globals.DOMRect; });
   }
 }
-function renderMovable(onReorder: (id: string, overId: string) => void, moveMenu = true) {
+function renderWithContextMenu(contextMenu = true) {
+  const tabs: PanelTabItem[] = [
+    { ...ordered("a", "Alpha", "tabs"), onClose: () => {} },
+    { ...ordered("b", "Beta", "tabs"), onClose: () => {} },
+    { ...ordered("c", "Gamma", "tabs"), onClose: () => {} }
+  ];
   return mount(
-    <PanelTabRow first={{ label: "Page" }} tabs={[ordered("a", "Alpha", "tabs"), ordered("b", "Beta", "tabs"), ordered("c", "Gamma", "tabs")]} active="first" onSelect={() => {}} tools={null} ariaLabel="Page tabs" onReorder={onReorder} moveMenu={moveMenu} />
+    <PanelTabRow first={{ label: "Page" }} tabs={tabs} active="first" onSelect={() => {}} tools={null} ariaLabel="Page tabs" onReorder={() => {}} contextMenu={contextMenu} />
   );
 }
 async function rightClick(tab: HTMLElement) {
@@ -395,7 +304,7 @@ async function rightClick(tab: HTMLElement) {
 /** The menu a right-click opened, once it is open. */
 async function menuOf(tab: HTMLElement): Promise<HTMLElement[]> {
   await rightClick(tab);
-  await settleUntil(() => menuItems().length === 2, `the menu of ${tab.textContent}`);
+  await settleUntil(() => menuItems().length >= 2, `the menu of ${tab.textContent}`);
   return menuItems();
 }
 // A menu closed stays in the test DOM while its exit animation never ends:
@@ -413,40 +322,13 @@ const closeMenu = async () => {
   await menuGone();
 };
 
-test("with moveMenu, right-clicking a tab offers Move left and Move right; each moves it one place in its group and is disabled at the group's end", async () => {
-  radixAnchors();
-  const onReorder = mock((_id: string, _over: string) => {});
-  const { host } = renderMovable(onReorder);
-  const beta = await menuOf(tabNamed(host, "Beta"));
-  expect(beta.map((item) => item.textContent)).toEqual(["Move left", "Move right"]);
-  expect(beta.some((item) => item.hasAttribute("data-disabled"))).toBe(false);
-  await act(async () => { beta[0]!.click(); });
-  expect(onReorder.mock.calls).toEqual([["b", "a"]]);
-  await menuGone();
-  const alpha = await menuOf(tabNamed(host, "Alpha"));
-  expect(alpha.map((item) => item.hasAttribute("data-disabled"))).toEqual([true, false]);
-  await closeMenu();
-  const gamma = await menuOf(tabNamed(host, "Gamma"));
-  expect(gamma.map((item) => item.hasAttribute("data-disabled"))).toEqual([false, true]);
-  await act(async () => { gamma[0]!.click(); });
-  expect(onReorder.mock.calls).toEqual([["b", "a"], ["c", "b"]]);
-  await menuGone();
-});
-
-test("without moveMenu a right-click opens no menu", async () => {
-  radixAnchors();
-  const plain = renderMovable(() => {}, false);
-  await rightClick(tabNamed(plain.host, "Beta"));
-  await settle(20);
-  expect(document.querySelector('[role="menu"]') === null).toBe(true);
-});
-
 // A finger's hold starts a drag (and a long press is a context menu on some
 // phones): only a mouse opens the menu, whatever the screen's width or the
 // device's main pointer.
 test("a touch on a tab never opens its menu, held or with a long-press context menu; a mouse right-click does", async () => {
   radixAnchors();
-  const { host } = renderMovable(() => {});
+  const { host } = renderWithContextMenu();
+  await settle(20);
   const beta = tabNamed(host, "Beta");
   await act(async () => { beta.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerType: "touch", clientX: 10, clientY: 10 })); });
   // Past Radix's own long-press time.
@@ -457,14 +339,9 @@ test("a touch on a tab never opens its menu, held or with a long-press context m
   expect(document.querySelector('[role="menu"]') === null).toBe(true);
   await act(async () => { beta.dispatchEvent(new window.PointerEvent("pointerup", { bubbles: true, pointerType: "touch" })); });
   await act(async () => { beta.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerType: "mouse", button: 2, clientX: 10, clientY: 10 })); });
-  expect((await menuOf(beta)).map((item) => item.textContent)).toEqual(["Move left", "Move right"]);
+  const labels = (await menuOf(beta)).map((item) => item.textContent);
+  expect(labels).toEqual(["Close tab", "Close other tabs", "Close tabs to the right", "Close all tabs"]);
   await closeMenu();
-});
-
-test("a tab that can be dragged is not a bottom sheet's drag handle", () => {
-  const { host } = renderMovable(() => {});
-  expect(tabNamed(host, "Beta").hasAttribute("data-vaul-no-drag")).toBe(true);
-  expect(tabNamed(host, "Page").hasAttribute("data-vaul-no-drag")).toBe(false);
 });
 
 // Escape puts a carried tab back; the page's own Escape (a maximized pane's,
@@ -487,4 +364,119 @@ test("Escape while a tab is carried puts it back and is taken, so the page's own
   act(() => { document.body.dispatchEvent(later); });
   expect(later.defaultPrevented).toBe(false);
   await act(async () => { await new Promise((r) => setTimeout(r, 80)); });
+});
+
+test("middle-click closes a closable tab and right-click offers bulk close actions", async () => {
+  radixAnchors();
+  const closed: string[] = [];
+  const bulk: string[][] = [];
+  const tabs: PanelTabItem[] = [
+    { id: "a", label: "Alpha", icon: null, order: "tabs", onClose: () => closed.push("a") },
+    { id: "b", label: "Beta", icon: null, order: "tabs", onClose: () => closed.push("b") },
+    { id: "c", label: "Gamma", icon: null, order: "tabs", onClose: () => closed.push("c") }
+  ];
+  const { host } = mount(
+    <PanelTabRow
+      first={{ label: "Page" }}
+      tabs={tabs}
+      active="a"
+      onSelect={() => {}}
+      onReorder={() => {}}
+      contextMenu
+      onCloseMany={(ids) => bulk.push(ids)}
+      tools={null}
+      ariaLabel="Page tabs"
+    />
+  );
+
+  // Middle click closes the tab directly.
+  const beta = [...host.querySelectorAll<HTMLElement>('[role="tab"]')].find((t) => t.textContent?.includes("Beta"))!;
+  act(() => {
+    beta.dispatchEvent(new window.MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }));
+  });
+  expect(closed).toEqual(["b"]);
+
+  // Right-click menu exposes Close tab, Close other tabs, Close tabs to the right, and Close all tabs.
+  const alpha = [...host.querySelectorAll<HTMLElement>('[role="tab"]')].find((t) => t.textContent?.includes("Alpha"))!;
+  const menuItems = await menuOf(alpha);
+  expect(menuItems.map((m) => m.textContent)).toEqual(
+    expect.arrayContaining(["Close tab", "Close other tabs", "Close tabs to the right", "Close all tabs"])
+  );
+  await act(async () => {
+    menuItems.find((m) => m.textContent === "Close tabs to the right")!.click();
+  });
+  expect(bulk).toEqual([["b", "c"]]);
+  await menuGone();
+});
+
+test("Close other tabs preserves surviving tab identity and restores focus when shrinking to one tab", async () => {
+  radixAnchors();
+  function StatefulRow() {
+    const [items, setItems] = useState<PanelTabItem[]>([
+      { id: "a", label: "Alpha", icon: null, order: "tabs", onClose: () => {} },
+      { id: "b", label: "Beta", icon: null, order: "tabs", onClose: () => {} }
+    ]);
+    return (
+      <PanelTabRow
+        first={{ label: "Page" }}
+        tabs={items}
+        active="a"
+        onSelect={() => {}}
+        onReorder={() => {}}
+        contextMenu
+        onCloseMany={(ids) => setItems((current) => current.filter((item) => !ids.includes(item.id)))}
+        tools={null}
+        ariaLabel="Page tabs"
+      />
+    );
+  }
+  const { host } = mount(<StatefulRow />);
+  await settle();
+  const before = host.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')!;
+  act(() => { before.focus(); });
+  const menuItems = await menuOf(before);
+  const closeOthers = menuItems.find((m) => m.textContent === "Close other tabs")!;
+  await act(async () => { closeOthers.click(); });
+  await menuGone();
+  await settle();
+  const after = host.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')!;
+  expect(after === before).toBe(true);
+  expect(document.activeElement === after).toBe(true);
+});
+
+test("growing a reorderable tab row from one tab to two preserves focus on the focused tab", async () => {
+  function GrowingRow() {
+    const [items, setItems] = useState<PanelTabItem[]>([
+      { id: "a", label: "Alpha", icon: null, order: "tabs", onClose: () => {} }
+    ]);
+    return (
+      <>
+        <PanelTabRow
+          first={{ label: "Page" }}
+          tabs={items}
+          active="a"
+          onSelect={() => {}}
+          onReorder={() => {}}
+          tools={null}
+          ariaLabel="Page tabs"
+        />
+        <button
+          type="button"
+          data-add-tab
+          onClick={() => setItems((current) => [...current, { id: "b", label: "Beta", icon: null, order: "tabs", onClose: () => {} }])}
+        >
+          Add
+        </button>
+      </>
+    );
+  }
+  const { host } = mount(<GrowingRow />);
+  const initialTab = host.querySelector<HTMLElement>('[data-panel-tab-id="a"]')!;
+  act(() => { initialTab.focus(); });
+  expect(document.activeElement === initialTab).toBe(true);
+  act(() => { host.querySelector<HTMLButtonElement>("[data-add-tab]")!.click(); });
+  await settleUntil(() => host.querySelector('[data-panel-tab-id="b"]') !== null, "second tab mounted");
+  await settle();
+  const afterTab = host.querySelector<HTMLElement>('[data-panel-tab-id="a"]')!;
+  expect(document.activeElement === afterTab).toBe(true);
 });

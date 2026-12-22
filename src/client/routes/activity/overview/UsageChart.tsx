@@ -1,7 +1,14 @@
 import { useState } from "react";
 import { formatCalendarDay } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { cacheHitRate, formatCount, formatShare, formatTokenCount } from "../activity-model";
+import {
+  cacheHitRate,
+  formatCount,
+  formatShare,
+  formatTokenCount,
+  hasReportedOutput,
+  reportedCacheInput
+} from "../activity-model";
 import { formatUsd } from "../money";
 
 export type UsageChartMetric = "tokens" | "spend";
@@ -13,6 +20,8 @@ export interface UsageDay {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  cacheReportedInputTokens?: number;
+  outputReportedCalls?: number;
   freshInputTokens: number;
   spendMicros: number;
   expiredExtraMicros: number;
@@ -228,29 +237,43 @@ export function UsageChart({
                 : formatUsd(active.spendMicros, estimated)}
             </div>
             <div className="num mt-1.5 flex flex-col gap-0.5 border-t border-border-soft pt-1.5 text-muted-foreground">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5">
-                  <span className="size-2 rounded-[2px] bg-foreground/75" aria-hidden />
-                  Fresh input
-                </span>
-                <span>{formatTokenCount(active.freshInputTokens)}</span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5">
-                  <span className="size-2 rounded-[2px] bg-foreground/20" aria-hidden />
-                  Cache read
-                </span>
-                <span>
-                  {formatTokenCount(active.cacheReadTokens)} ({formatShare(cacheHitRate(active.inputTokens, active.cacheReadTokens))})
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5">
-                  <span className="size-2 rounded-[2px] bg-chart-1" aria-hidden />
-                  Output
-                </span>
-                <span>{formatTokenCount(active.outputTokens)}</span>
-              </div>
+              {(() => {
+                const activeCacheDenom = reportedCacheInput(active);
+                const activeCacheUnreported = activeCacheDenom === 0 && active.inputTokens > 0;
+                const activeFresh = activeCacheUnreported
+                  ? active.inputTokens
+                  : Math.max(0, activeCacheDenom - active.cacheReadTokens);
+                const activeCached = activeCacheDenom > 0 ? cacheHitRate(activeCacheDenom, active.cacheReadTokens) : null;
+                return (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5">
+                        <span className="size-2 rounded-[2px] bg-foreground/75" aria-hidden />
+                        {activeCacheUnreported ? "Input" : "Fresh input"}
+                      </span>
+                      <span>{formatTokenCount(activeFresh)}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5">
+                        <span className="size-2 rounded-[2px] bg-foreground/20" aria-hidden />
+                        Cache read
+                      </span>
+                      <span>
+                        {activeCacheUnreported
+                          ? "—"
+                          : `${formatTokenCount(active.cacheReadTokens)} (${formatShare(activeCached)})`}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5">
+                        <span className="size-2 rounded-[2px] bg-chart-1" aria-hidden />
+                        Output
+                      </span>
+                      <span>{hasReportedOutput(active) ? formatTokenCount(active.outputTokens) : "—"}</span>
+                    </div>
+                  </>
+                );
+              })()}
               <div className="flex items-center justify-between gap-2">
                 <span>Spend</span>
                 <span>

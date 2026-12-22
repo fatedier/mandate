@@ -1,4 +1,5 @@
 import { isRecord } from "@shared/guards";
+import { unwrapDeferredToolCall } from "@shared/deferred-tools";
 import type { ToolCallSpec, ToolResultSpec } from "../tool-run-summary";
 import { startedTask } from "../subagent-lines";
 
@@ -106,7 +107,11 @@ export function collectToolNames(
     if (name) panes.set(id, name);
     else panes.delete(id);
   };
-  for (const call of calls) {
+  for (const rawCall of calls) {
+    const unwrapped = unwrapDeferredToolCall(rawCall);
+    const call: ToolCallSpec = unwrapped.deferred
+      ? { toolCallId: rawCall.toolCallId, toolName: unwrapped.toolName, args: unwrapped.args }
+      : rawCall;
     const result = resultsByCallId.get(call.toolCallId);
     const ok = Boolean(result && !result.isError);
     const args = record(call.args);
@@ -279,7 +284,7 @@ export function collectToolNames(
             const title = text(entry?.title);
             if (id && title) threads.set(id, title);
           }
-        } else if (action === "send") {
+        } else if (action === "send" || action === "await_stop") {
           const handoff = record(value?.handoff);
           const id = exactId(handoff?.threadId);
           const title = text(handoff?.threadTitle) ?? text(handoff?.newThreadTitle) ?? text(args?.newThreadTitle);

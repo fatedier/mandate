@@ -395,4 +395,503 @@ describe("OpenAiLiveProvider (gpt-live-1)", () => {
       startWithError({})
     ).rejects.toThrow("network: voice socket error");
   });
+
+  test("supports server (responses) delegation handshake, function_call collection, usage reporting, and tool output submission", async () => {
+    const sock = new FakeLiveSocket();
+    const provider = new OpenAiLiveProvider({ wsFactory: () => sock });
+    const delegations: Array<{ delegationId: string; target?: string }> = [];
+    const toolBatches: Array<{ delegationId: string; cancelled?: boolean; calls: Array<{ callId: string; name: string; argumentsJson: string }> }> = [];
+    const completions: Array<{ model?: string; serviceTier?: string; status: string; hasFunctionCalls: boolean; inputTokens: number; cachedInputTokens: number; cacheWriteTokens: number; outputTokens: number; reasoningTokens: number; webSearchRequests: number; hostedWebSearchCalls?: number }> = [];
+    const errors: Array<{ kind: string; message: string }> = [];
+
+    const startPromise = provider.startSession(
+      {
+        apiKey: "sk-live-test",
+        model: "gpt-live-1.1",
+        voice: "marin",
+        language: "English",
+        systemPrompt: "Voice front rules.",
+        delegation: {
+          type: "responses",
+          model: "gpt-6-luna",
+          instructions: "Use tools accurately.",
+          reasoningEffort: "low",
+          webSearch: true,
+          tools: [
+            {
+              type: "function",
+              name: "threads",
+              description: "List threads.",
+              parameters: { type: "object", properties: { action: { type: "string" } }, required: ["action"] }
+            }
+          ]
+        }
+      },
+      noopEvents({
+        onDelegation: (d) => delegations.push({ delegationId: d.delegationId, target: d.target }),
+        onFunctionCalls: (batch) =>
+          toolBatches.push({
+            delegationId: batch.delegationId,
+            ...(batch.cancelled ? { cancelled: true } : {}),
+            calls: batch.calls.map((c) => ({ callId: c.callId, name: c.name, argumentsJson: c.argumentsJson }))
+          }),
+        onDelegationResponseComplete: (u) => completions.push(u),
+        onError: (e) => errors.push(e)
+      })
+    );
+
+    sock.emitOpen();
+    expect(sock.sent[0]!.type).toBe("session.start");
+    const sessionCfg = sock.sent[0]!.session as Record<string, unknown>;
+    expect(sessionCfg.delegation).toEqual({
+      type: "responses",
+      responses: {
+        model: "gpt-6-luna",
+        instructions: "Use tools accurately.",
+        reasoning: { effort: "low", summary: "auto" },
+        tools: [
+          { type: "web_search" },
+          {
+            type: "function",
+            name: "threads",
+            description: "List threads.",
+            parameters: { type: "object", properties: { action: { type: "string" } }, required: ["action"] },
+            strict: false
+          }
+        ]
+      }
+    });
+
+    sock.emitServer({ type: "session.started" });
+    const session = await startPromise;
+
+    sock.emitServer({
+      type: "session.delegation.created",
+      offset_ms: 3200,
+      delegation: { id: "item_del_1", type: "delegation", target: "responses" }
+    });
+    expect(delegations).toEqual([{ delegationId: "item_del_1", target: "responses" }]);
+
+    // Responses stream emits a function call followed by response.completed.
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "item_del_1",
+      event: { type: "response.created", response: { id: "resp_1", model: "gpt-6-luna", status: "in_progress" } }
+    });
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "item_del_1",
+      event: {
+        type: "response.output_item.done",
+        item: {
+          type: "web_search_call",
+          id: "ws_1",
+          status: "completed"
+        }
+      }
+    });
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "item_del_1",
+      event: {
+        type: "response.output_item.done",
+        item: {
+          type: "function_call",
+          call_id: "call_1",
+          name: "threads",
+          arguments: "{\"action\":\"list\"}"
+        }
+      }
+    });
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "item_del_1",
+      event: {
+        type: "response.completed",
+        response: {
+          id: "resp_1",
+          model: "gpt-6-luna",
+          service_tier: "priority",
+          status: "completed",
+          usage: {
+            input_tokens: 1200,
+            input_tokens_details: { cached_tokens: 800, cache_write_tokens: 400 },
+            output_tokens: 30,
+            output_tokens_details: { reasoning_tokens: 10 },
+            total_tokens: 1230
+          },
+          tool_usage: { web_search: { num_requests: 0 } }
+        }
+      }
+    });
+
+    expect(toolBatches).toEqual([
+      {
+        delegationId: "item_del_1",
+        calls: [{ callId: "call_1", name: "threads", argumentsJson: "{\"action\":\"list\"}" }]
+      }
+    ]);
+    expect(completions).toEqual([
+      expect.objectContaining({
+        model: "gpt-6-luna",
+        serviceTier: "priority",
+        status: "completed",
+        hasFunctionCalls: true,
+        inputTokens: 1200,
+        cachedInputTokens: 800,
+        cacheWriteTokens: 400,
+        outputTokens: 30,
+        reasoningTokens: 10,
+        webSearchRequests: 0,
+        hostedWebSearchCalls: 1
+      })
+    ]);
+
+    // submitToolOutputs sends response.item.create + response.create without delegation_id.
+    const sentBefore = sock.sent.length;
+    session.submitToolOutputs?.([{ callId: "call_1", output: "{\"threads\":[]}" }]);
+    expect(sock.sent.slice(sentBefore)).toEqual([
+      expect.objectContaining({
+        type: "response.item.create",
+        item: {
+          type: "function_call_output",
+          call_id: "call_1",
+          output: "{\"threads\":[]}"
+        }
+      }),
+      expect.objectContaining({ type: "response.create" })
+    ]);
+    expect("delegation_id" in sock.sent[sentBefore]!).toBe(false);
+    expect("delegation_id" in sock.sent[sentBefore + 1]!).toBe(false);
+
+    // triggerResponse: false submits response.item.create only (no response.create).
+    const sentBeforeCancel = sock.sent.length;
+    session.submitToolOutputs?.([{ callId: "call_2", output: "{\"cancelled\":true}" }], { triggerResponse: false });
+    expect(sock.sent.slice(sentBeforeCancel)).toEqual([
+      expect.objectContaining({
+        type: "response.item.create",
+        item: {
+          type: "function_call_output",
+          call_id: "call_2",
+          output: "{\"cancelled\":true}"
+        }
+      })
+    ]);
+
+    // Empty outputs with triggerResponse: true emits only response.create (deferred continuation).
+    const sentBeforeResume = sock.sent.length;
+    session.submitToolOutputs?.([], { triggerResponse: true });
+    expect(sock.sent.slice(sentBeforeResume)).toEqual([
+      expect.objectContaining({ type: "response.create" })
+    ]);
+
+    // Failed delegated response surfaces a protocol error.
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "item_del_1",
+      event: {
+        type: "response.failed",
+        response: {
+          id: "resp_2",
+          status: "failed",
+          error: { message: "Upstream delegation error" }
+        }
+      }
+    });
+    expect(errors).toEqual([{ kind: "protocol", message: "Upstream delegation error" }]);
+
+    // Nested `error` inside response.event surfaces onError and settles the delegation state.
+    const completionsBeforeNestedErr = completions.length;
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "item_del_nested_err",
+      event: {
+        type: "error",
+        error: { code: "rate_limit_exceeded", message: "Nested delegation rate limit" }
+      }
+    });
+    expect(errors.at(-1)).toEqual({ kind: "rate-limit", message: "Nested delegation rate limit" });
+    expect(completions.length).toBe(completionsBeforeNestedErr + 1);
+    expect(completions.at(-1)).toMatchObject({ status: "failed", hasFunctionCalls: false });
+
+    // Incomplete response with a previously completed function_call still emits it as cancelled so call_id is resolved.
+    const batchesBeforeIncomplete = toolBatches.length;
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "item_del_inc",
+      event: { type: "response.created", response: { id: "resp_inc", status: "in_progress" } }
+    });
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "item_del_inc",
+      event: {
+        type: "response.output_item.done",
+        item: { type: "function_call", call_id: "call_inc_1", name: "threads", arguments: "{\"action\":\"list\"}" }
+      }
+    });
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "item_del_inc",
+      event: { type: "response.incomplete", response: { id: "resp_inc", status: "incomplete" } }
+    });
+    expect(toolBatches.length).toBe(batchesBeforeIncomplete + 1);
+    expect(toolBatches.at(-1)).toEqual({
+      delegationId: "item_del_inc",
+      cancelled: true,
+      calls: [{ callId: "call_inc_1", name: "threads", argumentsJson: "{\"action\":\"list\"}" }]
+    });
+  });
+
+  test("emits onDelegationProgress events from server (responses) reasoning, web search, function calls, and output text", async () => {
+    const sock = new FakeLiveSocket();
+    const provider = new OpenAiLiveProvider({ wsFactory: () => sock });
+    const progress: Array<Record<string, unknown>> = [];
+
+    const startPromise = provider.startSession(
+      {
+        apiKey: "sk-live-test",
+        model: "gpt-live-1.1",
+        voice: "marin",
+        language: "English",
+        systemPrompt: "Voice front rules.",
+        delegation: { type: "responses", model: "gpt-6-luna", webSearch: true }
+      },
+      noopEvents({
+        onDelegationProgress: (ev) => progress.push({ ...ev })
+      })
+    );
+
+    sock.emitOpen();
+    sock.emitServer({ type: "session.started" });
+    await startPromise;
+
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "del_prog_1",
+      event: { type: "response.created", response: { id: "resp_p1", model: "gpt-6-luna" } }
+    });
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "del_prog_1",
+      event: { type: "response.reasoning_summary_text.delta", item_id: "rs_1", delta: "Checking docs first." }
+    });
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "del_prog_1",
+      event: { type: "response.reasoning_summary_text.done", item_id: "rs_1", text: "Checking docs first." }
+    });
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "del_prog_1",
+      event: {
+        type: "response.output_item.added",
+        item: { type: "web_search_call", id: "ws_1", action: { query: "mandate acp timeout" } }
+      }
+    });
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "del_prog_1",
+      event: {
+        type: "response.output_item.done",
+        item: { type: "web_search_call", id: "ws_1", status: "completed", action: { query: "mandate acp timeout" } }
+      }
+    });
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "del_prog_1",
+      event: {
+        type: "response.output_item.added",
+        item: { type: "function_call", id: "fc_1", call_id: "call_fc_1", name: "task_board" }
+      }
+    });
+    sock.emitServer({
+      type: "response.event",
+      delegation_id: "del_prog_1",
+      event: { type: "response.output_text.delta", delta: "Here is the answer." }
+    });
+
+    expect(progress).toEqual([
+      { kind: "response-started", delegationId: "del_prog_1", model: "gpt-6-luna" },
+      { kind: "reasoning-delta", delegationId: "del_prog_1", itemId: "rs_1", delta: "Checking docs first." },
+      { kind: "reasoning-done", delegationId: "del_prog_1", itemId: "rs_1", text: "Checking docs first." },
+      { kind: "web-search-started", delegationId: "del_prog_1", itemId: "ws_1", query: "mandate acp timeout" },
+      { kind: "web-search-done", delegationId: "del_prog_1", itemId: "ws_1", query: "mandate acp timeout" },
+      { kind: "function-call-started", delegationId: "del_prog_1", itemId: "fc_1", callId: "call_fc_1", name: "task_board" },
+      { kind: "responding", delegationId: "del_prog_1" }
+    ]);
+  });
+
+  test("requests reasoning.summary: auto for responses delegation (unless effort is none) and retries without summary if refused", async () => {
+    const sockets: FakeLiveSocket[] = [];
+    const provider = new OpenAiLiveProvider({
+      wsFactory: () => {
+        const s = new FakeLiveSocket();
+        sockets.push(s);
+        return s;
+      }
+    });
+
+    // 1. provider-default effort asks for summary: "auto", and transparently retries without summary when refused.
+    const startP = provider.startSession(
+      {
+        apiKey: "sk-live-test",
+        model: "gpt-live-1.1",
+        voice: "marin",
+        language: "English",
+        systemPrompt: "Voice front rules.",
+        delegation: { type: "responses", model: "gpt-6-luna", reasoningEffort: "provider-default" }
+      },
+      noopEvents()
+    );
+
+    sockets[0]!.emitOpen();
+    expect((sockets[0]!.sent[0]!.session as Record<string, unknown>).delegation).toEqual({
+      type: "responses",
+      responses: { model: "gpt-6-luna", reasoning: { summary: "auto" } }
+    });
+    sockets[0]!.emitServer({
+      type: "error",
+      error: {
+        type: "invalid_request_error",
+        param: "reasoning.summary",
+        message: "Unsupported parameter: reasoning.summary requires organization verification."
+      }
+    });
+
+    // Wait a tick for the retry socket to open.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sockets).toHaveLength(2);
+    sockets[1]!.emitOpen();
+    expect((sockets[1]!.sent[0]!.session as Record<string, unknown>).delegation).toEqual({
+      type: "responses",
+      responses: { model: "gpt-6-luna" }
+    });
+    sockets[1]!.emitServer({ type: "session.started" });
+    await startP;
+
+    // 2. Explicit effort: "none" never requests summary: "auto".
+    const sockNone = new FakeLiveSocket();
+    const providerNone = new OpenAiLiveProvider({ wsFactory: () => sockNone });
+    const startNone = providerNone.startSession(
+      {
+        apiKey: "sk-live-test",
+        model: "gpt-live-1.1",
+        voice: "marin",
+        language: "English",
+        systemPrompt: "Voice front rules.",
+        delegation: { type: "responses", model: "gpt-6-luna", reasoningEffort: "none" }
+      },
+      noopEvents()
+    );
+    sockNone.emitOpen();
+    expect((sockNone.sent[0]!.session as Record<string, unknown>).delegation).toEqual({
+      type: "responses",
+      responses: { model: "gpt-6-luna", reasoning: { effort: "none" } }
+    });
+    sockNone.emitServer({ type: "session.started" });
+    await startNone;
+
+    // 3. Post-handshake asynchronous reasoning.summary refusal triggers onClose("reasoning-summary-refused")
+    // and disables summary on the subsequent session open.
+    const asyncSockets: FakeLiveSocket[] = [];
+    const closedReasons: string[] = [];
+    const errorsAfterStart: unknown[] = [];
+    const flushedTranscripts: Array<{ speaker: string; text: string; isFinal: boolean }> = [];
+    const asyncProvider = new OpenAiLiveProvider({
+      wsFactory: () => {
+        const s = new FakeLiveSocket();
+        asyncSockets.push(s);
+        return s;
+      }
+    });
+    const asyncStart1 = asyncProvider.startSession(
+      {
+        apiKey: "sk-live-test",
+        model: "gpt-live-1.1",
+        voice: "marin",
+        language: "English",
+        systemPrompt: "Voice front rules.",
+        delegation: { type: "responses", model: "gpt-6-luna", reasoningEffort: "low" }
+      },
+      noopEvents({
+        onTranscript: (t) => flushedTranscripts.push({ speaker: t.speaker, text: t.text, isFinal: t.isFinal }),
+        onClose: (r) => closedReasons.push(r),
+        onError: (e) => errorsAfterStart.push(e)
+      })
+    );
+    asyncSockets[0]!.emitOpen();
+    asyncSockets[0]!.emitServer({ type: "session.started" });
+    await asyncStart1;
+
+    asyncSockets[0]!.emitServer({ type: "session.input_transcript.delta", delta: "Check open tasks" });
+    asyncSockets[0]!.emitServer({
+      type: "error",
+      error: {
+        code: "responses_validation_failed",
+        param: "reasoning.summary",
+        message: "Unsupported parameter: reasoning.summary"
+      }
+    });
+    expect(closedReasons).toEqual(["reasoning-summary-refused"]);
+    expect(errorsAfterStart).toEqual([]);
+    expect(flushedTranscripts).toContainEqual({ speaker: "user", text: "Check open tasks", isFinal: true });
+
+    const asyncStart2 = asyncProvider.startSession(
+      {
+        apiKey: "sk-live-test",
+        model: "gpt-live-1.1",
+        voice: "marin",
+        language: "English",
+        systemPrompt: "Voice front rules.",
+        delegation: { type: "responses", model: "gpt-6-luna", reasoningEffort: "low" }
+      },
+      noopEvents()
+    );
+    asyncSockets[1]!.emitOpen();
+    expect((asyncSockets[1]!.sent[0]!.session as Record<string, unknown>).delegation).toEqual({
+      type: "responses",
+      responses: { model: "gpt-6-luna", reasoning: { effort: "low" } }
+    });
+    asyncSockets[1]!.emitServer({ type: "session.started" });
+    await asyncStart2;
+
+    // 4. Non-reasoning model rejecting parent `reasoning` parameter when effort is provider-default retries cleanly.
+    const basicSockets: FakeLiveSocket[] = [];
+    const basicProvider = new OpenAiLiveProvider({
+      wsFactory: () => {
+        const s = new FakeLiveSocket();
+        basicSockets.push(s);
+        return s;
+      }
+    });
+    const basicStart = basicProvider.startSession(
+      {
+        apiKey: "sk-live-test",
+        model: "gpt-live-1.1",
+        voice: "marin",
+        language: "English",
+        systemPrompt: "Voice front rules.",
+        delegation: { type: "responses", model: "gpt-4.1", reasoningEffort: "provider-default" }
+      },
+      noopEvents()
+    );
+    basicSockets[0]!.emitOpen();
+    basicSockets[0]!.emitServer({
+      type: "error",
+      error: {
+        type: "invalid_request_error",
+        param: "reasoning",
+        message: "Unsupported parameter: 'reasoning' is not supported with this model."
+      }
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(basicSockets).toHaveLength(2);
+    basicSockets[1]!.emitOpen();
+    expect((basicSockets[1]!.sent[0]!.session as Record<string, unknown>).delegation).toEqual({
+      type: "responses",
+      responses: { model: "gpt-4.1" }
+    });
+    basicSockets[1]!.emitServer({ type: "session.started" });
+    await basicStart;
+  });
 });

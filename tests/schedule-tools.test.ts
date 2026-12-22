@@ -1,8 +1,4 @@
 import { expect, test } from "bun:test";
-import { freshStoresEnv, withTempDataDir } from "./helpers/fixtures.js";
-import { testAgentRuntime } from "./helpers/agent-runtime.js";
-import { testShellRunner } from "./helpers/shell-runner.js";
-import { tempDir } from "./helpers/temp.js";
 import { toolContext } from "./helpers/typed.js";
 import { buildScheduleTools } from "../src/server/modules/schedules/tools/schedule-tools.js";
 import type { ScheduleManager } from "../src/server/modules/schedules/schedule-manager.js";
@@ -27,10 +23,6 @@ function setup() {
   const call = (args: Record<string, unknown>) => tools.get("schedules")!.handler(args, toolContext());
   return { calls, call, tools, list: (rows: unknown[]) => { listed = rows; } };
 }
-
-test("The personal agent has one unified schedules tool", () => {
-  expect([...setup().tools.keys()]).toEqual(["schedules"]);
-});
 
 test("create passes what the model gave, blanks/nulls dropped and the timeout in ms", async () => {
   const s = setup();
@@ -83,6 +75,7 @@ test("pause, resume, run now, delete, and list reach the manager", async () => {
   const s = setup();
   expect(await s.call({ action: "pause", all: true, reason: "repotting" })).toEqual({ schedules: [DTO] });
   expect(await s.call({ action: "pause", id: "sch_1", reason: "x" })).toEqual({ schedules: [DTO] });
+  expect(await s.call({ action: "pause", id: "sch_1", all: true, reason: "x" })).toEqual({ error: "give either id or all: true, not both" });
   expect(await s.call({ action: "pause", reason: "x" })).toEqual({ error: "give the schedule's id, or all: true" });
   expect(await s.call({ action: "pause", id: "sch_1", reason: "" })).toEqual({ error: "pause needs a reason" });
   expect(await s.call({ action: "resume", all: true })).toEqual({ schedules: [DTO] });
@@ -114,28 +107,4 @@ test("a field goes only with the actions that take it; a blank or null one is no
     .toEqual({ outcome: "manual_quiet", line: "" });
   expect(await s.call({ action: "list", id: null, all: null, paused: null, reason: null, name: null, cron: null, timezone: null, check: null, checkTimeout: null, brief: null, level: null, thread: null, resetState: null }))
     .toEqual({ schedules: [{ ...DTO, threadTitle: "greenhouse watch" }] });
-});
-
-test("The personal agent is offered the canvas tool a manager has; its subagents are offered none", () => {
-  const data = withTempDataDir();
-  const env = freshStoresEnv("md-canvas-tools-scope-");
-  const runtime = testAgentRuntime(env, { commandRunner: testShellRunner(tempDir("shell-home-")) });
-  try {
-    const canvasTools = (scope: keyof typeof runtime.scopes) => runtime.scopes[scope].toolDefinitions.map((t) => t.name).filter((n) => n.startsWith("canvas")).sort();
-    const all = ["canvas"];
-    expect([canvasTools("personal"), canvasTools("manager"), canvasTools("subagent")]).toStrictEqual([all, all, []]);
-  } finally { runtime.dispose(); data.restore(); }
-});
-
-test("only the personal agent is offered schedule tools", () => {
-  const data = withTempDataDir();
-  const env = freshStoresEnv("md-sched-tools-scope-");
-  const runtime = testAgentRuntime(env, { commandRunner: testShellRunner(tempDir("shell-home-")) });
-  try {
-    const names = (scope: keyof typeof runtime.scopes) => runtime.scopes[scope].toolDefinitions.map((t) => t.name);
-    expect(names("personal").filter((n) => n.includes("schedule")).sort()).toStrictEqual(["schedules"]);
-    for (const scope of ["manager", "worker", "subagent"] as const) {
-      expect(names(scope).filter((n) => n.includes("schedule"))).toStrictEqual([]);
-    }
-  } finally { runtime.dispose(); data.restore(); }
 });

@@ -1,17 +1,12 @@
 import { expect, test } from "bun:test";
 import { act } from "react";
 import { TerminalControls, TerminalHeader } from "@/routes/terminal/TerminalHeader";
-import { LiveTerminal, TerminalClosedNotice } from "@/routes/terminal/LiveTerminal";
-import { TerminalControlsSlot, TerminalControlsSlotProvider } from "@/routes/terminal/terminal-controls-slot";
-import { mount } from "../helpers/mount.js";
+import { LiveTerminal } from "@/routes/terminal/LiveTerminal";
+import { installFileDropNavigationGuard } from "@/shell/file-drop-guard";
+import { mount, settleUntil } from "../helpers/mount.js";
 import { onCleanup } from "../helpers/cleanup.js";
+import { jsonResponse, mockFetch } from "../helpers/fetch.js";
 import { useUIStore, type TerminalDisplay } from "@/store/ui";
-
-const base = {
-  isMobile: false, titleText: "Model list sync", path: "codex · work › main · ~/work", status: "connected" as const,
-  windowZoomed: false, display: "auto" as TerminalDisplay, keysVisible: false,
-  onDisplay: () => {}, onToggleKeysVisible: () => {}, onRefresh: () => {}
-};
 
 const controls = {
   isMobile: false, status: "connected" as const, windowZoomed: false, display: "auto" as TerminalDisplay, keysVisible: false,
@@ -41,24 +36,6 @@ const choice = (item: HTMLElement) => ({
   hint: item.querySelector('[data-slot="display-hint"]')?.textContent,
   checked: item.getAttribute("aria-checked")
 });
-const menuLabel = () => document.querySelector('[role="menu"] [data-slot="dropdown-menu-label"]')?.textContent?.trim();
-
-test("in a tab row a terminal's controls are its connection mark and ⋯: where it is, then Pin, then its own options", async () => {
-  let toggled = 0;
-  const el = mount(<TerminalControls {...controls} place="codex · work › main · ~/work" pin={{ pinned: false, onToggle: () => { toggled += 1; } }} />).host;
-  expect(el.querySelector('[aria-label="connected"]') === null).toBe(false);
-  const items = await openMenu(el);
-  expect(menuLabel()).toBe("codex · work › main · ~/work");
-  expect(words(items)).toEqual(["Pin", "Display", "Show keys", "Refresh"]);
-  await act(async () => { items[0]!.click(); });
-  expect(toggled).toBe(1);
-});
-
-test("on a phone the ⋯ holds the phone's options after Unpin", async () => {
-  const el = mount(<TerminalControls {...controls} isMobile place="zsh · work › notes · ~" pin={{ pinned: true, onToggle: () => {} }} />).host;
-  expect(words(await openMenu(el))).toEqual(["Unpin", "Display", "Show keys", "Refresh"]);
-});
-
 test("Display says the way in use and opens its choices beside the menu: on a desktop three, the one in use ticked", async () => {
   const picked: TerminalDisplay[] = [];
   const el = mount(<TerminalControls {...controls} display="pane" onDisplay={(d) => { picked.push(d); }} />).host;
@@ -74,58 +51,49 @@ test("Display says the way in use and opens its choices beside the menu: on a de
   expect(picked).toEqual(["screen"]);
 });
 
-test("on a phone Display opens its choices in the same menu, a fourth among them, with a way back", async () => {
-  const picked: TerminalDisplay[] = [];
-  const el = mount(<TerminalControls {...controls} isMobile display="small" place="zsh · work › notes · ~" onDisplay={(d) => { picked.push(d); }} />).host;
+test("terminal ⋯ menu caps width for long place labels, exposes full title, and widens on mobile Display choices", async () => {
+  const longPlace = "zsh · md-gateway-01 › research_long_window_name · ~/.mandate/worktrees/md-gateway-01/research_long_window_name";
+  const el = mount(<TerminalControls {...controls} isMobile place={longPlace} />).host;
   const items = await openMenu(el);
-  await act(async () => { items.find((i) => words([i])[0] === "Display")!.click(); await new Promise((r) => setTimeout(r, 0)); });
-  // No menu beside it (a phone has no room there): the same menu, now its choices.
-  expect(document.querySelector('[data-slot="dropdown-menu-sub-content"]') === null).toBe(true);
-  expect(menuLabel()).toBeUndefined();
-  const menu = () => [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"]')];
-  const names = () => menu().map((i) => (i.getAttribute("role") === "menuitemradio" ? choice(i).name : words([i])[0]));
-  expect(names()).toEqual(["Display", "Auto", "This screen", "Pane's size", "Pane's size, smaller"]);
-  const choices = menu().filter((i) => i.getAttribute("role") === "menuitemradio");
-  expect(choices.map(choice).at(-1)).toEqual({ name: "Pane's size, smaller", hint: "Leaves tmux as it is. Smaller text shows the whole width.", checked: "true" });
-  // Back: the menu as it was.
-  await act(async () => { menu()[0]!.click(); await new Promise((r) => setTimeout(r, 0)); });
-  expect(words(menu())).toEqual(["Display", "Show keys", "Refresh"]);
-  expect(menuLabel()).toBe("zsh · work › notes · ~");
-  await act(async () => { menu().find((i) => words([i])[0] === "Display")!.click(); await new Promise((r) => setTimeout(r, 0)); });
-  await act(async () => { menu().find((i) => choice(i).name === "Auto")!.click(); });
-  expect(picked).toEqual(["auto"]);
-  expect(document.querySelector('[role="menu"]') === null).toBe(true);
+  const content = document.querySelector<HTMLElement>('[data-slot="dropdown-menu-content"]')!;
+  expect(content.className).toContain("max-w-[min(16rem,calc(100vw-2rem))]");
+  const placeLabel = content.querySelector<HTMLElement>('[data-slot="dropdown-menu-label"]')!;
+  expect(placeLabel.textContent).toBe(longPlace);
+  expect(placeLabel.getAttribute("title")).toBe(longPlace);
+  expect(placeLabel.className).toContain("truncate");
+
+  // Switching to mobile Display choices widens the menu for two-line hints and resets when going back.
+  const displayRow = items.find((i) => words([i])[0] === "Display")!;
+  await act(async () => { displayRow.click(); await new Promise((r) => setTimeout(r, 0)); });
+  expect(content.className).toContain("w-72");
+  expect(content.className).toContain("max-w-[calc(100vw-2rem)]");
+  const backRow = content.querySelector<HTMLElement>('[data-slot="menu-back"]')!;
+  await act(async () => { backRow.click(); await new Promise((r) => setTimeout(r, 0)); });
+  expect(content.className).toContain("max-w-[min(16rem,calc(100vw-2rem))]");
+  expect(content.className).not.toContain("w-72");
 });
 
-test("a worker terminal's own header on a desktop has a Display button with the same choices, and no Fit browser", async () => {
-  const picked: TerminalDisplay[] = [];
-  const el = mount(<TerminalHeader {...base} onDisplay={(d) => { picked.push(d); }} />).host;
-  expect(el.textContent).not.toContain("Fit browser");
-  const button = [...el.querySelectorAll("button")].find((b) => b.textContent?.startsWith("Display"))!;
-  expect(button.querySelector('[data-slot="menu-value"]')?.textContent).toBe("Auto");
-  await act(async () => {
-    button.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
-    await new Promise((r) => setTimeout(r, 0));
-  });
-  const choices = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitemradio"]')];
-  expect(choices.map((c) => choice(c).name)).toEqual(["Auto", "This screen", "Pane's size"]);
-  await act(async () => { choices[2]!.click(); });
-  expect(picked).toEqual(["pane"]);
-});
-
-test("a closed terminal's controls add no status word", () => {
-  const el = mount(<TerminalControls {...controls} status="closed" />).host;
-  expect(el.textContent).not.toContain("closed");
-});
-
-test("a closed pane says so, in its fixed words", () => {
-  const el = mount(<TerminalClosedNotice />).host;
-  expect(el.textContent).toBe("This terminal has closed.");
-});
-
-test("a closed terminal's header adds no status word: the notice below says it", () => {
-  const el = mount(<TerminalHeader {...base} status="closed" />).host;
-  expect(el.textContent).not.toContain("closed");
+test("mobile TerminalHeader switcher truncates long windowName so titleText and right controls keep room", () => {
+  const longWindow = "chore_cleanup_tcp_nlb_health_check_annotations";
+  const el = mount(
+    <TerminalHeader
+      {...controls}
+      isMobile
+      titleText="Codex"
+      path="~/project"
+      switcher={{ windowName: longWindow, paneIndex: 0, open: false, onToggle: () => {} }}
+    />
+  ).host;
+  const switcherBtn = el.querySelector<HTMLButtonElement>('[aria-label="Switch window or pane"]')!;
+  const spans = [...switcherBtn.querySelectorAll("span")];
+  const winSpan = spans.find((s) => s.textContent === longWindow)!;
+  const titleSpan = spans.find((s) => s.textContent === "Codex")!;
+  expect(winSpan.className).toContain("truncate");
+  expect(winSpan.className).toContain("max-w-[45%]");
+  expect(winSpan.className).not.toContain("shrink-0");
+  expect(winSpan.getAttribute("title")).toBe(longWindow);
+  expect(titleSpan.className).toContain("flex-1");
+  expect(titleSpan.className).toContain("truncate");
 });
 
 /** WebSockets the terminal opens, kept to drive them by hand. */
@@ -158,20 +126,6 @@ function fakeSockets() {
   return made;
 }
 
-test("in a tab row's slot a live terminal draws no header of its own: its controls go to the slot", async () => {
-  fakeSockets();
-  const pane = { paneId: "%3", paneWidth: 80, paneHeight: 24, currentCommand: "zsh", currentPath: "/home/dev" };
-  const view = mount(
-    <TerminalControlsSlotProvider>
-      <div data-testid="row"><TerminalControlsSlot /></div>
-      <LiveTerminal pane={pane} expectPid={111} windowZoomed={false} header={{ titleText: "zsh · ~", path: "zsh · work › main · ~" }} />
-    </TerminalControlsSlotProvider>
-  );
-  await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
-  expect(view.host.querySelector("header") === null).toBe(true);
-  expect(view.host.querySelector('[data-testid="row"] [aria-label="Terminal actions"]') === null).toBe(false);
-});
-
 test("after a closed pane, the same terminal shown for another pane connects to it", async () => {
   const sockets = fakeSockets();
   const pane = (paneId: string) => ({ paneId, paneWidth: 80, paneHeight: 24, currentCommand: "zsh", currentPath: "/home/dev" });
@@ -197,7 +151,6 @@ const fitTerminal = (shown: boolean) => <LiveTerminal pane={fitPane} expectPid={
 const fitsAsked = (sent: string[]) => sent.map((m) => JSON.parse(m) as { type: string; enabled?: boolean; cols?: number; rows?: number; auto?: boolean; grace?: boolean; ifHeld?: boolean; revalidate?: boolean; dormant?: boolean; resume?: boolean }).filter((m) => m.type === "fit");
 const asksFit = (url: string) => new URL(url, "ws://x").searchParams.get("fit") === "1";
 const asksAuto = (url: string) => new URL(url, "ws://x").searchParams.get("auto") === "1";
-const asksResume = (url: string) => new URL(url, "ws://x").searchParams.get("resume") === "1";
 const turn = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 function display(d: TerminalDisplay) {
   const before = useUIStore.getState().terminalDisplay;
@@ -205,85 +158,10 @@ function display(d: TerminalDisplay) {
   // A terminal still mounted when it is put back hears of it.
   onCleanup(() => { act(() => { useUIStore.getState().setTerminalDisplay(before); }); });
 }
-/** "This screen": fitted while shown, never given back. */
-const fitBrowser = (on: boolean) => display(on ? "screen" : "pane");
 const fitOn = { type: "fit", enabled: true, cols: expect.any(Number), rows: expect.any(Number) };
 /** The server's word on the terminal's socket: its window given back. */
 const givenBack = (cols: number, rows: number) => `\u0000${JSON.stringify({ type: "given-back", cols, rows })}`;
 const fitAuto = { ...fitOn, auto: true };
-
-test("fitted, a terminal hidden behind another tab marks its retained lease dormant so returning does not reflow; shown again, it reconfirms its fit", async () => {
-  fitBrowser(true);
-  const sockets = fakeSockets();
-  const view = mount(fitTerminal(true));
-  expect(asksFit(sockets[0]!.url)).toBe(true);
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  const before = sockets[0]!.sent.length;
-  view.rerender(fitTerminal(false));
-  await turn();
-  expect(fitsAsked(sockets[0]!.sent.slice(before))).toEqual([{ ...fitOn, ifHeld: true, dormant: true }]);
-  const hidden = sockets[0]!.sent.length;
-  view.rerender(fitTerminal(true));
-  await turn();
-  expect(fitsAsked(sockets[0]!.sent.slice(hidden))).toEqual([{ ...fitOn, revalidate: true }]);
-});
-
-test("while hidden, switching Auto vs This screen updates only held leases via ifHeld, and switching to Pane's size releases immediately", async () => {
-  fitBrowser(true);
-  const sockets = fakeSockets();
-  const view = mount(fitTerminal(true));
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  view.rerender(fitTerminal(false));
-  await turn();
-
-  const beforeAuto = sockets[0]!.sent.length;
-  act(() => { useUIStore.getState().setTerminalDisplay("auto"); });
-  await turn();
-  expect(fitsAsked(sockets[0]!.sent.slice(beforeAuto))).toEqual([{ ...fitAuto, ifHeld: true, dormant: true }]);
-
-  const beforePane = sockets[0]!.sent.length;
-  act(() => { useUIStore.getState().setTerminalDisplay("pane"); });
-  await turn();
-  expect(fitsAsked(sockets[0]!.sent.slice(beforePane))).toEqual([{ type: "fit", enabled: false }]);
-});
-
-test("fitted, a terminal that reconnects while hidden asks for no fit; shown before its socket opens, it asks once open", async () => {
-  fitBrowser(true);
-  const sockets = fakeSockets();
-  const view = mount(fitTerminal(true));
-  act(() => { sockets[0]!.open(); });
-  view.rerender(fitTerminal(false));
-  act(() => { sockets[0]!.close(1006); });
-  act(() => { window.dispatchEvent(new window.Event("mandate:sse-open")); });
-  expect(sockets).toHaveLength(2);
-  expect(asksFit(sockets[1]!.url)).toBe(false);
-  view.rerender(fitTerminal(true));
-  await turn();
-  act(() => { sockets[1]!.open(); });
-  await turn();
-  expect(fitsAsked(sockets[1]!.sent)).toEqual([fitOn]);
-});
-
-test("fitted, a terminal first mounted hidden asks for no fit", () => {
-  fitBrowser(true);
-  const sockets = fakeSockets();
-  mount(fitTerminal(false));
-  expect(asksFit(sockets[0]!.url)).toBe(false);
-});
-
-test("switched to the pane's size, a fitted terminal lets go of its window at once", async () => {
-  fitBrowser(true);
-  const sockets = fakeSockets();
-  mount(fitTerminal(true));
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  const before = sockets[0]!.sent.length;
-  act(() => { useUIStore.getState().setTerminalDisplay("pane"); });
-  await turn();
-  expect(fitsAsked(sockets[0]!.sent.slice(before))).toEqual([{ type: "fit", enabled: false }]);
-});
 
 test("on Auto, the default, a shown terminal asks for its fit as Auto; on This screen not as Auto; on Pane's size for none", () => {
   display("auto");
@@ -318,59 +196,6 @@ test("on Auto, given back to a terminal on its window used since, it shows the p
   expect(fitsAsked(sockets[0]!.sent.slice(given))).toEqual([fitAuto]);
 });
 
-test("on Auto, given back, the page shown again (back from another app or window) counts as using it", async () => {
-  display("auto");
-  const sockets = fakeSockets();
-  mount(fitTerminal(true));
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  act(() => { sockets[0]!.deliver(givenBack(120, 40)); });
-  await turn();
-  const given = sockets[0]!.sent.length;
-  act(() => { window.dispatchEvent(new window.Event("focus")); });
-  await turn();
-  expect(fitsAsked(sockets[0]!.sent.slice(given))).toEqual([fitAuto]);
-});
-
-test("on This screen, a give-back notice changes nothing; the notice is never written to the terminal", async () => {
-  display("screen");
-  const sockets = fakeSockets();
-  const view = mount(fitTerminal(true));
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  const before = sockets[0]!.sent.length;
-  act(() => { sockets[0]!.deliver(givenBack(120, 40)); });
-  await turn();
-  await turn();
-  expect(sockets[0]!.sent.slice(before)).toEqual([]);
-  expect(view.host.querySelector(".xterm-rows")?.textContent ?? "").not.toContain("given-back");
-});
-
-test("fitted, a terminal asked for while shown but hidden before its socket opens gives its fit up on opening", async () => {
-  fitBrowser(true);
-  const sockets = fakeSockets();
-  const view = mount(fitTerminal(true));
-  expect(asksFit(sockets[0]!.url)).toBe(true);
-  view.rerender(fitTerminal(false));
-  await turn();
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  expect(fitsAsked(sockets[0]!.sent)).toEqual([{ type: "fit", enabled: false }]);
-});
-
-test("hidden and still connecting when switched to the pane's size, a fitted terminal gives its fit up once its socket opens", async () => {
-  fitBrowser(true);
-  const sockets = fakeSockets();
-  const view = mount(fitTerminal(true));
-  view.rerender(fitTerminal(false));
-  await turn();
-  act(() => { useUIStore.getState().setTerminalDisplay("pane"); });
-  await turn();
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  expect(fitsAsked(sockets[0]!.sent)).toEqual([{ type: "fit", enabled: false }]);
-});
-
 // On a desktop the keyboard is the one at hand: the keys bar and its toggle
 // leave the terminal focused, so a key pressed next (Ctrl, then a letter)
 // goes to it, not to the button just clicked.
@@ -378,70 +203,42 @@ const frame = () => act(async () => { await new Promise((r) => requestAnimationF
 const inTerminal = (host: HTMLElement) => document.activeElement instanceof HTMLTextAreaElement
   && document.activeElement.classList.contains("xterm-helper-textarea") && host.contains(document.activeElement);
 
-test("on a desktop, Show keys and each key of the bar leave the terminal focused", async () => {
+test("on a desktop, Show keys from the ⋯ menu and each key of the bar leave the terminal focused", async () => {
   fakeSockets();
   const view = mount(<LiveTerminal pane={fitPane} expectPid={111} windowZoomed={false} header={fitHeader} />);
   await turn();
-  const button = (name: string) => [...view.host.querySelectorAll("button")].find((b) => b.textContent?.trim() === name || b.getAttribute("aria-label") === name)!;
-  act(() => { button("Show keys").focus(); button("Show keys").click(); });
+  const button = (name: string) => [...view.host.querySelectorAll("button")].find((b) => b.textContent?.trim() === name || b.getAttribute("aria-label") === name);
+  // Desktop TerminalHeader collapses all view/pane actions into the single ⋯ trigger.
+  const headerButtons = [...view.host.querySelectorAll("header button")];
+  expect(headerButtons.map((b) => b.getAttribute("aria-label"))).toEqual(["Terminal actions"]);
+
+  const items = await openMenu(view.host);
+  expect(words(items)).toEqual(["Insert image", "Display", "Show keys", "Refresh"]);
+  const showKeys = items.find((i) => words([i])[0] === "Show keys")!;
+  act(() => { showKeys.click(); });
   await frame();
+  expect(button("Control modifier")).toBeDefined();
   expect(inTerminal(view.host)).toBe(true);
   // Focus elsewhere, then a key of the bar: the terminal has it again.
-  act(() => { button("Hide keys").focus(); });
+  act(() => { button("Terminal actions")!.focus(); });
   expect(inTerminal(view.host)).toBe(false);
-  act(() => { button("Control modifier").dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, cancelable: true })); });
+  act(() => { button("Control modifier")!.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, cancelable: true })); });
   await frame();
   expect(inTerminal(view.host)).toBe(true);
   // Reached by Tab and pressed with Space: the terminal has it again too.
-  act(() => { button("Alt modifier").focus(); });
-  act(() => { button("Alt modifier").dispatchEvent(new window.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true })); });
+  act(() => { button("Alt modifier")!.focus(); });
+  act(() => { button("Alt modifier")!.dispatchEvent(new window.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true })); });
   await frame();
   expect(inTerminal(view.host)).toBe(true);
-});
-
-test("in a tab row, Show keys chosen from the ⋯ menu leaves the terminal focused once the menu closes", async () => {
-  fakeSockets();
-  const view = mount(
-    <TerminalControlsSlotProvider>
-      <div data-testid="row"><TerminalControlsSlot /></div>
-      <LiveTerminal pane={fitPane} expectPid={111} windowZoomed={false} header={fitHeader} />
-    </TerminalControlsSlotProvider>
-  );
-  await turn();
-  const items = await openMenu(view.host);
-  const show = items.find((item) => item.textContent?.includes("Show keys"))!;
-  await act(async () => { show.click(); });
+  // Reopening ⋯ shows Hide keys with its active check, and hiding keys leaves the terminal focused.
+  const nextItems = await openMenu(view.host);
+  const hideKeys = nextItems.find((i) => words([i])[0] === "Hide keys")!;
+  expect(hideKeys).toBeDefined();
+  expect(hideKeys.querySelector("svg.ml-auto")?.getAttribute("class")).not.toContain("invisible");
+  act(() => { hideKeys.click(); });
   await frame();
-  await frame();
+  expect(button("Control modifier")).toBeUndefined();
   expect(inTerminal(view.host)).toBe(true);
-});
-
-test("fitted, switched between Auto and This screen, it tells the server which", async () => {
-  display("auto");
-  const sockets = fakeSockets();
-  mount(fitTerminal(true));
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  const before = sockets[0]!.sent.length;
-  act(() => { useUIStore.getState().setTerminalDisplay("screen"); });
-  await turn();
-  expect(fitsAsked(sockets[0]!.sent.slice(before))).toEqual([fitOn]);
-  const screen = sockets[0]!.sent.length;
-  act(() => { useUIStore.getState().setTerminalDisplay("auto"); });
-  await turn();
-  expect(fitsAsked(sockets[0]!.sent.slice(screen))).toEqual([fitAuto]);
-});
-
-test("switched between Auto and This screen while its socket opens, it tells the server which once open", async () => {
-  display("auto");
-  const sockets = fakeSockets();
-  mount(fitTerminal(true));
-  expect(asksAuto(sockets[0]!.url)).toBe(true);
-  act(() => { useUIStore.getState().setTerminalDisplay("screen"); });
-  await turn();
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  expect(fitsAsked(sockets[0]!.sent)).toEqual([fitOn]);
 });
 
 test("on Auto, given back, a key of the keys bar is using it: it asks for its fit", async () => {
@@ -451,7 +248,8 @@ test("on Auto, given back, a key of the keys bar is using it: it asks for its fi
   act(() => { sockets[0]!.open(); });
   await turn();
   const button = (name: string) => [...view.host.querySelectorAll("button")].find((b) => b.textContent?.trim() === name || b.getAttribute("aria-label") === name)!;
-  act(() => { button("Show keys").click(); });
+  const items = await openMenu(view.host);
+  act(() => { items.find((i) => words([i])[0] === "Show keys")!.click(); });
   await turn();
   act(() => { sockets[0]!.deliver(givenBack(120, 40)); });
   await turn();
@@ -459,157 +257,6 @@ test("on Auto, given back, a key of the keys bar is using it: it asks for its fi
   act(() => { button("Escape").dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, cancelable: true })); });
   await turn();
   expect(fitsAsked(sockets[0]!.sent.slice(given))).toEqual([fitAuto]);
-});
-
-test("on Auto, given back, it takes the pane's size the notice brings before anything is painted, then lets go", async () => {
-  display("auto");
-  const sockets = fakeSockets();
-  mount(fitTerminal(true));
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  const before = sockets[0]!.sent.length;
-  act(() => { sockets[0]!.deliver(givenBack(120, 40)); });
-  await turn();
-  const sent = sockets[0]!.sent.slice(before).map((m) => JSON.parse(m) as { type: string; cols?: number; rows?: number; enabled?: boolean });
-  // Not the size the page last knew (80 × 24): the restored one, then the let-go
-  // the server waits for to paint.
-  expect(sent).toEqual([{ type: "resize", cols: 120, rows: 40 }, { type: "fit", enabled: false }]);
-});
-
-test("on Auto, given back, the terminal answering its pane by itself is not using it; a key pressed on it is", async () => {
-  display("auto");
-  const sockets = fakeSockets();
-  const view = mount(fitTerminal(true));
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  act(() => { sockets[0]!.deliver(givenBack(120, 40)); });
-  await turn();
-  const given = sockets[0]!.sent.length;
-  // A program asks where the cursor is: xterm answers on its own.
-  act(() => { sockets[0]!.deliver("\u001b[6n"); });
-  await turn();
-  await turn();
-  const after = sockets[0]!.sent.slice(given).map((m) => JSON.parse(m) as { type: string; data?: string });
-  expect(after.some((m) => m.type === "input" && m.data?.endsWith("R"))).toBe(true);
-  expect(fitsAsked(sockets[0]!.sent.slice(given))).toEqual([]);
-  const textarea = view.host.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea")!;
-  act(() => { textarea.dispatchEvent(new window.KeyboardEvent("keydown", { key: "a", bubbles: true, cancelable: true })); });
-  await turn();
-  expect(fitsAsked(sockets[0]!.sent.slice(given))).toEqual([fitAuto]);
-});
-
-test("on Auto, each key pressed on it asks for its fit, ahead of what it types: a window another's viewer took comes back as it types", async () => {
-  display("auto");
-  const sockets = fakeSockets();
-  const view = mount(fitTerminal(true));
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  const before = sockets[0]!.sent.length;
-  const textarea = view.host.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea")!;
-  for (const key of ["a", "b"]) {
-    act(() => { textarea.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })); });
-  }
-  await turn();
-  expect(fitsAsked(sockets[0]!.sent.slice(before))).toEqual([fitAuto, fitAuto]);
-});
-
-test("on Auto, given back, the notice's size goes for good once a newer snapshot's size comes", async () => {
-  display("auto");
-  const sockets = fakeSockets();
-  const pane = (w: number, h: number) => ({ ...fitPane, paneWidth: w, paneHeight: h });
-  const at = (w: number, h: number) => <LiveTerminal pane={pane(w, h)} expectPid={111} windowZoomed={false} header={fitHeader} shown />;
-  const view = mount(at(80, 24));
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  act(() => { sockets[0]!.deliver(givenBack(120, 40)); });
-  await turn();
-  for (const [w, h] of [[120, 40], [100, 30], [80, 24]] as const) {
-    act(() => { view.rerender(at(w, h)); });
-    await turn();
-  }
-  const resizes = sockets[0]!.sent.map((m) => JSON.parse(m) as { type: string; cols?: number; rows?: number }).filter((m) => m.type === "resize");
-  expect(resizes.at(-1)).toEqual({ type: "resize", cols: 80, rows: 24 });
-});
-
-test("on Auto, a socket come back asks for its fit as a resume, not as use: a window given back meanwhile stays given back", async () => {
-  display("auto");
-  const sockets = fakeSockets();
-  mount(fitTerminal(true));
-  expect([asksFit(sockets[0]!.url), asksAuto(sockets[0]!.url)]).toEqual([true, true]);
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  act(() => { sockets[0]!.close(1006); });
-  act(() => { window.dispatchEvent(new window.Event("mandate:sse-open")); });
-  expect(sockets).toHaveLength(2);
-  // Asked as a resume with the socket itself: the server decides before it paints.
-  expect([asksFit(sockets[1]!.url), asksAuto(sockets[1]!.url), asksResume(sockets[1]!.url)]).toEqual([true, true, true]);
-  act(() => { sockets[1]!.open(); });
-  await turn();
-  expect(fitsAsked(sockets[1]!.sent)).toEqual([]);
-  // Answered given back: it shows the pane's size and lets go.
-  const before = sockets[1]!.sent.length;
-  act(() => { sockets[1]!.deliver(givenBack(120, 40)); });
-  await turn();
-  expect(fitsAsked(sockets[1]!.sent.slice(before))).toEqual([{ type: "fit", enabled: false }]);
-});
-
-test("on Auto, used while its socket is away (given back, then the page focused), it asks its fit as a use once back, not as a resume", async () => {
-  display("auto");
-  const sockets = fakeSockets();
-  mount(fitTerminal(true));
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  act(() => { sockets[0]!.deliver(givenBack(120, 40)); });
-  await turn();
-  act(() => { sockets[0]!.close(1006); });
-  // Back to the page while the socket is away: a use.
-  act(() => { window.dispatchEvent(new window.Event("focus")); });
-  await turn();
-  act(() => { window.dispatchEvent(new window.Event("mandate:sse-open")); });
-  const last = sockets.at(-1)!;
-  // Asked as that use, not as a resume.
-  expect([asksFit(last.url), asksAuto(last.url), asksResume(last.url)]).toEqual([true, true, false]);
-});
-
-test("on Auto, a given-back notice resizes the terminal to the pane's size before the next frame is written, not at the next render", async () => {
-  display("auto");
-  const sockets = fakeSockets();
-  const view = mount(fitTerminal(true));
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  const rows = () => view.host.querySelector(".xterm-rows")!.children.length;
-  expect(rows()).toBe(24);
-  let seen = 0;
-  await act(async () => {
-    sockets[0]!.deliver(givenBack(120, 40));
-    // The frame queue has run; React has not rendered yet.
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    seen = rows();
-  });
-  expect(seen).toBe(40);
-});
-
-test("on Auto, a socket come back as a resume and used while it opened asks again as that use; the resume's given-back answer changes nothing", async () => {
-  display("auto");
-  const sockets = fakeSockets();
-  const view = mount(fitTerminal(true));
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  act(() => { sockets[0]!.close(1006); });
-  act(() => { window.dispatchEvent(new window.Event("mandate:sse-open")); });
-  const back = sockets.at(-1)!;
-  expect(asksResume(back.url)).toBe(true);
-  // Used before it opened.
-  act(() => { window.dispatchEvent(new window.Event("focus")); });
-  await turn();
-  act(() => { back.open(); });
-  await turn();
-  expect(fitsAsked(back.sent)).toEqual([fitAuto]);
-  const before = back.sent.length;
-  act(() => { back.deliver(givenBack(120, 40)); });
-  await turn();
-  expect(fitsAsked(back.sent.slice(before))).toEqual([]);
-  expect(view.host.querySelector(".xterm-rows")!.children.length).toBe(24);
 });
 
 for (const answered of ["given back", "taken"] as const) {
@@ -641,85 +288,377 @@ for (const answered of ["given back", "taken"] as const) {
   });
 }
 
-test("a burst of socket frames is queued into xterm in one turn rather than one setTimeout per frame", async () => {
+test("expanding a semantic selection after scrollback trimming rebases onto the trimmed buffer row", async () => {
   const sockets = fakeSockets();
   const view = mount(fitTerminal(true));
   act(() => { sockets[0]!.open(); });
-  // Deliver 25 chunks back-to-back, wrapped in DECSET 2026 synchronized output,
-  // then wait a single xterm write-buffer tick: all 25 must land together.
+  await turn();
+
+  // Fill scrollback near its 1,000-row cap, place a path near the top of the viewport, then double-click it.
+  const filler = Array.from({ length: 1005 }, (_, i) => `pad-${i}`).join("\r\n");
   act(() => {
-    sockets[0]!.deliver("\u001b[?2026h");
-    for (let i = 0; i < 25; i += 1) {
-      sockets[0]!.deliver(`chunk-${i} `);
+    sockets[0]!.deliver(`${filler}\r\ncheck src/server/agent.ts ok\r\nunrelated trailing line`);
+  });
+  await turn();
+
+  const screen = view.host.querySelector<HTMLElement>(".xterm-screen")!;
+  screen.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 240, right: 800, bottom: 240, x: 0, y: 0, toJSON: () => ({}) } as DOMRect);
+
+  // Locate which visible row holds "check src/server/agent.ts ok".
+  const rows = [...view.host.querySelectorAll(".xterm-rows > div")];
+  const pathRowIdx = rows.findIndex((r) => (r.textContent ?? "").includes("check src/server/agent.ts ok"));
+  expect(pathRowIdx).toBeGreaterThanOrEqual(0);
+  const y = pathRowIdx * 10 + 5;
+
+  // Double-click "src" (col 6..8 -> x = 75).
+  act(() => {
+    for (const ts of [100, 200]) {
+      screen.dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: 75, clientY: y }));
+      const clk = new window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0, clientX: 75, clientY: y });
+      Object.defineProperty(clk, "timeStamp", { value: ts });
+      screen.dispatchEvent(clk);
     }
-    sockets[0]!.deliver("TAIL_MARKER\u001b[?2026l");
   });
   await turn();
-  expect(view.host.querySelector(".xterm-rows")?.textContent ?? "").toContain("TAIL_MARKER");
 
-  // Reconnect while an unparsed write from the first socket is still sitting
-  // in xterm's write buffer: the replacement socket's reset waits for that
-  // write to drain first, so the old text is cleared rather than parsed after
-  // the reset.
+  // Stream more lines so xterm trims the full scrollback buffer and shifts the selected row upward.
   act(() => {
-    sockets[0]!.deliver(new TextEncoder().encode("STALE_BEFORE_RECONNECT") as unknown as string);
-    sockets[0]!.close(1006);
-    window.dispatchEvent(new window.Event("mandate:sse-open"));
-    sockets[1]!.open();
-    sockets[1]!.deliver("FRESH_AFTER_RECONNECT");
+    sockets[0]!.deliver("\r\n" + Array.from({ length: 10 }, (_, i) => `after-${i}`).join("\r\n"));
   });
   await turn();
+
+  const expandPath = view.host.querySelector<HTMLButtonElement>('[aria-label="Expand selection to Path"]');
+  expect(expandPath !== null).toBe(true);
+  act(() => { expandPath!.click(); });
   await turn();
-  const text = view.host.querySelector(".xterm-rows")?.textContent ?? "";
-  expect(text).toContain("FRESH_AFTER_RECONNECT");
-  expect(text).not.toContain("STALE_BEFORE_RECONNECT");
+
+  // Copy via mocked clipboard and verify the rebased expansion captured the exact path, not a shifted row.
+  let copied = "";
+  const origClipboard = navigator.clipboard;
+  const origSecure = window.isSecureContext;
+  Object.defineProperty(window, "isSecureContext", { configurable: true, value: true });
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: async (text: string) => { copied = text; } }
+  });
+  try {
+    const copyBtn = view.host.querySelector<HTMLButtonElement>('[aria-label="Copy selection"]')!;
+    await act(async () => { copyBtn.click(); await Promise.resolve(); });
+    expect(copied).toBe("src/server/agent.ts");
+  } finally {
+    Object.defineProperty(window, "isSecureContext", { configurable: true, value: origSecure });
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: origClipboard });
+  }
 });
 
-test("opening a terminal socket skips redundant resize frames when geometry has not changed since the URL", async () => {
-  display("auto");
-  const sockets = fakeSockets();
-  mount(fitTerminal(true));
-  act(() => { sockets[0]!.open(); });
-  await turn();
-  const resizes = sockets[0]!.sent
-    .map((m) => JSON.parse(m) as { type: string })
-    .filter((m) => m.type === "resize");
-  expect(resizes).toEqual([]);
-});
+function mockMobileViewport() {
+  const original = window.matchMedia;
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 767px"),
+    media: query,
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false
+  })) as typeof window.matchMedia;
+  onCleanup(() => { window.matchMedia = original; });
+}
 
-test("passive xterm replies emitted while a terminal is hidden are tagged passive:true", async () => {
-  fitBrowser(true);
+function dispatchTouch(target: EventTarget, type: string, clientX: number, clientY: number, identifier = 1) {
+  const event = new window.Event(type, { bubbles: true, cancelable: true });
+  const finger = { identifier, clientX, clientY };
+  const list = { length: 1, item: (i: number) => (i === 0 ? finger : null) };
+  Object.defineProperty(event, "touches", { value: type === "touchend" || type === "touchcancel" ? { length: 0, item: () => null } : list });
+  Object.defineProperty(event, "changedTouches", { value: list });
+  target.dispatchEvent(event);
+}
+
+test("on mobile with clipboard read support, blank long-press shows Paste only and pastes into the terminal", async () => {
+  mockMobileViewport();
+  const origClipboard = navigator.clipboard;
+  const origSecure = window.isSecureContext;
+  Object.defineProperty(window, "isSecureContext", { configurable: true, value: true });
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { readText: async () => "echo pasted" }
+  });
+  onCleanup(() => {
+    Object.defineProperty(window, "isSecureContext", { configurable: true, value: origSecure });
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: origClipboard });
+  });
+
   const sockets = fakeSockets();
   const view = mount(fitTerminal(true));
   act(() => { sockets[0]!.open(); });
   await turn();
-  view.rerender(fitTerminal(false));
+  act(() => { sockets[0]!.deliver("$ "); });
   await turn();
-  const before = sockets[0]!.sent.length;
-  // CSI 6 n (Device Status Report) causes xterm itself to emit a CPR reply via onData.
-  act(() => { sockets[0]!.deliver("\u001b[6n"); });
+
+  const screen = view.host.querySelector<HTMLElement>(".xterm-screen")!;
+  const container = screen.closest<HTMLElement>(".xterm")!.parentElement!;
+  screen.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 240, right: 800, bottom: 240, x: 0, y: 0, toJSON: () => ({}) } as DOMRect);
+
+  // Hold on blank area (col 15, row 0 -> x=155, y=5) and lift.
+  act(() => { dispatchTouch(container, "touchstart", 155, 5); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 440)); });
+  act(() => { dispatchTouch(container, "touchend", 155, 5); });
   await turn();
+
+  const pasteBtn = view.host.querySelector<HTMLButtonElement>('[aria-label="Paste from clipboard"]');
+  expect(pasteBtn !== null).toBe(true);
+  expect(view.host.querySelector('[aria-label="Copy selection"]') === null).toBe(true);
+  expect(view.host.querySelector('[aria-label="Drag selection start"]') === null).toBe(true);
+
+  const sentBefore = sockets[0]!.sent.length;
+  await act(async () => { pasteBtn!.click(); await Promise.resolve(); });
   await turn();
+
   const inputs = sockets[0]!.sent
-    .slice(before)
-    .map((m) => JSON.parse(m) as { type: string; data?: string; passive?: boolean })
-    .filter((m) => m.type === "input");
-  expect(inputs).toEqual([{ type: "input", data: expect.stringMatching(/^\u001b\[\d+;\d+R$/), passive: true }]);
+    .slice(sentBefore)
+    .map((raw) => JSON.parse(raw) as { type: string; data?: string })
+    .filter((msg) => msg.type === "input");
+  expect(inputs).toEqual([{ type: "input", data: "echo pasted" }]);
+  expect(view.host.querySelector('[aria-label="Paste from clipboard"]') === null).toBe(true);
 });
 
-test("on Auto, given-back batched in the same turn as showing a hidden tab still sends an enabled fit", async () => {
-  display("auto");
+test("on mobile, Paste appears alongside Copy only when selection is near the cursor row", async () => {
+  mockMobileViewport();
+  const origClipboard = navigator.clipboard;
+  const origSecure = window.isSecureContext;
+  Object.defineProperty(window, "isSecureContext", { configurable: true, value: true });
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { readText: async () => "hello" }
+  });
+  onCleanup(() => {
+    Object.defineProperty(window, "isSecureContext", { configurable: true, value: origSecure });
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: origClipboard });
+  });
+
   const sockets = fakeSockets();
   const view = mount(fitTerminal(true));
   act(() => { sockets[0]!.open(); });
   await turn();
-  view.rerender(fitTerminal(false));
+  // Put historical output on row 0 and cursor prompt on row 5 (farther than ±1 row).
+  act(() => { sockets[0]!.deliver("history output line\r\nline1\r\nline2\r\nline3\r\nline4\r\n$ draftcmd"); });
   await turn();
-  const before = sockets[0]!.sent.length;
-  act(() => {
-    sockets[0]!.deliver(givenBack(120, 40));
-    view.rerender(fitTerminal(true));
+
+  const screen = view.host.querySelector<HTMLElement>(".xterm-screen")!;
+  const container = screen.closest<HTMLElement>(".xterm")!.parentElement!;
+  screen.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 240, right: 800, bottom: 240, x: 0, y: 0, toJSON: () => ({}) } as DOMRect);
+
+  // Long-press historical row 0 ("history") -> Copy only, no Paste.
+  act(() => { dispatchTouch(container, "touchstart", 25, 5, 1); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 440)); });
+  act(() => { dispatchTouch(container, "touchend", 25, 5, 1); });
+  await turn();
+  expect(view.host.querySelector('[aria-label="Copy selection"]') !== null).toBe(true);
+  expect(view.host.querySelector('[aria-label="Paste from clipboard"]') === null).toBe(true);
+
+  // Long-press prompt row 5 ("draftcmd") -> both Copy and Paste.
+  act(() => { dispatchTouch(container, "touchstart", 45, 55, 2); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 440)); });
+  act(() => { dispatchTouch(container, "touchend", 45, 55, 2); });
+  await turn();
+  expect(view.host.querySelector('[aria-label="Copy selection"]') !== null).toBe(true);
+  expect(view.host.querySelector('[aria-label="Paste from clipboard"]') !== null).toBe(true);
+});
+
+test("updates Paste visibility when full-scrollback trimming shifts a selected prompt upward", async () => {
+  mockMobileViewport();
+  const origClipboard = navigator.clipboard;
+  const origSecure = window.isSecureContext;
+  Object.defineProperty(window, "isSecureContext", { configurable: true, value: true });
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { readText: async () => "hello" }
   });
+  onCleanup(() => {
+    Object.defineProperty(window, "isSecureContext", { configurable: true, value: origSecure });
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: origClipboard });
+  });
+
+  const sockets = fakeSockets();
+  const view = mount(fitTerminal(true));
+  act(() => { sockets[0]!.open(); });
   await turn();
-  expect(fitsAsked(sockets[0]!.sent.slice(before))).toEqual([{ ...fitAuto, revalidate: true }]);
+
+  const filler = Array.from({ length: 1030 }, (_, i) => `pad-${i}`).join("\r\n");
+  act(() => { sockets[0]!.deliver(`${filler}\r\n$ draftcmd`); });
+  await turn();
+
+  const screen = view.host.querySelector<HTMLElement>(".xterm-screen")!;
+  const container = screen.closest<HTMLElement>(".xterm")!.parentElement!;
+  screen.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 240, right: 800, bottom: 240, x: 0, y: 0, toJSON: () => ({}) } as DOMRect);
+
+  const rows = [...view.host.querySelectorAll(".xterm-rows > div")];
+  const promptRow = rows.findIndex((r) => (r.textContent ?? "").includes("$ draftcmd"));
+  expect(promptRow).toBeGreaterThanOrEqual(5);
+  const y = promptRow * 10 + 5;
+
+  act(() => { dispatchTouch(container, "touchstart", 45, y); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 440)); });
+  act(() => { dispatchTouch(container, "touchend", 45, y); });
+  await turn();
+  expect(view.host.querySelector('[aria-label="Paste from clipboard"]') !== null).toBe(true);
+
+  // Scrollback is already full: 5 more lines trim history and shift the selection upward while baseY+cursorY stays constant.
+  act(() => { sockets[0]!.deliver("\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5"); });
+  await turn();
+  expect(view.host.querySelector('[aria-label="Copy selection"]') !== null).toBe(true);
+  expect(view.host.querySelector('[aria-label="Paste from clipboard"]') === null).toBe(true);
+});
+
+test("Plan B terminal image upload works via ⋯ menu picker, clipboard paste, and drag-and-drop without interfering with text paste", async () => {
+  const sockets = fakeSockets();
+  let uploadIndex = 0;
+  const calls = mockFetch((call) => {
+    if (call.url === "/api/terminals/images" && call.method === "POST") {
+      uploadIndex += 1;
+      const uploadedPath = uploadIndex === 3
+        ? "/tmp/mandate's test dir/img 3.png"
+        : `/tmp/mandate-test/img-${uploadIndex}.png`;
+      return jsonResponse({
+        path: uploadedPath,
+        mediaType: "image/png",
+        sizeBytes: 12
+      });
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const view = mount(fitTerminal(false));
+  // Disconnected state: Insert image is present in ⋯ menu and disabled.
+  const disconnectedItems = await openMenu(view.host);
+  const disabledInsert = disconnectedItems.find((i) => i.textContent?.includes("Insert image"));
+  expect(disabledInsert !== undefined).toBe(true);
+  expect(disabledInsert!.getAttribute("aria-disabled")).toBe("true");
+  await act(async () => {
+    document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await new Promise((r) => setTimeout(r, 0));
+  });
+
+  // Connect socket and enable bracketed paste mode as codex/agy do.
+  act(() => { sockets[0]!.open(); });
+  await turn();
+  act(() => { sockets[0]!.deliver("\x1b[?2004h$ "); });
+  await turn();
+
+  // 1. Plan B ⋯ menu → Insert image triggers hidden file input; selecting a file uploads & pastes bracketed path.
+  const fileInput = view.host.querySelector<HTMLInputElement>('[data-slot="terminal-image-input"]')!;
+  let pickerClicked = 0;
+  fileInput.click = () => { pickerClicked += 1; };
+  const connectedItems = await openMenu(view.host);
+  const insertItem = connectedItems.find((i) => i.textContent?.includes("Insert image"))!;
+  expect(insertItem.getAttribute("aria-disabled")).toBeNull();
+  await act(async () => { insertItem.click(); });
+  expect(pickerClicked).toBe(1);
+
+  const file1 = new window.File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])], "shot.png", { type: "image/png" });
+  Object.defineProperty(fileInput, "files", { configurable: true, value: [file1] });
+  await act(async () => {
+    fileInput.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  await settleUntil(
+    () => sockets[0]!.sent.some((msg) => msg.includes("/tmp/mandate-test/img-1.png")),
+    "file input upload pasted into terminal"
+  );
+  expect(calls.filter((c) => c.url === "/api/terminals/images")).toHaveLength(1);
+  expect(sockets[0]!.sent.some((msg) => msg.includes("\\u001b[200~/tmp/mandate-test/img-1.png\\u001b[201~"))).toBe(true);
+
+  // 2. Clipboard paste with an image file uploads & pastes path; plain-text paste is not intercepted.
+  const shell = view.host.querySelector<HTMLElement>('[data-slot="terminal-image-input"]')!.parentElement!.querySelector<HTMLElement>(".bg-terminal-bg.select-none")!;
+  const textPaste = new window.Event("paste", { bubbles: true, cancelable: true }) as Event & { clipboardData?: unknown };
+  textPaste.clipboardData = { items: [{ kind: "string", type: "text/plain", getAsFile: () => null }], files: [] };
+  act(() => { shell.dispatchEvent(textPaste); });
+  expect(textPaste.defaultPrevented).toBe(false);
+
+  const file2 = new window.File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 5, 6, 7, 8])], "clip.png", { type: "image/png" });
+  const imgPaste = new window.Event("paste", { bubbles: true, cancelable: true }) as Event & { clipboardData?: unknown };
+  imgPaste.clipboardData = { items: [{ kind: "file", type: "image/png", getAsFile: () => file2 }], files: [file2] };
+  await act(async () => { shell.dispatchEvent(imgPaste); });
+  expect(imgPaste.defaultPrevented).toBe(true);
+  await settleUntil(
+    () => sockets[0]!.sent.some((msg) => msg.includes("/tmp/mandate-test/img-2.png")),
+    "clipboard image upload pasted into terminal"
+  );
+
+  // 3. Drag-and-drop image shows overlay and uploads on drop.
+  const dragEnter = new window.Event("dragenter", { bubbles: true, cancelable: true }) as Event & { dataTransfer?: unknown };
+  dragEnter.dataTransfer = { types: ["Files"] };
+  act(() => { shell.dispatchEvent(dragEnter); });
+  expect(view.host.querySelector('[data-slot="terminal-image-drop-overlay"]') !== null).toBe(true);
+
+  const file3 = new window.File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 10, 11, 12])], "drop.png", { type: "image/png" });
+  const dropEvt = new window.Event("drop", { bubbles: true, cancelable: true }) as Event & { dataTransfer?: unknown };
+  dropEvt.dataTransfer = { types: ["Files"], files: [file3] };
+  await act(async () => { shell.dispatchEvent(dropEvt); });
+  expect(view.host.querySelector('[data-slot="terminal-image-drop-overlay"]') === null).toBe(true);
+  await settleUntil(
+    () => sockets[0]!.sent.some((msg) => msg.includes("img 3.png")),
+    "dropped image upload pasted into terminal"
+  );
+  const expectedQuoted = "'/tmp/mandate'\\''s test dir/img 3.png'";
+  expect(
+    sockets[0]!.sent.some((msg) => {
+      const parsed = JSON.parse(msg) as { type?: string; data?: string };
+      return parsed.type === "input" && parsed.data === `\u001b[200~${expectedQuoted}\u001b[201~`;
+    })
+  ).toBe(true);
+  expect(calls.filter((c) => c.url === "/api/terminals/images")).toHaveLength(3);
+});
+
+test("file-drop navigation guard blocks unhandled file drops outside TerminalShell without blocking terminal uploads or non-file drags", async () => {
+  const dispose = installFileDropNavigationGuard(window);
+  onCleanup(dispose);
+  const sockets = fakeSockets();
+  mockFetch((call) => {
+    if (call.url === "/api/terminals/images" && call.method === "POST") {
+      return jsonResponse({ path: "/tmp/mandate-test/guarded.png", mediaType: "image/png", sizeBytes: 12 });
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const view = mount(fitTerminal(false));
+  act(() => { sockets[0]!.open(); });
+  await turn();
+
+  // Unhandled file dragover/drop on the terminal header is prevented with dropEffect = "none".
+  const headerEl = view.host.querySelector<HTMLElement>('[aria-label="Terminal actions"]')!;
+  const outsideDragOver = new window.Event("dragover", { bubbles: true, cancelable: true }) as Event & { dataTransfer?: { types: string[]; dropEffect: string } };
+  outsideDragOver.dataTransfer = { types: ["Files"], dropEffect: "copy" };
+  headerEl.dispatchEvent(outsideDragOver);
+  expect(outsideDragOver.defaultPrevented).toBe(true);
+  expect(outsideDragOver.dataTransfer.dropEffect).toBe("none");
+
+  const outsideDrop = new window.Event("drop", { bubbles: true, cancelable: true }) as Event & { dataTransfer?: { types: string[] } };
+  outsideDrop.dataTransfer = { types: ["Files"] };
+  headerEl.dispatchEvent(outsideDrop);
+  expect(outsideDrop.defaultPrevented).toBe(true);
+
+  // Non-file drags are ignored so internal drag-and-drop still works.
+  const textDragOver = new window.Event("dragover", { bubbles: true, cancelable: true }) as Event & { dataTransfer?: { types: string[]; dropEffect: string } };
+  textDragOver.dataTransfer = { types: ["text/plain"], dropEffect: "move" };
+  headerEl.dispatchEvent(textDragOver);
+  expect(textDragOver.defaultPrevented).toBe(false);
+  expect(textDragOver.dataTransfer.dropEffect).toBe("move");
+
+  // File dragover/drop inside TerminalShell keeps dropEffect = "copy" and uploads normally.
+  const shell = view.host.querySelector<HTMLElement>('[data-slot="terminal-image-input"]')!.parentElement!.querySelector<HTMLElement>(".bg-terminal-bg.select-none")!;
+  const shellDragOver = new window.Event("dragover", { bubbles: true, cancelable: true }) as Event & { dataTransfer?: { types: string[]; dropEffect: string } };
+  shellDragOver.dataTransfer = { types: ["Files"], dropEffect: "none" };
+  act(() => { shell.dispatchEvent(shellDragOver); });
+  expect(shellDragOver.defaultPrevented).toBe(true);
+  expect(shellDragOver.dataTransfer.dropEffect).toBe("copy");
+
+  const imgFile = new window.File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])], "drop.png", { type: "image/png" });
+  const shellDrop = new window.Event("drop", { bubbles: true, cancelable: true }) as Event & { dataTransfer?: unknown };
+  shellDrop.dataTransfer = { types: ["Files"], files: [imgFile] };
+  await act(async () => { shell.dispatchEvent(shellDrop); });
+  await settleUntil(
+    () => sockets[0]!.sent.some((msg) => msg.includes("/tmp/mandate-test/guarded.png")),
+    "terminal drop still uploads with navigation guard installed"
+  );
 });

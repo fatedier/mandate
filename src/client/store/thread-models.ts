@@ -15,6 +15,11 @@ interface ThreadModelsState {
   latest: Map<string, number>;
   /** The ticket of each thread's answer shown. */
   applied: Map<string, number>;
+  /** Ticket floor set when the server announces a thread model change (or SSE
+   *  reconnects). Any cached `byThread` answer whose `applied` ticket is not
+   *  strictly above this floor is stale (for example, while the composer is
+   *  unmounted in voice mode). */
+  staleBeforeTicket: Map<string, number>;
   /** Each thread's last write, settled or not. */
   writes: Map<string, Promise<void>>;
   /** Settles once the thread's writes on their way have: a read waits for
@@ -39,6 +44,7 @@ export const useThreadModelsStore = create<ThreadModelsState>((set, get) => ({
   revision: new Map(),
   latest: new Map(),
   applied: new Map(),
+  staleBeforeTicket: new Map(),
   writes: new Map(),
   // One that failed does not hold up the next.
   afterWrites: (threadId) => (get().writes.get(threadId) ?? Promise.resolve()).catch(() => {}),
@@ -67,14 +73,37 @@ export const useThreadModelsStore = create<ThreadModelsState>((set, get) => ({
   changed: (threadId) => set((state) => {
     const revision = new Map(state.revision);
     revision.set(threadId, (revision.get(threadId) ?? 0) + 1);
-    return { revision };
+    const staleBeforeTicket = new Map(state.staleBeforeTicket);
+    staleBeforeTicket.set(threadId, Math.max(state.latest.get(threadId) ?? 0, state.applied.get(threadId) ?? 0));
+    return { revision, staleBeforeTicket };
   }),
   // Every thread a control asked about, answered or not: one whose first
   // read failed shows nothing until it reads again.
   changedAll: () => set((state) => {
-    if (state.latest.size === 0) return state;
+    if (state.latest.size === 0 && state.byThread.size === 0) return state;
     const revision = new Map(state.revision);
-    for (const threadId of state.latest.keys()) revision.set(threadId, (revision.get(threadId) ?? 0) + 1);
-    return { revision };
+    const staleBeforeTicket = new Map(state.staleBeforeTicket);
+    const ids = new Set<string>([...state.latest.keys(), ...state.byThread.keys()]);
+    for (const threadId of ids) {
+      revision.set(threadId, (revision.get(threadId) ?? 0) + 1);
+      staleBeforeTicket.set(threadId, Math.max(state.latest.get(threadId) ?? 0, state.applied.get(threadId) ?? 0));
+    }
+    return { revision, staleBeforeTicket };
   })
 }));
+
+/** Returns the cached `ThreadModelDto` only when no unrefreshed server change
+ *  (`changed` / `changedAll`) has invalidated it since it was stored. */
+export function selectFreshThreadModel(
+  state: Pick<ThreadModelsState, "byThread" | "applied" | "staleBeforeTicket">,
+  threadId: string | null | undefined
+): ThreadModelDto | undefined {
+  if (!threadId) return undefined;
+  const cached = state.byThread.get(threadId);
+  if (!cached) return undefined;
+  const staleFloor = state.staleBeforeTicket.get(threadId);
+  if (staleFloor !== undefined && (state.applied.get(threadId) ?? 0) <= staleFloor) {
+    return undefined;
+  }
+  return cached;
+}

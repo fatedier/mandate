@@ -12,6 +12,7 @@ interface ThreadsListState {
   setTab(tab: ThreadsTab): void;
   toggleLabel(name: string): void;
   toggleProject(name: string): void;
+  toggleLongLived(): void;
   /** Tick exactly these (Select all, or none). */
   setLabels(names: string[]): void;
   setProjects(names: string[]): void;
@@ -30,6 +31,11 @@ export const useThreadsListStore = create<ThreadsListState>()(persist((set) => (
   }),
   toggleProject: (name) => set((s) => ({
     filters: { ...s.filters, projects: s.filters.projects.includes(name) ? s.filters.projects.filter((p) => p !== name) : [...s.filters.projects, name] }
+  })),
+  toggleLongLived: () => set((s) => ({
+    filters: s.filters.longLived
+      ? { labels: s.filters.labels, projects: s.filters.projects }
+      : { ...s.filters, longLived: true }
   })),
   setLabels: (labels) => set((s) => ({ filters: { ...s.filters, labels } })),
   setProjects: (projects) => set((s) => ({ filters: { ...s.filters, projects } })),

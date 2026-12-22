@@ -35,3 +35,32 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     previous?.focus({ preventScroll: true });
   }
 }
+
+export type ClipboardReadResult =
+  | { status: "ok"; text: string }
+  | { status: "empty" }
+  | { status: "denied" }
+  | { status: "unsupported" };
+
+/** Whether the browser exposes the async clipboard-read API (secure contexts
+ *  only: HTTPS, localhost, or installed PWA). Plain-HTTP LAN pages cannot read
+ *  the clipboard from JS, so UI should omit Paste buttons there. */
+export function canReadClipboardText(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Boolean(window.isSecureContext) &&
+    typeof navigator !== "undefined" &&
+    typeof navigator.clipboard?.readText === "function"
+  );
+}
+
+/** Reads plain text from the system clipboard inside a user gesture. */
+export async function readTextFromClipboard(): Promise<ClipboardReadResult> {
+  if (!canReadClipboardText()) return { status: "unsupported" };
+  try {
+    const text = await navigator.clipboard.readText();
+    return text.length > 0 ? { status: "ok", text } : { status: "empty" };
+  } catch {
+    return { status: "denied" };
+  }
+}

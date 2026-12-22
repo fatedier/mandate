@@ -12,12 +12,16 @@ import {
   type MessageMark
 } from "./agent-chat-api";
 import {
+  applyContextUsageRead,
+  applyQueuedSnapshot,
   genLocalId,
+  isoAfter,
   lastSeq,
   mergeMessages, withoutDeleted,
   mergeWakeReasons,
   newThreadState,
-  reconcilePendingWithMessages,
+  nextContextUsageSeq,
+  nextQueueSeq,
   reconcileMonitorsRead,
   reconcileWakeRead,
   scopeFromKey,
@@ -52,6 +56,97 @@ const threadLoads = new Map<string, { threadId: string | null; request: Promise<
 // (holdThread), and the timer that lets go of one none holds.
 const holds = new Map<string, number>();
 const releaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
+interface ScopePin {
+  /** Optional liveness probe (e.g. a DOM node's `isConnected`) so pins kept
+   *  across React Activity hides auto-prune if the hidden tree is later unmounted. */
+  isAlive?: () => boolean;
+}
+
+/** Mounted chat views pin their scope so LRU eviction never drops an open view. */
+const mountedPins = new Map<string, Set<ScopePin>>();
+/** LRU order of accessed scope keys (oldest first). */
+const recentScopeKeys = new Set<string>();
+/** Monotonic counter bumped on every SSE reconnect catch-up so an in-flight
+ *  initial load knows whether a reconnect happened while its page was away. */
+let reconnectEpoch = 0;
+/** Max cached unpinned scopes retained in `threadsByScope` to bound memory
+ *  and prevent SSE reconnect catch-up storms across long sessions. */
+export const MAX_CACHED_SCOPES = 12;
+
+export function pinChatScope(scope: ChatThreadScope, isAlive?: () => boolean): () => void {
+  const key = scopeKey(scope);
+  const pin: ScopePin = isAlive ? { isAlive } : {};
+  let pins = mountedPins.get(key);
+  if (!pins) {
+    pins = new Set();
+    mountedPins.set(key, pins);
+  }
+  pins.add(pin);
+  touchScopeKey(key);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    const setForKey = mountedPins.get(key);
+    if (!setForKey) return;
+    setForKey.delete(pin);
+    if (setForKey.size === 0) mountedPins.delete(key);
+  };
+}
+
+function isScopePinned(key: string): boolean {
+  const pins = mountedPins.get(key);
+  if (!pins || pins.size === 0) return false;
+  for (const pin of [...pins]) {
+    if (pin.isAlive && !pin.isAlive()) {
+      pins.delete(pin);
+      continue;
+    }
+    return true;
+  }
+  if (pins.size === 0) mountedPins.delete(key);
+  return false;
+}
+
+function touchScopeKey(key: string): void {
+  recentScopeKeys.delete(key);
+  recentScopeKeys.add(key);
+}
+
+function evictOverflowScopes(set: AgentChatSet, get: AgentChatGet, keepKey: string): void {
+  const state = get();
+  // Drop stale LRU entries that were cleared externally (e.g. holdThread release or test reset).
+  for (const key of [...recentScopeKeys]) {
+    if (!state.threadsByScope.has(key)) recentScopeKeys.delete(key);
+  }
+  if (state.threadsByScope.size <= MAX_CACHED_SCOPES) return;
+  const toEvict: string[] = [];
+  let remaining = state.threadsByScope.size;
+  for (const key of recentScopeKeys) {
+    if (remaining <= MAX_CACHED_SCOPES) break;
+    if (key === keepKey) continue;
+    if (isScopePinned(key) || holds.has(key) || state.wholeHeld.has(key) || threadLoads.has(key)) continue;
+    const t = state.threadsByScope.get(key);
+    if (!t) continue;
+    if (t.wakePhase.phase !== "idle" || t.compressionPhase !== null || t.pendingUserMessages.size > 0) continue;
+    if (t.threadId && state.messageStreams.has(t.threadId)) continue;
+    toEvict.push(key);
+    remaining -= 1;
+  }
+  if (toEvict.length === 0) return;
+  for (const key of toEvict) {
+    recentScopeKeys.delete(key);
+    retireEntry(key);
+  }
+  set((s) => {
+    const next = new Map(s.threadsByScope);
+    let changed = false;
+    for (const key of toEvict) {
+      if (next.delete(key)) changed = true;
+    }
+    return changed ? { threadsByScope: next } : {};
+  });
+}
 /** How long one no view shows is kept before it is let go: closed and opened
  *  again soon after (a step left and come back to), it is drawn from what is
  *  kept, not read again. */
@@ -99,6 +194,7 @@ async function sendUserMessage(
       if (existing) m.set(localId, {
         ...existing,
         status: queued ? "queued" : "sent",
+        ...(queued ? { queuedEpoch: nextQueueSeq() } : {}),
         ...(messageId ? { messageId } : {})
       });
       // Another tab may have rotated the server's active conversation.
@@ -119,6 +215,10 @@ async function sendUserMessage(
         wakePhase: wakeId && !wakeObserved
           ? { wakeId, phase: "thinking", ...(wakeStartedAt ? { startedAt: wakeStartedAt } : {}) }
           : t.wakePhase,
+        compressionPhase:
+          wakeId && wakeStartedAt && t.compressionPhase && isoAfter(wakeStartedAt, t.compressionPhase.startedAt)
+            ? null
+            : t.compressionPhase,
         pendingUserMessages: m
       };
     });
@@ -203,12 +303,32 @@ export const useAgentChatStore = create<AgentChatStore>((set, get) => ({
   deleteQueuedMessage: async (scope, localId) => {
     const key = scopeKey(scope);
     const pending = get().threadsByScope.get(key)?.pendingUserMessages.get(localId);
-    if (!pending || pending.status !== "queued") return;
+    if (!pending || pending.status !== "queued" || pending.cancellable === false) return;
     await deleteScopeQueuedMessage(scope, localId);
+    const cancelSeq = nextQueueSeq();
     updateThread(set, scope, (t) => {
       const m = new Map(t.pendingUserMessages);
       m.delete(localId);
-      return { ...t, pendingUserMessages: m };
+      const cancelledQueuedIds = new Map(t.cancelledQueuedIds);
+      cancelledQueuedIds.set(localId, cancelSeq);
+      return { ...t, pendingUserMessages: m, cancelledQueuedIds };
+    });
+  },
+
+  noteQueuedMessage: (scope, message) => {
+    const queuedEpoch = nextQueueSeq();
+    updateThread(set, scope, (t) => {
+      const alreadyLanded = t.messages.some(
+        (m) => m.role === "user" && m.content.type === "text" && m.content.clientRequestId === message.localId
+      );
+      if (alreadyLanded) return t;
+      const m = new Map(t.pendingUserMessages);
+      m.set(message.localId, { ...message, queuedEpoch });
+      return {
+        ...t,
+        threadId: t.threadId ?? (scope.type === "worker" ? null : scope.threadId),
+        pendingUserMessages: m
+      };
     });
   },
 
@@ -227,6 +347,7 @@ export const useAgentChatStore = create<AgentChatStore>((set, get) => ({
 
   ensureThreadLoaded: async (scope) => {
     const key = scopeKey(scope);
+    touchScopeKey(key);
     const existing = get().threadsByScope.get(key);
     // Loaded once a page arrived, empty or not. A manager thread's entry
     // carries its id before that (seeded below), and live messages can land
@@ -235,6 +356,11 @@ export const useAgentChatStore = create<AgentChatStore>((set, get) => ({
     const threadId = loaded ? existing!.threadId : null;
     const pending = threadLoads.get(key);
     if (pending?.threadId === threadId) return threadId === null ? pending.request : undefined;
+    const startReconnectEpoch = reconnectEpoch;
+    // Manager, personal, side_chat, and subagent scopes bind their threadId
+    // synchronously before fetchScopePage runs so live SSE events land during
+    // the request; only an unbound worker scope cannot receive them yet.
+    const wasThreadBoundBeforeFetch = existing?.threadId != null || scope.type !== "worker";
     const load = (async (): Promise<number | null> => {
       // Already loaded — kick off an incremental refetch so any messages that
       // arrived while we were away (dropped SSE events, silent reconnects,
@@ -258,12 +384,19 @@ export const useAgentChatStore = create<AgentChatStore>((set, get) => ({
           })
         }));
       }
+      evictOverflowScopes(set, get, key);
+      let queueSnapshotSeq = nextQueueSeq();
+      let usageReadSeq = nextContextUsageSeq();
       let r = await fetchScopePage(scope);
       // A worker's thread was named while this read was on its way, by its
       // first wake, and the read, made before, found none: read again, for
       // the thread named.
       const named = get().threadsByScope.get(key)?.threadId ?? null;
-      if (named !== null && named !== (r.thread?.id ?? null)) r = await fetchScopePage(scope);
+      if (named !== null && named !== (r.thread?.id ?? null)) {
+        queueSnapshotSeq = nextQueueSeq();
+        usageReadSeq = nextContextUsageSeq();
+        r = await fetchScopePage(scope);
+      }
       updateThread(set, scope, (t) => {
         const fetchedThreadId = r.thread?.id ?? null;
         if (generationOf(key) !== generation) return t;
@@ -274,10 +407,10 @@ export const useAgentChatStore = create<AgentChatStore>((set, get) => ({
           threadId: t.threadId ?? fetchedThreadId,
           messages,
           wakeReasonsById: mergeWakeReasons(t.wakeReasonsById, messages),
-          pendingUserMessages: reconcilePendingWithMessages(t.pendingUserMessages, messages),
+          ...applyQueuedSnapshot(t, messages, r.queuedMessages, queueSnapshotSeq),
           oldestSeqLoaded: messages.length > 0 ? messages[0]!.seq : null,
           hasMoreOlder: (t.threadId ?? fetchedThreadId) !== null && r.hasMore,
-          contextUsage: r.contextUsage,
+          ...applyContextUsageRead(t, r.contextUsage, usageReadSeq, { allowNull: true }),
           loaded: true
         }, r), r);
       });
@@ -289,13 +422,11 @@ export const useAgentChatStore = create<AgentChatStore>((set, get) => ({
     };
     const request: Promise<void> = load.then((top) => {
       done();
-      // The page is whole up to its newest row as of when the server read
-      // it. What came after reached the page live, or did not: a worker's
-      // events had no thread to land in before the page named it, and a
-      // reconnect during the read skips a thread whose first page is on the
-      // way. One read on from the page's top closes that window; from then
-      // on the thread is caught up like any loaded one.
-      if (top !== null) {
+      // Only run the post-load catch-up when SSE could have missed events during
+      // fetchScopePage: an initially unbound worker thread (no threadId yet for
+      // live SSE) or a reconnect that skipped this thread while it was loading.
+      const needsFollowUp = !wasThreadBoundBeforeFetch || reconnectEpoch !== startReconnectEpoch;
+      if (top !== null && needsFollowUp) {
         // A manager thread's from its latest reply, whose report mark may
         // have been recorded while the page was on its way.
         const held = scope.type === "manager" ? get().threadsByScope.get(key) : undefined;
@@ -316,6 +447,7 @@ export const useAgentChatStore = create<AgentChatStore>((set, get) => ({
     const t = get().threadsByScope.get(key);
     if (!t?.threadId || t.oldestSeqLoaded === null || !t.hasMoreOlder) return;
     const generation = generationOf(key);
+    const usageReadSeq = nextContextUsageSeq();
     const r = await fetchScopePage(scope, t.oldestSeqLoaded);
     // The server answered for another conversation than the one this scope
     // still shows (another client rotated it): the page cannot be taken, and
@@ -338,7 +470,7 @@ export const useAgentChatStore = create<AgentChatStore>((set, get) => ({
         wakeReasonsById: mergeWakeReasons(curr.wakeReasonsById, older),
         oldestSeqLoaded: r.messages[0]!.seq,
         hasMoreOlder: r.hasMore,
-        contextUsage: r.contextUsage ?? curr.contextUsage
+        ...applyContextUsageRead(curr, r.contextUsage, usageReadSeq)
       };
     }));
   },
@@ -433,6 +565,7 @@ export const useAgentChatStore = create<AgentChatStore>((set, get) => ({
   },
 
   refetchIncrementalForOpenScopes: async () => {
+    reconnectEpoch += 1;
     const entries: Array<{ scope: ChatThreadScope; lastSeq: number }> = [];
     const unbound: ChatThreadScope[] = [];
     for (const [key, t] of get().threadsByScope) {

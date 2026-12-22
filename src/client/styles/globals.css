@@ -14,106 +14,137 @@
   /* Native controls (checkboxes, scrollbars, a select's menu) are drawn for
      this scheme; with none they stayed light on the dark theme. */
   color-scheme: light;
-  /* shadcn standard tokens — neutral grey, no warm cast (the warm values were
-     judged muddy in dark mode; the two themes stay one family). The surface
-     ladder is three steps (panel = sidebar and list containers, background =
-     pane content, card = raised: composer and popovers). Depth is carried by
-     surface value and hairlines, never by cast shadows on cards. */
-  --background: #ffffff;
-  --foreground: #1a1a1c;
+  /* shadcn standard tokens — warm alabaster paper in light mode (#faf9f6 canvas
+     framed by #f1efe9 sidebar chrome, letting #ffffff panels, composer, code
+     cards, and popovers lift softly while borderless warm-stone entity chips
+     sink gently into the reading flow; paired with the neutral graphite dark
+     theme). */
+  --background: #faf9f6;
+  --foreground: #1c1a17;
   --card: #ffffff;
   --popover: #ffffff;
-  --popover-foreground: #1a1a1c;
-  --primary: #5058e8;
+  --popover-foreground: #1c1a17;
+  --primary: #434bc0;
   --primary-foreground: #ffffff;
-  --secondary: #ededf0;
-  --muted: #ededf0;
-  /* The light text ladder sits at the dark theme's contrast, not a lighter
-     echo of it: muted 6.3:1, chrome 4.9:1, faint 3.8:1 on white (they were
-     5.3 / 3.7 / 2.8 — meta and column headers fell under AA while the dark
-     theme's did not). */
-  --muted-foreground: #5f5f68;
-  --accent: #ededf0;
-  --accent-foreground: #1a1a1c;
-  --destructive: #d12222;
+  --secondary: #ebe8e1;
+  --muted: #ebe8e1;
+  /* Light text ladder calibrated for contrast on #faf9f6, #f1efe9, and #ffffff:
+     muted 7.35:1 / 6.73:1, chrome 6.11:1 / 5.59:1, faint 4.3:1 on canvas. */
+  --muted-foreground: #57524b;
+  --accent: #ebe8e1;
+  --accent-foreground: #1c1a17;
+  --destructive: #c81e1e;
   --destructive-foreground: #ffffff;
-  --border: rgba(0, 0, 0, 0.12);
+  --border: rgba(28, 25, 23, 0.10);
   /* Every scrollbar's thumb: faint, well below the border colour. */
   --scrollbar-thumb: rgba(0, 0, 0, 0.07);
   /* A bar the reader drags (.scrollbar-drag): under the pointer, and held. */
   --scrollbar-thumb-hover: rgba(0, 0, 0, 0.22);
   --scrollbar-thumb-active: rgba(0, 0, 0, 0.3);
-  --input: rgba(0, 0, 0, 0.12);
-  --ring: #5058e8;
+  --input: rgba(28, 25, 23, 0.11);
+  --ring: #525bd1;
   --radius: 0.75rem;
+  /* User-configurable conversation typography (only applied inside
+     `[data-chat-prose]` surfaces so sidebar and chrome stay compact). */
+  --chat-font-size: 14px;
+  --chat-code-size: 13px;
 
   /* Semantic tokens */
-  --panel: #f5f5f7;
-  --faint: #83838c;
-  --chrome: #70707a;
-  --sel: rgba(0, 0, 0, 0.06); /* 5% left the latency track and hover fills near-invisible on the panel */
-  --user-bubble: #f0f0f3;
+  --sidebar: #f1efe9;
+  --panel: #ffffff;
+  --composer-bg: #ffffff;
+  --dialog-bg: #ffffff;
+  --faint: #7d776e;
+  --chrome: #635e56;
+  --sel: rgba(28, 25, 23, 0.065);
+  --nav-hover: rgba(28, 25, 23, 0.04);
+  --chip-bg: #efede7;
+  --chip-hover: #e5e2da;
+  --user-bubble: #eeece5;
   --pill-mix: 12%;
-  /* Code blocks in chat sit ON the page as a lifted card (panel colour plus a
-     hairline and a language strip), not sunk below it — a sunk block was only
-     a few steps from the page and read as the same surface. Theme-aware,
-     unlike terminal-bg. */
-  --code-bg: #f5f5f7;
-  /* Formatted JSON's tokens, at AA (4.6+) on code-bg in both themes. */
-  --syntax-key: #5058e8;
-  --syntax-string: #1a7f37;
-  --syntax-number: #b45309;
-  --syntax-literal: #8250df;
-  --primary-soft: #3d43c4;
-  /* Status colours at AA on white: red 5.3, amber 4.7, green 5.4 (were 4.8 /
-     3.7 / 4.4). */
+  --pill-border-mix: 18%;
+  /* Inset code surfaces inside elevated cards (tool outputs, layout previews)
+     and chat code block header strips. Theme-aware, unlike terminal-bg. */
+  --code-bg: #f1efe9;
+  /* Fenced code blocks in chat lift above #faf9f6 as crisp white cards paired
+     with a --code-bg language strip. */
+  --code-surface: #ffffff;
+  --inline-code-bg: rgba(28, 25, 23, 0.075);
+  /* Syntax tokens for JSON and fenced code blocks, at AA (>= 4.5:1) on both
+     --code-bg and --code-surface in light and dark themes. */
+  --syntax-key: #474fd8;
+  --syntax-string: #167332;
+  --syntax-number: #a64a07;
+  --syntax-literal: #7542d4;
+  --syntax-keyword: #7542d4;
+  --syntax-function: #3d43c4;
+  --syntax-type: #0d708a;
+  --syntax-tag: #a63429;
+  --syntax-comment: #6b665d;
+  --primary-soft: #3c43ad;
+  /* Status colours at AA (>= 4.5:1) on #faf9f6 canvas, #f1efe9 sidebar, and #ffffff panel. */
   /* A question waiting for the user's answer: yellow, apart from a failure's
      red. The mark (a dot, a frame, a tint) and, darker, its words and icons,
-     which must read on white (4.9): the context meter's yellow pair. */
+     which must read on sidebar (5.2:1): the context meter's yellow pair. */
   --status-input: #ca8a04;
-  --status-input-fg: #a16207;
+  --status-input-fg: #8f5505;
   /* A decision or a result to look at, and the accent: one family. --amber
      remains for genuine cautions. */
-  --status-review: #5058e8;
+  --status-review: #434bc0;
   /* The context meter nearing compaction: a yellow fill, and a darker
-     yellow for its figure, which must read on white (4.9). --amber here is
+     yellow for its figure, which must read on sidebar (5.2:1). --amber here is
      orange, not yellow. */
   --meter-warn: #eab308;
-  --meter-warn-fg: #a16207;
+  --meter-warn-fg: #8f5505;
   --phase-design: #7c3aed;
-  --phase-working: #2b6fd3;
-  --phase-verifying: #0891b2;
-  --phase-done: #1a7a48;
+  --phase-working: #225db8;
+  --phase-verifying: #0d708a;
+  --phase-done: #167340;
   /* Chart series accent, checked for contrast on the panel. */
   --chart-1: #2a78d6;
-  --live: #1a7a48;
+  --live: #167340;
 
-  /* Emphasis in what an agent wrote (MarkdownView): bold and inline code each
-     in a hue of their own, as a terminal's Markdown theme gives them. Kept off
-     the link's indigo, the error red, the done green and the needs-you amber. */
-  --md-strong: #be185d;
-  --md-code: #0f766e;
+  /* Emphasis in what an agent wrote (MarkdownView): in light mode bold stays
+     crisp deep ink while inline code takes a warm terracotta hue on a soft
+     borderless pill that pairs naturally with the warm paper surface. */
+  --md-strong: #12110f;
+  --md-code: #a63429;
 
   /* A message picked to share: a wash of the theme's indigo, so the user's
-     grey bubble still shows on it (the neutral --sel is that grey). Mixed
+     bubble still shows on it (the neutral --sel is that grey). Mixed
      into the page's background, not see-through: picked rows in a run
      overlap by a pixel, which a see-through wash would show as a line. Read
      from --primary and --background, so the dark theme's is its own. */
   --pick: color-mix(in srgb, var(--primary) 9%, var(--background));
 
-  --terminal-bg: #0a0c10; /* always dark; hosts terminals + canvases */
-  --border-soft: rgba(0, 0, 0, 0.07);
-  --amber: #b45309;
+  --terminal-bg: #181b22; /* softened dark slate in light mode; hosts terminals */
+  --border-soft: rgba(28, 25, 23, 0.07);
+  --border-popover: rgba(28, 25, 23, 0.09);
+  --border-focus: rgba(28, 25, 23, 0.22);
+  --tooltip-bg: #1f1d1a;
+  --tooltip-fg: #faf9f6;
+  --tooltip-border: rgba(255, 255, 255, 0.08);
+  --amber: #9f4806;
 
   /* Elevation. Cards and list containers are a surface plus a hairline and
-     nothing else; the composer and popovers are the only things that float. */
+     nothing else; the composer, dialogs, and popovers are the only things that float. */
   --shadow-composer:
-    0 1px 2px rgba(0, 0, 0, 0.06),
-    0 8px 24px -12px rgba(0, 0, 0, 0.12);
+    0 1px 2px rgba(28, 25, 23, 0.05),
+    0 10px 26px -14px rgba(28, 25, 23, 0.11);
+  --shadow-composer-focus:
+    0 0 0 1px rgba(28, 25, 23, 0.10),
+    0 12px 30px -12px rgba(28, 25, 23, 0.16),
+    0 2px 6px -2px rgba(28, 25, 23, 0.06);
+  --shadow-popover:
+    0 12px 32px -6px rgba(28, 25, 23, 0.16),
+    0 3px 8px -2px rgba(28, 25, 23, 0.07);
+  --shadow-dialog:
+    0 22px 54px -10px rgba(28, 25, 23, 0.22),
+    0 6px 16px -4px rgba(28, 25, 23, 0.09);
 
   --diff-add-bg: rgba(31, 138, 82, 0.1);
   --diff-del-bg: rgba(220, 38, 38, 0.1);
-  --diff-add-fg: #1f8a52;
+  --diff-add-fg: #167340;
   --diff-del-fg: #b91c1c;
 
   /* Sticky notes: paper tinted by kind, its label a darker ink of the same
@@ -135,6 +166,55 @@
   --note-tape-edge: rgba(0, 0, 0, 0.05);
   --note-fold-mix: #000 9%;
   --note-hover: rgba(0, 0, 0, 0.07);
+
+  /* Button surfaces (A1: quiet graphite neutral primary + muted brick destructive) */
+  --btn-primary: #2f2d2a;
+  --btn-primary-hover: #3e3b37;
+  --btn-primary-active: #22201e;
+  --btn-primary-fg: #f7f6f2;
+  --btn-primary-border: #252320;
+  --btn-primary-shadow: 0 1px 1.5px rgba(28, 25, 23, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.09);
+
+  --btn-secondary: #efede7;
+  --btn-secondary-hover: #e6e3db;
+  --btn-secondary-fg: #262420;
+  --btn-secondary-border: rgba(28, 25, 23, 0.08);
+  --btn-secondary-border-hover: rgba(28, 25, 23, 0.13);
+  /* Composable zero shadow (never `none`): Tailwind chains `shadow-*` and
+     `focus-visible:ring-*` into one comma-separated box-shadow list. */
+  --btn-secondary-shadow: 0 0 #0000;
+
+  --btn-outline: #ffffff;
+  --btn-outline-hover: #f5f3ee;
+  --btn-outline-fg: #262420;
+  --btn-outline-border: rgba(28, 25, 23, 0.13);
+  --btn-outline-border-hover: rgba(28, 25, 23, 0.20);
+  --btn-outline-shadow: 0 1px 1px rgba(28, 25, 23, 0.04);
+
+  --btn-destructive: #aa3434;
+  --btn-destructive-hover: #962b2b;
+  --btn-destructive-fg: #fdf6f6;
+  --btn-destructive-border: #962b2b;
+  --btn-destructive-shadow: 0 1px 1.5px rgba(150, 43, 43, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+
+  --btn-soft-destructive-fg: #9c3838;
+  --btn-soft-destructive-fg-hover: #8c2626;
+  --btn-soft-destructive-bg-hover: rgba(170, 52, 52, 0.09);
+  --btn-soft-destructive-border: rgba(28, 25, 23, 0.11);
+  --btn-soft-destructive-border-hover: rgba(170, 52, 52, 0.24);
+
+  /* Form fields & recessed segmented controls (paired with A1 buttons) */
+  --field-bg: #ffffff;
+  --field-border: rgba(28, 25, 23, 0.13);
+  --field-border-hover: rgba(28, 25, 23, 0.23);
+  --field-shadow: inset 0 1px 1.5px rgba(28, 25, 23, 0.04);
+
+  --seg-track: #efede7;
+  --seg-track-border: rgba(28, 25, 23, 0.08);
+  --seg-track-shadow: inset 0 1px 1.5px rgba(28, 25, 23, 0.05);
+  --seg-thumb: #ffffff;
+  --seg-thumb-border: rgba(28, 25, 23, 0.09);
+  --seg-thumb-shadow: 0 1px 2px rgba(28, 25, 23, 0.09);
 }
 
 /* ============================================================
@@ -142,23 +222,24 @@
    ============================================================ */
 [data-theme="dark"] {
   color-scheme: dark;
-  /* Surface ladder: background #141416 → panel #1e1e21 → card #222225 →
-     popover #26262a. Neutral grey, no warm cast: with the hue gone the value
-     steps alone carry the layering, and hairlines sit at 8% / 14%. Text is a
-     four-step ladder (foreground, muted, chrome, faint) kept wide enough to
-     read as four. */
+  /* Surface ladder: background #141416 → panel #18181b → card #222225 →
+     popover #26262a. Neutral grey, no warm cast: keeping panel close to the
+     #141416 ground prevents the sidebar from floating brighter than the
+     workspace while preserving deep OLED darks on phones. Text is a gently
+     softened four-step ladder (foreground, muted, chrome, faint) meeting
+     WCAG AA (>= 4.5:1) even on the lightest raised surface (popover #26262a). */
   --background: #141416;
-  --foreground: #ededf0;
+  --foreground: #e2e3e8;
   --card: #222225;
   --popover: #26262a;
-  --popover-foreground: #ededf0;
-  --primary: #7b84f6;
-  --primary-foreground: #0d0e14;
+  --popover-foreground: #e2e3e8;
+  --primary: #5860cc;
+  --primary-foreground: #f4f5fb;
   --secondary: #232326;
   --muted: #232326;
-  --muted-foreground: #a1a1aa;
+  --muted-foreground: #acafb9;
   --accent: #232326;
-  --accent-foreground: #ededf0;
+  --accent-foreground: #e2e3e8;
   --destructive: #f0716f;
   --destructive-foreground: #0d0e14;
   --border: rgba(255, 255, 255, 0.14);
@@ -166,23 +247,37 @@
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.22);
   --scrollbar-thumb-active: rgba(255, 255, 255, 0.3);
   --input: rgba(255, 255, 255, 0.14);
-  --ring: #7b84f6;
+  --ring: #6c74df;
 
-  --panel: #1e1e21;
-  --faint: #6c6c75;
-  --chrome: #808089;
+  --sidebar: #18181b;
+  --panel: #18181b;
+  --composer-bg: #1c1c20;
+  --dialog-bg: #1c1c20;
+  --faint: #8f929c;
+  --chrome: #9c9fa9;
   --sel: rgba(255, 255, 255, 0.07);
+  --nav-hover: rgba(255, 255, 255, 0.04);
+  --chip-bg: #18181b;
+  --chip-hover: rgba(255, 255, 255, 0.07);
   --user-bubble: #242427;
   --pill-mix: 14%;
+  --pill-border-mix: 0%;
   --code-bg: #1c1c20; /* lifted above the page (see the light block) */
+  --code-surface: #1c1c20;
+  --inline-code-bg: #232326;
   --syntax-key: #8f97f8;
   --syntax-string: #7ee787;
   --syntax-number: #e3b341;
   --syntax-literal: #d2a8ff;
-  --primary-soft: #c7cbfa;
+  --syntax-keyword: #d2a8ff;
+  --syntax-function: #79c0ff;
+  --syntax-type: #5cc8bb;
+  --syntax-tag: #f48fb1;
+  --syntax-comment: #8f929c;
+  --primary-soft: #8690fa;
   --status-input: #d4a03c;
   --status-input-fg: #d4a03c;
-  --status-review: #7b84f6;
+  --status-review: #858cde;
   --meter-warn: #d4a03c;
   --meter-warn-fg: #d4a03c;
   --phase-design: #a78bfa;
@@ -197,11 +292,29 @@
 
   --terminal-bg: #0a0c10;
   --border-soft: rgba(255, 255, 255, 0.08);
+  --border-popover: rgba(255, 255, 255, 0.10);
+  --border-focus: rgba(255, 255, 255, 0.24);
+  --tooltip-bg: #26272d;
+  --tooltip-fg: #eceef4;
+  --tooltip-border: rgba(255, 255, 255, 0.11);
   --amber: #d4a03c;
 
   --shadow-composer:
-    0 1px 2px rgba(0, 0, 0, 0.18),
-    0 8px 24px -12px rgba(0, 0, 0, 0.4);
+    0 1px 2px rgba(0, 0, 0, 0.22),
+    0 10px 28px -12px rgba(0, 0, 0, 0.48),
+    inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  --shadow-composer-focus:
+    0 0 0 1px rgba(255, 255, 255, 0.12),
+    0 12px 32px -10px rgba(0, 0, 0, 0.62),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --shadow-popover:
+    0 14px 36px -6px rgba(0, 0, 0, 0.62),
+    0 4px 12px -2px rgba(0, 0, 0, 0.40),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --shadow-dialog:
+    0 24px 64px -12px rgba(0, 0, 0, 0.72),
+    0 8px 20px -4px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
 
   --diff-add-bg: rgba(63, 178, 122, 0.12);
   --diff-del-bg: rgba(240, 113, 111, 0.12);
@@ -222,6 +335,53 @@
   --note-tape-edge: rgba(255, 255, 255, 0.1);
   --note-fold-mix: #fff 10%;
   --note-hover: rgba(255, 255, 255, 0.09);
+
+  /* Button surfaces (A1: soft fog-silver primary + muted brick destructive) */
+  --btn-primary: #cfd2da;
+  --btn-primary-hover: #dde0e7;
+  --btn-primary-active: #bfc3cc;
+  --btn-primary-fg: #141518;
+  --btn-primary-border: rgba(255, 255, 255, 0.18);
+  --btn-primary-shadow: 0 1px 2px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+
+  --btn-secondary: #232429;
+  --btn-secondary-hover: #2b2c32;
+  --btn-secondary-fg: #d7d9e0;
+  --btn-secondary-border: rgba(255, 255, 255, 0.075);
+  --btn-secondary-border-hover: rgba(255, 255, 255, 0.12);
+  --btn-secondary-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+
+  --btn-outline: rgba(255, 255, 255, 0.025);
+  --btn-outline-hover: rgba(255, 255, 255, 0.06);
+  --btn-outline-fg: #d5d7de;
+  --btn-outline-border: rgba(255, 255, 255, 0.11);
+  --btn-outline-border-hover: rgba(255, 255, 255, 0.18);
+  --btn-outline-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
+
+  --btn-destructive: #9a3438;
+  --btn-destructive-hover: #ad3c41;
+  --btn-destructive-fg: #f6eaea;
+  --btn-destructive-border: rgba(255, 255, 255, 0.10);
+  --btn-destructive-shadow: 0 1px 2px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+
+  --btn-soft-destructive-fg: #c78386;
+  --btn-soft-destructive-fg-hover: #e7a1a4;
+  --btn-soft-destructive-bg-hover: rgba(214, 88, 92, 0.14);
+  --btn-soft-destructive-border: rgba(255, 255, 255, 0.10);
+  --btn-soft-destructive-border-hover: rgba(214, 88, 92, 0.28);
+
+  /* Form fields & recessed segmented controls (paired with A1 buttons) */
+  --field-bg: #121215;
+  --field-border: rgba(255, 255, 255, 0.11);
+  --field-border-hover: rgba(255, 255, 255, 0.20);
+  --field-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.32);
+
+  --seg-track: #121215;
+  --seg-track-border: rgba(255, 255, 255, 0.08);
+  --seg-track-shadow: inset 0 1px 1.5px rgba(0, 0, 0, 0.28);
+  --seg-thumb: #27282f;
+  --seg-thumb-border: rgba(255, 255, 255, 0.11);
+  --seg-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 /* Bridge raw vars into Tailwind v4 utilities (bg-*, text-*, border-*,
@@ -274,7 +434,10 @@
   --color-input: var(--input);
   --color-ring: var(--ring);
 
+  --color-sidebar: var(--sidebar);
   --color-panel: var(--panel);
+  --color-composer-bg: var(--composer-bg);
+  --color-dialog-bg: var(--dialog-bg);
   --color-faint: var(--faint);
   --color-chrome: var(--chrome);
   --color-primary-soft: var(--primary-soft);
@@ -292,15 +455,30 @@
   --color-md-code: var(--md-code);
   --color-pick: var(--pick);
   --color-sel: var(--sel);
+  --color-nav-hover: var(--nav-hover);
+  --color-chip-bg: var(--chip-bg);
+  --color-chip-hover: var(--chip-hover);
   --color-user-bubble: var(--user-bubble);
 
   --color-terminal-bg: var(--terminal-bg);
   --color-code-bg: var(--code-bg);
+  --color-code-surface: var(--code-surface);
+  --color-inline-code-bg: var(--inline-code-bg);
   --color-syntax-key: var(--syntax-key);
   --color-syntax-string: var(--syntax-string);
   --color-syntax-number: var(--syntax-number);
   --color-syntax-literal: var(--syntax-literal);
+  --color-syntax-keyword: var(--syntax-keyword);
+  --color-syntax-function: var(--syntax-function);
+  --color-syntax-type: var(--syntax-type);
+  --color-syntax-tag: var(--syntax-tag);
+  --color-syntax-comment: var(--syntax-comment);
   --color-border-soft: var(--border-soft);
+  --color-border-popover: var(--border-popover);
+  --color-border-focus: var(--border-focus);
+  --color-tooltip-bg: var(--tooltip-bg);
+  --color-tooltip-fg: var(--tooltip-fg);
+  --color-tooltip-border: var(--tooltip-border);
   --color-chart-1: var(--chart-1);
   --color-amber: var(--amber);
 
@@ -309,12 +487,54 @@
   --color-diff-add-fg: var(--diff-add-fg);
   --color-diff-del-fg: var(--diff-del-fg);
 
+  --color-btn-primary: var(--btn-primary);
+  --color-btn-primary-hover: var(--btn-primary-hover);
+  --color-btn-primary-active: var(--btn-primary-active);
+  --color-btn-primary-fg: var(--btn-primary-fg);
+  --color-btn-primary-border: var(--btn-primary-border);
+  --color-btn-secondary: var(--btn-secondary);
+  --color-btn-secondary-hover: var(--btn-secondary-hover);
+  --color-btn-secondary-fg: var(--btn-secondary-fg);
+  --color-btn-secondary-border: var(--btn-secondary-border);
+  --color-btn-secondary-border-hover: var(--btn-secondary-border-hover);
+  --color-btn-outline: var(--btn-outline);
+  --color-btn-outline-hover: var(--btn-outline-hover);
+  --color-btn-outline-fg: var(--btn-outline-fg);
+  --color-btn-outline-border: var(--btn-outline-border);
+  --color-btn-outline-border-hover: var(--btn-outline-border-hover);
+  --color-btn-destructive: var(--btn-destructive);
+  --color-btn-destructive-hover: var(--btn-destructive-hover);
+  --color-btn-destructive-fg: var(--btn-destructive-fg);
+  --color-btn-destructive-border: var(--btn-destructive-border);
+  --color-btn-soft-destructive-fg: var(--btn-soft-destructive-fg);
+  --color-btn-soft-destructive-fg-hover: var(--btn-soft-destructive-fg-hover);
+  --color-btn-soft-destructive-bg-hover: var(--btn-soft-destructive-bg-hover);
+  --color-btn-soft-destructive-border: var(--btn-soft-destructive-border);
+  --color-btn-soft-destructive-border-hover: var(--btn-soft-destructive-border-hover);
+  --color-field-bg: var(--field-bg);
+  --color-field-border: var(--field-border);
+  --color-field-border-hover: var(--field-border-hover);
+  --color-seg-track: var(--seg-track);
+  --color-seg-track-border: var(--seg-track-border);
+  --color-seg-thumb: var(--seg-thumb);
+  --color-seg-thumb-border: var(--seg-thumb-border);
+
   /* A self-named shadow bridge: with `inline`, the utility emits
      box-shadow: var(--shadow-composer), resolved against the unlayered
      :root/[data-theme] declarations above — which out-cascade Tailwind's
      @layer theme emission. If those author declarations are ever removed
      or renamed, it becomes circular and the shadow silently drops. */
   --shadow-composer: var(--shadow-composer);
+  --shadow-composer-focus: var(--shadow-composer-focus);
+  --shadow-popover: var(--shadow-popover);
+  --shadow-dialog: var(--shadow-dialog);
+  --shadow-btn-primary: var(--btn-primary-shadow);
+  --shadow-btn-secondary: var(--btn-secondary-shadow);
+  --shadow-btn-outline: var(--btn-outline-shadow);
+  --shadow-btn-destructive: var(--btn-destructive-shadow);
+  --shadow-field: var(--field-shadow);
+  --shadow-seg-track: var(--seg-track-shadow);
+  --shadow-seg-thumb: var(--seg-thumb-shadow);
 
   /* ---- Radius tiers ---------------------------------------------------
      Four steps, each with one job. Concentric pairing: a 12px card with
@@ -373,6 +593,27 @@
     0%, 55% { background-color: color-mix(in oklab, var(--primary) 12%, transparent); }
     100% { background-color: transparent; }
   }
+
+  @keyframes voice-wave-speak {
+    0%, 100% { transform: scaleY(0.32); opacity: 0.72; }
+    40% { transform: scaleY(1); opacity: 1; }
+    75% { transform: scaleY(0.55); opacity: 0.88; }
+  }
+
+  @keyframes voice-wave-work {
+    0%, 100% { transform: scaleY(0.3); opacity: 0.35; }
+    50% { transform: scaleY(0.68); opacity: 0.95; }
+  }
+
+  @keyframes voice-wave-idle {
+    0%, 100% { transform: scaleY(0.28); opacity: 0.55; }
+    50% { transform: scaleY(0.56); opacity: 0.9; }
+  }
+
+  @keyframes voice-step-in {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
 }
 
 @layer base {
@@ -426,6 +667,7 @@
      an assistant reply never drops referenced task/thread titles. */
   [data-slot="task-chip"],
   [data-slot="thread-chip"],
+  [data-slot="schedule-ref-chip"],
   [data-slot="markdown"] button[data-nav-to] {
     user-select: auto;
     -webkit-user-select: auto;
@@ -479,12 +721,12 @@
     white-space: nowrap;
     flex: none;
   }
-  .pill-amber { background: color-mix(in oklab, var(--amber) var(--pill-mix), transparent); color: var(--amber); }
-  .pill-red { background: color-mix(in oklab, var(--destructive) var(--pill-mix), transparent); color: var(--destructive); }
-  .pill-green { background: color-mix(in oklab, var(--phase-done) var(--pill-mix), transparent); color: var(--phase-done); }
-  .pill-blue { background: color-mix(in oklab, var(--phase-working) var(--pill-mix), transparent); color: var(--phase-working); }
-  .pill-cyan { background: color-mix(in oklab, var(--phase-verifying) var(--pill-mix), transparent); color: var(--phase-verifying); }
-  .pill-violet { background: color-mix(in oklab, var(--phase-design) var(--pill-mix), transparent); color: var(--phase-design); }
+  .pill-amber { background: color-mix(in oklab, var(--amber) var(--pill-mix), transparent); color: var(--amber); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--amber) var(--pill-border-mix), transparent); }
+  .pill-red { background: color-mix(in oklab, var(--destructive) var(--pill-mix), transparent); color: var(--destructive); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--destructive) var(--pill-border-mix), transparent); }
+  .pill-green { background: color-mix(in oklab, var(--phase-done) var(--pill-mix), transparent); color: var(--phase-done); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--phase-done) var(--pill-border-mix), transparent); }
+  .pill-blue { background: color-mix(in oklab, var(--phase-working) var(--pill-mix), transparent); color: var(--phase-working); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--phase-working) var(--pill-border-mix), transparent); }
+  .pill-cyan { background: color-mix(in oklab, var(--phase-verifying) var(--pill-mix), transparent); color: var(--phase-verifying); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--phase-verifying) var(--pill-border-mix), transparent); }
+  .pill-violet { background: color-mix(in oklab, var(--phase-design) var(--pill-mix), transparent); color: var(--phase-design); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--phase-design) var(--pill-border-mix), transparent); }
   .pill-neutral { background: var(--sel); color: var(--muted-foreground); }
 
   .status-working {
@@ -573,25 +815,69 @@
   display: none !important;
 }
 
+/* Suppress mobile browsers' native long-press callout when our custom touch
+   Paste bar replaces it, while keeping xterm's helper textarea intact. */
+[data-custom-paste="true"] .xterm,
+[data-custom-paste="true"] .xterm :not(.xterm-helper-textarea) {
+  -webkit-touch-callout: none;
+}
+.xterm .xterm-helper-textarea {
+  -webkit-touch-callout: default;
+}
+@media (pointer: coarse) {
+  .xterm .xterm-accessibility-tree {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+}
+
 @layer utilities {
-  /* A bar the reader drags (a wide chat table's): the app's faint thumb at
-     rest, a little brighter under the pointer, more while held. With the
-     standard properties set, Chrome on macOS draws the thumb its own bright
-     way under the pointer and while dragged; with them back at auto, Chrome
-     and Safari draw the ::-webkit-scrollbar parts instead (the base rule's
-     6px faint thumb) and take these two states. Firefox keeps the base
-     rule, and a touch screen the system's own bar. */
+  /* A bar the reader drags (wide chat tables, diffs, code viewers, Kanban):
+     the app's faint thumb at rest, brighter under the pointer, stronger while
+     held. `.scrollbar-drag` keeps the system's thin bar on touch screens;
+     `.scrollbar-drag-desktop` shows the drag bar on fine pointers only so
+     touch containers that already have edge fades (Kanban) stay clean. */
+  .scrollbar-drag {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
   @media (pointer: fine) {
+    .scrollbar-drag-desktop {
+      scrollbar-width: thin;
+      scrollbar-color: var(--scrollbar-thumb) transparent;
+    }
     @supports selector(::-webkit-scrollbar) {
-      .scrollbar-drag {
+      .scrollbar-drag,
+      .scrollbar-drag-desktop {
         scrollbar-width: auto;
         scrollbar-color: auto;
       }
-      .scrollbar-drag::-webkit-scrollbar-thumb:hover {
+      .scrollbar-drag::-webkit-scrollbar,
+      .scrollbar-drag-desktop::-webkit-scrollbar {
+        display: block;
+        width: 6px;
+        height: 6px;
+      }
+      .scrollbar-drag::-webkit-scrollbar-track,
+      .scrollbar-drag-desktop::-webkit-scrollbar-track {
+        background: transparent;
+      }
+      .scrollbar-drag::-webkit-scrollbar-thumb,
+      .scrollbar-drag-desktop::-webkit-scrollbar-thumb {
+        background-color: var(--scrollbar-thumb);
+        border-radius: 9999px;
+      }
+      .scrollbar-drag::-webkit-scrollbar-thumb:hover,
+      .scrollbar-drag-desktop::-webkit-scrollbar-thumb:hover {
         background-color: var(--scrollbar-thumb-hover);
       }
-      .scrollbar-drag::-webkit-scrollbar-thumb:active {
+      .scrollbar-drag::-webkit-scrollbar-thumb:active,
+      .scrollbar-drag-desktop::-webkit-scrollbar-thumb:active {
         background-color: var(--scrollbar-thumb-active);
+      }
+      .scrollbar-drag::-webkit-scrollbar-corner,
+      .scrollbar-drag-desktop::-webkit-scrollbar-corner {
+        background: transparent;
       }
     }
   }
@@ -703,36 +989,35 @@
     will-change: opacity;
   }
 
+  .voice-wave-bar {
+    transform-origin: center;
+  }
+  .voice-wave-speaking .voice-wave-bar {
+    animation: voice-wave-speak 0.74s ease-in-out infinite;
+  }
+  .voice-wave-working .voice-wave-bar {
+    animation: voice-wave-work 1.2s ease-in-out infinite;
+  }
+  .voice-wave-idle .voice-wave-bar {
+    animation: voice-wave-idle 1.4s ease-in-out infinite;
+  }
+  .voice-step-enter {
+    animation: voice-step-in 200ms var(--ease-ui);
+  }
+
 }
 
-/* One scrollbar for the whole app: thin, a faint thumb that does not change
-   on hover, no track. A base rule, so every scroller has it without
-   remembering a class (the sidebar drew the browser's own wide bar), and a
-   utility that hides a bar (.scroll-x-quiet, .scroll-x-edges) still wins.
-   The standard properties do it everywhere current, the desktop app's WebKit
-   included, and keep the system's overlay bars where the user has them.
-   Where either is set, browsers ignore the WebKit pseudo-elements; those are
-   for engines without the standard properties. A bar runs at the edge of the
-   region it scrolls: a reading column is centred inside a scroller that
-   spans its pane, never the scroller itself. */
+/* Hide native scrollbars by default so macOS overlay bars never flash on mount,
+   route switches, sidebar open, or programmatic scrollTop jumps. Desktop main
+   vertical scrollers get a zero-layout overlay thumb (OverlayScrollbar) on
+   active user scroll or right-edge hover; horizontal drag regions opt into
+   `.scrollbar-drag`. */
 @layer base {
   * {
-    scrollbar-width: thin;
-    scrollbar-color: var(--scrollbar-thumb) transparent;
+    scrollbar-width: none;
   }
   *::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
-  }
-  *::-webkit-scrollbar-track {
-    background: transparent;
-  }
-  *::-webkit-scrollbar-thumb {
-    background-color: var(--scrollbar-thumb);
-    border-radius: 9999px;
-  }
-  *::-webkit-scrollbar-corner {
-    background: transparent;
+    display: none;
   }
 }
 
@@ -744,7 +1029,8 @@
    rewrites `className` from JSX on the row's next re-render — silently dropping
    a class-based flash mid-animation. React leaves attributes it doesn't render alone. */
 [data-setting-flash],
-[data-question-flash] {
+[data-question-flash],
+[data-duty-flash] {
   animation: setting-flash 1.4s cubic-bezier(0.2, 0, 0, 1);
 }
 
@@ -774,7 +1060,9 @@
 @media (prefers-reduced-motion: reduce) {
   .animate-live,
   .animate-pulse,
-  .animate-spin {
+  .animate-spin,
+  .voice-wave-bar,
+  .voice-step-enter {
     animation: none !important;
   }
   .text-shimmer {
@@ -798,7 +1086,8 @@
      not dropped, only frozen. The shell clears the attribute on a timer, so
      the tint still removes itself. */
   [data-setting-flash],
-  [data-question-flash] {
+  [data-question-flash],
+  [data-duty-flash] {
     animation: none !important;
     background-color: color-mix(in oklab, var(--primary) 12%, transparent);
   }
@@ -821,12 +1110,210 @@
   pointer-events: auto;
 }
 
-/* On a touch screen a control's touch area reaches at least 44 by 44 CSS px
-   (WCAG 2.5.5) without changing its size or place: an invisible ::after
-   centred on it. The
-   element must be positioned (relative or absolute), and its neighbours far
-   enough apart that the areas do not overlap (WCAG counts an overlap in
-   neither); a scrolling row needs room above and below, or it clips them.
+/* Syntax highlighting for fenced Markdown code blocks (lowlight / hljs tokens
+   mapped to our AA-calibrated --syntax-* and --diff-* theme variables). */
+[data-slot="code-block"] .hljs-comment,
+[data-slot="code-block"] .hljs-quote {
+  color: var(--syntax-comment);
+  font-style: italic;
+}
+
+[data-slot="code-block"] .hljs-keyword,
+[data-slot="code-block"] .hljs-doctag,
+[data-slot="code-block"] .hljs-formula,
+[data-slot="code-block"] .hljs-template-tag,
+[data-slot="code-block"] .hljs-variable.language_ {
+  color: var(--syntax-keyword);
+}
+
+[data-slot="code-block"] .hljs-string,
+[data-slot="code-block"] .hljs-regexp {
+  color: var(--syntax-string);
+}
+
+[data-slot="code-block"] .hljs-number {
+  color: var(--syntax-number);
+}
+
+[data-slot="code-block"] .hljs-literal,
+[data-slot="code-block"] .hljs-symbol,
+[data-slot="code-block"] .hljs-bullet {
+  color: var(--syntax-literal);
+}
+
+[data-slot="code-block"] .hljs-title,
+[data-slot="code-block"] .hljs-title.function_,
+[data-slot="code-block"] .hljs-section {
+  color: var(--syntax-function);
+}
+
+[data-slot="code-block"] .hljs-title.class_,
+[data-slot="code-block"] .hljs-title.class_.inherited__,
+[data-slot="code-block"] .hljs-type,
+[data-slot="code-block"] .hljs-built_in {
+  color: var(--syntax-type);
+}
+
+[data-slot="code-block"] .hljs-attr,
+[data-slot="code-block"] .hljs-attribute,
+[data-slot="code-block"] .hljs-property,
+[data-slot="code-block"] .hljs-variable,
+[data-slot="code-block"] .hljs-template-variable {
+  color: var(--syntax-key);
+}
+
+[data-slot="code-block"] .hljs-name,
+[data-slot="code-block"] .hljs-meta,
+[data-slot="code-block"] .hljs-selector-tag,
+[data-slot="code-block"] .hljs-selector-class,
+[data-slot="code-block"] .hljs-selector-id {
+  color: var(--syntax-tag);
+}
+
+[data-slot="code-block"] .hljs-tag,
+[data-slot="code-block"] .hljs-operator,
+[data-slot="code-block"] .hljs-punctuation {
+  color: var(--muted-foreground);
+}
+
+[data-slot="code-block"] .hljs-addition {
+  color: var(--diff-add-fg);
+  background-color: var(--diff-add-bg);
+}
+
+[data-slot="code-block"] .hljs-deletion {
+  color: var(--diff-del-fg);
+  background-color: var(--diff-del-bg);
+}
+
+[data-slot="code-block"] .hljs-emphasis {
+  font-style: italic;
+}
+
+[data-slot="code-block"] .hljs-strong {
+  font-weight: 600;
+}
+
+/* Conversation-only font scaling (`Settings → General → Appearance → Chat font size`).
+   At the 14px default every step matches Tailwind's type ramp (14px prose,
+   20/18/16px h1–h3, 13px fenced code & table headers). */
+[data-chat-prose="text"] {
+  font-size: var(--chat-font-size);
+}
+
+[data-slot="markdown"][data-chat-prose] {
+  font-size: var(--chat-font-size);
+}
+
+[data-slot="markdown"][data-chat-prose] [data-md-heading="1"] {
+  font-size: calc(var(--chat-font-size) + 6px);
+}
+
+[data-slot="markdown"][data-chat-prose] [data-md-heading="2"] {
+  font-size: calc(var(--chat-font-size) + 4px);
+}
+
+[data-slot="markdown"][data-chat-prose] [data-md-heading="3"] {
+  font-size: calc(var(--chat-font-size) + 2px);
+}
+
+[data-slot="markdown"][data-chat-prose] pre > code {
+  font-size: var(--chat-code-size);
+}
+
+[data-slot="markdown"][data-chat-prose] table {
+  font-size: var(--chat-font-size);
+}
+
+[data-slot="markdown"][data-chat-prose] th {
+  font-size: var(--chat-code-size);
+}
+
+/* Inline reference chips (`TaskChip`, `ThreadChip`, `ScheduleRefChip`,
+   `MentionTag`) and bubble quotes inside conversation prose scale with
+   `Chat font size` (13px chip / 12px status mark at the 14px default) while
+   keeping headers, sidebars, tool rows, and task comments compact. */
+[data-chat-prose] :is([data-slot="task-chip"], [data-slot="thread-chip"], [data-slot="schedule-ref-chip"]) {
+  font-size: var(--chat-code-size);
+  line-height: 1.55;
+}
+
+[data-chat-prose] :is([data-slot="task-chip"], [data-slot="thread-chip"], [data-slot="schedule-ref-chip"]) > svg {
+  width: 0.92em;
+  height: 0.92em;
+}
+
+[data-chat-prose] :is([data-slot="task-chip-mark"], [data-slot="thread-chip-mark"], [data-slot="schedule-ref-chip-mark"]) {
+  font-size: max(10px, calc(var(--chat-font-size) - 2px));
+}
+
+[data-chat-prose] [data-slot="mention-tag"] {
+  font-size: var(--chat-code-size);
+}
+
+[data-chat-prose] [data-slot="mention-tag"] > svg {
+  width: 0.92em;
+  height: 0.92em;
+}
+
+[data-slot="markdown"][data-chat-prose] :is([data-slot="canvas-link-icon"], [data-slot="file-link-icon"]),
+[data-slot="published-canvas"][data-chat-prose] > svg {
+  width: 1em;
+  height: 1em;
+}
+
+[data-chat-prose="quote"] {
+  font-size: var(--chat-code-size);
+}
+
+[data-chat-prose="sub"] {
+  font-size: max(10px, calc(var(--chat-font-size) - 2px));
+}
+
+/* Prevent iOS Safari / WebKit from auto-zooming the viewport on focus, which
+   happens whenever an editable control's computed font-size is under 16px.
+   Scoped to WebKit (`-webkit-touch-callout`) + coarse pointers so desktop
+   browsers and Android keep their existing typography unchanged. Kept
+   unlayered so it out-cascades Tailwind's `@layer utilities` (`text-xs`,
+   `text-sm`, etc.) while preserving larger headings (`text-lg`+) and
+   user-configured chat sizes above 16px. */
+@supports (-webkit-touch-callout: none) {
+  @media (pointer: coarse) {
+    input:not(
+      [type="checkbox"],
+      [type="radio"],
+      [type="range"],
+      [type="file"],
+      [type="hidden"],
+      [type="color"],
+      [type="button"],
+      [type="submit"],
+      [type="reset"],
+      [type="image"],
+      .text-lg,
+      .text-xl,
+      .text-2xl,
+      [data-chat-prose="text"]
+    ),
+    textarea:not(.text-lg, .text-xl, .text-2xl, [data-chat-prose="text"]),
+    select:not(.text-lg, .text-xl, .text-2xl),
+    [contenteditable="true"]:not(.text-lg, .text-xl, .text-2xl, [data-chat-prose="text"]),
+    [contenteditable=""]:not(.text-lg, .text-xl, .text-2xl, [data-chat-prose="text"]) {
+      font-size: 16px;
+    }
+
+    :is(input, textarea, [contenteditable="true"], [contenteditable=""])[data-chat-prose="text"] {
+      font-size: max(16px, var(--chat-font-size));
+    }
+  }
+}
+
+/* On a touch screen a compact control's touch area reaches at least 36 by 36
+   CSS px (well above WCAG 2.5.8 AA's 24px minimum, while keeping list rows and
+   menu items at 40-44px visually) without changing its size or place: an
+   invisible ::after centred on it. The element must be positioned (relative or
+   absolute), and its neighbours far enough apart that the areas do not overlap;
+   a scrolling row needs room above and below, or it clips them.
    The same condition as the spacing and the taller rows (pointer-coarse:):
    with any-pointer a touch laptop driven by a mouse got the areas without
    the spacing, and a click at one button's edge landed on its neighbour.
@@ -839,10 +1326,10 @@
       content: "";
       position: absolute;
       z-index: -1;
-      top: min(0px, calc((100% - 44px) / 2));
-      bottom: min(0px, calc((100% - 44px) / 2));
-      left: min(0px, calc((100% - 44px) / 2));
-      right: min(0px, calc((100% - 44px) / 2));
+      top: min(0px, calc((100% - 36px) / 2));
+      bottom: min(0px, calc((100% - 36px) / 2));
+      left: min(0px, calc((100% - 36px) / 2));
+      right: min(0px, calc((100% - 36px) / 2));
     }
   }
 }

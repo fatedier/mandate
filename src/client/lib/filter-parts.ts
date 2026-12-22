@@ -4,9 +4,11 @@
  *  components/FilterParts.tsx. */
 
 /** A filter menu's trigger, or a phone's one Filter button. */
-export const FILTER_TRIGGER = "flex h-7 shrink-0 items-center gap-1 rounded-md border border-border-soft bg-background px-2 text-xs text-muted-foreground hover:text-foreground data-[state=open]:text-foreground";
+export const FILTER_TRIGGER =
+  "flex h-7 shrink-0 items-center gap-1 rounded-[6px] border border-btn-outline-border bg-btn-outline px-2.5 text-2xs font-medium text-muted-foreground shadow-btn-outline transition-[color,background-color,border-color,box-shadow] duration-150 hover:border-btn-outline-border-hover hover:bg-btn-outline-hover hover:text-foreground data-[state=open]:border-btn-outline-border-hover data-[state=open]:bg-btn-outline-hover data-[state=open]:text-foreground";
 /** The trigger while something of its is ticked. */
-export const FILTER_TRIGGER_ON = "border-ring/60 text-foreground";
+export const FILTER_TRIGGER_ON =
+  "border-btn-secondary-border bg-btn-secondary text-foreground shadow-btn-secondary hover:border-btn-secondary-border-hover hover:bg-btn-secondary-hover";
 /** Clear filters, as a bar, a sheet and an empty list say it. */
 export const FILTER_CLEAR = "shrink-0 rounded-xs text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline";
 

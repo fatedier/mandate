@@ -15,7 +15,7 @@ import { modelSliceKey, type LedgerBucket, type LedgerPart, type LedgerRatioRate
 
 /** Raised whenever the kept facts, or what they mean, change: rows kept
  *  under another layout are worked out again. */
-export const SLICE_LAYOUT = 3;
+export const SLICE_LAYOUT = 4;
 
 /** How far back slices are kept: the longest Activity window (90 days) plus
  *  a small timezone/boundary margin so 90-day summaries and per-model switches
@@ -38,7 +38,8 @@ type TupleFacts = [
   spendMicros: number, reportedMicros: number, estimated: 0 | 1,
   pricedCalls: number, unpricedCalls: number, includedCalls: number, pendingCalls: number,
   latencies: number, ttfts: number, rates: number,
-  reasons: Array<[string, number]>
+  reasons: Array<[string, number]>,
+  cacheReportedInputTokens: number, outputReportedCalls: number
 ];
 type BucketFacts = [calls: number, inputTokens: number, outputTokens: number, spend: number, expired: number, expiredCalls: number, kinds: string[]];
 type ModelLedgerFacts = [
@@ -95,7 +96,8 @@ export function encodeSlice(start: string, part: ActivityPart, builtSeq: number,
       t.spendMicros, t.reportedMicros, t.estimated ? 1 : 0,
       t.pricedCalls, t.unpricedCalls, t.includedCalls, t.pendingCalls,
       t.latencies.length, t.ttfts.length, t.rateOutputs.length,
-      [...t.reasons]
+      [...t.reasons],
+      t.cacheReportedInputTokens, t.outputReportedCalls
     ]),
     ledger: {
       spend: ledger.spend, expired: ledger.expired, expiredCalls: ledger.expiredCalls, expiredRewrittenTokens: ledger.expiredRewrittenTokens, spendCalls: ledger.spendCalls,
@@ -139,7 +141,9 @@ export function decodeSlice(row: Pick<SliceRow, "facts" | "vals">): ActivityPart
     spendMicros: t[10], reportedMicros: t[11], estimated: t[12] === 1,
     pricedCalls: t[13], unpricedCalls: t[14], includedCalls: t[15], pendingCalls: t[16],
     latencies: take(t[17]), ttfts: take(t[18]), rateOutputs: take(t[19]), rateLatencies: take(t[19]),
-    reasons: new Map(t[20])
+    reasons: new Map(t[20]),
+    cacheReportedInputTokens: t[21] ?? t[7],
+    outputReportedCalls: t[22] ?? t[5]
   }));
   const l = facts.ledger;
   const byModel = new Map<string, ModelLedgerPart>();

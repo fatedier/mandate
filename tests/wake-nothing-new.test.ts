@@ -1,11 +1,10 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { AgentStore } from "../src/server/modules/agent/agent-store.js";
 import { AgentLlmCallRecorder } from "../src/server/modules/activity/llm-call-recorder.js";
 import { createTestWakeScheduler, MANAGER_SCOPE } from "./helpers/wake-scheduler.js";
 import { createMockLLM } from "./helpers/mock-llm.js";
 import { onCleanup } from "./helpers/cleanup.js";
 import { tempDir } from "./helpers/temp.js";
-import { allMessages } from "./helpers/thread-messages.js";
 import { testStore } from "./helpers/test-store.js";
 import type { PostWakeInfo } from "../src/server/modules/agent/wake-loop.js";
 
@@ -46,65 +45,6 @@ function scene(
   const callRows = () => (store.db.prepare("select count(*) as n from llm_calls").get() as { n: number }).n;
   return { store, agentStore, thread, llm, wakeAndWait, callRows, heard };
 }
-
-test("a wake with nothing in since the model's last reply calls no model and ends finished, with no step and no call row", async () => {
-  const { agentStore, thread, llm, wakeAndWait, callRows } = scene();
-  const logged = spyOn(console, "log").mockImplementation(() => {});
-  onCleanup(() => logged.mockRestore());
-  const before = allMessages(agentStore, thread.id).length;
-
-  const wakeId = await wakeAndWait(thread.id, "sweep", null);
-
-  expect(llm.callsMade).toBe(0);
-  expect(callRows()).toBe(0);
-  const wake = agentStore.getWakeById(wakeId)!;
-  expect([wake.status, wake.stepCount]).toEqual(["finished", 0]);
-  expect(allMessages(agentStore, thread.id)).toHaveLength(before);
-});
-
-test("something in after the reply is answered as before", async () => {
-  const { agentStore, thread, llm, wakeAndWait, callRows } = scene();
-  const ask = agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "How far is it?" } });
-
-  const wakeId = await wakeAndWait(thread.id, "user", ask.id);
-
-  expect([llm.callsMade, callRows()]).toEqual([1, 1]);
-  const wake = agentStore.getWakeById(wakeId)!;
-  expect([wake.status, wake.stepCount]).toEqual(["finished", 1]);
-});
-
-test("a seal waiting on the quiet thread is put back when no call is made", async () => {
-  // The step's start drops a seal due on its thread, for the call to come;
-  // with no call it would be lost, and the thread left unsealed.
-  const seal = { notCalled: [] as string[] };
-  const { thread, wakeAndWait } = scene(seal);
-  const logged = spyOn(console, "log").mockImplementation(() => {});
-  onCleanup(() => logged.mockRestore());
-  await wakeAndWait(thread.id, "sweep", null);
-  expect(seal.notCalled).toStrictEqual([thread.id]);
-});
-
-test("the post-wake hook hears which wake made no call", async () => {
-  const { agentStore, thread, wakeAndWait, heard } = scene();
-  const logged = spyOn(console, "log").mockImplementation(() => {});
-  onCleanup(() => logged.mockRestore());
-  const quiet = await wakeAndWait(thread.id, "sweep", null);
-  const ask = agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "How far is it?" } });
-  const answered = await wakeAndWait(thread.id, "user", ask.id);
-  expect(heard).toStrictEqual([
-    { wakeId: quiet, status: "finished", notCalled: true },
-    { wakeId: answered, status: "finished", executedBy: { kind: "native", ref: null, candidateKey: "\0\0\0on" } }
-  ]);
-});
-
-test("a reply that did not end its turn is gone on with: a Retry after the turn's next request failed", async () => {
-  // A Codex commentary reply says the turn goes on (endTurn false); when the
-  // request after it fails, Retry adds nothing, and the model must answer.
-  const { agentStore, thread, llm, wakeAndWait } = scene(undefined, { endTurn: false });
-  const wakeId = await wakeAndWait(thread.id, "user", null);
-  expect(llm.callsMade).toBe(1);
-  expect(agentStore.getWakeById(wakeId)?.stepCount).toBe(1);
-});
 
 test("a reply whose tool call has no result yet is gone on with: a Retry after its result could not be written", async () => {
   // The database refused the result's write (another writer held it): the

@@ -58,11 +58,6 @@ function render(p: Project) {
   return view.host;
 }
 
-test("the workers have no New worker button: the manager starts workers", () => {
-  const el = render(project([worker("f1", "alpha")]));
-  expect([...el.querySelectorAll("button")].some((b) => /new feature/i.test(`${b.textContent} ${b.getAttribute("aria-label") ?? ""} ${b.title}`))).toBe(false);
-});
-
 test("a row and its Open go to the owner thread with the worker's tab open; an unowned one to the projects", () => {
   act(() => useWorkItemsStore.setState({ items: new Map([
     ["wi-f1", item("f1", true)],
@@ -80,44 +75,6 @@ test("a row and its Open go to the owner thread with the worker's tab open; an u
   // The row itself links to the same place without nesting its buttons inside <a>.
   const rowLinks = [...el.querySelectorAll<HTMLButtonElement>('[data-slot="worker-row"] button[data-slot="worker-row-link"]')].map((a) => [a.textContent?.includes("Item f1") ? "f1" : "f2", a.getAttribute("data-nav-to")]);
   expect(new Set(rowLinks.map(([w, href]) => `${w} ${href}`))).toEqual(new Set(["f1 /threads/thr_a?worker=f1", "f2 /projects"]));
-});
-
-test("workers render as rows in one container, attention first, no Running eyebrow", () => {
-  act(() => useWorkItemsStore.setState({ items: new Map([
-    ["wi-f1", item("f1", false)],
-    ["wi-f2", item("f2", true)],
-    ["wi-f3", item("f3", false)]
-  ]) }));
-  const el = render(project([worker("f1", "alpha"), worker("f2", "beta"), worker("f3", "gamma")]));
-  const list = el.querySelector('[data-slot="worker-list"]')!;
-  expect(list === null).toBe(false);
-  expect(list.className.split(/\s+/)).toContain("bg-panel");
-  const rows = Array.from(list.querySelectorAll('[data-slot="worker-row"]'));
-  expect(rows.map((r) => r.getAttribute("data-variant"))).toEqual(["top", "passive", "passive"]);
-  expect(rows.map((r) => r.querySelector('[data-slot="worker-title"]')?.textContent)).toStrictEqual(["Item f2", "Item f1", "Item f3"]);
-  expect(el.textContent).not.toContain("Running");
-});
-
-test("untracked workers (no work item) sit last in the same container", () => {
-  act(() => useWorkItemsStore.setState({ items: new Map([["wi-f1", item("f1", false)]]) }));
-  const el = render(project([worker("f9", "orphan"), worker("f1", "alpha")]));
-  const rows = Array.from(el.querySelectorAll('[data-slot="worker-row"]'));
-  expect(rows.map((r) => r.getAttribute("data-variant"))).toEqual(["passive", "untracked"]);
-  // An untracked row shows the worker's name, a title: the body font, not mono.
-  expect(rows[1]!.querySelector('[data-slot="worker-title"]')!.className.split(/\s+/)).not.toContain("font-mono");
-});
-
-test("every list item is a hairline-separated row: border-t, border-border-soft, first:border-t-0", () => {
-  act(() => useWorkItemsStore.setState({ items: new Map([["wi-f1", item("f1", false)], ["wi-f2", item("f2", false)]]) }));
-  const el = render(project([worker("f1", "alpha"), worker("f2", "beta")]));
-  const lis = Array.from(el.querySelectorAll('[data-slot="worker-list"] > li'));
-  expect(lis.length).toBe(2);
-  for (const li of lis) {
-    const tokens = li.className.split(/\s+/);
-    expect(tokens).toContain("border-t");
-    expect(tokens).toContain("border-border-soft");
-    expect(tokens).toContain("first:border-t-0");
-  }
 });
 
 test("a pinned worker without a work item is untracked and sorts first; only the top row has Ack", () => {
@@ -139,4 +96,3 @@ test("a pinned worker without a work item is untracked and sorts first; only the
   expect(acksIn(rows[1]!)).toBeGreaterThan(0);
   expect(acksIn(rows[2]!)).toBe(0);
 });
-

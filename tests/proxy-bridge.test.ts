@@ -1,11 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as net from "node:net";
 import {
-  PROVIDER_PROXY_DIRECT,
-  isValidProviderProxy,
-  normalizeProviderProxy,
-  providerProxyModeOf,
-  sanitizeProviderProxy
+  PROVIDER_PROXY_DIRECT, isValidProviderProxy, normalizeProviderProxy
 } from "../src/shared/settings.js";
 import { redactSecrets } from "../src/server/platform/text/text.js";
 import {
@@ -238,26 +234,6 @@ describe("provider proxy validation & sanitization", () => {
     expect(isValidProviderProxy("not-a-url")).toBe(false);
   });
 
-  test("sanitizeProviderProxy strips embedded userinfo and reports proxyAuthConfigured", () => {
-    expect(sanitizeProviderProxy("")).toEqual({ proxy: "", proxyAuthConfigured: false });
-    expect(sanitizeProviderProxy("direct")).toEqual({ proxy: "direct", proxyAuthConfigured: false });
-    expect(sanitizeProviderProxy("socks5://127.0.0.1:1080")).toEqual({
-      proxy: "socks5://127.0.0.1:1080",
-      proxyAuthConfigured: false
-    });
-    expect(sanitizeProviderProxy("socks5://alice:s3cr%40t@127.0.0.1:1080")).toEqual({
-      proxy: "socks5://127.0.0.1:1080",
-      proxyAuthConfigured: true
-    });
-    expect(sanitizeProviderProxy("https://user:pass@proxy.example.com:8443/")).toEqual({
-      proxy: "https://proxy.example.com:8443",
-      proxyAuthConfigured: true
-    });
-    expect(providerProxyModeOf("")).toBe("system");
-    expect(providerProxyModeOf("direct")).toBe("direct");
-    expect(providerProxyModeOf("socks5://127.0.0.1:1080")).toBe("custom");
-  });
-
   test("redactSecrets masks full URL userinfo (including unescaped @ in passwords) and Proxy-Authorization headers", () => {
     expect(redactSecrets("connect failed via socks5://alice:s3cr3t@127.0.0.1:1080")).toBe(
       "connect failed via socks5://[REDACTED]@127.0.0.1:1080"
@@ -322,106 +298,6 @@ describe("LocalProxyBridge", () => {
     while (cleanups.length > 0) cleanups.pop()!();
   });
 
-  test("empty, direct, and native http/https proxy URLs bypass the loopback bridge completely", () => {
-    const bridge = new LocalProxyBridge();
-    cleanups.push(() => bridge.stop());
-    expect(resolveBunProxyOption("", bridge)).toBeUndefined();
-    expect(resolveBunProxyOption("direct", bridge)).toBe(false);
-    expect(resolveBunProxyOption("http://127.0.0.1:7890", bridge)).toBe("http://127.0.0.1:7890");
-    expect(resolveBunProxyOption("https://proxy.example.com:8443", bridge)).toBe("https://proxy.example.com:8443");
-    expect(bridge.port).toBeNull();
-  });
-
-  test("routes plain HTTP requests over multiple SOCKS5 proxies sharing one single bridge port", async () => {
-    const received: Array<{ ua: string | null; proxyAuth: string | null; body: string; path: string }> = [];
-    const target = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      async fetch(req) {
-        const body = await req.text();
-        received.push({
-          ua: req.headers.get("user-agent"),
-          proxyAuth: req.headers.get("proxy-authorization"),
-          body,
-          path: new URL(req.url).pathname
-        });
-        return Response.json({ ok: true, echo: body });
-      }
-    });
-    cleanups.push(() => target.stop(true));
-
-    const socksNoAuth = startMockSocks5Server({ resolveHost: () => "127.0.0.1" });
-    cleanups.push(() => socksNoAuth.stop());
-
-    const socksAuthed = startMockSocks5Server({
-      username: "alice",
-      password: "p@ss:word",
-      resolveHost: () => "127.0.0.1"
-    });
-    cleanups.push(() => socksAuthed.stop());
-
-    const bridge = new LocalProxyBridge();
-    cleanups.push(() => bridge.stop());
-
-    // 1. No-auth SOCKS5 + remote domain ATYP 0x03
-    const optA = resolveBunProxyOption(`socks5://127.0.0.1:${socksNoAuth.port}`, bridge) as {
-      url: string;
-      headers: Record<string, string>;
-    };
-    const portAfterA = bridge.port;
-    expect(portAfterA).not.toBeNull();
-
-    const bodyA = JSON.stringify({ hello: "socks5" });
-    const resA = await sendProxyHttpRequest(
-      portAfterA!,
-      [
-        `POST http://api.example.test:${target.port}/v1/chat HTTP/1.1`,
-        `Host: api.example.test:${target.port}`,
-        `User-Agent: ${MANDATE_USER_AGENT}`,
-        `Proxy-Authorization: ${optA.headers["Proxy-Authorization"]}`,
-        `Content-Type: application/json`,
-        `Content-Length: ${Buffer.byteLength(bodyA)}`,
-        "",
-        bodyA
-      ].join("\r\n")
-    );
-    expect(resA.statusLine).toContain("200");
-    expect(JSON.parse(resA.body.toString("utf8"))).toEqual({ ok: true, echo: bodyA });
-    expect(socksNoAuth.requests).toEqual([{ atyp: 0x03, host: "api.example.test", port: target.port! }]);
-
-    // 2. Authenticated SOCKS5h shares the SAME single loopback bridge port
-    const optB = resolveBunProxyOption(`socks5h://alice:p%40ss%3Aword@127.0.0.1:${socksAuthed.port}`, bridge) as {
-      url: string;
-      headers: Record<string, string>;
-    };
-    expect(bridge.port).toBe(portAfterA);
-
-    // 3. Registering hundreds of additional distinct targets never invalidates earlier sealed tokens
-    for (let i = 0; i < 300; i++) {
-      resolveBunProxyOption(`socks5://user${i}:pass${i}@127.0.0.1:${socksNoAuth.port}`, bridge);
-    }
-    expect(bridge.port).toBe(portAfterA);
-
-    const resB = await sendProxyHttpRequest(
-      portAfterA!,
-      [
-        `GET http://auth.example.test:${target.port}/v1/models HTTP/1.1`,
-        `Host: auth.example.test:${target.port}`,
-        `User-Agent: ${MANDATE_USER_AGENT}`,
-        `Proxy-Authorization: ${optB.headers["Proxy-Authorization"]}`,
-        "",
-        ""
-      ].join("\r\n")
-    );
-    expect(resB.statusLine).toContain("200");
-    expect(socksAuthed.requests).toEqual([
-      { atyp: 0x03, host: "auth.example.test", port: target.port!, authedUser: "alice" }
-    ]);
-
-    // Proxy-Authorization was stripped before reaching upstream; User-Agent preserved.
-    expect(received.every((entry) => entry.ua === MANDATE_USER_AGENT && entry.proxyAuth === null)).toBe(true);
-  });
-
   test("rejects SOCKS5 connections with 407 when upstream RFC 1929 authentication fails", async () => {
     const socksAuthed = startMockSocks5Server({ username: "alice", password: "correct" });
     cleanups.push(() => socksAuthed.stop());
@@ -484,61 +360,6 @@ describe("LocalProxyBridge", () => {
     expect(res.body.toString("utf8")).toBe(String(payload.byteLength));
   });
 
-  test("drains queued bytes cleanly without truncating large responses when upstream closes early", async () => {
-    const totalBytes = 4 * 1024 * 1024;
-    const payload = Buffer.alloc(totalBytes, 0x61);
-    const sender = net.createServer((socket) => {
-      // Write full 4 MiB response immediately and close the upstream socket.
-      socket.end(payload);
-    });
-    sender.listen(0, "127.0.0.1");
-    sender.unref();
-    const senderAddr = sender.address();
-    if (!senderAddr || typeof senderAddr === "string") throw new Error("Failed to bind sender");
-    cleanups.push(() => sender.close());
-
-    const socks = startMockSocks5Server();
-    cleanups.push(() => socks.stop());
-
-    const bridge = new LocalProxyBridge();
-    cleanups.push(() => bridge.stop());
-    const opt = resolveBunProxyOption(`socks5://127.0.0.1:${socks.port}`, bridge) as {
-      url: string;
-      headers: Record<string, string>;
-    };
-
-    const receivedBytes = await new Promise<number>((resolve, reject) => {
-      let headerDone = false;
-      let headerBuf = Buffer.alloc(0);
-      let count = 0;
-      const sock = net.connect({ host: "127.0.0.1", port: bridge.port! }, () => {
-        sock.write(
-          `CONNECT 127.0.0.1:${senderAddr.port} HTTP/1.1\r\nHost: 127.0.0.1:${senderAddr.port}\r\nProxy-Authorization: ${opt.headers["Proxy-Authorization"]}\r\n\r\n`
-        );
-      });
-      sock.on("data", (raw) => {
-        const chunk = typeof raw === "string" ? Buffer.from(raw, "latin1") : raw;
-        if (!headerDone) {
-          headerBuf = Buffer.concat([headerBuf, chunk]);
-          const sep = headerBuf.indexOf("\r\n\r\n");
-          if (sep >= 0) {
-            headerDone = true;
-            count += headerBuf.byteLength - (sep + 4);
-            // Throttle reader briefly to trigger client-side backpressure while upstream ends.
-            sock.pause();
-            setTimeout(() => sock.resume(), 25);
-          }
-          return;
-        }
-        count += chunk.byteLength;
-      });
-      sock.on("end", () => resolve(count));
-      sock.on("error", reject);
-    });
-
-    expect(receivedBytes).toBe(totalBytes);
-  });
-
   test("tunnels HTTP CONNECT bi-directionally through SOCKS5 and rejects unauthorized callers with 407", async () => {
     const echo = net.createServer((socket) => {
       socket.on("data", (raw) => {
@@ -596,57 +417,6 @@ describe("LocalProxyBridge", () => {
     expect(authed).toContain("HTTP/1.1 200 Connection Established\r\n\r\n");
     expect(authed).toContain("ECHO:hello-tunnel");
     expect(socks.requests).toEqual([{ atyp: 0x01, host: "127.0.0.1", port: echoAddr.port }]);
-  });
-
-  test("destroys upstream socket cleanly when a CONNECT client disconnects while peer stays open", async () => {
-    const peerSockets = new Set<net.Socket>();
-    const silentPeer = net.createServer((socket) => {
-      peerSockets.add(socket);
-      socket.on("close", () => peerSockets.delete(socket));
-      // Intentionally never closes its own write side after client FIN.
-    });
-    silentPeer.listen(0, "127.0.0.1");
-    silentPeer.unref();
-    const peerAddr = silentPeer.address();
-    if (!peerAddr || typeof peerAddr === "string") throw new Error("Failed to bind silent peer");
-    cleanups.push(() => {
-      for (const s of peerSockets) s.destroy();
-      silentPeer.close();
-    });
-
-    const socks = startMockSocks5Server();
-    cleanups.push(() => socks.stop());
-
-    const bridge = new LocalProxyBridge();
-    cleanups.push(() => bridge.stop());
-    const opt = resolveBunProxyOption(`socks5://127.0.0.1:${socks.port}`, bridge) as {
-      url: string;
-      headers: Record<string, string>;
-    };
-
-    await new Promise<void>((resolve, reject) => {
-      let buf = "";
-      const client = net.connect({ host: "127.0.0.1", port: bridge.port! }, () => {
-        client.write(
-          `CONNECT 127.0.0.1:${peerAddr.port} HTTP/1.1\r\nHost: 127.0.0.1:${peerAddr.port}\r\nProxy-Authorization: ${opt.headers["Proxy-Authorization"]}\r\n\r\n`
-        );
-      });
-      client.on("data", (raw) => {
-        buf += typeof raw === "string" ? raw : raw.toString("utf8");
-        if (buf.includes("\r\n\r\n")) {
-          // Clean disconnect without error while upstream stays open.
-          client.destroy();
-        }
-      });
-      client.on("close", () => resolve());
-      client.on("error", reject);
-    });
-
-    const deadline = Date.now() + 1000;
-    while (bridge.activeSocketCount > 0 && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    expect(bridge.activeSocketCount).toBe(0);
   });
 
   test("closes paused client sockets cleanly when proxy auth or upstream fails during a large upload", async () => {

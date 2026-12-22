@@ -30,6 +30,8 @@ export interface AppDeps {
   sse: AgentSseEmitter;
   /** The server's paused models (model-pauses.ts), for what calls a model outside a turn. */
   modelPauses?: import("../modules/llm/model-pauses.js").ModelPauses;
+  /** Persisted model switch and pause/recovery events for Activity -> Failover. */
+  failoverEvents?: import("../modules/activity/failover-store.js").FailoverEventStore;
   getSnapshot: () => unknown | null;
   getSnapshotError?: () => AppStateErrorDto | null;
   /** Computes the current projectsState DTO. Mounted into SSE so late
@@ -51,6 +53,7 @@ export interface AppDeps {
   getSideChats?: () => import("../../shared/api/side-chat.js").SideChatDto[];
   getTaskBoard?: () => import("../../shared/api/task-board.js").TaskDto[];
   getStickyNotes?: () => import("../../shared/api/sticky-notes.js").StickyNotesDto;
+  getBookmarks?: () => import("../../shared/api/bookmarks.js").BookmarkDto[];
   /** Personal agent's page: its versions and writes. */
   pageStore?: import("../modules/page/page-store.js").PageStore;
   /** The page's own data sources, and what its built-in ones read. */
@@ -66,11 +69,15 @@ export interface AppDeps {
   taskBoard?: import("../modules/task-board/task-board-service.js").TaskBoardService;
   /** The personal agent's sticky notes for the user: their one writer. */
   stickyNotes?: import("../modules/sticky-notes/sticky-notes-service.js").StickyNotesService;
+  /** User-curated bookmarks for replies, canvases, threads, and tasks. */
+  bookmarks?: import("../modules/bookmarks/bookmarks-service.js").BookmarksService;
   /** The user's secrets and agents' requests for them. */
   secrets?: {
     store: import("../modules/secrets/secret-store.js").SecretStore;
     requests: import("../modules/secrets/secret-requests.js").SecretRequests;
   };
+  /** User-configured external MCP servers (`stdio` and Streamable HTTP). */
+  mcp?: import("../modules/mcp/mcp-service.js").McpService;
   /** The personal agent's calendar: the page's pause, resume, skip and delete. */
   calendar?: import("../modules/calendar/calendar-service.js").CalendarService;
   /** The projects a thread's workers ran in, by name: the archived list says them. */
@@ -79,13 +86,21 @@ export interface AppDeps {
   archivedThreadProjects?: (threadIds: readonly string[]) => ReadonlyMap<string, readonly string[]>;
   /** The labels of manager threads: the owner's routes and the personal agent's tool. */
   threadLabels?: import("../modules/agent/thread-labels.js").ThreadLabels;
-  /** A schedule's last checks, read by its chip. */
+  /** Schedule queries and owner actions for On duty and schedule chips. */
   schedules?: Pick<import("../modules/schedules/schedule-manager.js").ScheduleManager,
-    "runs" | "threadDeleting" | "ownerPause" | "ownerResume" | "ownerRunNow" | "addToSidebar" | "removeFromSidebar">;
+    "runs" | "recentWakes" | "threadDeleting" | "ownerPause" | "ownerResume" | "ownerRunNow" | "addToSidebar" | "removeFromSidebar">;
   /** What became of duty threads' replies, by message id. */
   dutyReportsFor?: (messageIds: string[]) => ReadonlyMap<string, import("../../shared/api/schedules.js").DutyReportOutcome>;
   /** Kilo's per-model API tags: Settings' listings feed them. */
   kiloModelApis?: { accept(connection: string, apis: ReadonlyMap<string, import("../config/kilo-model-apis.js").KiloApi>): void };
+  /** OpenCode's per-model wire API tags: Settings' listings feed them. */
+  opencodeModelApis?: {
+    accept(
+      connection: string,
+      apis: ReadonlyMap<string, import("../config/opencode-model-apis.js").OpenCodeWireApi>,
+      provider?: import("../config.js").ProviderConfig
+    ): void;
+  };
   /** The price data the pricing pass and Settings read. */
   priceData?: { catalog(): import("../modules/pricing/catalog.js").PriceCatalog; ensure?(): void; whenSettled?(timeoutMs: number): Promise<void> };
   heartbeatMs: number;
@@ -146,10 +161,13 @@ export interface AppDeps {
   store: MandateStore;
   providerStore?: import("../modules/settings/provider-store.js").ProviderStore;
   appSettingsStore?: import("../modules/settings/app-settings-store.js").AppSettingsStore;
+  settingsService?: import("../modules/settings/settings-service.js").SettingsService;
+  decisionCalibration?: import("../modules/manager-checks/screen-calibration.js").DecisionScreenCalibrationStore;
   config: Config;
   configFileExists: () => boolean;
   reloadConfig: () => Config;
   onProviderRenamed?: (providerId: string, nextName: string) => Config;
+  onProvidersReordered?: (ids: readonly string[], pinnedEmbeddingModel?: string | null) => Config;
   onSettingsChanged?: (event: {
     reason: "config" | "provider-created" | "provider-updated" | "provider-renamed" | "provider-deleted";
     providerId?: string;
@@ -165,6 +183,8 @@ export interface AppDeps {
     list: () => SkillSummaryDto[];
     refresh: () => Promise<void>;
   };
+  /** Live skill registry for resolving `@skill` mentions against scope rules. */
+  skillRegistry?: Pick<import("../modules/skills/skill-registry.js").SkillRegistry, "getEntry" | "learnedSource">;
   /** Learned skills, read only: the Memory page's Skills view. */
   learnedSkills?: import("../modules/skills/skill-routes.js").LearnedSkillRouteDeps;
   memoryDreamJob?: () => MemoryDreamTicker | null;

@@ -106,4 +106,30 @@ export function initializeActivitySchema(db: Database): void {
   // What the pricing pass saw last (settings per connection, the data
   // version) and the clears it still has to do.
   db.exec("create table if not exists pricing_seen (key text primary key, value text not null) without rowid");
+
+  // Persisted model automatic failover switches and pause/recovery transitions,
+  // surfaced in Activity -> Failover.
+  db.exec(`
+    create table if not exists model_failover_events (
+      id text primary key,
+      kind text not null,
+      event_group text not null,
+      model_ref text not null,
+      model_label text not null,
+      from_ref text,
+      from_label text,
+      reason text not null default '',
+      detail text,
+      pause_kind text,
+      duration_ms integer,
+      sticky integer not null default 0,
+      scope_type text,
+      scope_id text,
+      scope_label text,
+      created_at text not null
+    )
+  `);
+  db.exec(
+    "create index if not exists idx_model_failover_events_created on model_failover_events (created_at desc, id desc)"
+  );
 }

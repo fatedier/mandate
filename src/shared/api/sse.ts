@@ -7,6 +7,7 @@ import type {
   AgentClientMessageDto,
   AgentMonitorsRevision,
   AgentPendingMonitorDto,
+  AgentQueuedMessageDto,
   AgentScope,
   AgentWakeReason,
   AgentWakeStatus,
@@ -19,6 +20,7 @@ import type { DutyReportOutcome } from "./schedules.js";
 import type { SideChatDeletedDto, SideChatsDto, SideChatUpdatedDto } from "./side-chat.js";
 import type { TaskBoardDto, TaskRemovedDto, TaskResponse } from "./task-board.js";
 import type { StickyNoteResponse, StickyNotesDto } from "./sticky-notes.js";
+import type { BookmarksListResponse } from "./bookmarks.js";
 import type { WorkerDto } from "./workers.js";
 import type { ProjectStateDto } from "./project-state.js";
 import type { ProjectDto } from "./projects.js";
@@ -27,6 +29,7 @@ import type { WorkerPlanDto } from "./plans.js";
 import type { CalendarChangedEvent } from "./calendar.js";
 import type { ThreadStatusSnapshotDto } from "./thread-status.js";
 import type { SnapshotFullDto, SnapshotPatchDto } from "./workspace-snapshot.js";
+import type { AcpProviderQuotaEntry } from "./settings.js";
 
 export const SSE_HEARTBEAT_EVENT = "_hb";
 export const DEFAULT_SSE_HEARTBEAT_MS = 10000;
@@ -66,6 +69,10 @@ export const SSE_EVENTS = {
   threadTabsChanged: "threadTabsChanged",
   /** A pane was pinned to the Terminals page, or unpinned. */
   terminalPinsChanged: "terminalPinsChanged",
+  /** Model picker pinned models changed (pin/unpin or deleted provider cleanup). */
+  pinnedModelsChanged: "pinnedModelsChanged",
+  /** External MCP servers were created, updated, deleted, or checked. */
+  mcpServersChanged: "mcpServersChanged",
   /** A turn's model call started on a model other than its last: the model
    *  the turn runs on now (a fallback's, after its primary failed). */
   agentWakeModel: "agentWakeModel",
@@ -125,6 +132,8 @@ export const SSE_EVENTS = {
   /** The sticky notes, sent when a connection opens; one that changed (written, seen, done, restored). */
   stickyNotes: "stickyNotes",
   stickyNoteUpdated: "stickyNoteUpdated",
+  /** Saved bookmarks metadata, sent on connect and whenever a bookmark is added or removed. */
+  bookmarks: "bookmarks",
   /** Something on the personal agent's calendar changed: a view fetches its range again. */
   calendarChanged: "calendarChanged",
   /** A notice for some windows to show (as a toast or a system notification). */
@@ -132,7 +141,13 @@ export const SSE_EVENTS = {
   /** A notice was seen or settled: windows close what they show of it. */
   notificationWithdraw: "notificationWithdraw",
   /** Settings or providers changed (including provider rename/create/delete). */
-  settingsChanged: "settingsChanged"
+  settingsChanged: "settingsChanged",
+  /** A single subscription provider's quota snapshot was refreshed. */
+  acpQuotaUpdated: "acpQuotaUpdated",
+  /** A model pause or quota-guard state changed. */
+  modelPausesChanged: "modelPausesChanged",
+  /** A thread's user-facing busy queue changed (enqueue, cancel, steer lock/release, clear). */
+  agentQueuedMessagesChanged: "agentQueuedMessagesChanged"
 } as const;
 
 export type SseEventName = typeof SSE_EVENTS[keyof typeof SSE_EVENTS];
@@ -224,6 +239,11 @@ export type SseEventPayloadMap = {
   [SSE_EVENTS.replyTabsChanged]: { threadId: string };
   [SSE_EVENTS.threadTabsChanged]: Record<string, never>;
   [SSE_EVENTS.terminalPinsChanged]: Record<string, never>;
+  [SSE_EVENTS.pinnedModelsChanged]: { pinned: string[] };
+  [SSE_EVENTS.mcpServersChanged]: {
+    reason: "created" | "updated" | "deleted" | "checked";
+    serverId?: string;
+  };
   [SSE_EVENTS.agentWakeModel]: { threadId: string; wakeId: string; model: ModelRefDto };
   [SSE_EVENTS.agentWakeFinished]: {
     threadId: string;
@@ -294,12 +314,23 @@ export type SseEventPayloadMap = {
   [SSE_EVENTS.taskBoardTaskRemoved]: TaskRemovedDto;
   [SSE_EVENTS.stickyNotes]: StickyNotesDto;
   [SSE_EVENTS.stickyNoteUpdated]: StickyNoteResponse;
+  [SSE_EVENTS.bookmarks]: BookmarksListResponse;
   [SSE_EVENTS.calendarChanged]: CalendarChangedEvent;
   [SSE_EVENTS.notificationShow]: NotificationShowEvent;
   [SSE_EVENTS.notificationWithdraw]: NotificationWithdrawEvent;
   [SSE_EVENTS.settingsChanged]: {
     reason: "config" | "provider-created" | "provider-updated" | "provider-renamed" | "provider-deleted";
     providerId?: string;
+  };
+  [SSE_EVENTS.acpQuotaUpdated]: {
+    entry: AcpProviderQuotaEntry;
+  };
+  [SSE_EVENTS.modelPausesChanged]: {
+    ref: string;
+  };
+  [SSE_EVENTS.agentQueuedMessagesChanged]: {
+    threadId: string;
+    queuedMessages: AgentQueuedMessageDto[];
   };
 };
 

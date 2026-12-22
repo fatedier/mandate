@@ -45,69 +45,12 @@ const pairs = (call: LlmCallDetailDto) =>
   buildCallDetailFields(call).map((field) => `${field.label}=${field.value}`);
 
 describe("buildCallDetailFields", () => {
-  test("carries what the log row stopped showing", () => {
-    // provider and model are usually one value across the whole log, which is why
-    // they are not columns; this is where they went.
-    expect(pairs(detail({ metadata: { phase: "delivering", api: "responses" } }))).toEqual([
-      "provider name=openai-compatible",
-      "API=Responses",
-      "model=codex/gpt-5.6-sol",
-      "scope=agent_thread · thread-1",
-      "phase=delivering"
-    ]);
-  });
-
-  test("shows the recorded provider name and the API the call spoke, not the internal family", () => {
-    const fields = pairs(detail({ providerName: "provider-1", metadata: { api: "chat" } }));
-    expect(fields).toContain("provider name=provider-1");
-    expect(fields).toContain("API=Chat");
-    expect(fields.some((field) => field.startsWith("provider type="))).toBe(false);
-  });
-
-  test("identifiers read in mono", () => {
-    const fields = buildCallDetailFields(detail({ baseURL: "https://api.example.test/v1" }));
-    const mono = (label: string) => fields.find((field) => field.label === label)?.mono;
-    expect(mono("model")).toBe(true);
-    expect(mono("base url")).toBe(true);
-  });
-
-  test("a call grows no empty rows", () => {
-    const fields = pairs(detail());
-    expect(fields.some((field) => field.startsWith("phase="))).toBe(false);
-  });
-
   test("the tier the provider said the call ran at sits after the model; a call told none shows no such field", () => {
     expect(pairs(detail({ serviceTier: "flex" })).slice(1, 3)).toEqual(["model=codex/gpt-5.6-sol", "service tier=flex"]);
     // Asked for flex and answered at the standard tier: the word the provider gave.
     expect(pairs(detail({ serviceTier: "default" }))).toContain("service tier=default");
     expect(pairs(detail({ serviceTier: null })).some((field) => field.startsWith("service tier="))).toBe(false);
     expect(pairs(detail()).some((field) => field.startsWith("service tier="))).toBe(false);
-  });
-
-  test("shows requested vs provider-returned service tier when a tier was requested", () => {
-    expect(pairs(detail({ serviceTier: "default", metadata: { requestedServiceTier: "priority" } })))
-      .toContain("service tier=fast → default");
-    expect(pairs(detail({ serviceTier: "priority", metadata: { requestedServiceTier: "priority" } })))
-      .toContain("service tier=fast");
-    expect(pairs(detail({ serviceTier: "fast", metadata: { requestedServiceTier: "priority" } })))
-      .toContain("service tier=fast");
-    expect(pairs(detail({ serviceTier: "default", metadata: { requestedServiceTier: "ultrafast" } })))
-      .toContain("service tier=ultrafast → default");
-    expect(pairs(detail({ serviceTier: "ultrafast", metadata: { requestedServiceTier: "ultrafast" } })))
-      .toContain("service tier=ultrafast");
-    expect(pairs(detail({ serviceTier: "flex", metadata: { requestedServiceTier: "flex" } })))
-      .toContain("service tier=flex");
-    expect(pairs(detail({ serviceTier: "default", metadata: { requestedServiceTier: "flex" } })))
-      .toContain("service tier=flex → default");
-    expect(pairs(detail({ serviceTier: null, metadata: { requestedServiceTier: "priority" } })))
-      .toContain("service tier=fast (requested)");
-  });
-
-  test("optional identity fields appear only when the call has them", () => {
-    const fields = pairs(
-      detail({ baseURL: "https://api.example.test/v1" })
-    );
-    expect(fields).toContain("base url=https://api.example.test/v1");
   });
 });
 

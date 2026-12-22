@@ -1,8 +1,8 @@
 import type { AgentMessageContent } from "./agent-message-types.js";
 
 /** One thing a message names beside its words, written into it as
- *  `@<label>`: by its kind ("thread", "canvas", "task"; "agent" in a task's
- *  comments) and its id, so the agent
+ *  `@<label>`: by its kind ("skill", "thread", "canvas", "task"; "agent" in a
+ *  task's comments) and its id, so the agent
  *  acts on exactly that one. The label is the words the user's text holds. */
 export interface Mention {
   kind: string;

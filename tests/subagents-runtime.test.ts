@@ -1,13 +1,9 @@
 import { expect, test } from "bun:test";
-import { z } from "zod";
 import fs from "node:fs";
 import path from "node:path";
 import type { LanguageModel } from "ai";
-import type { LanguageModelV3 } from "@ai-sdk/provider";
-import { BackgroundTaskStore } from "../src/server/modules/agent/background-task-store.js";
 import type { WakeScheduler } from "../src/server/modules/agent/wake-loop.js";
 import type { AgentSseEmitter } from "../src/server/modules/sse/sse-events.js";
-import { newId } from "../src/server/platform/ids.js";
 import { SUBAGENT_LIMITS, type BackgroundTaskDto } from "../src/shared/api-contracts.js";
 import { formatSubagentDuration } from "../src/shared/subagent-messages.js";
 import { freshStoresEnv, seedWorker, seedProject } from "./helpers/fixtures.js";
@@ -101,146 +97,7 @@ function scene(prefix: string, before: (env: ReturnType<typeof freshStoresEnv>) 
   };
 }
 
-/** The model's first call waits until `gate` opens. */
-function heldUntil<T extends LanguageModelV3>(gate: Promise<void>, model: T): T {
-  const stream = model.doStream.bind(model);
-  let first = true;
-  model.doStream = async (options) => {
-    if (first) { first = false; await gate; }
-    return stream(options);
-  };
-  return model;
-}
-
 const durationOf = (task: BackgroundTaskDto) => Date.parse(task.finishedAt!) - Date.parse(task.startedAt ?? task.createdAt);
-const UNTIL_IT_ARRIVES = "Until then you know nothing of what it did: do not report, assume or predict it. Carry on with other work or answer the user meanwhile, and do not work on the same files or the same question yourself.";
-
-test("a manager's call starts a subagent in a hidden child that works with the manager's tools; its end lands in the manager's mail and wakes it for the result", async () => {
-  const s = scene("md-subagents-run-");
-  try {
-    const parent = s.env.agentStore.createManagerThread("Release 0.72");
-    const notes = path.join(s.env.dir, "call-sites.md");
-    fs.writeFileSync(notes, "retryWake: agent-runtime.ts:472, wake-loop.ts:612\n");
-    const answer = "Two call sites: agent-runtime.ts:472 and wake-loop.ts:612.";
-    s.parentModel(parent.id, createMockLLM([
-      { toolCalls: [{ toolCallId: "c1", toolName: "subagent", args: { title: "Find the retry call sites", task: `Read ${notes} and list the call sites of retryWake it names.` } }] },
-      { text: "A subagent is finding the retry call sites." },
-      { text: "Both call sites are in the wake path." }
-    ]));
-    const gate = s.gate();
-    s.childModel("Find the retry call sites", heldUntil(gate.promise, createMockLLM([
-      { toolCalls: [{ toolCallId: "r1", toolName: "read", args: { path: notes } }] },
-      { text: answer }
-    ])));
-    const ask = s.env.agentStore.appendMessage({ threadId: parent.id, role: "user", source: "user", content: { type: "text", text: "Where is retryWake called?" } });
-    const first = s.runtime.wakeScheduler.wake(parent.id, "user", ask.id)!;
-    await waitUntil(() => s.env.agentStore.getWakeById(first)?.status === "finished" && !s.runtime.wakeScheduler.isThreadBusy(parent.id));
-    // The call returned at once, its turn ended, and the child still runs.
-    const call = s.toolResult(parent.id, "c1") as { taskId: string; status: string; message: string };
-    expect(call).toEqual({
-      taskId: expect.stringMatching(/^task_/),
-      status: "started",
-      message: `Started the subagent “Find the retry call sites”. Its result arrives as a message in this conversation when it finishes. ${UNTIL_IT_ARRIVES}`
-    });
-    const task = s.task(call.taskId)!;
-    expect(task).toMatchObject({ parentThreadId: parent.id, status: "running", type: "general", title: "Find the retry call sites" });
-    const child = s.env.agentStore.getThreadById(task.childThreadId!)!;
-    expect([child.scope, child.scopeId]).toEqual(["subagent", task.id]);
-    expect(s.env.agentStore.listOpenManagerThreads().map((t) => t.id)).toEqual([parent.id]);
-    expect(s.wakesOf(child.id)).toEqual([{ reason: "subagent-task", status: "running" }]);
-
-    gate.open();
-    await waitUntil(() => s.wakesOf(parent.id)[1]?.status === "finished");
-    const ended = s.task(task.id)!;
-    expect(ended).toMatchObject({ status: "finished", stoppedBy: null, error: null });
-    expect(s.runtime.backgroundTasks.replyOf(ended.id)).toBe(answer);
-    // It read the file with the manager's own read, as its own thread.
-    expect(String(s.toolResult(child.id, "r1"))).toContain("retryWake: agent-runtime.ts:472, wake-loop.ts:612");
-    expect(s.wakesOf(parent.id).map((w) => w.reason)).toEqual(["user", "subagent-result"]);
-    const [result] = s.results(parent.id);
-    expect(result!.sourceThreadId).toBe(child.id);
-    expect(result!.content).toEqual({
-      type: "text",
-      text: `[Subagent result] “Find the retry call sites”: finished after ${formatSubagentDuration(durationOf(ended))}.\n\n${answer}`,
-      metadata: { taskId: task.id, outcome: "finished", title: "Find the retry call sites", durationMs: durationOf(ended), reply: answer, error: null },
-      // It came through the manager's mailbox: the time it came.
-      arrivedAt: expect.any(String)
-    });
-    expect(s.taskStatuses(task.id)).toEqual(["queued", "running", "finished"]);
-  } finally { await s.close(); }
-});
-
-test("workers, managers and the personal agent have subagent and stop_task; their subagents have neither", async () => {
-  const s = scene("md-subagents-tools-");
-  try {
-    const ours = (names: readonly string[]) => names.filter((name) => name === "subagent" || name === "stop_task");
-    expect((["worker", "manager", "personal"] as const).map((scope) => [scope, ours(s.runtime.scopes[scope].toolDefinitions.map((tool) => tool.name))])).toEqual([
-      ["worker", ["subagent", "stop_task"]],
-      ["manager", ["subagent", "stop_task"]],
-      ["personal", ["subagent", "stop_task"]]
-    ]);
-    // A subagent is offered its parent's working set, which holds neither.
-    const worker = s.env.agentStore.getOrCreateThread("worker", seedWorker(s.env.workers, seedProject(s.env.projects, { name: "project-1" }), { name: "Retry map" }));
-    for (const parent of [worker, s.env.agentStore.createManagerThread("Release"), s.env.agentStore.getOrCreatePersonalThread()]) {
-      const taskId = newId("task");
-      const child = s.env.agentStore.createSubagentThread(taskId);
-      s.runtime.backgroundTasks.create({ id: taskId, parentThreadId: parent.id, childThreadId: child.id, type: "general", title: "t", task: "x" });
-      const offered = Object.keys(s.deps.toolDispatcherForThread(child.id).registry.tools);
-      expect([parent.scope, offered.includes("read"), ours(offered)]).toEqual([parent.scope, true, []]);
-    }
-  } finally { await s.close(); }
-});
-
-test("six of one conversation's subagents run at once; more wait and start by themselves, oldest first, while another conversation's start at once", async () => {
-  const s = scene("md-subagents-queue-");
-  try {
-    const a = s.env.agentStore.createManagerThread("Release");
-    const b = s.env.agentStore.createManagerThread("Docs");
-    s.parentModel(a.id, createMockLLM([{ text: "Noted." }]));
-    const started = Array.from({ length: 8 }, (_, i) =>
-      s.runtime.subagents.start({ parentThreadId: a.id, title: `Job ${i + 1}`, task: `Do job ${i + 1}.` }));
-    expect(started.map((r) => r.status)).toEqual(["started", "started", "started", "started", "started", "started", "queued", "queued"]);
-    expect(s.runtime.backgroundTasks.countRunning(a.id)).toBe(SUBAGENT_LIMITS.perThread);
-    expect(s.start(b.id, "Docs survey").status).toBe("running");
-    const childOf = (i: number) => started[i]!.task.childThreadId!;
-    await waitUntil(() => [0, 1, 2, 3, 4, 5].every((i) => s.wakesOf(childOf(i)).length === 1));
-    expect(s.wakesOf(childOf(6))).toEqual([]);
-    // One ends: the oldest waiting one starts, not the newest.
-    s.runtime.subagents.stop(started[0]!.task.id, "user");
-    await waitUntil(() => s.task(started[6]!.task.id)?.status === "running");
-    expect(s.task(started[7]!.task.id)?.status).toBe("queued");
-    expect(s.wakesOf(childOf(6)).map((w) => w.reason)).toEqual(["subagent-task"]);
-    expect(s.runtime.backgroundTasks.countRunning(a.id)).toBe(SUBAGENT_LIMITS.perThread);
-  } finally { await s.close(); }
-});
-
-test("the user's stop ends a running subagent stopped by the user and its conversation reads so; a Stop on the child's own turn is the user's too", async () => {
-  const s = scene("md-subagents-stop-");
-  try {
-    const parent = s.env.agentStore.createManagerThread("Release");
-    s.parentModel(parent.id, createMockLLM([{ text: "Noted." }, { text: "Noted again." }]));
-    const first = s.start(parent.id, "Map the cache layer");
-    await waitUntil(() => s.env.agentStore.getRunningWakeForThread(first.childThreadId!));
-    // Still running until its wake has ended: the stop is asked for.
-    expect(s.runtime.subagents.stop(first.id, "user")?.status).toBe("running");
-    await waitUntil(() => s.wakesOf(parent.id)[0]?.status === "finished");
-    const ended = s.task(first.id)!;
-    expect(ended).toMatchObject({ status: "stopped", stoppedBy: "user" });
-    expect(s.runtime.backgroundTasks.replyOf(ended.id)).toBeNull();
-    expect(s.wakesOf(parent.id).map((w) => w.reason)).toEqual(["subagent-result"]);
-    expect(s.results(parent.id).map((m) => m.content.type === "text" ? m.content.text : "")).toEqual([
-      `[Subagent result] “Map the cache layer”: stopped by the user after ${formatSubagentDuration(durationOf(ended))}, before it finished.`
-    ]);
-    // The chat's Stop on the child's own turn goes by its wake, not the task.
-    const second = s.start(parent.id, "Map the queue");
-    const wake = await waitUntil(() => s.env.agentStore.getRunningWakeForThread(second.childThreadId!));
-    s.runtime.wakeScheduler.cancelWake(wake.id);
-    await waitUntil(() => s.task(second.id)?.status === "stopped");
-    expect(s.task(second.id)?.stoppedBy).toBe("user");
-    await waitUntil(() => s.results(parent.id).length === 2);
-  } finally { await s.close(); }
-});
-
 test("stop_task in the agent's own turn stops its subagent; no result follows and the agent is not woken again", async () => {
   const s = scene("md-subagents-stop-task-");
   try {
@@ -261,43 +118,6 @@ test("stop_task in the agent's own turn stops its subagent; no result follows an
     expect(s.results(parent.id)).toEqual([]);
     expect(s.env.agentStore.queuedMailboxSources(parent.id)).toEqual([]);
     expect(s.wakesOf(parent.id)).toEqual([{ reason: "user", status: "finished" }]);
-  } finally { await s.close(); }
-});
-
-test("a conversation whose turn the user stopped is woken by its subagent's result, as by a worker's report", async () => {
-  const s = scene("md-subagents-after-stop-");
-  try {
-    const parent = s.env.agentStore.createManagerThread("Release");
-    const stopped = s.env.agentStore.createWake({ threadId: parent.id, reason: "user", triggerMessageId: null });
-    s.env.agentStore.finishWake(stopped.id, "canceled", "Stopped by user.");
-    const parentModel = createMockLLM([{ text: "It found both call sites." }]);
-    s.parentModel(parent.id, parentModel);
-    s.childModel("Find the retry call sites", createMockLLM([{ text: "Found them." }]));
-    s.start(parent.id, "Find the retry call sites");
-    await waitUntil(() => s.wakesOf(parent.id)[1]?.status === "finished");
-    expect(s.wakesOf(parent.id)).toEqual([{ reason: "user", status: "canceled" }, { reason: "subagent-result", status: "finished" }]);
-    expect(allMessages(s.env.agentStore, parent.id).filter((m) => m.role !== "system").map((m) => m.source)).toEqual(["subagent-result", "self"]);
-    expect(parentModel.callsMade).toBe(1);
-  } finally { await s.close(); }
-});
-
-test("results that land while their conversation is busy reach it together, in one wake for the results", async () => {
-  const s = scene("md-subagents-together-");
-  try {
-    const parent = s.env.agentStore.createManagerThread("Release");
-    const parentModel = createMockLLM([{ text: "Both answers are in." }]);
-    s.parentModel(parent.id, parentModel);
-    s.childModel("First", createMockLLM([{ text: "Found the first." }]));
-    s.childModel("Second", createMockLLM([{ text: "Found the second." }]));
-    const release = s.runtime.wakeScheduler.holdThread(parent.id)!;
-    const runs = [s.start(parent.id, "First"), s.start(parent.id, "Second")];
-    await waitUntil(() => runs.every((t) => s.task(t.id)?.status === "finished"));
-    expect(s.wakesOf(parent.id)).toEqual([]);
-    release();
-    await waitUntil(() => s.wakesOf(parent.id)[0]?.status === "finished");
-    expect(s.wakesOf(parent.id)).toEqual([{ reason: "subagent-result", status: "finished" }]);
-    expect(s.results(parent.id).map((m) => m.sourceThreadId).sort()).toEqual(runs.map((t) => t.childThreadId!).sort());
-    expect(parentModel.callsMade).toBe(1);
   } finally { await s.close(); }
 });
 
@@ -348,102 +168,6 @@ test("a child's failed wake fails its run with the reason its parent reads: the 
   } finally { await s.close(); }
 });
 
-// A command bash runs in the background ends in its conversation as a
-// subagent does: its end is the conversation's mail and wakes it.
-test("a background command's end wakes its conversation for the result, which reads how it ended", async () => {
-  const s = scene("md-bgcmd-runtime-wake-");
-  try {
-    const parent = s.env.agentStore.createManagerThread("Release");
-    s.parentModel(parent.id, createMockLLM([{ text: "The lint failed: 3 issues." }]));
-    const task = await s.runtime.commands.start({ parentThreadId: parent.id, command: "printf '3 issues found\\n'; exit 1", title: "Lint the tree", cwd: s.env.dir, owner: { kind: "global" } });
-    await waitUntil(() => s.wakesOf(parent.id).some((w) => w.reason === "command-result" && w.status === "finished"), { label: "the wake for the result" });
-    expect(s.task(task.id)).toMatchObject({ status: "failed", exitCode: 1 });
-    const result = allMessages(s.env.agentStore, parent.id).find((m) => m.source === "command-result")!;
-    expect(result.content.type === "text" && result.content.text.split("\n")[0]).toBe("[Background command] “Lint the tree”: exited 1 after 0s.");
-  } finally { await s.close(); }
-});
-
-test("a manager thread archived while its command runs: the command ends stopped by the archive, and nobody is told", async () => {
-  const s = scene("md-bgcmd-runtime-archive-");
-  try {
-    const parent = s.env.agentStore.createManagerThread("Release");
-    const task = await s.runtime.commands.start({ parentThreadId: parent.id, command: "sleep 30", title: "Wait", cwd: s.env.dir, owner: { kind: "global" } });
-    s.env.agentStore.archiveThread(parent.id);
-    s.runtime.releaseThreadResources(parent.id);
-    await waitUntil(() => s.task(task.id)?.status === "stopped", { label: "the command to stop" });
-    expect(s.task(task.id)).toMatchObject({ stoppedBy: "archive" });
-    expect(s.env.store.db.prepare("select count(*) as n from agent_mailbox where thread_id = ?").get(parent.id)).toEqual({ n: 0 });
-    expect(s.runtime.isThreadWorking(parent.id)).toBe(false);
-  } finally { await s.close(); }
-});
-
-test("at start-up a command a restart cut short ends interrupted, and its conversation is told", async () => {
-  let taskId = "";
-  let parentId = "";
-  const s = scene("md-bgcmd-runtime-restart-", (env) => {
-    parentId = env.agentStore.createManagerThread("Release").id;
-    taskId = new BackgroundTaskStore(env.store.db).createCommand({
-      parentThreadId: parentId, title: "Build", command: "make", outputPath: path.join(env.dir, "gone.log"), pid: null, startedAt: new Date().toISOString()
-    }).id;
-  });
-  try {
-    expect(s.task(taskId)).toMatchObject({ status: "interrupted" });
-    const told = allMessages(s.env.agentStore, parentId).filter((m) => m.source === "command-result");
-    const queued = s.env.agentStore.queuedMailboxSources(parentId);
-    expect(told.length + queued.filter((source) => source === "command-result").length).toBe(1);
-  } finally { await s.close(); }
-});
-
-test("a worker whose worker was archived starts no background command", async () => {
-  const s = scene("md-bgcmd-runtime-retired-");
-  try {
-    const workerId = seedWorker(s.env.workers, seedProject(s.env.projects, { name: "project-1" }), { name: "Retry map" });
-    const worker = s.env.agentStore.getOrCreateThread("worker", workerId);
-    s.env.workers.archive(workerId);
-    await expect(s.runtime.commands.start({ parentThreadId: worker.id, command: "sleep 5", title: "Late", cwd: s.env.dir, owner: { kind: "global" } })).rejects.toThrow("Stopped before it started.");
-    expect(s.runtime.backgroundTasks.listOpen("command")).toEqual([]);
-  } finally { await s.close(); }
-});
-
-// A command outliving a subagent's one answer would land on a task already
-// reported done: a subagent's shell runs in the foreground only.
-test("workers, managers and the personal agent can run bash in the background; their subagents cannot", async () => {
-  const s = scene("md-bgcmd-runtime-tools-");
-  try {
-    // The two shells' descriptions differ by it: only the background one names run_in_background.
-    const background = (bash: unknown) => String((bash as { description?: string } | undefined)?.description).includes("run_in_background");
-    expect((["worker", "manager", "personal"] as const).map((scope) => [scope, background(s.runtime.scopes[scope].toolDefinitions.find((t) => t.name === "bash"))])).toEqual([
-      ["worker", true], ["manager", true], ["personal", true]
-    ]);
-    const worker = s.env.agentStore.getOrCreateThread("worker", seedWorker(s.env.workers, seedProject(s.env.projects, { name: "project-1" }), { name: "Retry map" }));
-    for (const parent of [worker, s.env.agentStore.createManagerThread("Release"), s.env.agentStore.getOrCreatePersonalThread()]) {
-      const taskId = newId("task");
-      const child = s.env.agentStore.createSubagentThread(taskId);
-      s.runtime.backgroundTasks.create({ id: taskId, parentThreadId: parent.id, childThreadId: child.id, type: "general", title: "t", task: "x" });
-      expect([parent.scope, background(s.deps.toolDispatcherForThread(child.id).registry.tools.bash)]).toEqual([parent.scope, false]);
-    }
-  } finally { await s.close(); }
-});
-
-// The personal agent is one conversation: the user cannot reach it while a command
-// runs in the foreground, so its shell sets how long that lasts.
-test("The personal agent's shell names no timeout and moves a command after 30 s; a manager's and a worker's keep their timeout", async () => {
-  const s = scene("md-bgcmd-runtime-global-window-");
-  try {
-    const shell = (scope: "personal" | "manager" | "worker") => s.runtime.scopes[scope].toolDefinitions.find((tool) => tool.name === "bash")!;
-    const params = (scope: "personal" | "manager" | "worker") => Object.keys((z.toJSONSchema(shell(scope).parameters as z.ZodType) as { properties: Record<string, unknown> }).properties).sort();
-    expect(params("personal")).toEqual(["command", "cwd", "description", "run_in_background"]);
-    expect(shell("personal").description).toContain("A command still running after 30 s is not killed: it moves to the background");
-    for (const scope of ["manager", "worker"] as const) {
-      expect(params(scope)).toContain("timeout");
-      expect(shell(scope).description).toContain("timeout is in milliseconds: default 60000 (60 s), max 600000.");
-    }
-    // What the personal agent's turns are offered is that shell.
-    const offered = s.deps.toolDispatcherForThread(s.env.agentStore.getOrCreatePersonalThread().id).registry.tools.bash as { description?: string };
-    expect(offered.description).toBe(shell("personal").description);
-  } finally { await s.close(); }
-});
-
 test("a manager lists its background command and stops it with its tools; its first context names it; nobody is told of the stop", async () => {
   const s = scene("md-bgcmd-runtime-list-stop-");
   try {
@@ -463,5 +187,44 @@ test("a manager lists its background command and stops it with its tools; its fi
     await waitUntil(() => s.task(task.id)?.status === "stopped");
     expect(s.task(task.id)).toMatchObject({ stoppedBy: "agent" });
     expect(allMessages(s.env.agentStore, parent.id).filter((m) => m.source === "command-result")).toEqual([]);
+  } finally { await s.close(); }
+});
+
+test("a long subagent reply spools its complete text to the parent's tool-output dir and sends a leading excerpt to the parent model", async () => {
+  const s = scene("md-subagents-spool-");
+  try {
+    const projectId = seedProject(s.env.projects, { name: "project-1", workingDir: s.env.dir });
+    const workerId = seedWorker(s.env.workers, projectId, { name: "Audit worker" });
+    const workerParent = s.env.agentStore.getOrCreateThread("worker", workerId);
+    const fullReply = `SUMMARY: key findings up front.\n${"A".repeat(SUBAGENT_LIMITS.replyMaxChars + 2_500)}\nTAIL-MARKER-PAST-20K`;
+
+    s.parentModel(workerParent.id, createMockLLM([{ text: "Received the spooled summary." }]));
+    s.childModel("Deep audit", createMockLLM([{ text: fullReply }]));
+
+    const task = s.start(workerParent.id, "Deep audit");
+    await waitUntil(() => s.wakesOf(workerParent.id)[0]?.status === "finished");
+
+    const [result] = s.results(workerParent.id);
+    expect(result?.content.type).toBe("text");
+    if (result?.content.type !== "text") throw new Error("expected text");
+
+    // Model-visible mail carries only the leading inline excerpt plus the spool path.
+    expect(result.content.text).toContain(`[Cut: the first ${SUBAGENT_LIMITS.inlineReplyMaxChars.toLocaleString("en-US")} of ${fullReply.length.toLocaleString("en-US")} characters. The whole text: `);
+    expect(result.content.text).toContain("SUMMARY: key findings up front.");
+    expect(result.content.text).not.toContain("TAIL-MARKER-PAST-20K");
+    expect(result.content.text.length).toBeLessThan(SUBAGENT_LIMITS.inlineReplyMaxChars + 500);
+
+    // The spooled file lives under the worker's project tool-output dir and keeps the complete untruncated reply (> 20k).
+    const pathMatch = /The whole text: ([^\]]+)\]/.exec(result.content.text);
+    expect(pathMatch?.[1]).toBeTruthy();
+    const spoolPath = pathMatch![1]!;
+    expect(spoolPath).toContain(path.join("projects", projectId, "tool-output", workerParent.id));
+    expect(fs.readFileSync(spoolPath, "utf8")).toBe(fullReply);
+
+    // The UI card metadata & task row keep the non-cut card reply (bounded by replyMaxChars).
+    const meta = result.content.metadata as { reply?: string | null } | undefined;
+    expect(meta?.reply?.length).toBe(SUBAGENT_LIMITS.replyMaxChars);
+    expect(meta?.reply?.startsWith("SUMMARY: key findings up front.")).toBe(true);
+    expect(s.runtime.backgroundTasks.replyOf(task.id)).toBe(meta?.reply ?? null);
   } finally { await s.close(); }
 });

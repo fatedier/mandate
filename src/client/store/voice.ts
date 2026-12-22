@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { VoiceAssistantState, VoiceCallEntryDto } from "@shared/api/voice";
+import type { VoiceAssistantState, VoiceCallEntryDto, VoiceLiveActivityDto } from "@shared/api/voice";
 
 /** Where voice stands: opening, listening, speaking, checking, muted,
  *  reconnecting after a drop, moved to another device (until Resume here),
@@ -30,8 +30,11 @@ interface VoiceStoreState {
   /** Active call metadata reported on `ready`. */
   callId: string | null;
   activeModel: string | null;
+  callStartedAtMs: number | null;
   /** Layer 2 assistant activity state during the call. */
   assistantState: VoiceAssistantState;
+  /** Ephemeral real-time delegation progress (thinking, web search, tools, handoff). */
+  liveActivity: VoiceLiveActivityDto | null;
   /** Live call transcript & activity entries streamed over WS. */
   callEntries: VoiceCallEntryDto[];
   /** Whether the Live Call Panel above VoiceControlBar is expanded. */
@@ -54,8 +57,9 @@ interface VoiceStoreState {
   /** The user read why voice stopped. */
   dismissStopNotice: () => void;
   setConnectionState: (s: VoiceConnectionState) => void;
-  setCallMeta: (meta: { callId?: string; model?: string }) => void;
+  setCallMeta: (meta: { callId?: string; model?: string; startedAtMs?: number }) => void;
   setAssistantState: (state: VoiceAssistantState) => void;
+  setLiveActivity: (activity: VoiceLiveActivityDto | null) => void;
   appendCallEntry: (entry: VoiceCallEntryDto) => void;
   mergeCallEntries: (callId: string, entries: readonly VoiceCallEntryDto[]) => void;
   setPanelOpen: (open: boolean) => void;
@@ -85,7 +89,9 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
   micMuted: false,
   callId: null,
   activeModel: null,
+  callStartedAtMs: null,
   assistantState: "idle",
+  liveActivity: null,
   callEntries: [],
   panelOpen: false,
   stopNotice: null,
@@ -98,7 +104,9 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
     micMuted: false,
     callId: null,
     activeModel: null,
+    callStartedAtMs: null,
     assistantState: "idle",
+    liveActivity: null,
     callEntries: [],
     panelOpen: false,
     stopNotice: null,
@@ -111,9 +119,11 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
     connectionState: "requesting-mic",
     errorMessage: null,
     callId: null,
+    callStartedAtMs: null,
     callEntries: [],
     inProgressLines: initialInProgress,
     assistantState: "idle",
+    liveActivity: null,
     sessionKey: get().sessionKey + 1,
     // Fresh activationId so an explicit "Resume here" takes over cleanly while
     // automatic retries from the superseded device stay rejected under the old ID.
@@ -128,7 +138,9 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
     micMuted: false,
     callId: null,
     activeModel: null,
+    callStartedAtMs: null,
     assistantState: "idle",
+    liveActivity: null,
     callEntries: [],
     panelOpen: false,
     inProgressLines: initialInProgress,
@@ -136,23 +148,30 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
     activationId: null
   }),
   dismissStopNotice: () => set({ stopNotice: null }),
-  setConnectionState: (connectionState) => set({ connectionState }),
+  setConnectionState: (connectionState) => set((s) => ({
+    connectionState,
+    ...(connectionState === "moved" ? { liveActivity: null } : {}),
+    ...(connectionState === "listening" && s.callStartedAtMs === null ? { callStartedAtMs: Date.now() } : {})
+  })),
   setCallMeta: (meta) => set((s) => {
     const nextCallId = meta.callId ?? s.callId;
     const switchedCall = Boolean(meta.callId && s.callId && meta.callId !== s.callId);
     return {
       callId: nextCallId,
       activeModel: meta.model ?? s.activeModel,
+      callStartedAtMs: meta.startedAtMs ?? (switchedCall ? Date.now() : s.callStartedAtMs ?? Date.now()),
       ...(switchedCall
         ? {
             callEntries: [],
             inProgressLines: initialInProgress,
-            assistantState: "idle" as VoiceAssistantState
+            assistantState: "idle" as VoiceAssistantState,
+            liveActivity: null
           }
         : {})
     };
   }),
   setAssistantState: (assistantState) => set({ assistantState }),
+  setLiveActivity: (liveActivity) => set({ liveActivity }),
   appendCallEntry: (entry) => set((s) => {
     const idx = s.callEntries.findIndex((existing) => existing.id === entry.id && existing.seq === entry.seq);
     if (idx === -1) return { callEntries: [...s.callEntries, entry] };

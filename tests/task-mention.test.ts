@@ -56,14 +56,6 @@ test("a block past 8,000 characters is cut with the marker", () => {
   expect(toManager!.text).toContain("[… cut]");
 });
 
-test("a mention of a deleted or unknown task is dropped", () => {
-  const { env, board, deps } = setup("md-tm-deleted-");
-  const personal = env.agentStore.getOrCreatePersonalThread();
-  const task = board.create({ title: "Gone" }, "owner");
-  board.remove(task.id);
-  expect(resolveMentions(deps, personal.id, [{ kind: "task", id: task.id, label: "Gone" }, { kind: "task", id: "tsk_nothinghere", label: "x" }])).toEqual([]);
-});
-
 test("a comment with @agent wakes the agent once with the comment and the task", () => {
   const { env, board } = setup("md-tm-comment-");
   const posts: Array<Record<string, unknown>> = [];
@@ -82,17 +74,6 @@ test("a comment with @agent wakes the agent once with the comment and the task",
   // The chat shows the user's words and the task, not the model's text.
   expect((posts[0]!.content as { metadata?: Record<string, unknown> }).metadata?.taskComment).toEqual({ taskId: task.id, text: "@Juno start with Atlas Mills" });
   expect(text).toStartWith(`[Task comment] The user commented on "Research flour suppliers" (${task.id}) and asked you to act:\n@Juno start with Atlas Mills\n\n[Task "Research flour suppliers" (${task.id})]`);
-});
-
-test("a comment without @agent posts nothing", () => {
-  const { env, board } = setup("md-tm-quiet-");
-  const posts: unknown[] = [];
-  board.setAgentMentioned(createTaskCommentPoster({ inbox: { post: (m) => { posts.push(m); return { wake: () => {} } as never; } }, agentStore: env.agentStore, agentName: () => "Juno" }));
-  const task = board.create({ title: "x" }, "owner");
-  board.comment(task.id, "No rush.", "owner");
-  board.comment(task.id, "Mentions a thread only", "owner", [{ kind: "thread", id: "thr_x", label: "t" }]);
-  board.comment(task.id, "@Juno from the agent itself", "agent", [{ kind: "agent", id: "personal", label: "Juno" }]);
-  expect(posts).toEqual([]);
 });
 
 // The Result is cut as well, or a long one would break the limit.

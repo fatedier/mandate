@@ -40,7 +40,7 @@ export interface SkillReviewJobDeps {
   fileSkillNames: () => ReadonlySet<string>;
   /** What a review looks up, reading only (reviewLookupTools), built at each run. */
   lookupTools: () => readonly ToolDefinition[];
-  /** The Skill review route's models in order, read at each run. */
+  /** The Dream & Skills route's models in order, read at each run. */
   candidates: () => readonly ReviewCandidate[];
   notify?: (request: NotifyRequest) => void;
   limits?: ReviewRunInput["limits"];

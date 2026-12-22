@@ -16,14 +16,16 @@ export interface ListedThread {
   archived: boolean;
   /** On duty: an open thread with schedules. */
   duty: boolean;
+  /** Marked as long-lived: kept open across tasks. */
+  longLived: boolean;
 }
 
 /** A tab's threads, newest first: the open ones by last activity (duty
  *  threads among them), the archived ones by when they were archived. */
 export function listedThreads(threads: Iterable<ManagerThreadDto>, archived: readonly ArchivedThreadDto[], tab: ThreadsTab): ListedThread[] {
   const listed: ListedThread[] = tab === "active"
-    ? [...threads].map((t) => ({ id: t.id, title: t.title, labels: t.labels, projects: t.projects, at: t.lastActivityAt, archived: false, duty: t.duty !== null }))
-    : archived.map((t) => ({ id: t.id, title: t.title, labels: t.labels, projects: t.projects, at: t.archivedAt, archived: true, duty: false }));
+    ? [...threads].map((t) => ({ id: t.id, title: t.title, labels: t.labels, projects: t.projects, at: t.lastActivityAt, archived: false, duty: t.duty !== null, longLived: Boolean(t.longLived) }))
+    : archived.map((t) => ({ id: t.id, title: t.title, labels: t.labels, projects: t.projects, at: t.archivedAt, archived: true, duty: false, longLived: false }));
   return listed.sort((a, b) => b.at.localeCompare(a.at));
 }
 
@@ -44,12 +46,14 @@ export function matchesQuery(thread: Pick<ListedThread, "title">, query: string)
 export interface ThreadFilters {
   labels: string[];
   projects: string[];
+  longLived?: boolean;
 }
 
 /** A thread passes a group when it has any ticked value of it (labels
  *  whatever their case), or none with No label / No project ticked; both
  *  groups must pass, and an empty group passes. */
-export function matchesFilters(thread: Pick<ListedThread, "labels" | "projects">, filters: ThreadFilters): boolean {
+export function matchesFilters(thread: Pick<ListedThread, "labels" | "projects"> & { longLived?: boolean }, filters: ThreadFilters): boolean {
+  if (filters.longLived && !thread.longLived) return false;
   const passes = (values: readonly string[], ticked: readonly string[]) => ticked.length === 0 || (values.length === 0 ? ticked.includes(NO_VALUE) : values.some((v) => ticked.includes(v)));
   return passes(thread.labels.map((l) => l.name.toLowerCase()), filters.labels.map((l) => l.toLowerCase())) && passes(thread.projects, filters.projects);
 }

@@ -74,7 +74,7 @@ export function AskLine({ questionId, question, state, options = [], answer = nu
       <Fold open={shown} id={bodyId}>
         <div data-slot="ask-line-body" className="flex min-w-0 flex-col gap-2.5 pt-1 pr-1 pb-1.5 pl-[26px]">
           <div data-slot="ask-line-full" className="text-foreground/85">
-            <MarkdownView text={question} small />
+            <MarkdownView text={question} dense chatProse />
           </div>
           {options.length > 0 && (
             <ul data-slot="ask-line-options" className="flex flex-col gap-1">
@@ -92,11 +92,11 @@ export function AskLine({ questionId, question, state, options = [], answer = nu
                   >
                     {mine && <Check aria-hidden className="mt-[3px] size-3.5 shrink-0" />}
                     <span className="flex min-w-0 flex-col gap-0.5">
-                      <span className={cn("text-xs break-words", mine && "font-medium")}>
+                      <span data-chat-prose="quote" className={cn("text-xs break-words", mine && "font-medium")}>
                         {markdownToText(option.label)}
                         {mine && <span className="font-normal text-muted-foreground"> · Your answer</span>}
                       </span>
-                      {option.description && <span className="text-2xs break-words text-muted-foreground">{markdownToText(option.description)}</span>}
+                      {option.description && <span data-chat-prose="sub" className="text-2xs break-words text-muted-foreground">{markdownToText(option.description)}</span>}
                     </span>
                   </li>
                 );
@@ -108,7 +108,7 @@ export function AskLine({ questionId, question, state, options = [], answer = nu
               <Check aria-hidden className="mt-[3px] size-3.5 shrink-0" />
               <span className="flex min-w-0 flex-col gap-0.5">
                 <span className="text-2xs text-muted-foreground">Your answer</span>
-                <span className="text-xs break-words whitespace-pre-wrap">{answered}</span>
+                <span data-chat-prose="quote" className="text-xs break-words whitespace-pre-wrap">{answered}</span>
               </span>
             </div>
           )}

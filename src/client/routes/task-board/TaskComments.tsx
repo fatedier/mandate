@@ -75,7 +75,7 @@ export function TaskComments({ taskId, entries, agentName, now, ask = 0 }: {
       throw err;
     }
   }, [comment, taskId, agentName]);
-  const mentions = useMemo(() => ({ excludeId: null, agent: true }), []);
+  const mentions = useMemo(() => ({ excludeId: null, agent: true, skillScope: "personal" as const }), []);
   // A task or canvas named in a comment is mentioned in this box from its menu.
   const insertRef = useRef<((mention: Mention) => void) | null>(null);
   const chipMention = useMemo<ComposerMentionTarget>(() => ({ insert: (mention) => insertRef.current?.(mention), excludeId: null }), []);
@@ -91,12 +91,13 @@ export function TaskComments({ taskId, entries, agentName, now, ask = 0 }: {
       <ChatInput
         layout="inline"
         images={false}
+        scaleWithChatFont={false}
         prefill={prefill}
         draftKey={`task-comment:${taskId}`}
         onSend={send}
         mentions={mentions}
         insertRef={insertRef}
-        placeholder={`Leave a comment. @${agentName} to have ${agentName} act on it now.`}
+        placeholder={`Comment (@${agentName} to start now)`}
         sendLabel="Comment"
       />
       {newestFirst && (

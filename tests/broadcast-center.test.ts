@@ -6,10 +6,10 @@ import { buildTmuxSnapshot } from "../src/server/platform/tmux/tmux-snapshot.js"
 import type { RawTmuxState } from "../src/server/platform/tmux/tmux-types.js";
 import type { SseEvent } from "../src/shared/api-contracts.js";
 import { TmuxPoller } from "../src/server/runtime/tmux-poller.js";
+import { FIELD_SEP } from "../src/server/platform/text/text.js";
 import { emptyPlan } from "../src/shared/api/plans.js";
 import type { TmuxClient } from "../src/server/platform/tmux/tmux.js";
 import type { WorkerDto } from "../src/shared/api/workers.js";
-import type { ProjectDto } from "../src/shared/api/projects.js";
 import { stub } from "./helpers/typed.js";
 
 test("idle polls suppress duplicate snapshots but still broadcast state changes", async () => {
@@ -96,14 +96,56 @@ test("a restored worker's plan is pushed with it; a worker that never had one pu
   expect(seen.map((e) => e.event)).toStrictEqual(["workerRestored"]);
 });
 
-test("a project changed in place sends the projects' state again, as a project created or archived does", () => {
+test("TmuxPoller reuses polled tmux windows for projectsState without spawning a second list-windows command", async () => {
   const sse = new AgentSseEmitter();
   const seen: SseEvent[] = [];
   sse.addSink((event) => seen.push(event));
-  const broadcaster = new BroadcastCenter({ sse } as unknown as ConstructorParameters<typeof BroadcastCenter>[0]);
-  let states = 0;
-  broadcaster.projectsState = async () => { states += 1; };
-  broadcaster.lifecycle({ type: "projectUpdated", data: stub<ProjectDto>({ id: "proj_1", workingDir: "/srv/project-1" }) });
-  broadcaster.lifecycle({ type: "projectArchived", data: { id: "proj_2" } });
-  expect([seen.map((e) => e.event), states]).toEqual([["projectUpdated", "projectArchived"], 2]);
+  const commands: string[][] = [];
+  const tmuxClient: TmuxClient = {
+    socketArgs: [],
+    runner: {
+      run: async (_cmd, args) => {
+        commands.push(args);
+        if (args[0] === "list-windows") {
+          return {
+            status: 0,
+            signal: null,
+            stdout: ["proj", "@1", "0", "w-1", "1", "1", "layout", "0", "1700000000"].join(FIELD_SEP) + "\n",
+            stderr: ""
+          };
+        }
+        return { status: 0, signal: null, stdout: "", stderr: "" };
+      }
+    }
+  };
+  let listAllCalls = 0;
+  let listByProjectCalls = 0;
+  const broadcaster = new BroadcastCenter({
+    sse,
+    tmuxClient,
+    projectsStore: {
+      listActive: () => [{ id: "prj_1", name: "Proj", workingDir: "/tmp", tmuxSessionName: "proj", sortOrder: 0, createdAt: "", updatedAt: "", archivedAt: null }]
+    },
+    workersStore: {
+      listAllActive: () => { listAllCalls += 1; return []; },
+      listActiveByProject: () => { listByProjectCalls += 1; return []; }
+    }
+  } as unknown as ConstructorParameters<typeof BroadcastCenter>[0]);
+  const poller = new TmuxPoller({
+    broadcaster,
+    tmuxClient,
+    analyzer: new Analyzer(),
+    captureLines: 0,
+    store: { listWorkerWindowKeys: () => new Set() }
+  } as unknown as ConstructorParameters<typeof TmuxPoller>[0]);
+
+  await poller.poll();
+  expect(commands.filter((args) => args[0] === "list-windows")).toHaveLength(1);
+  expect(listAllCalls).toBe(1);
+  expect(listByProjectCalls).toBe(0);
+  const projectsEvent = seen.find((e) => e.event === "projectsState");
+  expect(projectsEvent).toBeDefined();
+  const projects = projectsEvent!.data as Array<{ id: string; tmuxStatus: string }>;
+  expect(projects).toHaveLength(1);
+  expect(projects[0]!.tmuxStatus).toBe("alive");
 });

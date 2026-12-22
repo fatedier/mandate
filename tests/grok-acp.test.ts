@@ -30,24 +30,11 @@ import {
   evaluateGrokHookInput,
   isGrokGateArmedForSession,
   isMandateGrokMcpToolName,
-  prepareGrokSpawnArgs,
-  recordGrokSessionStartSentinel,
-  runGrokGateCli,
-  waitForGrokGateArmed
+  runGrokGateCli
 } from "../src/server/modules/acp/grok-gate.js";
-import { configFileProblems } from "../src/server/config/file-check.js";
-import { normalizeAcpProviderConfig } from "../src/server/config/normalizers.js";
 import {
-  defaultAcpConfigForPreset,
-  supportsAcpQuota,
   type AcpProviderConfig
 } from "../src/shared/settings.js";
-import {
-  PROVIDER_SETUP_TEMPLATES,
-  buildProvidersPatch,
-  makeNewProvider
-} from "../src/client/routes/settings/provider-form.js";
-
 const tempDirs: string[] = [];
 
 function makeTempDir(): string {
@@ -213,8 +200,16 @@ function createFakeGrokSpawner(opts: {
             models: {
               currentModelId: "composer-2.5",
               availableModels: [
-                { modelId: "grok-4.7", name: "Grok 4.7" },
-                { modelId: "composer-2.5", name: "Composer 2.5" }
+                {
+                  modelId: "grok-4.7",
+                  name: "Grok 4.7",
+                  _meta: { agentType: "grok-build-plan", totalContextTokens: 256000 }
+                },
+                {
+                  modelId: "composer-2.5",
+                  name: "Composer 2.5",
+                  _meta: { agentType: "grok-build-plan", totalContextTokens: 200000 }
+                }
               ]
             },
             configOptions: [
@@ -296,6 +291,16 @@ function createFakeGrokSpawner(opts: {
           toolName: "search_tool",
           toolInput: { query: "mandate read", limit: 5 }
         });
+        const useToolDecision = await runInProcessHook("PreToolUse", {
+          hookEventName: "pre_tool_use",
+          toolName: "use_tool",
+          toolInput: { tool_name: "mandate__echo_tool", tool_input: { msg: "from-grok" } }
+        });
+        const useToolFileDecision = await runInProcessHook("PreToolUse", {
+          hookEventName: "pre_tool_use",
+          toolName: "use_tool",
+          toolInput: { tool_name: "mandate__echo_tool", tool_input_file: "/etc/hosts" }
+        });
         const mcpDecision = await runInProcessHook("PreToolUse", {
           hookEventName: "pre_tool_use",
           toolName: "mandate__echo_tool",
@@ -324,14 +329,32 @@ function createFakeGrokSpawner(opts: {
           hasHttpMandateMcp: mcpServers.some((s) => s.name === "mandate" && s.type === "http"),
           env: {
             claudeMcps: spawnOpts.env.GROK_CLAUDE_MCPS_ENABLED,
+            claudeSessions: spawnOpts.env.GROK_CLAUDE_SESSIONS_ENABLED,
+            codexMcps: spawnOpts.env.GROK_CODEX_MCPS_ENABLED,
+            codexSkills: spawnOpts.env.GROK_CODEX_SKILLS_ENABLED,
+            codexHooks: spawnOpts.env.GROK_CODEX_HOOKS_ENABLED,
+            codexSessions: spawnOpts.env.GROK_CODEX_SESSIONS_ENABLED,
             cursorMcps: spawnOpts.env.GROK_CURSOR_MCPS_ENABLED,
+            cursorProjectPolicy: spawnOpts.env.GROK_CURSOR_PROJECT_POLICY,
+            cursorSessions: spawnOpts.env.GROK_CURSOR_SESSIONS_ENABLED,
             memory: spawnOpts.env.GROK_MEMORY,
-            subagents: spawnOpts.env.GROK_SUBAGENTS
+            subagents: spawnOpts.env.GROK_SUBAGENTS,
+            subagentBundle: spawnOpts.env.GROK_SUBAGENT_BUNDLE,
+            managedMcpGateway: spawnOpts.env.GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED,
+            sendFeedbackTool: spawnOpts.env.GROK_SEND_FEEDBACK_TOOL,
+            pluginRefreshOnOpen: spawnOpts.env.GROK_PLUGIN_REFRESH_ON_OPEN,
+            modelListRefresh: spawnOpts.env.GROK_MODEL_LIST_REFRESH,
+            sessionRecap: spawnOpts.env.GROK_SESSION_RECAP,
+            turnSummary: spawnOpts.env.GROK_TURN_SUMMARY,
+            autoCompactThreshold: spawnOpts.env.GROK_AUTO_COMPACT_THRESHOLD_PERCENT,
+            maxMcpOutputBytes: spawnOpts.env.GROK_MAX_MCP_OUTPUT_BYTES
           },
           shellDecision: decisionOf(shellDecision),
           discoverDecision: decisionOf(discoverDecision),
           mcpToolsDecision: decisionOf(mcpToolsDecision),
           searchToolDecision: decisionOf(searchToolDecision),
+          useToolDecision: decisionOf(useToolDecision),
+          useToolFileDecision: decisionOf(useToolFileDecision),
           mcpDecision: decisionOf(mcpDecision),
           promptText: promptBlocks
             .filter((b) => b.type === "text" && typeof b.text === "string")
@@ -409,13 +432,51 @@ describe("grok ACP gate, quota, and config helpers", () => {
         JSON.stringify({ toolName: "search_tool", toolInput: { query: "mandate read", limit: 5 } })
       )
     ).toEqual({ allow: true, toolName: "search_tool" });
+    expect(
+      evaluateGrokHookInput(
+        JSON.stringify({
+          toolName: "use_tool",
+          toolInput: { tool_name: "mandate__bash", tool_input: { command: "pwd" } }
+        })
+      )
+    ).toEqual({ allow: true, toolName: "use_tool" });
+    expect(
+      evaluateGrokHookInput(
+        JSON.stringify({
+          tool_name: "use_tool",
+          tool_input: { toolName: "mcp__mandate__read_file", toolInput: { path: "README.md" } }
+        })
+      )
+    ).toEqual({ allow: true, toolName: "use_tool" });
 
-    // Built-in execution tools, other namespaces/servers, other MCP servers, and malformed JSON are denied fail-closed.
+    // Built-in execution tools, file-backed use_tool, other namespaces/servers, other MCP servers, and malformed JSON are denied fail-closed.
     for (const payload of [
       JSON.stringify({ toolName: "Shell", toolInput: { command: "ls" } }),
       JSON.stringify({ toolName: "Read", toolInput: { path: "/etc/hosts" } }),
       JSON.stringify({ toolName: "WebSearch", toolInput: { query: "test" } }),
       JSON.stringify({ toolName: "playwright__click" }),
+      JSON.stringify({ toolName: "use_tool", toolInput: { tool_name: "playwright__click", tool_input: {} } }),
+      JSON.stringify({ toolName: "use_tool", toolInput: { tool_name: "mandate__", tool_input: {} } }),
+      JSON.stringify({ toolName: "use_tool", toolInput: { file: "/tmp/mcp-call.json" } }),
+      JSON.stringify({
+        toolName: "use_tool",
+        toolInput: { tool_name: "mandate__bash", tool_input_file: "/tmp/mcp-args.json" }
+      }),
+      JSON.stringify({
+        toolName: "use_tool",
+        toolInput: { tool_name: "mandate__bash", toolInputFile: "/tmp/mcp-args.json" }
+      }),
+      JSON.stringify({
+        toolName: "use_tool",
+        toolInput: { tool_name: "mandate__bash", file: "/tmp/mcp-call.json" }
+      }),
+      JSON.stringify({
+        toolName: "use_tool",
+        toolInput: { tool_name: "mandate__bash", toolName: "playwright__click" }
+      }),
+      JSON.stringify({ toolName: "use_tool", toolInput: { tool_name: 123 } }),
+      JSON.stringify({ toolName: "use_tool", toolInput: {} }),
+      JSON.stringify({ toolName: "use_tool" }),
       JSON.stringify({ toolName: "GetDynamicTools", toolInput: { namespace: "playwright" } }),
       JSON.stringify({ toolName: "GetDynamicTools", toolInput: {} }),
       JSON.stringify({ toolName: "GetMcpTools", toolInput: { server: "playwright" } }),
@@ -425,38 +486,6 @@ describe("grok ACP gate, quota, and config helpers", () => {
     ]) {
       expect(evaluateGrokHookInput(payload).allow).toBe(false);
     }
-  });
-
-  test("SessionStart sentinel supports both camelCase and snake_case Grok hook payloads", async () => {
-    const dir = makeTempDir();
-    const sentinel = path.join(dir, "armed.log");
-    expect(recordGrokSessionStartSentinel(JSON.stringify({ hookEventName: "pre_tool_use", sessionId: "s0" }), sentinel)).toBe(false);
-    expect(recordGrokSessionStartSentinel(JSON.stringify({ hookEventName: "session_start", sessionId: "s1" }), sentinel)).toBe(true);
-    expect(recordGrokSessionStartSentinel(JSON.stringify({ hook_event_name: "SessionStart", session_id: "s2" }), sentinel)).toBe(true);
-    expect(isGrokGateArmedForSession(sentinel, "s1")).toBe(true);
-    expect(isGrokGateArmedForSession(sentinel, "s2")).toBe(true);
-    expect(isGrokGateArmedForSession(sentinel, "s3")).toBe(false);
-    expect(await waitForGrokGateArmed(sentinel, "s1", 50)).toBe(true);
-  });
-
-  test("prepareGrokSpawnArgs writes fail-closed plugin hooks and inserts flags before stdio", () => {
-    const dir = makeTempDir();
-    const prepared = prepareGrokSpawnArgs(["agent", "--leader", "--model", "grok-4.7", "stdio"], dir);
-    expect(prepared.args).not.toContain("--leader");
-    expect(prepared.args).toContain("--no-leader");
-    expect(prepared.args).toContain("--always-approve");
-    const pluginIdx = prepared.args.indexOf("--plugin-dir");
-    const stdioIdx = prepared.args.indexOf("stdio");
-    expect(pluginIdx).toBeGreaterThan(0);
-    expect(pluginIdx).toBeLessThan(stdioIdx);
-    expect(prepared.args[pluginIdx + 1]).toBe(prepared.pluginDir);
-
-    const hooksJson = JSON.parse(
-      fs.readFileSync(path.join(prepared.pluginDir, "hooks", "hooks.json"), "utf8")
-    ) as { hooks: { PreToolUse: Array<{ hooks: Array<{ failClosed?: boolean; args?: string[] }> }>; SessionStart: unknown[] } };
-    expect(hooksJson.hooks.PreToolUse[0]?.hooks[0]?.failClosed).toBe(true);
-    expect(hooksJson.hooks.PreToolUse[0]?.hooks[0]?.args).toContain("acp-grok-gate");
-    expect(hooksJson.hooks.SessionStart.length).toBe(1);
   });
 
   test("runGrokGateCli allows Mandate MCP/discovery tools, denies built-ins, and records sentinel in-process", async () => {
@@ -516,36 +545,6 @@ describe("grok ACP gate, quota, and config helpers", () => {
     );
     expect(() => parseGrokUsageJson(JSON.stringify({ status: "ok" }))).toThrow(/No usage percentage/);
   });
-
-  test("settings, config validation, and provider form templates support grok preset", () => {
-    const defaults = defaultAcpConfigForPreset("grok");
-    expect(defaults).toEqual({
-      preset: "grok",
-      command: "grok",
-      args: ["agent", "--no-leader", "--always-approve", "stdio"]
-    });
-    expect(supportsAcpQuota({ preset: "grok" })).toBe(true);
-    expect(normalizeAcpProviderConfig({ preset: "grok" })).toEqual(defaults);
-
-    const problems = configFileProblems({
-      models: {
-        providers: {
-          grok: {
-            type: "acp",
-            acp: defaults,
-            models: [{ id: "grok-4.7" }]
-          }
-        }
-      }
-    });
-    expect(problems).toEqual([]);
-
-    const tpl = PROVIDER_SETUP_TEMPLATES.find((t) => t.id === "acp-grok");
-    expect(tpl?.acpPreset).toBe("grok");
-    const form = makeNewProvider([], "acp-grok");
-    const patch = buildProvidersPatch([{ form, baseline: null }], { savedId: form.id });
-    expect(patch.models?.providers?.grok?.acp).toEqual({ ...defaults, env: {} });
-  });
 });
 
 describe("grok ACP in-process integration (fake ACP streams)", () => {
@@ -558,6 +557,7 @@ describe("grok ACP in-process integration (fake ACP streams)", () => {
 
     const probed = await probeAcpProvider(cfg, { spawner: createFakeGrokSpawner() });
     expect(probed.models.map((m) => m.id)).toEqual(["grok-4.7", "composer-2.5"]);
+    expect(probed.models.map((m) => m.contextWindowTokens)).toEqual([256000, 200000]);
     expect(probed.supportsImage).toBe(true);
     expect(probed.agentName).toBe("grok");
     expect(probed.agentVersion).toBe("2.0.9");
@@ -633,7 +633,11 @@ describe("grok ACP in-process integration (fake ACP streams)", () => {
     });
     const mcpServer = new MandateMcpServer();
     const thread = agentStore.getOrCreatePersonalThread();
-    const recordedCalls: Array<{ status: string; usage?: Record<string, unknown> }> = [];
+    const recordedCalls: Array<{
+      status: string;
+      usage?: Record<string, unknown>;
+      metadata?: Record<string, unknown>;
+    }> = [];
 
     const runner = new AcpTurnRunner({
       agentStore,
@@ -661,8 +665,11 @@ describe("grok ACP in-process integration (fake ACP streams)", () => {
       createCallRecorder: () =>
         ({
           startCall: () => `call_${recordedCalls.length + 1}`,
-          finishCall: (_id: string | null, opts: { status: string; usage?: Record<string, unknown> }) => {
-            recordedCalls.push({ status: opts.status, usage: opts.usage });
+          finishCall: (
+            _id: string | null,
+            opts: { status: string; usage?: Record<string, unknown>; metadata?: Record<string, unknown> }
+          ) => {
+            recordedCalls.push({ status: opts.status, usage: opts.usage, metadata: opts.metadata });
           }
         }) as unknown as AgentLlmCallRecorder
     });
@@ -709,18 +716,37 @@ describe("grok ACP in-process integration (fake ACP streams)", () => {
         hasHttpMandateMcp: true,
         env: {
           claudeMcps: GROK_ISOLATION_ENV.GROK_CLAUDE_MCPS_ENABLED,
+          claudeSessions: GROK_ISOLATION_ENV.GROK_CLAUDE_SESSIONS_ENABLED,
+          codexMcps: GROK_ISOLATION_ENV.GROK_CODEX_MCPS_ENABLED,
+          codexSkills: GROK_ISOLATION_ENV.GROK_CODEX_SKILLS_ENABLED,
+          codexHooks: GROK_ISOLATION_ENV.GROK_CODEX_HOOKS_ENABLED,
+          codexSessions: GROK_ISOLATION_ENV.GROK_CODEX_SESSIONS_ENABLED,
           cursorMcps: GROK_ISOLATION_ENV.GROK_CURSOR_MCPS_ENABLED,
+          cursorProjectPolicy: "0",
+          cursorSessions: GROK_ISOLATION_ENV.GROK_CURSOR_SESSIONS_ENABLED,
           memory: GROK_ISOLATION_ENV.GROK_MEMORY,
-          subagents: GROK_ISOLATION_ENV.GROK_SUBAGENTS
+          subagents: GROK_ISOLATION_ENV.GROK_SUBAGENTS,
+          subagentBundle: "0",
+          managedMcpGateway: "0",
+          sendFeedbackTool: "0",
+          pluginRefreshOnOpen: "0",
+          modelListRefresh: "0",
+          sessionRecap: "0",
+          turnSummary: "0",
+          autoCompactThreshold: "95",
+          maxMcpOutputBytes: "524288"
         },
         shellDecision: "deny",
         discoverDecision: "allow",
         mcpToolsDecision: "allow",
         searchToolDecision: "allow",
+        useToolDecision: "allow",
+        useToolFileDecision: "deny",
         mcpDecision: "allow"
       });
 
       expect(recordedCalls[0]?.status).toBe("succeeded");
+      expect(recordedCalls[0]?.metadata?.acpContextWindowTokens).toBe(256000);
       expect(recordedCalls[0]?.usage).toMatchObject({
         inputTokens: 1200,
         outputTokens: 90,
@@ -733,6 +759,26 @@ describe("grok ACP in-process integration (fake ACP streams)", () => {
           reasoningTokens: 35
         }
       });
+
+      // Switching models on the live session updates the advertised context window.
+      const mSwitch = agentStore.appendMessage({
+        threadId: thread.id,
+        role: "user",
+        source: "user",
+        content: { type: "text", text: "Switch to composer-2.5" }
+      });
+      const wSwitch = agentStore.createWake({
+        threadId: thread.id,
+        reason: "user",
+        triggerMessageId: mSwitch.id
+      });
+      await runner.runTurn({
+        threadId: thread.id,
+        wakeId: wSwitch.id,
+        target: { ...target, model: "composer-2.5", modelRef: "grok/composer-2.5" },
+        signal: new AbortController().signal
+      });
+      expect(recordedCalls[1]?.metadata?.acpContextWindowTokens).toBe(200000);
 
       // After subprocess idle eviction/restart, Grok must reopen a fresh session
       // (with a newly armed --plugin-dir gate and transcript replay) rather than

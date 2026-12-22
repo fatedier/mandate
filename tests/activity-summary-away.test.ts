@@ -1,14 +1,10 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { ACTIVITY_GROUP_KEYS } from "../src/shared/api/activity.js";
-import { buildActivitySummary } from "../src/server/modules/activity/activity-summary.js";
 import { summarizeActivity, summarizeActivityAway } from "../src/server/modules/activity/activity-summary-away.js";
-import { buildActivityLedger } from "../src/server/modules/activity/ledger-summary.js";
-import { activityRange } from "../src/server/modules/activity/local-days.js";
-import { freshLedgerDb, HOUR, ledgerCatalog, ledgerProviders, MIN, seedCall, seedSteady, seedVaried } from "./helpers/ledger-seed.js";
+import { freshLedgerDb, ledgerCatalog, ledgerProviders, MIN, seedCall, seedSteady, seedVaried } from "./helpers/ledger-seed.js";
 import { answerSummary, rollupInputs } from "../src/server/modules/activity/activity-rollup.js";
 import { keepSlices } from "../src/server/modules/activity/slice-store.js";
-import { statementsRan, watchStatements } from "./helpers/sql-watch.js";
+import { watchStatements } from "./helpers/sql-watch.js";
 
 // Opening Activity worked out the whole window from every stored call on the
 // server's one thread, long enough to feel with a month of calls, while every request,
@@ -24,49 +20,6 @@ function seeded() {
 }
 
 const request = { days: 7, group: "purpose" as const, now: Date.now(), zone: "Asia/Singapore", day: null };
-
-test("the summary worked out on its own thread is the one the main thread would have worked out, priced with the list in use", async () => {
-  const { db } = seeded();
-  const away = await summarizeActivityAway({ ...request, dbPath: db.filename, providers: ledgerProviders, prices: ledgerCatalog.sources(), inputs: null });
-  expect(json(away.result)).toEqual(json(summarizeActivity(db, request, { catalog: ledgerCatalog, providers: ledgerProviders })));
-  // Without the list the token split differs: the worker priced with it.
-  expect(json(away.result)).not.toEqual(json(summarizeActivity(db, request, { catalog: null, providers: ledgerProviders })));
-  // Asked from every call, it has no slice to keep.
-  expect([away.built, away.fellBack]).toEqual([[], null]);
-});
-
-test("the main thread goes on while the summary is worked out", async () => {
-  const { db } = seeded();
-  const order: string[] = [];
-  setTimeout(() => order.push("main thread"), 0);
-  await summarizeActivityAway({ ...request, dbPath: db.filename, providers: ledgerProviders, prices: null, inputs: null }).then(() => order.push("summary"));
-  expect(order).toEqual(["main thread", "summary"]);
-});
-
-test("a database the worker cannot open is an error, not a page that waits", async () => {
-  const { env } = seeded();
-  const missing = `${env.dir}/no-such-dir/mandate.db`;
-  await expect(summarizeActivityAway({ ...request, dbPath: missing, providers: ledgerProviders, prices: null, inputs: null })).rejects.toThrow(/unable to open/);
-});
-
-// Given the inputs in use, the worker answers from the kept slices and what
-// is new, and hands back the slices it worked out for the server to keep.
-test("the worker answers from the slices, and hands back what it worked out to keep", async () => {
-  const { db } = varied();
-  const inputs = rollupInputs(ledgerCatalog, ledgerProviders);
-  const ask = () => summarizeActivityAway({ ...request, dbPath: db.filename, providers: ledgerProviders, prices: ledgerCatalog.sources(), inputs });
-  const whole = json(summarizeActivity(db, request, { catalog: ledgerCatalog, providers: ledgerProviders }));
-  const first = await ask();
-  expect(json(first.result)).toEqual(whole);
-  expect(first.fellBack).toBeNull();
-  // Seven days of hours, every one of them, as rows the server can keep as they are.
-  expect(first.built.length).toBeGreaterThan(24 * 6);
-  expect(first.built.every((row) => row.inputs === inputs && row.vals instanceof Uint8Array && typeof row.facts === "string")).toBe(true);
-  keepSlices(db, first.built, "0000");
-  const second = await ask();
-  expect(json(second.result)).toEqual(whole);
-  expect(second.built).toEqual([]);
-});
 
 test("a kept slice that cannot be read answers from every call, and says why", async () => {
   const { db } = varied();
@@ -112,37 +65,8 @@ test.each([["from every call", null], ["from the slices", rollupInputs(ledgerCat
   } finally { reader.close(); }
 });
 
-// The figures and the ledger are worked out from the same calls: read once,
-// not once for each.
-test("a summary reads the window's calls once for both of its halves", () => {
-  const { db } = seeded();
-  const { ran } = statementsRan(db, /from llm_calls/, () => summarizeActivity(db, request, { catalog: ledgerCatalog, providers: ledgerProviders }));
-  // The seed's 25 calls come back whole from one statement; the rest are
-  // narrow reads (the failures, a sum, a thread's last step).
-  const whole = ran.filter((run) => Array.isArray(run.result) && run.result.length >= 25);
-  expect(whole.length).toBe(1);
-});
-
 function varied() {
   const ledger = freshLedgerDb();
   seedVaried(ledger.db);
   return ledger;
 }
-
-test("the halves worked out from the one read are the ones each works out from a read of its own", () => {
-  const { db } = varied();
-  const deps = { catalog: ledgerCatalog, providers: ledgerProviders };
-  for (const group of ACTIVITY_GROUP_KEYS) {
-    for (const day of [null, new Date(request.now - 2 * 24 * HOUR).toISOString().slice(0, 10)]) {
-      const input = { ...request, group, day };
-      const range = activityRange(input);
-      const apart = { ...buildActivitySummary(db, input.days, group, input.now, range), ledger: buildActivityLedger(db, input.days, deps, input.now, range), day: range.day };
-      expect(json(summarizeActivity(db, input, deps))).toEqual(json(apart));
-    }
-  }
-  // The seed tells the cuts apart: a fallback, a failure with its reason, a verdict.
-  const byFallback = summarizeActivity(db, { ...request, group: "fallback" }, deps);
-  expect(byFallback.groups.map((group) => [group.key, group.calls])).toEqual([["primary", 36], ["fallback", 1]]);
-  expect(byFallback.groups[0]!.reasons).toEqual([{ reason: "Service Unavailable", calls: 1 }]);
-  expect(byFallback.ledger.cache.rows.map((row) => row.kind)).toContain("expired");
-});

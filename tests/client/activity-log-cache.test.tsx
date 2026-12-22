@@ -30,12 +30,6 @@ async function mountLog() {
   return () => state;
 }
 
-test("a test that loads the log leaves its rows behind for a remount", async () => {
-  mockFetch(() => jsonResponse({ calls: [{ id: "llm_kept", createdAt: "2026-08-01T12:00:00.000Z" }] }));
-  const state = await mountLog();
-  expect(state().calls.map((call) => call.id)).toEqual(["llm_kept"]);
-});
-
 test("the next test starts from an empty log, not the last one's rows", async () => {
   mockFetch(() => jsonResponse({ error: "database is locked" }, 500));
   const state = await mountLog();

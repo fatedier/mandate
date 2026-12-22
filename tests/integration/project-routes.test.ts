@@ -35,17 +35,87 @@ test("POST /api/projects creates DB row and tmux session", async () => {
   expect(await tmuxHasSession(expectedSession, tmux.client)).toBeTruthy();
 });
 
-test("POST /api/projects creates missing workingDir", async () => {
-  const { app } = makeApp();
+test("POST /api/projects rejects relative, missing, and file workingDir without creating directories", async () => {
+  const { app, projects } = makeApp();
   const parent = tempDir("md-new-parent-");
-  const workingDir = path.join(parent, "nested", "project");
-  const r = await postJson(app, "/api/projects", {
-    name: "X", workingDir
-  });
+  const missingDir = path.join(parent, "nested", "project");
+  const filePath = path.join(parent, "not-a-dir.txt");
+  fs.writeFileSync(filePath, "hello");
 
-  expect(r.status).toBe(200);
-  expect(fs.statSync(workingDir).isDirectory()).toBe(true);
-  expect(r.body.workingDir).toBe(workingDir);
+  const relativeRes = await postJson(app, "/api/projects", { name: "Rel", workingDir: "relative/app" });
+  expect(relativeRes.status).toBe(400);
+  expect(relativeRes.body.error).toBe("Give the directory as an absolute path.");
+
+  const missingRes = await postJson(app, "/api/projects", { name: "Missing", workingDir: missingDir });
+  expect(missingRes.status).toBe(400);
+  expect(missingRes.body.error).toBe("That directory does not exist.");
+  expect(fs.existsSync(missingDir)).toBe(false);
+
+  const fileRes = await postJson(app, "/api/projects", { name: "File", workingDir: filePath });
+  expect(fileRes.status).toBe(400);
+  expect(fileRes.body.error).toBe("That is a file, not a directory.");
+
+  expect(projects.listActive()).toHaveLength(0);
+});
+
+test("POST /api/projects returns 503 with clear error and no ghost DB row when tmux is missing or new-session fails", async () => {
+  const workingDir = tempDir("md-wd-missing-tmux-");
+  const env = freshProjectEnv("md-test-no-tmux-");
+  const enoent = Object.assign(new Error("spawn tmux ENOENT"), { code: "ENOENT" });
+  const missingTmuxApp = buildProjectsTestApp({
+    projects: env.projects,
+    workers: env.workers,
+    tmuxClient: {
+      socketArgs: [],
+      runner: {
+        run: async () => ({ status: null, signal: null, stdout: "", stderr: "", error: enoent })
+      }
+    },
+    broadcast: () => {},
+    sessionDataDir: env.dir
+  });
+  const missingRes = await postJson(missingTmuxApp, "/api/projects", { name: "NoTmux", workingDir });
+  expect(missingRes.status).toBe(503);
+  expect(missingRes.body.error).toContain("tmux is not installed");
+  const missingCount = env.store.db.prepare("select count(*) as n from projects").get() as { n: number };
+  expect(missingCount.n).toBe(0);
+
+  // If new-session fails after insert, the newly inserted row is hard-deleted (no archived ghost),
+  // and any project memory attached while setup was in flight is archived instead of orphaned.
+  const failCreateApp = buildProjectsTestApp({
+    projects: env.projects,
+    workers: env.workers,
+    tmuxClient: {
+      socketArgs: [],
+      runner: {
+        run: async (_cmd, args) => {
+          if (args.includes("new-session")) {
+            const pending = env.projects.listActive()[0];
+            if (pending) {
+              const now = new Date().toISOString();
+              env.store.db.prepare(`
+                insert into memory_entries
+                  (id, scope, project_id, worker_id, type, source, user_quote, content, status, created_at, updated_at)
+                values
+                  ('mem_race', 'project', ?, null, 'knowledge', 'agent', null, 'attached during create', 'available', ?, ?)
+              `).run(pending.id, now, now);
+            }
+            return { status: 1, signal: null, stdout: "", stderr: "failed to connect to server" };
+          }
+          return { status: 1, signal: null, stdout: "", stderr: "no server running" };
+        }
+      }
+    },
+    broadcast: () => {},
+    sessionDataDir: env.dir
+  });
+  const failRes = await postJson(failCreateApp, "/api/projects", { name: "FailTmux", workingDir });
+  expect(failRes.status).toBe(500);
+  expect(failRes.body.error).toContain("tmux session create failed");
+  const afterFailCount = env.store.db.prepare("select count(*) as n from projects").get() as { n: number };
+  expect(afterFailCount.n).toBe(0);
+  const raceMemory = env.store.db.prepare("select status from memory_entries where id = 'mem_race'").get() as { status: string } | undefined;
+  expect(raceMemory?.status).toBe("archived");
 });
 
 test("POST /api/projects resolves tmuxSessionName collision via suffix", async () => {

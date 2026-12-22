@@ -25,23 +25,34 @@ export function CanvasOption({ canvas, marks, agentName }: { canvas: CanvasMenti
   );
 }
 
-/** An option's title, the characters that answered what was typed marked
- *  (by holding it, or as its pinyin). */
-export function MentionTitle({ title, marks }: { title: string; marks: readonly number[] }) {
+import { cn } from "@/lib/utils";
+
+/** Runs of characters marked or not, so a pair of UTF-16 halves stays whole. */
+export function HighlightedText({ text, marks }: { text: string; marks: readonly number[] }) {
+  if (marks.length === 0) return <>{text}</>;
   const marked = new Set(marks);
-  // Runs of characters marked or not, so a pair of UTF-16 halves stays whole.
   const runs: Array<{ text: string; marked: boolean }> = [];
-  for (let i = 0; i < title.length; i++) {
+  for (let i = 0; i < text.length; i++) {
     const on = marked.has(i);
     const last = runs[runs.length - 1];
-    if (last && last.marked === on) last.text += title[i];
-    else runs.push({ text: title[i]!, marked: on });
+    if (last && last.marked === on) last.text += text[i];
+    else runs.push({ text: text[i]!, marked: on });
   }
   return (
-    <span data-slot="mention-title" className="min-w-0 flex-1 truncate text-xs text-foreground">
+    <>
       {runs.map((run, i) => run.marked
         ? <mark key={i} data-slot="mention-mark" className="bg-transparent font-semibold text-primary-soft">{run.text}</mark>
         : run.text)}
+    </>
+  );
+}
+
+/** An option's title, the characters that answered what was typed marked
+ *  (by holding it, or as its pinyin). */
+export function MentionTitle({ title, marks, className }: { title: string; marks: readonly number[]; className?: string }) {
+  return (
+    <span data-slot="mention-title" className={cn("min-w-0 flex-1 truncate text-xs text-foreground", className)}>
+      <HighlightedText text={title} marks={marks} />
     </span>
   );
 }

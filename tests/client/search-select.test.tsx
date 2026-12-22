@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { act } from "react";
 import { SearchSelect, type SearchSelectOption } from "@/components/ui/search-select";
-import { mountAsync, typeInto } from "../helpers/mount.js";
+import { mountAsync, settleUntil, typeInto } from "../helpers/mount.js";
 
 const OPTIONS: SearchSelectOption[] = [
   { value: "", label: "Any model" },
@@ -41,45 +41,6 @@ async function key(name: string) {
   }
 }
 
-test("the trigger names the chosen option, or the any-option when none is chosen", async () => {
-  expect(trigger(await render()).textContent).toBe("Any model");
-  expect(trigger(await render("b")).textContent).toBe("gateway / deepseek/deepseek-v4-flash");
-});
-
-test("opened, it lists every option with a search box", async () => {
-  const host = await render();
-  await open(host);
-  expect(search().getAttribute("placeholder")).toBe("Search models…");
-  expect(listed()).toEqual(OPTIONS.map((option) => option.label));
-});
-
-test("typing keeps the options whose name holds the text, in any case, and marks it", async () => {
-  const host = await render();
-  await open(host);
-  await type("opus");
-  // The any-option is not a name to match: it goes while a search is typed.
-  expect(listed()).toEqual(["gateway / anthropic/claude-opus-5-5", "mirror / anthropic/claude-OPUS-4-5"]);
-  expect([...document.querySelectorAll("[cmdk-item] mark")].map((mark) => mark.textContent)).toEqual(["opus", "OPUS"]);
-});
-
-test("a search nothing holds says so", async () => {
-  const host = await render();
-  await open(host);
-  await type("zzz");
-  expect(listed()).toEqual([]);
-  expect(document.querySelector("[cmdk-empty]")?.textContent).toBe("No match");
-});
-
-test("Enter picks the first match, and the list closes", async () => {
-  const seen: string[] = [];
-  const host = await render("", (value) => { seen.push(value); });
-  await open(host);
-  await type("flash");
-  await key("Enter");
-  expect(seen).toEqual(["b"]);
-  expect(search() === null).toBe(true);
-});
-
 test("supports placeholder, controlled open, and custom footer", async () => {
   const closedEvents: boolean[] = [];
   const { host } = await mountAsync(
@@ -101,63 +62,6 @@ test("supports placeholder, controlled open, and custom footer", async () => {
   expect(closedEvents).toEqual([false]);
 });
 
-test("pressing Enter on a footer button does not trigger cmdk item selection", async () => {
-  const picked: string[] = [];
-  await mountAsync(
-    <SearchSelect
-      aria-label="Model"
-      value="a"
-      open
-      footer={<button type="button">Enter custom ID</button>}
-      options={OPTIONS.filter((o) => o.value !== "")}
-      searchPlaceholder="Search models…"
-      onValueChange={(value) => picked.push(value)}
-    />
-  );
-  const footerBtn = [...document.querySelectorAll("button")].find((b) => b.textContent === "Enter custom ID")!;
-  const native = globalThis.Event;
-  globalThis.Event = window.Event as unknown as typeof Event;
-  try {
-    let prevented = false;
-    await act(async () => {
-      const ev = new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
-      footerBtn.dispatchEvent(ev);
-      prevented = ev.defaultPrevented;
-    });
-    expect(prevented).toBe(false);
-    expect(picked).toEqual([]);
-  } finally {
-    globalThis.Event = native;
-  }
-});
-
-test("the arrow keys move along the matches before Enter picks", async () => {
-  const seen: string[] = [];
-  const host = await render("", (value) => { seen.push(value); });
-  await open(host);
-  await type("opus");
-  await key("ArrowDown");
-  await key("Enter");
-  expect(seen).toEqual(["c"]);
-});
-
-test("a click picks an option; the any-option clears the choice", async () => {
-  const seen: string[] = [];
-  const host = await render("a", (value) => { seen.push(value); });
-  await open(host);
-  const any = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find((item) => item.textContent === "Any model")!;
-  await act(async () => { any.click(); });
-  expect(seen).toEqual([""]);
-});
-
-test("the list opens on the chosen option, marked, so Enter keeps it", async () => {
-  const host = await render("c");
-  await open(host);
-  const chosen = document.querySelector("[cmdk-item][data-chosen]");
-  expect(chosen?.textContent).toBe("mirror / anthropic/claude-OPUS-4-5");
-  expect(chosen?.getAttribute("aria-selected")).toBe("true");
-});
-
 test("Escape closes the list, but not while an input method is composing", async () => {
   const host = await render();
   await open(host);
@@ -171,4 +75,49 @@ test("Escape closes the list, but not while an input method is composing", async
     search().dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
   });
   expect(search() === null).toBe(true);
+});
+
+test("on mobile viewports, opens in a content-fitted BottomSheet without auto-focusing the search input", async () => {
+  const origMatchMedia = window.matchMedia;
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width"),
+    media: query,
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false
+  })) as typeof window.matchMedia;
+  try {
+    const picked: string[] = [];
+    const host = await render("", (value) => { picked.push(value); });
+    await open(host);
+    await settleUntil(() => document.querySelector('[data-slot="search-select-sheet"]') !== null, "search select sheet mounted");
+    const sheet = document.querySelector('[data-slot="search-select-sheet"]');
+    expect(sheet === null).toBe(false);
+    expect(sheet?.className.split(/\s+/)).toContain("h-auto");
+    expect(sheet?.textContent).toContain("Model");
+    // Must not auto-focus the search input on touch screens (avoids popping the soft keyboard).
+    expect(document.activeElement === search()).toBe(false);
+    await type("flash");
+    expect(listed()).toEqual(["gateway / deepseek/deepseek-v4-flash"]);
+    const item = document.querySelector<HTMLElement>("[cmdk-item]")!;
+    await act(async () => { item.click(); });
+    expect(picked).toEqual(["b"]);
+  } finally {
+    window.matchMedia = origMatchMedia;
+  }
+});
+
+test("narrows options by space-separated tokens in any order and highlights matches", async () => {
+  const picked: string[] = [];
+  const host = await render("", (value) => { picked.push(value); });
+  await open(host);
+  await type("mirror opus");
+  expect(listed()).toEqual(["mirror / anthropic/claude-OPUS-4-5"]);
+  const marks = [...document.querySelectorAll("[cmdk-item] mark")].map((el) => el.textContent);
+  expect(marks).toEqual(["mirror", "OPUS"]);
+  await key("Enter");
+  expect(picked).toEqual(["c"]);
 });

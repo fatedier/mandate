@@ -1,5 +1,5 @@
 import { fetchScopeSince } from "./agent-chat-api";
-import { compareTimelineMessages, newThreadState, reconcileMonitorsRead, reconcileWakeRead, scopeKey } from "./agent-chat-utils";
+import { appendMessageToThread, applyContextUsageRead, applyQueuedSnapshot, compareTimelineMessages, newThreadState, nextContextUsageSeq, nextQueueSeq, reconcileMonitorsRead, reconcileWakeRead, scopeKey } from "./agent-chat-utils";
 import type {
   AgentChatGet,
   AgentChatSet,
@@ -38,10 +38,12 @@ export function updateThreadByKey(
   mutate: (t: ThreadState) => ThreadState
 ) {
   set((state: AgentChatStore) => {
-    const next = new Map(state.threadsByScope);
-    const current = next.get(key);
+    const current = state.threadsByScope.get(key);
     if (!current) return {};
-    next.set(key, mutate(current));
+    const updated = mutate(current);
+    if (updated === current) return {};
+    const next = new Map(state.threadsByScope);
+    next.set(key, updated);
     return { threadsByScope: next };
   });
 }
@@ -65,18 +67,36 @@ export async function refetchScopeSince(
   const threadId = get().threadsByScope.get(key)?.threadId;
   if (!threadId) return;
   const generation = generationOf(key);
+  const queueSnapshotSeq = nextQueueSeq();
+  const usageReadSeq = nextContextUsageSeq();
   const body = await fetchScopeSince(scope, since);
   if (!body || body.thread?.id !== threadId) return;
   if (get().threadsByScope.get(key)?.threadId !== threadId || generationOf(key) !== generation) return;
-  updateThread(set, scope, (t) => reconcileMonitorsRead(reconcileWakeRead({
-    ...t,
-    contextUsage: body.contextUsage ?? t.contextUsage
-  }, body), body));
-  // Deleted while this page was not listening: the event that said so is
-  // not sent again, the read says it.
-  if (body.deleted.length > 0) get().onMessagesDeleted(threadId, body.deleted);
   const sorted = [...body.messages].sort(compareTimelineMessages);
-  for (const m of sorted) {
-    get().onMessageAppended(m.threadId, m, true);
-  }
+  const trimMessages = !key.startsWith("subagent:") && !get().wholeHeld.has(key);
+  updateThread(set, scope, (current) => {
+    let next = reconcileMonitorsRead(reconcileWakeRead({
+      ...current,
+      ...applyContextUsageRead(current, body.contextUsage, usageReadSeq)
+    }, body), body);
+    // Deleted while this page was not listening: the event that said so is
+    // not sent again, the read says it.
+    if (body.deleted.length > 0) {
+      const gone = new Set(body.deleted);
+      const deletedIds = new Set([...next.deletedIds ?? [], ...body.deleted]);
+      next = next.messages.some((m) => gone.has(m.id))
+        ? { ...next, deletedIds, messages: next.messages.filter((m) => !gone.has(m.id)) }
+        : { ...next, deletedIds };
+    }
+    for (const m of sorted) {
+      next = appendMessageToThread(next, m, { trimMessages });
+    }
+    if (body.queuedMessages !== undefined) {
+      next = {
+        ...next,
+        ...applyQueuedSnapshot(next, next.messages, body.queuedMessages, queueSnapshotSeq)
+      };
+    }
+    return next;
+  });
 }

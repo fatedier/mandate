@@ -1,5 +1,5 @@
 import { useCallback, useContext, useEffect, useRef } from "react";
-import { arrayMove } from "@dnd-kit/sortable";
+import { arrayMove } from "@/lib/array-move";
 import { LayoutGrid, Plus, SquareTerminal } from "lucide-react";
 import { useMatch, useNavigate, useSearchParams } from "react-router";
 import { PanelTabRow, type PanelTabItem } from "@/components/PanelTabRow";
@@ -9,7 +9,6 @@ import { PageShownContext } from "@/lib/page-shown";
 import { cn } from "@/lib/utils";
 import { PaneHeaderActions, PaneHeaderTitle } from "@/shell/pane-header-slots";
 import { TerminalControlsSlot, TerminalControlsSlotProvider } from "@/routes/terminal/terminal-controls-slot";
-import type { TerminalTabMove } from "@/routes/terminal/TerminalHeader";
 import { findPane, findPaneById, terminalDisplayName, terminalHref, terminalTooltip } from "@/lib/terminals-model";
 import { useTerminalsPolling, useTerminalsStore } from "@/store/terminals";
 import { useTerminalTabsStore } from "@/store/terminal-tabs";
@@ -114,6 +113,19 @@ export function TerminalsPage() {
     const next = ids[at + 1] ?? ids[at - 1];
     select(next ?? "first");
   };
+  const closeTabs = (targetIds: string[]) => {
+    const targetSet = new Set(targetIds);
+    const tabsStore = useTerminalTabsStore.getState();
+    for (const id of targetSet) {
+      const { paneId: targetPaneId, pid: targetPid } = tabPane(id);
+      if (targetPid !== null) tabsStore.close(targetPaneId, targetPid);
+    }
+    if (!targetSet.has(shown)) return;
+    const at = ids.indexOf(shown);
+    const right = ids.slice(at + 1).find((id) => !targetSet.has(id));
+    const left = [...ids.slice(0, Math.max(0, at))].reverse().find((id) => !targetSet.has(id));
+    select(right ?? left ?? "first");
+  };
   for (const t of closable) {
     tabs.push({
       id: tabId(t.paneId, t.pid), ...tabText(sessions, t.paneId, t.pid, t.name), icon, dataTerminalTab: t.paneId,
@@ -137,15 +149,6 @@ export function TerminalsPage() {
     const a = tabPane(id);
     const b = tabPane(overId);
     if (a.pid !== null && b.pid !== null) useTerminalTabsStore.getState().move(a.paneId, a.pid, b.paneId, b.pid);
-  };
-  const moveFor = (key: string): TerminalTabMove | undefined => {
-    const group = pinIds.includes(key) ? pinIds : openIds.includes(key) ? openIds : null;
-    if (!group) return undefined;
-    const at = group.indexOf(key);
-    return {
-      left: at > 0 ? () => reorder(key, group[at - 1]!) : undefined,
-      right: at < group.length - 1 ? () => reorder(key, group[at + 1]!) : undefined
-    };
   };
 
   const withPid = useCallback((found: number) => {
@@ -173,10 +176,12 @@ export function TerminalsPage() {
       <PaneHeaderTitle>
         <PanelTabRow
           fill
+          pinFirst={false}
           first={{ label: "All", icon: <LayoutGrid aria-hidden className="size-3.5 shrink-0" /> }}
           tabs={tabs}
           active={shown}
           onSelect={select}
+          onCloseMany={closeTabs}
           onReorder={reorder}
           tools={null}
           after={(
@@ -200,7 +205,7 @@ export function TerminalsPage() {
           const isShown = key === terminalKey;
           return (
             <div key={key} data-kept-terminal={key} inert={!isShown} className={cn("absolute inset-0 flex flex-col", !isShown && "invisible")}>
-              <TerminalTab paneId={key.slice(0, at)} pid={Number(key.slice(at + 1)) || null} shown={isShown} onPid={isShown ? withPid : undefined} move={moveFor(key)} />
+              <TerminalTab paneId={key.slice(0, at)} pid={Number(key.slice(at + 1)) || null} shown={isShown} onPid={isShown ? withPid : undefined} />
             </div>
           );
         })}

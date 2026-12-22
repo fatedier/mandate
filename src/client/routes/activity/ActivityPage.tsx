@@ -1,19 +1,28 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
-import { ActivityAcpQuotaStrip } from "@/components/AcpQuota";
+import { LazyBoundary } from "@/components/LazyBoundary";
 import { NavButton } from "@/components/NavButton";
 import { PillTabs } from "@/components/PillTabs";
 import { RefreshButton } from "@/components/RefreshButton";
+import { useIsMobile } from "@/hooks/useIsMobile";
 import { useTabFade } from "@/hooks/useTabFade";
 import { useAcpQuotaStore } from "@/store/acp-quotas";
 import { SearchSelect, type SearchSelectOption } from "@/components/ui/search-select";
 import { InlineError } from "@/components/ViewState";
-import { PaneHeaderActions } from "@/shell/pane-header-slots";
+import { useHasPaneHeaderTitleSlot } from "@/shell/pane-header-context";
+import { PaneHeaderActions, PaneHeaderTitle } from "@/shell/pane-header-slots";
+import { PaneHeaderTabs } from "@/shell/PaneHeaderTabs";
 import { readEnum, readString, withParam } from "@/lib/url-params";
 import { cn } from "@/lib/utils";
 import { formatModelScope, modelLogsParams } from "./activity-model";
-import { LogsTab } from "./logs/LogsTab";
-import { OverviewTab } from "./overview/OverviewTab";
+import { ActivityListSkeleton, ActivitySkeleton } from "./ActivitySkeleton";
+import { usePausedModelsStore } from "./failover/usePausedModels";
+import { collectQuotaAlerts } from "./quotas/quota-pools";
+
+const FailoverTab = lazy(() => import("./failover/FailoverTab").then((m) => ({ default: m.FailoverTab })));
+const LogsTab = lazy(() => import("./logs/LogsTab").then((m) => ({ default: m.LogsTab })));
+const OverviewTab = lazy(() => import("./overview/OverviewTab").then((m) => ({ default: m.OverviewTab })));
+const QuotasTab = lazy(() => import("./quotas/QuotasTab").then((m) => ({ default: m.QuotasTab })));
 import { logsQuery } from "./useActivityFilters";
 import {
   ACTIVITY_WINDOW_OPTIONS,
@@ -24,7 +33,9 @@ import {
 
 const ACTIVITY_TABS = [
   { id: "overview", label: "Overview" },
-  { id: "logs", label: "Logs" }
+  { id: "logs", label: "Logs" },
+  { id: "failover", label: "Failover" },
+  { id: "quotas", label: "Quotas" }
 ] as const;
 
 type ActivityTab = (typeof ACTIVITY_TABS)[number]["id"];
@@ -89,8 +100,38 @@ export function ActivityPage() {
   } = useActivitySummary(pickedDay ? "model" : null, windowDays, pickedDay, selectedModel);
 
   const [logsRefreshToken, setLogsRefreshToken] = useState(0);
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [failoverRefreshToken, setFailoverRefreshToken] = useState(0);
+  const [failoverLoading, setFailoverLoading] = useState(false);
+  const pausedModels = usePausedModelsStore((s) => s.paused);
+  const quotaProviderNames = useAcpQuotaStore((s) => s.providerNames);
+  const quotaByProvider = useAcpQuotaStore((s) => s.byProvider);
+  const quotaLoading = useAcpQuotaStore((s) => s.loading);
   const tabBarRef = useRef<HTMLDivElement>(null);
   useTabFade(tabBarRef, tab);
+  const isMobile = useIsMobile();
+  const hasTitleSlot = useHasPaneHeaderTitleSlot();
+  const tabsInHeader = !isMobile && hasTitleSlot;
+
+  useEffect(() => {
+    void usePausedModelsStore.getState().refresh();
+    void useAcpQuotaStore.getState().ensureLoaded();
+  }, []);
+
+  const pausedBadgeCount = pausedModels.length;
+  const quotaAlerts = useMemo(
+    () => collectQuotaAlerts(quotaProviderNames, quotaByProvider),
+    [quotaProviderNames, quotaByProvider]
+  );
+  const quotaBadgeCount = quotaAlerts.length;
+  const activityTabItems = useMemo(
+    () => ACTIVITY_TABS.map((item) => {
+      if (item.id === "failover" && pausedBadgeCount > 0) return { ...item, count: pausedBadgeCount };
+      if (item.id === "quotas" && quotaBadgeCount > 0) return { ...item, count: quotaBadgeCount };
+      return item;
+    }),
+    [pausedBadgeCount, quotaBadgeCount]
+  );
 
   const setTab = useCallback(
     (next: ActivityTab) => {
@@ -188,110 +229,172 @@ export function ActivityPage() {
 
   const refreshActiveTab = useCallback(() => {
     if (tab === "logs") setLogsRefreshToken((token) => token + 1);
+    else if (tab === "failover") setFailoverRefreshToken((token) => token + 1);
+    else if (tab === "quotas") void useAcpQuotaStore.getState().refreshAll();
     else {
       void refreshSummary();
       if (pickedDay) void refreshDay();
       void useAcpQuotaStore.getState().refreshAll();
+      void usePausedModelsStore.getState().refresh();
     }
   }, [tab, refreshSummary, pickedDay, refreshDay]);
 
   useEffect(() => {
     const onSettingsChanged = () => {
       if (tab === "logs") setLogsRefreshToken((token) => token + 1);
+      else if (tab === "failover") setFailoverRefreshToken((token) => token + 1);
+      else if (tab === "quotas") void useAcpQuotaStore.getState().ensureLoaded();
       else {
         void refreshSummary();
         if (pickedDay) void refreshDay();
+        void usePausedModelsStore.getState().refresh();
+        void useAcpQuotaStore.getState().ensureLoaded();
       }
     };
     window.addEventListener("mandate:settings-changed", onSettingsChanged);
     return () => window.removeEventListener("mandate:settings-changed", onSettingsChanged);
   }, [tab, refreshSummary, pickedDay, refreshDay]);
 
-  const busy = tab !== "logs" && summaryLoading;
+  const busy =
+    tab === "overview"
+      ? summaryLoading
+      : tab === "logs"
+        ? logsLoading
+        : tab === "failover"
+          ? failoverLoading
+          : tab === "quotas"
+            ? quotaLoading
+            : false;
 
   return (
     <div
       data-slot="page-column"
-      className="mx-auto flex w-full max-w-[1280px] flex-col gap-6 px-4 pt-1 pointer-coarse:pt-2 pb-6 md:px-8"
+      className={cn(
+        "mx-auto flex w-full max-w-[1280px] flex-col px-4 pointer-coarse:pt-2 pb-6 md:px-8",
+        tabsInHeader ? "gap-4 pt-2" : "gap-6 pt-1"
+      )}
     >
+      {tabsInHeader && (
+        <PaneHeaderTitle>
+          <PaneHeaderTabs
+            title="Activity"
+            items={activityTabItems}
+            value={tab}
+            onChange={setTab}
+            aria-label="Activity views"
+            idPrefix="activity"
+          />
+        </PaneHeaderTitle>
+      )}
       <PaneHeaderActions>
-        <div
-          role="group"
-          aria-label="Window"
-          data-slot="activity-window"
-          className="flex items-center gap-0.5 rounded-md border border-border-soft p-0.5"
-        >
-          {ACTIVITY_WINDOW_OPTIONS.map((option) => (
-            <button
-              key={option.days}
-              type="button"
-              aria-pressed={option.days === windowDays}
-              aria-label={`Last ${option.label}`}
-              onClick={() => setWindowDays(option.days)}
-              className={cn(
-                "hit relative num inline-flex h-7 items-center justify-center rounded px-2 text-2xs transition-colors pointer-coarse:min-w-11",
-                option.days === windowDays
-                  ? "bg-sel font-semibold text-foreground"
-                  : "text-muted-foreground hover:text-foreground"
-              )}
-            >
-              {option.short}
-            </button>
-          ))}
-        </div>
+        {tab !== "quotas" && (
+          <div
+            role="group"
+            aria-label="Window"
+            data-slot="activity-window"
+            className="flex items-center gap-0.5 rounded-md border border-border-soft p-0.5"
+          >
+            {ACTIVITY_WINDOW_OPTIONS.map((option) => (
+              <button
+                key={option.days}
+                type="button"
+                aria-pressed={option.days === windowDays}
+                aria-label={`Last ${option.label}`}
+                onClick={() => setWindowDays(option.days)}
+                className={cn(
+                  "hit relative num inline-flex h-7 items-center justify-center rounded px-2 text-2xs transition-colors pointer-coarse:min-w-9",
+                  option.days === windowDays
+                    ? "bg-sel font-semibold text-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {option.short}
+              </button>
+            ))}
+          </div>
+        )}
         <RefreshButton refreshing={busy} onRefresh={refreshActiveTab} size="icon-xs" />
       </PaneHeaderActions>
 
-      <div ref={tabBarRef} className="flex flex-wrap items-center justify-between gap-2.5 pointer-coarse:gap-y-4">
-        <PillTabs
-          items={ACTIVITY_TABS}
-          value={tab}
-          onChange={setTab}
-          aria-label="Activity views"
-          idPrefix="activity"
-        />
-
-        {tab === "overview" && (
-          <div data-slot="activity-model-scope" className="flex min-w-0 flex-wrap items-center gap-2 pointer-coarse:gap-3">
-            {selectedModel && (
-              <button
-                type="button"
-                data-slot="activity-all-models-btn"
-                onClick={() => selectModel(null)}
-                className="hit relative inline-flex h-7 shrink-0 items-center rounded-md border border-border-soft bg-panel px-2 text-2xs text-muted-foreground transition-colors hover:border-border hover:text-foreground pointer-coarse:h-11 pointer-coarse:px-3"
-              >
-                ← All models
-              </button>
-            )}
-            <SearchSelect
-              aria-label="Filter by model"
-              value={encodeModelFilter(selectedModel)}
-              options={modelOptions}
-              searchPlaceholder="Search models…"
-              onValueChange={(value) => selectModel(decodeModelFilter(value))}
-              className="h-7 w-auto max-w-[min(22rem,calc(100vw-2rem))] border-border-soft px-2 font-mono text-2xs focus:border-ring focus:ring-ring/30 pointer-coarse:h-11"
-              itemClassName="font-mono text-xs"
+      {(!tabsInHeader || tab === "overview") && (
+        <div
+          ref={tabBarRef}
+          className={cn(
+            "flex flex-wrap items-center gap-2.5 pointer-coarse:gap-y-4",
+            tabsInHeader ? "justify-end" : "justify-between"
+          )}
+        >
+          {!tabsInHeader && (
+            <PillTabs
+              items={activityTabItems}
+              value={tab}
+              onChange={setTab}
+              aria-label="Activity views"
+              idPrefix="activity"
             />
-            {selectedModel && (
-              <NavButton
-                to={viewLogsHref}
-                data-slot="activity-view-model-logs"
-                className="hit relative inline-flex h-7 shrink-0 items-center px-1 text-2xs text-muted-foreground transition-colors hover:text-foreground pointer-coarse:h-11 pointer-coarse:px-2"
-              >
-                View logs →
-              </NavButton>
-            )}
-          </div>
-        )}
-      </div>
+          )}
+
+          {tab === "overview" && (
+            <div data-slot="activity-model-scope" className="flex min-w-0 flex-wrap items-center gap-2 max-sm:w-full pointer-coarse:gap-x-3 pointer-coarse:gap-y-4">
+              {selectedModel && (
+                <button
+                  type="button"
+                  data-slot="activity-all-models-btn"
+                  onClick={() => selectModel(null)}
+                  className="hit relative inline-flex h-7 shrink-0 items-center rounded-md border border-border-soft bg-panel px-2 text-2xs text-muted-foreground transition-colors hover:border-border hover:text-foreground max-sm:h-8 max-sm:px-2.5"
+                >
+                  ← All models
+                </button>
+              )}
+              <SearchSelect
+                aria-label="Filter by model"
+                value={encodeModelFilter(selectedModel)}
+                options={modelOptions}
+                searchPlaceholder="Search models…"
+                onValueChange={(value) => selectModel(decodeModelFilter(value))}
+                className="h-7 w-auto max-w-[min(22rem,calc(100vw-2rem))] border-border-soft px-2 font-mono text-2xs focus:border-ring focus:ring-ring/30 max-sm:h-8 max-sm:min-w-0 max-sm:max-w-none max-sm:flex-1"
+                itemClassName="font-mono text-xs"
+              />
+              {selectedModel && (
+                <NavButton
+                  to={viewLogsHref}
+                  data-slot="activity-view-model-logs"
+                  className="hit relative inline-flex h-7 shrink-0 items-center px-1 text-2xs text-muted-foreground transition-colors hover:text-foreground max-sm:h-8 max-sm:px-2"
+                >
+                  View logs →
+                </NavButton>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {tab === "logs" ? (
         <div role="tabpanel" id="activity-panel-logs" aria-labelledby="activity-tab-logs">
-          <LogsTab
-            refreshToken={logsRefreshToken}
-            windowDays={windowDays}
-            onRetry={() => setLogsRefreshToken((token) => token + 1)}
-          />
+          <LazyBoundary resetKey={tab} fallback={<ActivityListSkeleton />}>
+            <LogsTab
+              refreshToken={logsRefreshToken}
+              windowDays={windowDays}
+              onRetry={() => setLogsRefreshToken((token) => token + 1)}
+              onLoadingChange={setLogsLoading}
+            />
+          </LazyBoundary>
+        </div>
+      ) : tab === "failover" ? (
+        <div role="tabpanel" id="activity-panel-failover" aria-labelledby="activity-tab-failover">
+          <LazyBoundary resetKey={tab} fallback={<ActivityListSkeleton />}>
+            <FailoverTab
+              windowDays={windowDays}
+              refreshToken={failoverRefreshToken}
+              onLoadingChange={setFailoverLoading}
+            />
+          </LazyBoundary>
+        </div>
+      ) : tab === "quotas" ? (
+        <div role="tabpanel" id="activity-panel-quotas" aria-labelledby="activity-tab-quotas">
+          <LazyBoundary resetKey={tab} fallback={<ActivityListSkeleton />}>
+            <QuotasTab />
+          </LazyBoundary>
         </div>
       ) : (
         <div role="tabpanel" id="activity-panel-overview" aria-labelledby="activity-tab-overview">
@@ -300,19 +403,20 @@ export function ActivityPage() {
               {summaryData ? "Couldn't refresh activity. Showing the last loaded figures." : "Couldn't load activity."}
             </InlineError>
           )}
-          <OverviewTab
-            data={summaryData}
-            loading={summaryLoading}
-            day={pickedDay}
-            windowDays={windowDays}
-            modelFilter={selectedModel}
-            dayData={dayData}
-            dayError={dayError}
-            onRetryDay={() => void refreshDay()}
-            onPickDay={pickDay}
-            onSelectModel={selectModel}
-            afterUsage={<ActivityAcpQuotaStrip providerFilter={selectedModel?.provider ?? null} />}
-          />
+          <LazyBoundary resetKey={tab} fallback={<ActivitySkeleton />}>
+            <OverviewTab
+              data={summaryData}
+              loading={summaryLoading}
+              day={pickedDay}
+              windowDays={windowDays}
+              modelFilter={selectedModel}
+              dayData={dayData}
+              dayError={dayError}
+              onRetryDay={() => void refreshDay()}
+              onPickDay={pickDay}
+              onSelectModel={selectModel}
+            />
+          </LazyBoundary>
         </div>
       )}
     </div>

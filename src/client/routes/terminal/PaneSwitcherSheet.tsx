@@ -88,7 +88,7 @@ export function PaneSwitcherSheet({ open, onOpenChange, sessionName, currentPane
         <section data-slot="switcher-group" data-group="recent" className="flex flex-col gap-0.5">
           {/* 44px on a touch screen: Clear's area reaches 8px above and below
               it, and this row starts the sheet's clipped body. */}
-          <div className="flex h-7 items-center gap-2 px-2 pointer-coarse:h-11">
+          <div className="flex h-7 items-center gap-2 px-2 pointer-coarse:h-9">
             <span className="label-group">Recent</span>
             <span className="text-2xs text-faint">last opened first</span>
             <span className="flex-1" />
@@ -96,7 +96,7 @@ export function PaneSwitcherSheet({ open, onOpenChange, sessionName, currentPane
               type="button"
               data-slot="switcher-clear"
               onClick={clearRecentPanes}
-              className="relative h-7 px-2 text-2xs text-faint transition-colors hover:text-foreground before:absolute before:-inset-y-2 before:inset-x-0 before:content-[''] pointer-coarse:min-w-11"
+              className="relative h-7 px-2 text-2xs text-faint transition-colors hover:text-foreground before:absolute before:-inset-y-1 before:inset-x-0 before:content-[''] pointer-coarse:min-w-9"
             >
               Clear
             </button>

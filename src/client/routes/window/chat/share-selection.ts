@@ -1,3 +1,4 @@
+import { mentionsOf, type Mention } from "@shared/mentions";
 import { rendersNothing, type TranscriptRow } from "./transcript-rows";
 import { replyText, userText } from "./row-actions";
 
@@ -32,6 +33,14 @@ export function shareableRows(
 export function shareText(row: TranscriptRow): string {
   if (row.kind !== "msg") return row.pending.content;
   return replyText(row.message) ?? userText(row);
+}
+
+/** Mentions carried by a shareable user row, if any. */
+export function shareMentions(row: TranscriptRow): Mention[] | undefined {
+  if (row.kind === "pending") return row.pending.mentions?.length ? row.pending.mentions : undefined;
+  if (row.message.role !== "user") return undefined;
+  const mentions = mentionsOf(row.message.content);
+  return mentions.length > 0 ? mentions : undefined;
 }
 
 const isReply = (row: TranscriptRow) => row.kind === "msg" && row.message.role === "assistant";
@@ -87,6 +96,7 @@ export interface ShareItem {
   key: string;
   side: "user" | "agent";
   text: string;
+  mentions?: readonly Mention[];
   /** Rows between this one and the previous picked were left out. */
   skipBefore: boolean;
 }
@@ -98,7 +108,14 @@ export function cardItems(shareable: readonly TranscriptRow[], selected: Readonl
   shareable.forEach((row, i) => {
     const key = shareKeyOf(row);
     if (!selected.has(key)) return;
-    items.push({ key, side: isReply(row) ? "agent" : "user", text: shareText(row), skipBefore: previous >= 0 && i > previous + 1 });
+    const mentions = shareMentions(row);
+    items.push({
+      key,
+      side: isReply(row) ? "agent" : "user",
+      text: shareText(row),
+      ...(mentions ? { mentions } : {}),
+      skipBefore: previous >= 0 && i > previous + 1
+    });
     previous = i;
   });
   return items;

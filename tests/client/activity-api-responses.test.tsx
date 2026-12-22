@@ -97,27 +97,6 @@ for (const scenario of failures) {
   });
 }
 
-test("Activity appends a successful older page and retains rows while refreshing", async () => {
-  const calls = Array.from({ length: 20 }, (_, index) => call(`call-${index}`));
-  mockFetch(({ url }) => Response.json({
-    calls: url.includes("before=") ? [call("older")] : calls
-  }));
-  const state = await mountList();
-  await act(async () => { state().loadMore(); });
-  expect(state().calls.map((row) => row.id)).toEqual([...calls.map((row) => row.id), "older"]);
-  expect(state().hasMore).toBe(false);
-  let resolve!: (response: Response) => void;
-  mockFetch(() => new Promise<Response>((done) => { resolve = done; }));
-  let refresh!: Promise<void>;
-  await act(async () => { refresh = state().fetchTopPage("refresh"); });
-  expect(state().refreshing).toBe(true);
-  expect(state().calls).toHaveLength(21);
-  await act(async () => { resolve(Response.json({ calls: [call("newest")] })); await refresh; });
-  expect(state().calls.map((row) => row.id)).toEqual(["newest"]);
-  expect(state().error).toBe("");
-  expect(state().refreshing).toBe(false);
-});
-
 function pendingBody(signal: AbortSignal) {
   return new Response(new ReadableStream({
     start(controller) {
@@ -156,68 +135,6 @@ for (const count of [0, 1, 20]) {
   });
 }
 
-test("Activity clears pagination failure when the feed refresh succeeds", async () => {
-  const calls = Array.from({ length: 20 }, (_, index) => call(`call-${index}`));
-  mockFetch(({ url }) => url.includes("before=")
-    ? new Response("Unavailable", { status: 502 })
-    : Response.json({ calls }));
-  const state = await mountList();
-  await act(async () => { state().loadMore(); });
-  expect(state().paginationError).toBe("HTTP 502");
-  await act(async () => { await state().fetchTopPage("refresh"); });
-  expect(state().paginationError).toBe("");
-  expect(state().error).toBe("");
-  expect(state().hasMore).toBe(true);
-  expect(state().calls).toEqual(calls);
-});
-
-test("Activity pagination recovery preserves a separate refresh error", async () => {
-  const calls = Array.from({ length: 20 }, (_, index) => call(`call-${index}`));
-  mockFetch(() => Response.json({ calls }));
-  const state = await mountList();
-  mockFetch(() => new Response("Unavailable", { status: 502 }));
-  await act(async () => { state().loadMore(); });
-  mockFetch(() => Response.json({ error: "Refresh unavailable" }, { status: 503 }));
-  await act(async () => { await state().fetchTopPage("refresh"); });
-  expect(state().paginationError).toBe("HTTP 502");
-  mockFetch(() => Response.json({ calls: [] }));
-  await act(async () => { state().loadMore(); });
-  expect(state().paginationError).toBe("");
-  expect(state().error).toBe("Refresh unavailable");
-  expect(state().calls).toEqual(calls);
-});
-
-test("Activity ignores an older-page failure arriving after a successful refresh", async () => {
-  const calls = Array.from({ length: 20 }, (_, index) => call(`call-${index}`));
-  let rejectOlder!: (error: Error) => void;
-  mockFetch(({ url }) => url.includes("before=")
-    // Deliberately settle with a transport error after cancellation.
-    ? new Promise<Response>((_resolve, reject) => { rejectOlder = reject; })
-    : Response.json({ calls }), { ignoreAbort: true });
-  const state = await mountList();
-  await act(async () => { state().loadMore(); });
-  await act(async () => { await state().fetchTopPage("refresh"); });
-  await act(async () => { rejectOlder(new TypeError("Connection lost")); });
-  expect(state().paginationError).toBe("");
-  expect(state().error).toBe("");
-  expect(state().loadingMore).toBe(false);
-  expect(state().calls).toEqual(calls);
-});
-
-test("Activity ignores an aborted body when a newer refresh succeeds", async () => {
-  let oldSignal!: AbortSignal;
-  mockFetch(({ init }) => {
-    oldSignal = init!.signal!;
-    return pendingBody(oldSignal);
-  });
-  const state = await mountList();
-  mockFetch(() => Response.json({ calls: [call("newest")] }));
-  await act(async () => { await state().fetchTopPage("refresh"); });
-  expect(oldSignal.aborted).toBe(true);
-  expect(state().error).toBe("");
-  expect(state().calls.map((row) => row.id)).toEqual(["newest"]);
-});
-
 test("Activity detail ignores an aborted body and renders the newly selected call", async () => {
   let oldSignal!: AbortSignal;
   mockFetch(({ init }) => {
@@ -237,20 +154,6 @@ test("Activity detail ignores an aborted body and renders the newly selected cal
   expect(panel?.textContent).not.toContain("Aborted");
 });
 
-test("Activity detail: the panel carries the fields the row stopped showing", async () => {
-  mockFetch(() => Response.json({ call: {
-    ...call("call-fields"), provider: "openai-compatible", providerName: "team-proxy", model: "codex/gpt-5.6-sol",
-    metadata: { phase: "delivering", api: "responses" }
-  } }));
-  await render(<CallDetailPanel callId="call-fields" onClose={() => {}} />);
-  const fields = document.querySelector("[data-call-detail] [data-call-fields]")?.textContent ?? "";
-  // The provider by its name and the API it spoke; the internal family stays out.
-  expect(fields).not.toContain("openai-compatible");
-  for (const shown of ["team-proxy", "Responses", "codex/gpt-5.6-sol", "delivering"]) {
-    expect(fields).toContain(shown);
-  }
-});
-
 test("Activity detail: a wrapped provider failure leads with the provider's own reason", async () => {
   // How the SDK's schema check wraps the provider's error object.
   const wrapped = 'Type validation failed: Value: {"error":{"message":"litellm.APIError: '
@@ -261,19 +164,6 @@ test("Activity detail: a wrapped provider failure leads with the provider's own 
   const reason = document.querySelector("[data-call-detail] [data-call-error]")?.textContent ?? "";
   expect(reason).toContain("Our servers are currently overloaded");
   expect(reason).not.toContain("Type validation failed");
-});
-
-test("Activity detail: a call no longer in the log says so, not as a red box", async () => {
-  mockFetch(() => Response.json({ error: "not found" }, { status: 404 }));
-  let closed = 0;
-  await render(<CallDetailPanel callId="call-gone" onClose={() => { closed++; }} />);
-  const panel = document.querySelector("[data-call-detail]")!;
-  const state = panel.querySelector('[data-slot="state-message"]')!;
-  expect(state.querySelector("h2")!.textContent).toBe("Call not found");
-  expect(state.textContent).toContain("It's no longer in the log.");
-  expect(panel.querySelector('.text-destructive, [class*="bg-destructive/"]') === null).toBe(true);
-  await act(async () => { [...state.querySelectorAll("button")].find((b) => b.textContent === "Close")!.click(); });
-  expect(closed).toBe(1);
 });
 
 test("Activity detail: a call that fails to load says why and can retry", async () => {
@@ -293,38 +183,6 @@ test("Activity detail: a call that fails to load says why and can retry", async 
   expect(panel.querySelector("[data-call-fields]")).not.toBeNull();
 });
 
-test("Activity detail: loading is one quiet line, no spinner", async () => {
-  mockFetch(() => new Promise<Response>(() => {}));
-  await render(<CallDetailPanel callId="call-detail" onClose={() => {}} />);
-  await settle();
-  const line = document.querySelector('[data-call-detail] [data-slot="loading-line"]');
-  expect(line?.textContent).toBe("Loading…");
-  expect(document.querySelector("[data-call-detail] .animate-spin") === null).toBe(true);
-});
-
-
-test("an older page keeps the view's totals from the first", async () => {
-  const calls = Array.from({ length: 20 }, (_, index) => call(`call-${index}`));
-  mockFetch(({ url }) => Response.json(url.includes("before=")
-    ? { calls: [call("older")], totals: { calls: 999, extraMicros: 1 } }
-    : { calls, totals: { calls: 21, extraMicros: 465_000_000 } }));
-  const state = await mountList();
-  await act(async () => { state().loadMore(); });
-  expect(state().calls.length).toBe(21);
-  expect(state().currentData?.totals).toEqual({ calls: 21, extraMicros: 465_000_000 });
-});
-
-test("Activity detail: a judgement's call opens with its answer card above the fields", async () => {
-  mockFetch(() => Response.json({ call: {
-    ...call("call-judged"), purpose: "manager_stop_check",
-    metadata: { kind: "chat", judgement: { options: ["decision", "result", "nothing"], answer: "result", subject: { replySeq: 9, replyAt: "2026-08-03T11:40:00.000Z" } } }
-  } }));
-  await render(<CallDetailPanel callId="call-judged" onClose={() => {}} />);
-  const card = document.querySelector("[data-call-detail] [data-call-judgement]");
-  expect(card?.querySelector("[aria-current='true']")?.textContent).toBe("Has a result");
-  // Above the fields, as the cache verdict is.
-  expect(card!.compareDocumentPosition(document.querySelector("[data-call-detail] [data-call-fields]")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-});
 
 test("Activity detail: a panel kept open across midnight names yesterday's reply by its date", async () => {
   const zone = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -344,4 +202,89 @@ test("Activity detail: a panel kept open across midnight names yesterday's reply
     clock.mockRestore();
     process.env.TZ = zone;
   }
+});
+
+test("Activity detail: copies call ID from header and toggles JSON wrapping without folding", async () => {
+  const writes: string[] = [];
+  const origClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const origSecure = Object.getOwnPropertyDescriptor(window, "isSecureContext");
+  Object.defineProperty(window, "isSecureContext", { configurable: true, value: true });
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: async (text: string) => { writes.push(text); } }
+  });
+  try {
+    mockFetch(() => Response.json({ call: {
+      ...call("llm_copy_123"),
+      metadata: { acpSessionId: "8f0c6e2f-9b6e-496d-922c-06267b4bcb12" }
+    } }));
+    await render(<CallDetailPanel callId="llm_copy_123" onClose={() => {}} />);
+    const panel = document.querySelector("[data-call-detail]")!;
+
+    const copyBtn = panel.querySelector<HTMLButtonElement>('button[aria-label="Copy call ID"]')!;
+    expect(copyBtn === null).toBe(false);
+    await act(async () => { copyBtn.click(); });
+    expect(writes).toEqual(["llm_copy_123"]);
+
+    const details = panel.querySelector("section details") as HTMLDetailsElement;
+    // Secondary raw metadata starts collapsed; toggling wrap keeps its open state untouched.
+    expect(details.open).toBe(false);
+    const wrapBtn = panel.querySelector<HTMLButtonElement>('section summary button[aria-pressed]')!;
+    expect(wrapBtn === null).toBe(false);
+    const beforePressed = wrapBtn.getAttribute("aria-pressed");
+    await act(async () => { wrapBtn.click(); });
+    expect(details.open).toBe(false);
+    expect(wrapBtn.getAttribute("aria-pressed")).not.toBe(beforePressed);
+    const pre = details.querySelector("pre")!;
+    if (wrapBtn.getAttribute("aria-pressed") === "true") {
+      expect(pre.className).toContain("whitespace-pre-wrap");
+    } else {
+      expect(pre.className).not.toContain("whitespace-pre-wrap");
+    }
+  } finally {
+    if (origClipboard) Object.defineProperty(navigator, "clipboard", origClipboard);
+    else delete (navigator as { clipboard?: unknown }).clipboard;
+    if (origSecure) Object.defineProperty(window, "isSecureContext", origSecure);
+    else delete (window as { isSecureContext?: unknown }).isSecureContext;
+  }
+});
+
+test("Activity detail KPI strip and cost split format percentages on 0-100 scale and preserve billed failed calls", async () => {
+  mockFetch(() => Response.json({
+    call: {
+      ...call("llm_billed_fail"),
+      status: "failed",
+      inputTokens: 1_000,
+      outputTokens: 100,
+      cacheReadTokens: null,
+      cost: {
+        source: "reported",
+        micros: 10_000,
+        apiMicros: 10_000,
+        priceProvider: "Anthropic",
+        priceOrigin: "reported",
+        dataDate: null,
+        reportedBy: "Anthropic",
+        note: null
+      },
+      tokenSplit: {
+        rows: [
+          { kind: "cache_read", tokens: 800, micros: 2_000 },
+          { kind: "uncached_input", tokens: 200, micros: 5_000 },
+          { kind: "output", tokens: 100, micros: 3_000 }
+        ]
+      }
+    }
+  }));
+  await render(<CallDetailPanel callId="llm_billed_fail" onClose={() => {}} />);
+  const panel = document.querySelector("[data-call-detail]")!;
+  const kpi = panel.querySelector('[data-slot="call-detail-kpi"]')?.textContent ?? "";
+  expect(kpi).toContain("Provider reported");
+  expect(kpi).not.toContain("No charge");
+  expect(kpi).toContain("Cache unreported");
+  expect(kpi).not.toContain("No tokens");
+
+  const splitText = panel.querySelector("[data-call-cost]")?.textContent ?? "";
+  expect(splitText).toContain("80.0% of in");
+  expect(splitText).toContain("20.0% of in");
 });

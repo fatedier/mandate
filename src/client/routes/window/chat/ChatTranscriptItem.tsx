@@ -17,6 +17,9 @@ import { CommandResultLine } from "./CommandResultLine";
 import { commandResultOf, subagentResultOf } from "./subagent-lines";
 import { workerReportOf } from "@shared/worker-report";
 import { projectChangeOf } from "@shared/project-change";
+import { modelSwitchOf } from "@shared/model-switch";
+import { acpCompactionOf, formatAcpCompactionText } from "@shared/acp-compaction";
+import { ModelSwitchBoundary } from "./ModelSwitchBoundary";
 import { formatCalendarDate } from "@/lib/format";
 import { ChatProvenanceLine } from "./ChatProvenanceLine";
 import { provenanceForWake, triggerReason, type ChatProvenance } from "./chatProvenance";
@@ -55,6 +58,12 @@ export interface TranscriptItemRenderContext {
   secretStates: ReadonlyMap<string, SecretRequestState>;
   wakeReasonsById: ThreadState["wakeReasonsById"];
   renderedWakeProvenanceIds: Set<string>;
+  /** True when the thread supports manual model switching (not subagents or read-only views). */
+  canSwitchModel?: boolean;
+  /** Latest active sticky `model-switch` message ID in the thread, so earlier
+   *  sticky notices never show a stale Switch back action while temporary
+   *  bridge notices do not hide an active sticky lock's Switch back action. */
+  latestStickySwitchId?: string | null;
 }
 
 /** The sentence a turn closed with, when its ending is one. */
@@ -107,6 +116,28 @@ export function renderTranscriptItem(
         Working directory changed to <span className="font-mono">{change.to}</span>
       </ContextBoundary>
     ) : null;
+  }
+  if (m.role === "system" && m.source === "model-switch") {
+    const notice = modelSwitchOf(m.content);
+    const isActiveStickySwitch = ctx.latestStickySwitchId === undefined || ctx.latestStickySwitchId === m.id;
+    return notice ? (
+      <ModelSwitchBoundary
+        key={m.id}
+        threadId={m.threadId}
+        notice={notice}
+        canSwitchBack={(ctx.canSwitchModel ?? false) && isActiveStickySwitch}
+      />
+    ) : null;
+  }
+  if (m.role === "system" && m.source === "acp-compaction") {
+    const notice = acpCompactionOf(m.content);
+    if (!notice) return null;
+    const title = notice.model ? `${notice.providerName} · ${notice.model}` : notice.providerName;
+    return (
+      <ContextBoundary key={m.id} title={title}>
+        <span data-slot="acp-compaction-notice">{formatAcpCompactionText(notice)}</span>
+      </ContextBoundary>
+    );
   }
   if (m.content.type === "wake_failure") {
     return <WakeFailureLine key={m.id} failure={m.content} at={m.createdAt} action={ctx.failureAction(m)} />;

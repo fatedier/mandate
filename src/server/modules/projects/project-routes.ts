@@ -98,6 +98,6 @@ export function mountProjectsRoutes(app: Hono, deps: ProjectsApiDeps): void {
   });
 }
 
-function errorStatus(status: number): 400 | 404 | 409 | 500 {
-  return status === 404 || status === 409 || status === 500 ? status : 400;
+function errorStatus(status: number): 400 | 404 | 409 | 500 | 503 {
+  return status === 404 || status === 409 || status === 500 || status === 503 ? status : 400;
 }

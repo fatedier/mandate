@@ -102,18 +102,31 @@ function applyToShown(threadId: string, write: () => void): void {
   for (const view of prepared) view.finish();
 }
 
-/** The row at the top of the view, and its top's distance from the view's. */
+/** The row at the top of the view, and its top's distance from the view's.
+ *  Uses binary search over the vertically ordered rows so scrolling long
+ *  transcripts avoids O(N) `getBoundingClientRect()` scans. */
 function placeOf(el: HTMLElement): TranscriptPlace | null {
   const viewTop = el.getBoundingClientRect().top;
   const column = el.querySelector('[data-slot="transcript-column"]');
-  for (const child of Array.from(column?.children ?? [])) {
-    if (!child.matches('[data-slot="transcript-row"]')) continue;
-    const rect = child.getBoundingClientRect();
-    if (rect.bottom <= viewTop) continue;
-    const messageId = child.getAttribute("data-row-key");
-    return messageId ? { messageId, offset: rect.top - viewTop } : null;
+  if (!column) return null;
+  const rows: Element[] = [];
+  for (let i = 0; i < column.children.length; i++) {
+    const child = column.children[i]!;
+    if (child.matches('[data-slot="transcript-row"]')) rows.push(child);
   }
-  return null;
+  if (rows.length === 0) return null;
+  let lo = 0;
+  let hi = rows.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (rows[mid]!.getBoundingClientRect().bottom <= viewTop) lo = mid + 1;
+    else hi = mid;
+  }
+  const hit = rows[lo]!;
+  const rect = hit.getBoundingClientRect();
+  if (rect.bottom <= viewTop) return null;
+  const messageId = hit.getAttribute("data-row-key");
+  return messageId ? { messageId, offset: rect.top - viewTop } : null;
 }
 
 /** The row drawn for a message: its own, else the one that holds it folded

@@ -1,5 +1,5 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, MoreHorizontal, RefreshCw, Trash2, X } from "lucide-react";
+import { lazy, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowUpRight, ExternalLink, MoreHorizontal, PanelRight, RefreshCw, Trash2, X } from "lucide-react";
 import { useNavigate, useParams } from "react-router";
 import { Button } from "@/components/ui/button";
 import { NavButton } from "@/components/NavButton";
@@ -18,8 +18,10 @@ import { cn } from "@/lib/utils";
 import { CanvasHtmlView } from "./CanvasHtmlView";
 import { useCanvasPictures } from "./canvas-pictures";
 import { CanvasViewMenuItems } from "./CanvasViewControls";
-import { DesignCanvasView } from "./DesignCanvasView";
+import { LazyBoundary } from "@/components/LazyBoundary";
 import { DesignPageMenuItems, DesignViewControls, DesignZoomMenuItems } from "./DesignViewControls";
+
+const DesignCanvasView = lazy(() => import("./DesignCanvasView").then((m) => ({ default: m.DesignCanvasView })));
 import { designShowsPages, useDesignViewer, type DesignViewer } from "./use-design-viewer";
 import { DEFAULT_CANVAS_VIEW, resolveCanvasView, type CanvasView as CanvasViewChoice, type ResolvedCanvasView } from "./canvas-view";
 import { useElementSize } from "./use-element-size";
@@ -29,11 +31,16 @@ import { useCanvasDocument } from "./useCanvasDocument";
 import { CanvasShownContext } from "./canvas-shown";
 import { workerInThreadHref } from "@/lib/worker-href";
 import { useProjectsStore } from "@/store/projects";
+import { usePersonalAgentStore } from "@/store/personal-agent";
+import { useAgentPageUi } from "@/store/agent-page-ui";
+import { useIsMobile } from "@/hooks/useIsMobile";
+import { personalAgentLabel } from "@/lib/personal-agent-label";
 import { formatClockMinutes } from "@/lib/format";
 import { deleteCanvasAfterConfirm } from "./delete-canvas";
 import { ComposerMention } from "@/routes/window/chat/composer-mention-target";
 import { MentionDropdownMenuContent, MentionMenuItem } from "@/routes/window/chat/composer-mention";
 import { useStandaloneComposerMentionTarget } from "@/routes/window/chat/composer-mention-navigation";
+import { BookmarkDropdownMenuItem, BookmarkedHeaderMark } from "@/routes/bookmarks/BookmarkControls";
 
 interface CanvasPageProps {
   presentation?: "page" | "modal" | "embed";
@@ -137,6 +144,16 @@ export function CanvasView({ canvasId, presentation, onClose, openWorker }: Canv
   // worker, refresh and delete are all in the menu. In a panel's tab the
   // tab has the ✕, and the menu Close tab.
   const panel = presentation === "panel";
+  const isMobile = useIsMobile();
+  const agentName = usePersonalAgentStore((s) => personalAgentLabel(s.agent));
+  // Mobile personal-agent panels omit canvas tabs, so only desktop standalone
+  // (page / modal) views offer opening the canvas beside the personal agent.
+  const canOpenInPersonalAgent = Boolean(canvas && !isMobile && (presentation === "page" || presentation === "modal"));
+  const openInPersonalAgent = useCallback(() => {
+    if (!canvas) return;
+    useAgentPageUi.getState().openCanvas(canvas.id);
+    void navigate("/agent");
+  }, [canvas, navigate]);
   const menu = (
     <CanvasMenu
       canvas={canvas}
@@ -150,11 +167,26 @@ export function CanvasView({ canvasId, presentation, onClose, openWorker }: Canv
       onRefresh={() => refresh(true)}
       onDelete={() => void deleteCanvas()}
       onCloseTab={panel ? closeCanvas : undefined}
+      onOpenInPersonalAgent={canOpenInPersonalAgent ? openInPersonalAgent : undefined}
+      agentName={agentName}
       presentation={presentation}
     />
   );
   const actions = (
     <>
+      {canvas && <BookmarkedHeaderMark kind="canvas" targetId={canvas.id} />}
+      {canOpenInPersonalAgent && (
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          data-slot="canvas-open-in-agent"
+          onClick={openInPersonalAgent}
+          aria-label={`Open in ${agentName}`}
+          title={`Open in ${agentName}`}
+        >
+          <PanelRight className="h-4 w-4" aria-hidden="true" />
+        </Button>
+      )}
       {menu}
       {/* Two 32px icons: 12px apart on a touch screen, so their 44px touch
           areas meet without overlapping. */}
@@ -190,14 +222,25 @@ export function CanvasView({ canvasId, presentation, onClose, openWorker }: Canv
       )}
 
       {panel && (
-        <div data-slot="canvas-tab-bar" className="@container flex h-11 shrink-0 items-center gap-2 border-b border-border-soft pl-3 pr-2">
-          <h2 className="min-w-0 truncate text-sm font-semibold text-foreground">{title}</h2>
+        <div data-slot="canvas-tab-bar" className="@container flex h-9 shrink-0 items-center gap-2 border-b border-border-soft pl-3 pr-2 pointer-coarse:h-11">
+          <h2 className="min-w-0 truncate text-xs font-medium text-muted-foreground">{title}</h2>
           {canvas && (
             <span className="num shrink-0 text-xs text-faint">
               {canvas.kind === "design" ? "Design" : "Report"} · updated {formatClockMinutes(canvas.updatedAt)}
             </span>
           )}
           <div className="min-w-0 flex-1" />
+          {canvas && <BookmarkedHeaderMark kind="canvas" targetId={canvas.id} />}
+          {canvas && (
+            <NavButton
+              to={`/canvas/${encodeURIComponent(canvas.id)}`}
+              aria-label="Open canvas full page"
+              title="Open full page"
+              className="hit relative inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-chrome transition-colors hover:bg-sel hover:text-foreground pointer-coarse:size-8"
+            >
+              <ExternalLink className="size-3.5" aria-hidden />
+            </NavButton>
+          )}
           {menu}
         </div>
       )}
@@ -221,7 +264,11 @@ export function CanvasView({ canvasId, presentation, onClose, openWorker }: Canv
         <div ref={setViewer} className="relative min-h-0 flex-1 overflow-hidden">
           {canvas.kind === "design"
             ? (design
-              ? <DesignCanvasView canvasId={canvas.id} design={design} revision={canvas.contentRevision} viewer={designViewer} />
+              ? (
+                <LazyBoundary resetKey={canvas.id}>
+                  <DesignCanvasView canvasId={canvas.id} design={design} revision={canvas.contentRevision} viewer={designViewer} />
+                </LazyBoundary>
+              )
               : <p className="m-6 text-sm text-muted-foreground">This design has not been published yet.</p>)
             : (
               <CanvasHtmlView
@@ -266,7 +313,7 @@ function canvasContextLabel(canvas: CanvasDocumentDto | null): string | null {
 /** The canvas's one menu, on a phone and a desktop: the view (zoom, or a
  *  design's pages and zoom), Open worker, Refresh, and Delete last. Close
  *  stays beside it. */
-function CanvasMenu({ canvas, view, resolved, onViewChange, designViewer, workerPath, openWorker, refreshing, onRefresh, onDelete, onCloseTab, presentation }: {
+function CanvasMenu({ canvas, view, resolved, onViewChange, designViewer, workerPath, openWorker, refreshing, onRefresh, onDelete, onCloseTab, onOpenInPersonalAgent, agentName, presentation }: {
   canvas: CanvasDocumentDto | null;
   view: CanvasViewChoice;
   resolved: ResolvedCanvasView;
@@ -277,6 +324,9 @@ function CanvasMenu({ canvas, view, resolved, onViewChange, designViewer, worker
   openWorker?: (workerId: string) => boolean;
   /** In a panel's tab: the menu closes it. */
   onCloseTab?: () => void;
+  /** Opens this canvas as a tab in the personal agent's side panel. */
+  onOpenInPersonalAgent?: () => void;
+  agentName: string;
   /** A read in flight: another would only queue a second fetch after it. */
   refreshing: boolean;
   onRefresh: () => void;
@@ -309,6 +359,18 @@ function CanvasMenu({ canvas, view, resolved, onViewChange, designViewer, worker
         </Button>
       </DropdownMenuTrigger>
       <MentionDropdownMenuContent align="end" className="w-56">
+        {canvas && (
+          <>
+            <BookmarkDropdownMenuItem body={{ kind: "canvas", targetId: canvas.id }} />
+            {onOpenInPersonalAgent && (
+              <DropdownMenuItem onSelect={onOpenInPersonalAgent}>
+                <PanelRight aria-hidden="true" />
+                Open in {agentName}
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuSeparator />
+          </>
+        )}
         {viewItems && (
           <>
             {viewItems}

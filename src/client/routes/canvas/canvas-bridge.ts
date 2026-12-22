@@ -6,7 +6,7 @@
  * Frame → viewer: scroll (position and page height, for keeping the reader's
  * place across zoom and width changes), interact (the reader scrolled, pressed
  * or used a navigation key, so a kept place lets go), zoom (Ctrl+scroll, a trackpad pinch), key
- * (Esc and ⌘⇧Enter, which do not bubble out of an iframe), go (an
+ * (Esc, ⌘⇧Enter, and ⌘K/Ctrl+K, which do not bubble out of an iframe), go (an
  * artboard's link to another board of its design), picture (a report's
  * picture pressed: the report's pictures and which one).
  * Viewer → frame: theme (live, no reload), scrollTo.
@@ -308,9 +308,10 @@ ${options.pictures === true ? PICTURES_SCRIPT : ""}  if (artboard) {
     if (event.defaultPrevented || event.isComposing || event.repeat) return;
     if (hasOpenOverlay()) return;
     const zoom = event.key === "Enter" && (event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey;
-    if (!zoom && event.key !== "Escape") return;
+    const switcher = event.key.toLowerCase() === "k" && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey;
+    if (!zoom && !switcher && event.key !== "Escape") return;
     const forward = () => send({ type: "mandate.canvas.key", key: event.key, metaKey: event.metaKey, ctrlKey: event.ctrlKey, shiftKey: event.shiftKey });
-    if (zoom) {
+    if (zoom || switcher) {
       event.preventDefault();
       forward();
     } else {

@@ -1,8 +1,10 @@
 import { z } from "zod";
 import { PERSONAL_AGENT_NAME_MAX, normalizePersonalAgentName } from "../../shared/personal-agent-name.js";
 import {
+  ACP_CODEX_CLIENT_NAME_MAX,
   ACP_PRESET_VALUES,
   MODEL_INPUT_TYPE_VALUES,
+  MODEL_KIND_VALUES,
   MODEL_PROTOCOL_VALUES,
   PROVIDER_BILLING_VALUES,
   PROVIDER_TYPE_VALUES,
@@ -10,16 +12,18 @@ import {
   SERVICE_TIER_VALUES,
   PROVIDER_SERVICE_TIER_VALUES,
   SETTINGS_NUMBER_LIMITS,
+  VOICE_DELEGATION_MODE_VALUES,
   VOICE_ENDPOINT_VALUES,
+  VOICE_QWEN_REGION_VALUES,
   isAllowedAcpModelId,
   isValidAcpEnvKey,
   isValidAcpEnvValue,
+  isValidCodexClientName,
   isValidCodexIdentifier,
   isValidProviderProxy,
   parseModelPriceSetting
 } from "../../shared/settings.js";
 import { isValidAcpAppDataDir, isValidProviderName } from "./normalizers.js";
-import { LOG_LEVELS } from "../platform/logger.js";
 import { AGENT_ROUTES } from "./model-resolution.js";
 import { RUNTIME_PACES } from "./runtime-config.js";
 
@@ -155,11 +159,13 @@ const PRICE_RULE = 'must be { as: "litellm:<model>" } or { as: "models.dev:<prov
 const providerModel = section({
   id: req(filled()),
   input: opt(list(oneOf(MODEL_INPUT_TYPE_VALUES))),
+  enabled: opt(bool()),
   supportsReasoning: opt(bool()),
   protocol: opt(oneOf(MODEL_PROTOCOL_VALUES, { exact: true })),
-  kind: opt(oneOf(["decision"], { exact: true, rule: 'must be "decision"' })),
+  kind: opt(oneOf(MODEL_KIND_VALUES, { exact: true, rule: 'must be "decision" or "embedding"' })),
   price: opt(z.unknown().refine((value) => parseModelPriceSetting(value).ok, { error: says(PRICE_RULE, true) })),
-  cacheLifetimeMinutes: opt(whole(SETTINGS_NUMBER_LIMITS.models.cacheLifetimeMinutes.min, SETTINGS_NUMBER_LIMITS.models.cacheLifetimeMinutes.max))
+  contextWindowTokens: opt(whole(SETTINGS_NUMBER_LIMITS.models.contextWindowTokens.min, SETTINGS_NUMBER_LIMITS.models.contextWindowTokens.max)),
+  quotaPauseBelowPercent: opt(whole(0, SETTINGS_NUMBER_LIMITS.models.quotaPauseBelowPercent.max))
 });
 
 const acpConfig = section({
@@ -171,6 +177,9 @@ const acpConfig = section({
   })),
   modelProvider: opt(text().refine((value) => !value.trim() || isValidCodexIdentifier(value.trim()), {
     error: says("must be a Codex model provider id (letters, digits, '.', '_', '-')", true)
+  })),
+  clientName: opt(text().refine((value) => !value.trim() || isValidCodexClientName(value.trim()), {
+    error: says(`must be 1-${ACP_CODEX_CLIENT_NAME_MAX} non-whitespace printable characters`, true)
   })),
   env: opt(
     z
@@ -199,9 +208,19 @@ const providerProxyField = text().refine((value) => isValidProviderProxy(value),
   error: says('must be empty, "direct", or an http(s)/socks5(h) proxy URL', false)
 });
 
+const providerTypeError = says(`must be one of ${PROVIDER_TYPE_VALUES.join(", ")}`, true);
+
 const provider = section({
   name: opt(text()),
-  type: req(oneOf(PROVIDER_TYPE_VALUES)),
+  type: req(
+    z.string({ error: providerTypeError }).refine(
+      (value) => {
+        const normalized = value.trim().toLowerCase();
+        return (PROVIDER_TYPE_VALUES as readonly string[]).includes(normalized) || normalized === "openai-compatible";
+      },
+      { error: providerTypeError }
+    )
+  ),
   baseURL: opt(text()),
   proxy: opt(providerProxyField),
   organizationId: opt(text()),
@@ -209,6 +228,7 @@ const provider = section({
   serviceTier: opt(oneOf(PROVIDER_SERVICE_TIER_VALUES)),
   billing: opt(oneOf(PROVIDER_BILLING_VALUES, { exact: true })),
   acp: opt(acpConfig),
+  quotaPauseBelowPercent: opt(whole(SETTINGS_NUMBER_LIMITS.models.quotaPauseBelowPercent.min, SETTINGS_NUMBER_LIMITS.models.quotaPauseBelowPercent.max)),
   models: opt(list(providerModel).superRefine((models, ctx) => {
     // It runs even when the value is no list at all (see `when`).
     if (!Array.isArray(models)) return;
@@ -224,19 +244,20 @@ const provider = section({
 });
 
 const agentLimits = SETTINGS_NUMBER_LIMITS.agent;
-const check = () => route({ enabled: opt(bool()) });
 
 const agent = section({
   preferences: opt(text()),
   routes: opt(section(Object.fromEntries(AGENT_ROUTES.map((name) => [name, opt(route())])))),
-  decisions: opt(check()),
-  checks: opt(section({ managerRequest: opt(check()), managerStop: opt(check()), memoryRepeat: opt(check()) })),
-  toolReview: opt(section({ enabled: opt(bool()), rules: opt(text()), screen: opt(route()), secondLook: opt(route()) })),
+  quickJudgements: opt(section({
+    decision: opt(fallback()),
+    llm: opt(route()),
+    followFast: opt(bool())
+  })),
+  toolReview: opt(section({ enabled: opt(bool()), rules: opt(text()) })),
   compaction: opt(section({
     thresholdTokens: opt(whole(agentLimits.compressionThresholdTokens.min)),
     idle: opt(section({
       enabled: opt(bool()),
-      leadMinutes: opt(whole(agentLimits.idleCompactionLeadMinutes.min, agentLimits.idleCompactionLeadMinutes.max)),
       minTokens: opt(whole(agentLimits.idleCompactionMinTokens.min))
     }))
   })),
@@ -262,7 +283,6 @@ const FILE = section({
     captureLines: opt(whole(POLL_FLOORS.captureLines))
   })),
   runtime: opt(runtime),
-  logging: opt(section({ level: opt(oneOf(LOG_LEVELS)), stacks: opt(bool()), streamTrace: opt(bool()) })),
   schedules: opt(section({ enabled: opt(bool()) })),
   skills: opt(section({ extraDirs: opt(list(filled("must be a folder path"), "must be a list of folder paths")) })),
   models: opt(section({
@@ -305,16 +325,47 @@ const FILE = section({
   voice: opt(section({
     provider: opt(text()),
     endpoint: opt(oneOf(VOICE_ENDPOINT_VALUES)),
+    region: opt(oneOf(VOICE_QWEN_REGION_VALUES)),
+    workspaceId: opt(text()),
     apiKey: opt(text()),
     model: opt(text()),
     voice: opt(text()),
     language: opt(text()),
-    idleTimeoutMs: opt(whole(voiceLimits.idleTimeoutMs.min, TIMER_MAX_MS)),
     maxSessionMs: opt(whole(voiceLimits.maxSessionMs.min, TIMER_MAX_MS)),
-    contextMessageCount: opt(whole(voiceLimits.contextMessageCount.min, voiceLimits.contextMessageCount.max)),
     baseURL: opt(text()),
     deployment: opt(text()),
-    proxy: opt(providerProxyField)
+    proxy: opt(providerProxyField),
+    delegationMode: opt(oneOf(VOICE_DELEGATION_MODE_VALUES)),
+    delegationModel: opt(text()),
+    delegationReasoningEffort: opt(effort()),
+    delegationWebSearch: opt(bool()),
+    profiles: opt(section({
+      openai: opt(section({
+        endpoint: opt(oneOf(VOICE_ENDPOINT_VALUES)),
+        apiKey: opt(text()),
+        model: opt(text()),
+        voice: opt(text()),
+        baseURL: opt(text()),
+        deployment: opt(text()),
+        proxy: opt(providerProxyField),
+        delegationMode: opt(oneOf(VOICE_DELEGATION_MODE_VALUES)),
+        delegationModel: opt(text()),
+        delegationReasoningEffort: opt(effort()),
+        delegationWebSearch: opt(bool())
+      })),
+      qwen: opt(section({
+        region: opt(oneOf(VOICE_QWEN_REGION_VALUES)),
+        workspaceId: opt(text()),
+        baseURL: opt(text()),
+        apiKey: opt(text()),
+        model: opt(text()),
+        voice: opt(text()),
+        proxy: opt(providerProxyField),
+        delegationMode: opt(oneOf(VOICE_DELEGATION_MODE_VALUES)),
+        delegationModel: opt(text()),
+        delegationWebSearch: opt(bool())
+      }))
+    }))
   }))
 }).superRefine((data, ctx) => {
   const providers = data.models?.providers;
@@ -357,12 +408,10 @@ const FILE = section({
     "personal",
     "manager",
     "worker",
-    "subagent",
-    "page",
     "dream",
-    "skillReview",
-    "extraction"
+    "fast"
   ]);
+  const KNOWN_AGENT_ROUTES = new Set([...ACP_ALLOWED_AGENT_ROUTES, "voiceAssistant"]);
   type RouteLike = { model?: string; fallbacks?: Array<{ model?: string } | undefined> } | undefined;
   const checkAcpRef = (
     ref: unknown,
@@ -374,7 +423,7 @@ const FILE = section({
       ctx.addIssue({
         code: "custom",
         path,
-        message: "ACP models are not supported on voiceAssistant or judgement routes (decisions, checks, toolReview)"
+        message: "ACP models are not supported on voiceAssistant or quickJudgements routes"
       });
       return;
     }
@@ -409,15 +458,14 @@ const FILE = section({
   const routes = data.agent?.routes as Record<string, RouteLike> | undefined;
   if (routes) {
     for (const [name, routeVal] of Object.entries(routes)) {
+      // Ignore retired/unknown route keys (e.g. legacy `routes.subagent`) as
+      // this checker promises at the top of the file.
+      if (!KNOWN_AGENT_ROUTES.has(name)) continue;
       checkRoute(routeVal, ["agent", "routes", name], ACP_ALLOWED_AGENT_ROUTES.has(name));
     }
   }
-  checkRoute(data.agent?.decisions as RouteLike, ["agent", "decisions"], false);
-  checkRoute(data.agent?.checks?.managerRequest as RouteLike, ["agent", "checks", "managerRequest"], false);
-  checkRoute(data.agent?.checks?.managerStop as RouteLike, ["agent", "checks", "managerStop"], false);
-  checkRoute(data.agent?.checks?.memoryRepeat as RouteLike, ["agent", "checks", "memoryRepeat"], false);
-  checkRoute(data.agent?.toolReview?.screen as RouteLike, ["agent", "toolReview", "screen"], false);
-  checkRoute(data.agent?.toolReview?.secondLook as RouteLike, ["agent", "toolReview", "secondLook"], false);
+  checkRoute(data.agent?.quickJudgements?.decision as RouteLike, ["agent", "quickJudgements", "decision"], false);
+  checkRoute(data.agent?.quickJudgements?.llm as RouteLike, ["agent", "quickJudgements", "llm"], false);
 });
 
 /** `models.providers["my proxy"].models[2].id`. */

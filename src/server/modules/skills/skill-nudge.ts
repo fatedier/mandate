@@ -59,15 +59,16 @@ export interface EndedTurn {
 
 /**
  * Whether a turn finished a piece of work the agent may want kept as a
- * skill: a manager's or the personal agent's turn, not a duty round, that a
- * worker's done report reached or that made SKILL_NUDGE_MIN_TOOL_CALLS tool
- * calls, and that neither asked for a review nor changed a skill itself.
+ * skill: a personal agent's turn (the only scope permitted to call
+ * `skill({ action: "review" })`) that a worker's done report reached or that
+ * made SKILL_NUDGE_MIN_TOOL_CALLS tool calls, and that neither asked for a
+ * review nor changed a skill itself.
  */
 export function finishedWork(turn: EndedTurn): boolean {
   if (turn.status !== "finished") return false;
   if (turn.notCalled) return false;
   if (turn.executedBy?.kind === "acp") return false;
-  if (turn.scope !== "manager" && turn.scope !== "personal") return false;
+  if (turn.scope !== "personal") return false;
   if (turn.duty) return false;
   if (turn.skillChanged) return false;
   if (turn.toolNames.some((name) => LEGACY_SKILL_WRITERS.has(name))) return false;

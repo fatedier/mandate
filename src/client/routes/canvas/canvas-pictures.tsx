@@ -35,7 +35,14 @@ export function useCanvasPictures(canvasId: string, frame: () => HTMLElement | n
         index: shown.index,
         count: shown.pictures.length,
         caption: picture.caption,
-        onStep: (delta) => setGallery((g) => g && { ...g, index: (g.index + delta + g.pictures.length) % g.pictures.length })
+        prevSrc: shown.index > 0 ? shown.pictures[shown.index - 1]?.src : undefined,
+        nextSrc: shown.index < shown.pictures.length - 1 ? shown.pictures[shown.index + 1]?.src : undefined,
+        onStep: (delta) => setGallery((g) => {
+          if (!g) return g;
+          const next = g.index + delta;
+          if (next < 0 || next >= g.pictures.length) return g;
+          return { ...g, index: next };
+        })
       }}
     />
   ) : null;

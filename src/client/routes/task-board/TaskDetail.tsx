@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { NavButton } from "@/components/NavButton";
 import { toast } from "sonner";
-import { ArrowLeft, CalendarDays, Check, MoreHorizontal, Pencil, X } from "lucide-react";
+import { ArrowLeft, CalendarDays, Check, ExternalLink, MoreHorizontal, Pencil, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { MarkdownView } from "@/components/MarkdownView";
@@ -23,15 +23,17 @@ import { MentionDropdownMenuContent } from "@/routes/window/chat/composer-mentio
 import { useDeleteTask } from "./use-delete-task";
 import { LabelsField } from "./LabelsField";
 import { TaskStatusIcon } from "./TaskStatusIcon";
+import { BookmarkedHeaderMark } from "@/routes/bookmarks/BookmarkControls";
 import { formatDueLabel, THREAD_STATE_WORD } from "./task-format";
+import { taskHref } from "./task-links";
 
 /** A description or Result longer than this folds, Show more opening it. */
 const FOLD_LINES = 9;
 const FOLD_CHARS = 520;
 const folds = (text: string) => text.split("\n").length > FOLD_LINES || text.length > FOLD_CHARS;
 
-const ICON_BUTTON = "inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-chrome transition-colors hover:bg-sel hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:size-11";
-const FIELD_BUTTON = "inline-flex h-7 max-w-full items-center gap-1.5 rounded-md px-1.5 -ml-1.5 text-[13px] transition-colors hover:bg-sel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60";
+const ICON_BUTTON = "hit relative inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-chrome transition-colors hover:bg-sel hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:size-8";
+const FIELD_BUTTON = "hit relative inline-flex h-7 max-w-full items-center gap-1.5 rounded-md px-1.5 -ml-1.5 text-[13px] transition-colors hover:bg-sel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:h-9 pointer-coarse:px-2 pointer-coarse:-ml-2";
 
 interface TaskDetailProps {
   taskId: string;
@@ -43,6 +45,8 @@ interface TaskDetailProps {
   /** In a tab of its own (the agent's panel): it fills the tab, which closes
    *  it; neither Back nor Close here, and Esc is not its. */
   tab?: boolean;
+  /** Embedded inside another surface that draws its own header (e.g. Bookmarks). */
+  hideHeader?: boolean;
   /** Over the view (the board) rather than beside it. */
   overlay?: boolean;
   /** The width of the row the detail sits in: its widest leaves the view
@@ -58,8 +62,13 @@ interface TaskDetailProps {
  * its comments. Esc closes it. Beside the view it takes half the page until
  * its left edge is dragged, and the width dragged is kept.
  */
-export function TaskDetail({ taskId, agentName, now, onClose, drill = false, tab = false, overlay = false, rowWidth = 0, openThread }: TaskDetailProps) {
-  const task = useTaskBoardStore((s) => s.tasks?.get(taskId) ?? null);
+export function TaskDetail({ taskId, agentName, now, onClose, drill = false, tab = false, hideHeader = false, overlay = false, rowWidth = 0, openThread }: TaskDetailProps) {
+  const task = useTaskBoardStore((s) => {
+    if (s.tasks !== null) return s.tasks.get(taskId) ?? null;
+    if (s.deleted.has(taskId)) return null;
+    const detail = s.details.get(taskId);
+    return detail && !detail.deletedAt ? detail : null;
+  });
   const entries = useTaskBoardStore((s) => s.details.get(taskId)?.entries ?? null);
   const fetchDetail = useTaskBoardStore((s) => s.fetchDetail);
   const patchTask = useTaskBoardStore((s) => s.patch);
@@ -140,19 +149,37 @@ export function TaskDetail({ taskId, agentName, now, onClose, drill = false, tab
       className={cn(
         "flex min-h-0 flex-col bg-background",
         fills ? "min-w-0 flex-1" : "relative shrink-0 border-l border-border-soft",
-        overlay && !fills && "absolute inset-y-0 right-0 z-20 border-border shadow-lg"
+        overlay && !fills && "absolute inset-y-0 right-0 z-20 border-border shadow-[-12px_0_36px_-6px_rgba(0,0,0,0.16)] dark:shadow-[-12px_0_36px_-6px_rgba(0,0,0,0.58)]"
       )}
     >
       {!fills && <ResizeEdge width={shown} onResize={resize} />}
-      <header className="flex h-12 shrink-0 items-center gap-1 pr-2.5 pl-4">
+      {!hideHeader && (
+      <header className={cn("flex shrink-0 items-center gap-1 border-b border-border-soft pointer-coarse:gap-1.5", fills && !drill ? "h-9 pl-3 pr-2 pointer-coarse:h-11" : "h-12", drill ? "px-4" : !fills && "pr-3 pl-5")}>
         {drill ? (
           <Button type="button" variant="ghost" size="sm" className="-ml-2 gap-1 px-2 text-muted-foreground" onClick={onClose}>
             <ArrowLeft aria-hidden className="size-4" />Tasks
           </Button>
         ) : (
-          <span className="text-xs text-faint">Task</span>
+          <span
+            data-slot="task-detail-status-pill"
+            className="inline-flex items-center gap-1.5 rounded-full border border-border-soft bg-panel px-2.5 py-0.5 text-xs font-medium text-foreground"
+          >
+            <TaskStatusIcon status={task.status} />
+            {TASK_STATUS_LABEL[task.status]}
+          </span>
         )}
         <span className="flex-1" />
+        <BookmarkedHeaderMark kind="task" targetId={task.id} />
+        {fills && !drill && (
+          <NavButton
+            to={taskHref(task.id)}
+            aria-label="Open task full page"
+            title="Open full page"
+            className={ICON_BUTTON}
+          >
+            <ExternalLink aria-hidden className="size-3.5" />
+          </NavButton>
+        )}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button type="button" aria-label="Task actions" title="Task actions" className={ICON_BUTTON}>
@@ -185,7 +212,8 @@ export function TaskDetail({ taskId, agentName, now, onClose, drill = false, tab
           </button>
         )}
       </header>
-      <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-[18px] pt-1 pb-8">
+      )}
+      <div className={cn("flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto pt-4 pb-8", drill ? "px-4" : "px-5")}>
         <Title task={task} renaming={renaming} setRenaming={setRenaming} onRename={(title) => patch({ title })} />
         <Fields task={task} agentName={agentName} now={now} onPatch={patch} />
         <Description key={task.id} taskId={task.id} text={task.description} onSave={(description) => patch({ description })} />
@@ -323,12 +351,12 @@ function Fields({ task, agentName, now, onPatch }: { task: TaskDto; agentName: s
   );
   const row = (label: string, value: ReactNode) => (
     <>
-      <span className="text-[13px] text-faint">{label}</span>
-      <span className="min-w-0">{value}</span>
+      <span className="flex h-7 items-center text-[13px] text-faint pointer-coarse:h-9">{label}</span>
+      <span className="flex min-h-7 min-w-0 items-center pointer-coarse:min-h-9">{value}</span>
     </>
   );
   return (
-    <div className="grid grid-cols-[96px_1fr] items-center gap-x-2.5 gap-y-1">
+    <div className="grid grid-cols-[96px_1fr] items-start gap-x-2.5 gap-y-1 pointer-coarse:gap-y-0.5">
       {row("Status", phone ? statusButton : (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>{statusButton}</DropdownMenuTrigger>
@@ -445,7 +473,7 @@ function Description({ taskId, text, onSave }: { taskId: string; text: string; o
             data-slot="task-description-input"
             autoFocus
             value={draft}
-            placeholder="Paste or write as much as you like. Markdown works."
+            placeholder="Add a description (Markdown)"
             onChange={(event) => setDraft(event.target.value)}
             rows={10}
             className="min-h-40 w-full resize-y rounded-md border border-border-soft bg-background px-3 py-2 text-sm outline-none focus:border-ring"
@@ -476,7 +504,7 @@ function Threads({ threads, agentName, now, openThread }: { threads: readonly Ta
         <span className="ml-auto text-xs font-normal text-faint">{agentName} keeps these</span>
       </h3>
       {threads.length === 0 ? (
-        <p className="text-xs text-faint">No thread works on it yet. Mention @{agentName} in a comment when it should start.</p>
+        <p className="text-xs text-faint">No threads yet — mention @{agentName} in a comment to start.</p>
       ) : (
         <div className="overflow-hidden rounded-lg border border-border-soft">
           {threads.map((thread) => {
@@ -492,7 +520,7 @@ function Threads({ threads, agentName, now, openThread }: { threads: readonly Ta
                 className="flex w-full flex-col gap-0.5 border-t border-border-soft px-2.5 py-2 transition-colors first:border-t-0 hover:bg-sel/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60"
               >
                 <span className="flex min-w-0 items-center gap-2 text-[13px] text-foreground">
-                  <ThreadStateMark dot={thread.archived ? "idle" : thread.dot} />
+                  <ThreadStateMark dot={thread.archived ? "idle" : thread.dot} compact />
                   <span className="min-w-0 truncate">{thread.title}</span>
                   <span
                     data-slot="task-thread-state"

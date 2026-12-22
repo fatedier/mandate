@@ -13,7 +13,7 @@ import { waitFor } from "./helpers/wait.js";
 // Money in Activity, end to end: calls recorded with no cost are priced by
 // the server's pass (every 5 s) from the saved price data, Activity shows
 // what each cost and the total, and an Unpriced call's "Set a price" leads to
-// its model's dialog, where a price set re-prices that call.
+// its model's inline editor, where a price set re-prices that call.
 
 let server: RunningServer;
 const browser = browserForFile();
@@ -31,23 +31,23 @@ const PLAN = "https://plan.example.test/v1";
  *  list price of a model the price data knows, a model nothing prices, and
  *  a connection billed as a plan. */
 const CALLS = [
-  { id: "llm_price_reported", providerType: "openai-compatible", providerName: "gw", model: "acme-routed", baseURL: GATEWAY, input: 4_000, output: 300, reported: 8_100 },
+  { id: "llm_price_reported", providerType: "custom", providerName: "gw", model: "acme-routed", baseURL: GATEWAY, input: 4_000, output: 300, reported: 8_100 },
   { id: "llm_price_list", providerType: "openai", providerName: "openai", model: "gpt-5.5", baseURL: "https://api.openai.com/v1", input: 100_000, output: 2_000, reported: null },
-  { id: "llm_price_unpriced", providerType: "openai-compatible", providerName: "gw", model: "acme-large", baseURL: GATEWAY, input: 10_000, output: 1_000, reported: null },
-  { id: "llm_price_plan", providerType: "openai-compatible", providerName: "team-plan", model: "plan-model", baseURL: PLAN, input: 20_000, output: 500, reported: null }
+  { id: "llm_price_unpriced", providerType: "custom", providerName: "gw", model: "acme-large", baseURL: GATEWAY, input: 10_000, output: 1_000, reported: null },
+  { id: "llm_price_plan", providerType: "custom", providerName: "team-plan", model: "plan-model", baseURL: PLAN, input: 20_000, output: 500, reported: null }
 ] as const;
 
 function seed(dataDir: string): void {
   const configFile = path.join(dataDir, "config.json");
   const config = flatFromFile(JSON.parse(fs.readFileSync(configFile, "utf8"))) as unknown as { models: { providers: Record<string, unknown> } };
   config.models.providers.gw = {
-    type: "openai-compatible",
+    type: "custom",
     baseURL: GATEWAY,
     apiKey: "not-a-real-key",
     models: [{ id: "acme-large", input: ["text"] }]
   };
   config.models.providers["team-plan"] = {
-    type: "openai-compatible",
+    type: "custom",
     baseURL: PLAN,
     apiKey: "not-a-real-key",
     billing: "plan",
@@ -149,11 +149,11 @@ test("on a phone: the spend, an Unpriced call and its Set a price fit the screen
     expect(await pageOverflow(page)).toEqual([]);
 
     await cost.getByRole("button", { name: "Set a price" }).click();
-    const dialog = page.getByRole("dialog");
-    await waitFor(dialog.getByRole("radio", { name: "Your price" }));
-    expect(await dialog.textContent()).toContain("acme-large");
-    await dialog.getByRole("radio", { name: "Your price" }).click();
-    await waitFor(dialog.locator('input[aria-label="1-hour cache write"]'));
+    const editor = page.locator('[data-slot="model-editor"]');
+    await waitFor(editor.getByRole("radio", { name: "Your price" }));
+    expect(await editor.getAttribute("aria-label")).toBe("Edit acme-large");
+    await editor.getByRole("radio", { name: "Your price" }).click();
+    await waitFor(editor.locator('input[aria-label="1-hour cache write"]'));
     expect(await pageOverflow(page)).toEqual([]);
   } finally {
     await page.close();
@@ -178,13 +178,15 @@ test("on a desktop: Activity shows each call's amount, and a price set for an Un
     await rowOf(page, "acme-large").click();
     await page.locator("[data-call-cost]").getByRole("button", { name: "Set a price" }).click();
     expect(new URL(page.url()).searchParams.get("provider")).toBe("gw");
-    const dialog = page.getByRole("dialog");
-    await dialog.getByRole("radio", { name: "Your price" }).click();
-    await dialog.locator('input[aria-label="Input"]').fill("3");
-    await dialog.locator('input[aria-label="Output"]').fill("15");
+    const editor = page.locator('[data-slot="model-editor"]');
+    await waitFor(editor.getByRole("radio", { name: "Your price" }));
+    expect(await editor.getAttribute("aria-label")).toBe("Edit acme-large");
+    await editor.getByRole("radio", { name: "Your price" }).click();
+    await editor.locator('input[aria-label="Input"]').fill("3");
+    await editor.locator('input[aria-label="Output"]').fill("15");
     expect(await pageOverflow(page)).toEqual([]);
-    await dialog.getByRole("button", { name: "Save", exact: true }).click();
-    await waitFor(dialog, { state: "hidden" });
+    await editor.getByRole("button", { name: "Save", exact: true }).click();
+    await waitFor(editor, { state: "hidden" });
 
     // 10,000 in at $3 and 1,000 out at $15 per 1M.
     const deadline = Date.now() + PRICED_WITHIN_MS;

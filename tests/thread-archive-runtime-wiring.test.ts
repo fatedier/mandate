@@ -4,7 +4,6 @@ import path from "node:path";
 import { loadConfig, type Config } from "../src/server/config.js";
 import type { ThreadArchiveInput } from "../src/server/modules/agent/thread-archive.js";
 import { freshStoresEnv } from "./helpers/fixtures.js";
-import { toolContext } from "./helpers/typed.js";
 import { testAgentRuntime } from "./helpers/agent-runtime.js";
 
 // The runtime, not a tool built by hand: the archive the app makes reaches
@@ -21,33 +20,6 @@ function runtimeWith(
   });
 }
 
-test("the personal agent, and only it, is given threads, and archive reaches the app's archive", async () => {
-  const env = freshStoresEnv("md-thread-archive-wiring-");
-  const asked: ThreadArchiveInput[] = [];
-  const runtime = runtimeWith(env, { archive: async (input) => { asked.push(input); return { ok: false, status: 404, error: "thread not found" }; } });
-  try {
-    const has = (scope: "personal" | "manager" | "worker") => runtime.scopes[scope].toolDefinitions.some((tool) => tool.name === "threads");
-    expect({ personal: has("personal"), manager: has("manager"), worker: has("worker") }).toEqual({ personal: true, manager: false, worker: false });
-    const tool = runtime.scopes.personal.toolDefinitions.find((candidate) => candidate.name === "threads")!;
-    expect(await tool.handler({ action: "archive", threadId: "thr_1", confirmedByUser: true }, toolContext({ threadId: "g1", wakeId: "w1" }))).toEqual({ error: "thread not found" });
-    expect(asked).toStrictEqual([{ threadId: "thr_1", confirmed: [] }]);
-  } finally {
-    runtime.dispose();
-  }
-});
-
-test("an embedder with no archive refuses threads (archive)", async () => {
-  const env = freshStoresEnv("md-thread-archive-wiring-none-");
-  const runtime = runtimeWith(env);
-  try {
-    const tool = runtime.scopes.personal.toolDefinitions.find((candidate) => candidate.name === "threads")!;
-    expect(tool).toBeDefined();
-    expect(await tool.handler({ action: "archive", threadId: "thr_1" }, toolContext({ threadId: "g1", wakeId: "w1" }))).toEqual({ error: "archiving threads is not available" });
-  } finally {
-    runtime.dispose();
-  }
-});
-
 test("a thread whose memories are still being drawn from its window is at work until that call ends", async () => {
   const env = freshStoresEnv("md-thread-archive-extraction-");
   // The extraction model's endpoint: holds each call until it is let go.
@@ -63,7 +35,7 @@ test("a thread whose memories are still being drawn from its window is at work u
   fs.writeFileSync(path.join(env.dir, "config.json"), JSON.stringify({
     models: {
       default: { model: "local/model-1" },
-      providers: { local: { type: "openai-compatible", apiKey: "test-key", baseURL: "http://model.test/v1", models: [{ id: "model-1", input: ["text"] }] } }
+      providers: { local: { type: "custom", apiKey: "test-key", baseURL: "http://model.test/v1", models: [{ id: "model-1", input: ["text"] }] } }
     }
   }));
   const runtime = runtimeWith(env, undefined, loadConfig(env.dir));

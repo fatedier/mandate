@@ -92,16 +92,33 @@ export class TaskBoardService {
     return toTaskDto(view, row, this.store.links(row.id), this.store.entries(row.id), this.store.labels(row.id));
   }
 
-  /** Memoizes per-thread lookups across one batch read (`list` / `tasksOfThread`)
-   *  so multiple tasks linked to the same thread read its latest reply once. */
+  /** Memoizes per-thread and per-thread-set lookups across one batch read
+   *  (`list` / `tasksOfThread`) so multiple tasks sharing threads read each
+   *  thread's metadata, latest reply, and project labels once. */
   private cachedView(): TaskViewDeps {
     const dots = this.deps.threadDots();
     const threads = new Map<string, ReturnType<TaskViewDeps["agentStore"]["getThreadById"]>>();
     const firstLines = new Map<string, string | null>();
     const replies = new Map<string, ReturnType<TaskViewDeps["agentStore"]["latestReply"]>>();
+    const workRanInCache = new Map<string, readonly string[]>();
+    const rawWorkRanIn = this.deps.workRanIn;
     return {
       ...this.view,
       threadDots: () => dots,
+      ...(rawWorkRanIn
+        ? {
+            workRanIn: (threadIds: readonly string[]) => {
+              if (threadIds.length === 0) return [];
+              const key = [...new Set(threadIds)].sort().join("\0");
+              let cached = workRanInCache.get(key);
+              if (cached === undefined) {
+                cached = rawWorkRanIn(threadIds);
+                workRanInCache.set(key, cached);
+              }
+              return cached;
+            }
+          }
+        : {}),
       agentStore: {
         getThreadById: (id) => {
           if (!threads.has(id)) threads.set(id, this.deps.agentStore.getThreadById(id));
@@ -119,6 +136,24 @@ export class TaskBoardService {
     };
   }
 
+  private dtosForRows(rows: readonly TaskRow[]): TaskDto[] {
+    if (rows.length === 0) return [];
+    const ids = rows.map((row) => row.id);
+    const linksByTask = this.store.linksByTaskIds(ids);
+    const entriesByTask = this.store.entriesByTaskIds(ids);
+    const labelsByTask = this.store.labelsByTaskIds(ids);
+    const view = this.cachedView();
+    return rows.map((row) =>
+      toTaskDto(
+        view,
+        row,
+        linksByTask.get(row.id) ?? [],
+        entriesByTask.get(row.id) ?? [],
+        labelsByTask.get(row.id) ?? []
+      )
+    );
+  }
+
   /** Writes inside one transaction, then tells of the task once. */
   private write<T>(id: string, change: () => T): T {
     const result = this.deps.db.transaction(change).immediate();
@@ -127,12 +162,25 @@ export class TaskBoardService {
     return result;
   }
 
-  create(input: { title: string; description?: string; dueDate?: string | null; dueTime?: string | null }, by: TaskActor): TaskDto {
+  create(
+    input: {
+      title: string;
+      description?: string;
+      dueDate?: string | null;
+      dueTime?: string | null;
+      status?: "todo" | "progress";
+    },
+    by: TaskActor
+  ): TaskDto {
     const title = checkTitle(input.title?.trim() ?? "");
     checkDue(input.dueDate, input.dueTime);
+    const status = input.status ?? "todo";
+    if (status !== "todo" && status !== "progress") {
+      throw new TaskBoardRefusal("initial status must be todo or in progress");
+    }
     const at = this.iso();
     const row: TaskRow = {
-      id: newId("tsk"), title, description: input.description ?? "", status: "todo",
+      id: newId("tsk"), title, description: input.description ?? "", status,
       dueDate: input.dueDate ?? null, dueTime: input.dueDate ? input.dueTime ?? null : null,
       result: null, resultAt: null, createdAt: at, createdBy: by, updatedAt: at, deletedAt: null
     };
@@ -346,8 +394,7 @@ export class TaskBoardService {
   }
 
   list(opts: { deleted?: boolean } = {}): TaskDto[] {
-    const view = this.cachedView();
-    return this.store.listTasks(Boolean(opts.deleted)).map((row) => this.dto(row, view));
+    return this.dtosForRows(this.store.listTasks(Boolean(opts.deleted)));
   }
 
   /** The owner opened the task: what was waiting on them there is seen. */
@@ -361,11 +408,10 @@ export class TaskBoardService {
   }
 
   tasksOfThread(threadId: string): TaskDto[] {
-    const view = this.cachedView();
-    return this.store.taskIdsOfThread(threadId)
+    const rows = this.store.taskIdsOfThread(threadId)
       .map((id) => this.store.getTask(id))
-      .filter((row): row is TaskRow => row !== null && row.deletedAt === null)
-      .map((row) => this.dto(row, view));
+      .filter((row): row is TaskRow => row !== null && row.deletedAt === null);
+    return this.dtosForRows(rows);
   }
 
   /** A thread's turn ended: the tasks it is linked to are told again, with

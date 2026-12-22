@@ -761,3 +761,93 @@ test("a flood of blank lines is read about as fast as it comes: the server is no
   p.exit();
   await s.ended(task.id);
 });
+
+test("command-result mail tightens tail by exit status (4 KB/80 lines on exit 0, 8 KB/150 lines on failure) while service.tail keeps full UI preview", async () => {
+  const d = drivenRunner();
+  const s = scene({ runner: d.runner });
+
+  // Succeeded command: 200 lines (~12 KB) -> mail capped at 80 lines / 4 KB, UI tail keeps all 200 lines.
+  const okTask = await s.start("ok-job", "Ok job");
+  const okProc = d.procs[0]!;
+  const okLines = Array.from({ length: 200 }, (_, i) => `ok-${String(i + 1).padStart(3, "0")}-${"x".repeat(52)}`).join("\n") + "\n";
+  okProc.emit(okLines);
+  okProc.exit({ code: 0, signal: null });
+  await s.ended(okTask.id);
+
+  const okUiTail = s.service.tail(okTask.id)!;
+  expect(okUiTail.shownLines).toBe(200);
+  expect(okUiTail.totalLines).toBe(200);
+  expect(okUiTail.text).toContain("ok-001-");
+  expect(okUiTail.text).toContain("ok-200-");
+
+  const okMail = s.mail()[0]!.text;
+  const okBody = okMail.split("\n").slice(3).join("\n");
+  expect(Buffer.byteLength(okBody, "utf8")).toBeLessThanOrEqual(4_096);
+  expect(okBody.split("\n").length).toBeLessThanOrEqual(80);
+  expect(okBody).toContain("ok-200-");
+  expect(okBody).not.toContain("ok-001-");
+  expect(okMail).toContain(`(the whole output is in ${okTask.outputPath}):`);
+
+  // Failed command: 200 lines (~12 KB) -> mail gets wider 8 KB / 150-line budget than exit 0, still below UI tail.
+  const failTask = await s.start("fail-job", "Fail job");
+  const failProc = d.procs[1]!;
+  const failLines = Array.from({ length: 200 }, (_, i) => `err-${String(i + 1).padStart(3, "0")}-${"y".repeat(52)}`).join("\n") + "\n";
+  failProc.emit(failLines);
+  failProc.exit({ code: 1, signal: null });
+  await s.ended(failTask.id);
+
+  const failUiTail = s.service.tail(failTask.id)!;
+  expect(failUiTail.shownLines).toBe(200);
+
+  const failMail = s.mail()[1]!.text;
+  const failBody = failMail.split("\n").slice(3).join("\n");
+  expect(Buffer.byteLength(failBody, "utf8")).toBeGreaterThan(4_096);
+  expect(Buffer.byteLength(failBody, "utf8")).toBeLessThanOrEqual(8_192);
+  expect(failBody.split("\n").length).toBeLessThanOrEqual(150);
+  expect(failBody).toContain("err-200-");
+  expect(failBody).not.toContain("err-001-");
+  expect(failMail).toContain(`(the whole output is in ${failTask.outputPath}):`);
+});
+
+test("adopted foreground commands time out after adoptedMaxMs and wake parent, while explicit run_in_background has no timeout", async () => {
+  const d = drivenRunner();
+  const s = scene({ runner: d.runner, limits: { adoptedMaxMs: 80 } });
+
+  // Explicit run_in_background: survives well past adoptedMaxMs.
+  const explicit = await s.start("long-build", "Explicit bg");
+  const explicitProc = d.procs[0]!;
+
+  // Adopted foreground command: killed at adoptedMaxMs (measured from startedAt).
+  const adoptedProc = await d.runner.spawn();
+  const adopted = await s.service.adopt({
+    parentThreadId: s.parent.id,
+    command: "grep -r hung",
+    title: "Hung grep",
+    owner: { kind: "global" },
+    process: adoptedProc,
+    soFar: Buffer.from("partial line\n"),
+    startedAt: new Date(Date.now() - 20).toISOString()
+  });
+
+  // Wait for adopted timeout to fire.
+  for (let i = 0; i < 100 && d.procs[1]!.kills === 0; i++) await pause(10);
+  expect(d.procs[1]!.kills).toBe(1);
+  // A user stop while it is dying of timeout does not overwrite timeout.
+  s.service.stop(adopted.id, "user");
+  d.procs[1]!.exit({ code: null, signal: "SIGTERM" });
+
+  const done = await s.ended(adopted.id);
+  expect(done).toMatchObject({ status: "stopped", stoppedBy: "timeout", exitCode: null });
+  expect(s.woken).toStrictEqual([[s.parent.id, "command-result"]]);
+  const mail = s.mail()[0]!;
+  expect(mail.text.split("\n")[0]).toMatch(/^\[Background command\] “Hung grep”: stopped after \d+s: timed out\. Re-run with run_in_background: true if it genuinely needs longer\.$/);
+  expect(mail.text).toContain("partial line");
+  expect(mail.metadata).toMatchObject({ taskId: adopted.id, outcome: "timeout", exitCode: null });
+
+  // Explicit background task is still running past adoptedMaxMs.
+  await pause(40);
+  expect(explicitProc.kills).toBe(0);
+  expect(s.tasks.get(explicit.id)!.status).toBe("running");
+  explicitProc.exit({ code: 0, signal: null });
+  expect(await s.ended(explicit.id)).toMatchObject({ status: "finished", exitCode: 0 });
+});

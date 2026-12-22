@@ -1,7 +1,5 @@
 import {
-  DEFAULT_CHAT_MAX_TABLE_BYTES,
   SETTINGS_NUMBER_LIMITS,
-  type LogLevel,
   type SettingsConfigResponse,
   type SettingsConfigUpdate
 } from "@shared/settings";
@@ -9,25 +7,22 @@ import {
 type AgentsUnitForm = {
   preferences: string;
   compressionThresholdTokens: string;
-  /** Idle compaction: on, minutes before the cache expires, smallest context. */
+  /** Idle compaction: on, and smallest context eligible for idle compaction. */
   idleCompactionEnabled: boolean;
-  idleCompactionLeadMinutes: string;
   idleCompactionMinTokens: string;
   /** The tool-call review: on, and the user's rules for it. */
   toolReviewEnabled: boolean;
   toolReviewRules: string;
 };
 type WebAccessUnitForm = { host: string; port: string };
-type SchedulesUnitForm = { enabled: boolean };
-type LoggingUnitForm = { level: LogLevel; streamTrace: boolean };
+type BackgroundTasksUnitForm = { schedulesEnabled: boolean; dreamEnabled: boolean };
 
 export function deriveAgentsUnit(config: SettingsConfigResponse): AgentsUnitForm {
   return {
     preferences: config.agent.preferences,
     compressionThresholdTokens: String(config.agent.compressionThresholdTokens),
     idleCompactionEnabled: config.agent.idleCompactionEnabled,
-    idleCompactionLeadMinutes: String(config.agent.idleCompactionLeadMinutes),
-    idleCompactionMinTokens: config.agent.idleCompactionMinTokens.toLocaleString("en-US"),
+    idleCompactionMinTokens: String(config.agent.idleCompactionMinTokens),
     toolReviewEnabled: config.agent.toolReviewEnabled,
     toolReviewRules: config.agent.toolReviewRules
   };
@@ -40,39 +35,29 @@ export function deriveWebAccessUnit(config: SettingsConfigResponse): WebAccessUn
   };
 }
 
-export function deriveSchedulesUnit(config: SettingsConfigResponse): SchedulesUnitForm {
+export function deriveBackgroundTasksUnit(config: SettingsConfigResponse): BackgroundTasksUnitForm {
   return {
-    enabled: config.schedules?.enabled ?? true
+    schedulesEnabled: config.schedules?.enabled ?? true,
+    dreamEnabled: config.memory?.dream?.enabled ?? true
   };
 }
 
-export function buildSchedulesPatch(form: SchedulesUnitForm): SettingsConfigUpdate {
+export function buildBackgroundTasksPatch(form: BackgroundTasksUnitForm): SettingsConfigUpdate {
   return {
     schedules: {
-      enabled: form.enabled
-    }
-  };
-}
-
-export function deriveLoggingUnit(config: SettingsConfigResponse): LoggingUnitForm {
-  return {
-    level: config.logging?.level ?? "info",
-    streamTrace: config.logging?.streamTrace ?? true
-  };
-}
-
-export function buildLoggingPatch(form: LoggingUnitForm): SettingsConfigUpdate {
-  return {
-    logging: {
-      level: form.level,
-      streamTrace: form.streamTrace
+      enabled: form.schedulesEnabled
+    },
+    memory: {
+      dream: {
+        enabled: form.dreamEnabled
+      }
     }
   };
 }
 
 export function buildAgentsPatch(form: AgentsUnitForm): SettingsConfigUpdate {
-  const idle = idleFieldErrors(form);
-  const error = compressionThresholdError(form.compressionThresholdTokens) || idle.lead || idle.minTokens;
+  const minTokensError = idleMinTokensFieldError(form);
+  const error = compressionThresholdError(form.compressionThresholdTokens) || minTokensError;
   if (error) throw new Error(error);
   return {
     agent: {
@@ -80,7 +65,6 @@ export function buildAgentsPatch(form: AgentsUnitForm): SettingsConfigUpdate {
       compressionThresholdTokens: Number(tokenDigits(form.compressionThresholdTokens)),
       idleCompactionEnabled: form.idleCompactionEnabled,
       // Switched off, a hidden value it would refuse is not sent: the saved one stays.
-      ...(idleLeadError(form.idleCompactionLeadMinutes) ? {} : { idleCompactionLeadMinutes: Number(form.idleCompactionLeadMinutes.trim()) }),
       ...(idleMinTokensError(form.idleCompactionMinTokens) ? {} : { idleCompactionMinTokens: Number(tokenDigits(form.idleCompactionMinTokens)) }),
       toolReviewEnabled: form.toolReviewEnabled,
       toolReviewRules: form.toolReviewRules
@@ -88,19 +72,11 @@ export function buildAgentsPatch(form: AgentsUnitForm): SettingsConfigUpdate {
   };
 }
 
-/** Why the idle compaction fields are refused; nothing while switched off,
- *  when they are hidden. */
-export function idleFieldErrors(form: Pick<AgentsUnitForm, "idleCompactionEnabled" | "idleCompactionLeadMinutes" | "idleCompactionMinTokens">): { lead: string; minTokens: string } {
-  if (!form.idleCompactionEnabled) return { lead: "", minTokens: "" };
-  return { lead: idleLeadError(form.idleCompactionLeadMinutes), minTokens: idleMinTokensError(form.idleCompactionMinTokens) };
-}
-
-/** Idle compaction's minutes before the cache expires: whole, 1 to 59. */
-export function idleLeadError(raw: string): string {
-  const text = raw.trim();
-  const { min, max } = SETTINGS_NUMBER_LIMITS.agent.idleCompactionLeadMinutes;
-  const minutes = Number(text);
-  return /^\d+$/.test(text) && minutes >= min && minutes <= max ? "" : `Enter whole minutes from ${min} to ${max}.`;
+/** Why the idle compaction min-tokens field is refused; nothing while switched
+ *  off, when it is hidden. */
+export function idleMinTokensFieldError(form: Pick<AgentsUnitForm, "idleCompactionEnabled" | "idleCompactionMinTokens">): string {
+  if (!form.idleCompactionEnabled) return "";
+  return idleMinTokensError(form.idleCompactionMinTokens);
 }
 
 /** Idle compaction's smallest context, in the threshold's words. */
@@ -154,32 +130,4 @@ function normalizePort(raw: string): number {
     throw new Error(`Port must be an integer between ${limits.min} and ${limits.max}.`);
   }
   return port;
-}
-
-const GB = 1024 * 1024 * 1024;
-/** The smallest limit the field takes: a real chat history is far past it, so
- *  anything smaller would shorten every tool output there is. */
-const CHAT_LIMIT_MIN_GB = 0.01;
-
-/** A byte count as the field shows it: GB, at most two decimals. */
-export function chatLimitGb(bytes: number): string {
-  return String(Math.round((bytes / GB) * 100) / 100);
-}
-
-export const DEFAULT_CHAT_LIMIT_GB = chatLimitGb(DEFAULT_CHAT_MAX_TABLE_BYTES);
-
-/** Why the field's text is refused, or "". */
-export function chatLimitError(raw: string): string {
-  const gb = Number(raw.trim());
-  return raw.trim() === "" || !Number.isFinite(gb) || gb < CHAT_LIMIT_MIN_GB ? `Enter a size of at least ${CHAT_LIMIT_MIN_GB} GB.` : "";
-}
-
-type StorageUnitForm = { chatLimitGb: string };
-
-export function deriveStorageUnit(config: SettingsConfigResponse): StorageUnitForm {
-  return { chatLimitGb: chatLimitGb(config.retention.chatMaxTableBytes) };
-}
-
-export function buildStoragePatch(form: StorageUnitForm): SettingsConfigUpdate {
-  return { retention: { chatMaxTableBytes: Math.round(Number(form.chatLimitGb.trim()) * GB) } };
 }

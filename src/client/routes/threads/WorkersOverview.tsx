@@ -5,7 +5,6 @@ import { RelativeTime } from "@/components/RelativeTime";
 import type { WorkerPlanDto } from "@shared/api/plans";
 import { useWorkerPlansStore } from "@/store/worker-plans";
 import { useWorkerStripRows } from "@/hooks/useWorkerStrip";
-import { useSecondClock } from "@/hooks/useSecondClock";
 import { useThreadCanvases } from "./use-thread-canvases";
 import { WorkerCard } from "./WorkerCard";
 import { API_PATHS } from "@shared/api-contracts";
@@ -54,7 +53,6 @@ export function WorkersOverview({ threadId, workers, onOpen, onOpenArchived, onO
 
   const plans = useWorkerPlansStore((s) => s.plans);
   const strip = useWorkerStripRows(workers);
-  const now = useSecondClock();
   const { canvases } = useThreadCanvases(threadId, workers.map((w) => w.workerId).sort().join(","));
   const atWork = workers.filter((w) => w.state !== "done");
   const done = workers
@@ -87,7 +85,6 @@ export function WorkersOverview({ threadId, workers, onOpen, onOpenArchived, onO
                 groupLabel={WORKER_GROUP_LABEL[group.key]}
                 plan={plans.get(w.workerId) ?? null}
                 row={strip.find((r) => r.workerId === w.workerId) ?? null}
-                now={now}
                 onOpen={onOpen}
               />
             ))}

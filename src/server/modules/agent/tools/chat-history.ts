@@ -35,21 +35,8 @@ function chatHistoryTool(
   return {
     name: "chat_history",
     description: workerScope
-      ? "Search or read historical Mandate agent chat messages inside this worker's current project. Actions:\n"
-        + "- search: search historical messages and this project's task records — what each worker was asked, did and left open — archived workers' included. "
-        + "Project scope is applied automatically; worker search does not accept projectId, workerId, or threadId. "
-        + "Task records come back as records with their first line; read one whole with memory (action: \"read\"). "
-        + "Use includeOwnThread=true to include your own thread. "
-        + "Example: {\"action\":\"search\",\"query\":\"meta version\",\"timeRange\":{\"preset\":\"projectLifetime\"},\"includeOwnThread\":true,\"limit\":10}.\n"
-        + "- read: read a small window of historical chat messages around one message (`threadId` and `seq` of a search hit). Only threads your search could return can be read."
-      : "Search or read historical Mandate agent chat messages. Actions:\n"
-        + "- search: pass the exact projectId to search a project's chats; do not pass a project name, slug, or path. "
-        + "Without projectId it searches the task records of every project and the conversations outside any project: manager threads and the user's personal agent's. "
-        + "Task records come back as records with their first line; read one whole with memory (action: \"read\"). "
-        + "Optional workerId/threadId are exact filters only; omit them when you do not have the real id or do not need that narrow a search. "
-        + "Example: {\"action\":\"search\",\"projectId\":\"proj_...\",\"query\":\"meta version\",\"timeRange\":{\"preset\":\"projectLifetime\"},\"limit\":10}. "
-        + "Each thread says its kind (worker, manager, or personal: the user's personal agent) and its hits.\n"
-        + "- read: read a small window of historical chat messages around one message (`threadId` and `seq` of a search hit). Only threads your search could return can be read.",
+      ? "Search or read this project's historical Mandate chats (`search`: active project chats + worker task records including archived workers, pass `includeArchived`/`includeOwnThread` as needed, no project/worker/thread ids; `read`: messages around a hit via `threadId` + `seq`; read full task records with `memory` `read`)."
+      : "Search or read historical Mandate chats (`search`: pass exact `projectId` for one project's chats or omit for all task records + manager/personal threads, pass `includeArchived` for archived workers, only pass real exact `workerId`/`threadId`; `read`: messages around a hit via `threadId` + `seq`; read full task records with `memory` `read`).",
     parameters: (workerScope ? workerChatHistoryParams : managerChatHistoryParams) as z.ZodType<ChatHistoryParams>,
     // Search reads run in a worker thread of their own so a search over every
     // project's word matches does not hold the server's main thread.

@@ -1,11 +1,16 @@
+import { useMemo } from "react";
 import { NavButton } from "@/components/NavButton";
 import { Button } from "@/components/ui/button";
 import { useProjectsStore } from "@/store/projects";
 import { NewProjectDialog } from "@/routes/projects/NewProjectDialog";
-import { ProjectRow } from "@/routes/projects/ProjectRow";
-import { PaneHeaderActions } from "@/shell/pane-header-slots";
+import { PROJECT_ROW_GRID, PROJECT_ROW_GRID_WITH_RESTORE, ProjectRow } from "@/routes/projects/ProjectRow";
+import { activeWorkers } from "@/routes/projects/project-overview";
+import { useHasPaneHeaderTitleSlot } from "@/shell/pane-header-context";
+import { PaneHeaderActions, PaneHeaderTitle } from "@/shell/pane-header-slots";
 import { LoadingLine, StateAction, StateMessage } from "@/components/ViewState";
+import { useIsMobile } from "@/hooks/useIsMobile";
 import { useProjectsArrival } from "@/hooks/useProjectsArrival";
+import { cn } from "@/lib/utils";
 
 function swapProjectId(projectIds: string[], projectId: string, direction: 1 | -1): string[] | null {
   const idx = projectIds.indexOf(projectId);
@@ -44,11 +49,45 @@ export function ProjectsPage() {
     if (nextIds) void reorderProjects(nextIds);
   }
 
-  const column = "mx-auto flex w-full max-w-[1040px] flex-col gap-7 px-4 pt-1 pointer-coarse:pt-2 pb-6 md:px-8";
+  const totalWorking = useMemo(
+    () => projects.reduce((sum, project) => sum + activeWorkers(project).length, 0),
+    [projects]
+  );
+  const phone = useIsMobile();
+  const hasTitleSlot = useHasPaneHeaderTitleSlot();
+  const summaryInHeader = !phone && hasTitleSlot && arrival === "loaded" && projects.length > 0;
+  const hasRestoreAction = projects.some((p) => p.tmuxStatus === "gone" && p.ownership === "app");
+  const gridClass = hasRestoreAction ? PROJECT_ROW_GRID_WITH_RESTORE : PROJECT_ROW_GRID;
+
+  const summary = (
+    <span data-slot="projects-summary" className="shrink-0 text-xs tabular-nums text-faint">
+      {projects.length} {projects.length === 1 ? "project" : "projects"}
+      {" · "}
+      {totalWorking > 0
+        ? <span className="font-medium text-live">{totalWorking} working</span>
+        : "All idle"}
+    </span>
+  );
+
+  const column = "mx-auto flex w-full max-w-[1040px] flex-col gap-3 px-4 pt-2 pointer-coarse:pt-2 pb-6 md:px-8";
+  const headerTitle = (
+    <PaneHeaderTitle>
+      <div className="flex min-w-0 items-baseline gap-2.5">
+        <h1 className="truncate text-sm font-semibold text-foreground">Projects</h1>
+        {summaryInHeader && (
+          <>
+            <span aria-hidden className="h-3 w-px self-center bg-border-soft" />
+            {summary}
+          </>
+        )}
+      </div>
+    </PaneHeaderTitle>
+  );
   // Before the projects arrive, none is not yet "No projects yet".
   if (arrival !== "loaded") {
     return (
       <div className={column}>
+        {headerTitle}
         {arrival === "late" ? (
           <StateMessage title="Couldn't load projects" heading="h1" action={<StateAction onClick={() => window.location.reload()}>Retry</StateAction>}>
             The list of projects hasn't arrived from Mandate. Check that it's running.
@@ -60,14 +99,12 @@ export function ProjectsPage() {
 
   return (
     <div className={column}>
+      {headerTitle}
       {projects.length === 0 && (
         <div data-slot="projects-empty" className="rounded-lg border border-border-soft bg-panel p-4 md:p-6">
           <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
             <div className="min-w-0">
               <h2 className="text-lg font-semibold">No projects yet</h2>
-              <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-                Add one with New project.
-              </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
               <Button variant="outline" asChild>
@@ -83,23 +120,44 @@ export function ProjectsPage() {
           <PaneHeaderActions>
             <NewProjectDialog triggerVariant="outline" triggerSize="xs" />
           </PaneHeaderActions>
+          {!summaryInHeader && (
+            <div className="flex min-h-7 items-center gap-2">
+              {summary}
+            </div>
+          )}
           {/* One row per project, each leading to the project's page; a
               container, so a row lays out by the list's width (a pane), not the screen's. */}
-          <ul data-slot="project-list" className="@container overflow-hidden rounded-lg border border-border-soft bg-panel">
-            {projects.map((project, index) => (
-              <ProjectRow
-                key={project.id}
-                project={project}
-                ordering={{
-                  canMoveUp: !reordering && index > 0,
-                  canMoveDown: !reordering && index < projects.length - 1,
-                  onMoveToTop: () => moveProjectToTop(project.id),
-                  onMoveUp: () => moveProject(project.id, -1),
-                  onMoveDown: () => moveProject(project.id, 1)
-                }}
-              />
-            ))}
-          </ul>
+          <div className="@container overflow-hidden rounded-lg border border-border-soft bg-panel">
+            <div
+              data-slot="projects-head"
+              className={cn(
+                "hidden border-b border-border-soft bg-[color-mix(in_oklab,var(--background)_45%,var(--panel))] py-[7px] text-2xs font-medium text-faint @[44rem]:grid",
+                gridClass
+              )}
+            >
+              <span>Project</span>
+              <span>Workers</span>
+              <span>Open tasks</span>
+              <span className="text-right">Activity</span>
+              <span aria-hidden />
+            </div>
+            <ul data-slot="project-list">
+              {projects.map((project, index) => (
+                <ProjectRow
+                  key={project.id}
+                  project={project}
+                  gridClass={gridClass}
+                  ordering={{
+                    canMoveUp: !reordering && index > 0,
+                    canMoveDown: !reordering && index < projects.length - 1,
+                    onMoveToTop: () => moveProjectToTop(project.id),
+                    onMoveUp: () => moveProject(project.id, -1),
+                    onMoveDown: () => moveProject(project.id, 1)
+                  }}
+                />
+              ))}
+            </ul>
+          </div>
         </>
       )}
     </div>

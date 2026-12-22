@@ -38,6 +38,7 @@ import type { SubagentScopeDeps } from "../runtime/scopes/subagent-scope.js";
 import type { SideChatScopeDeps } from "./side-chat/side-chat-scope.js";
 import type { ConversationScope } from "../../shared/api/agents.js";
 import type { WebTools } from "./web/web-tools.js";
+import type { McpService } from "./mcp/mcp-service.js";
 
 interface ModuleRouteContext {
   deps: AppDeps;
@@ -75,6 +76,8 @@ export interface CommonToolPackContext {
   shellRunner?: ShellCommandRunner;
   /** web_search and web_fetch, built once for every agent. */
   web?: WebTools;
+  /** User-configured external MCP servers (`stdio` and Streamable HTTP). */
+  mcp?: McpService;
   supportsInputForScope?: (scope: ConversationScope, input: ModelInputType) => boolean;
   supportsInputForThread?: (threadId: string, input: ModelInputType) => boolean;
   supportsToolResultImagesForThread?: (threadId: string) => boolean;

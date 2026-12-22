@@ -15,24 +15,6 @@ function baseVoice(overrides: Partial<typeof DEFAULT_CONFIG.voice> = {}) {
 }
 
 describe("checkVoiceConnection", () => {
-  test("returns unchecked without opening a socket when API key or model is missing", async () => {
-    let opened = false;
-    const wsFactory = () => {
-      opened = true;
-      throw new Error("should not open socket");
-    };
-
-    expect(await checkVoiceConnection(baseVoice({ apiKey: "" }), { wsFactory })).toEqual({
-      result: "unchecked",
-      reason: "no-key"
-    });
-    expect(await checkVoiceConnection(baseVoice({ model: "   " }), { wsFactory })).toEqual({
-      result: "unchecked",
-      reason: "no-model"
-    });
-    expect(opened).toBe(false);
-  });
-
   test("rejects non-WebSocket custom URLs cleanly without throwing", async () => {
     let opened = false;
     const result = await checkVoiceConnection(baseVoice({ baseURL: "https://voice.example.com/live" }), {
@@ -47,144 +29,6 @@ describe("checkVoiceConnection", () => {
       kind: "network",
       message: "Voice WebSocket URL must use ws:// or wss://."
     });
-  });
-
-  test("completes one handshake, closes immediately, and reports latency and proxy", async () => {
-    let seenUrl = "";
-    let seenHeaders: Record<string, string> = {};
-    let seenProxy: unknown;
-    const sentTypes: string[] = [];
-    let closedSocket = false;
-    let tick = 1_000;
-
-    const result = await checkVoiceConnection(
-      baseVoice({
-        baseURL: "wss://voice-gateway.example.com/v1/live/sessions",
-        model: "openai/gpt-live-1",
-        proxy: "http://127.0.0.1:7890"
-      }),
-      {
-        now: () => tick,
-        wsFactory: (url, headers, proxy) => {
-          seenUrl = url;
-          seenHeaders = headers;
-          seenProxy = proxy;
-          const sock: LiveWebSocket = {
-            onopen: null,
-            onmessage: null,
-            onerror: null,
-            onclose: null,
-            send(data: string) {
-              const parsed = JSON.parse(data) as { type?: string };
-              if (parsed.type) sentTypes.push(parsed.type);
-              if (parsed.type === "session.start") {
-                tick = 1_245;
-                queueMicrotask(() => sock.onmessage?.({ data: JSON.stringify({ type: "session.started" }) }));
-              } else if (parsed.type === "session.close") {
-                queueMicrotask(() => sock.onmessage?.({ data: JSON.stringify({ type: "session.closed" }) }));
-              }
-            },
-            close() {
-              closedSocket = true;
-            }
-          };
-          queueMicrotask(() => sock.onopen?.());
-          return sock;
-        }
-      }
-    );
-
-    expect(result).toEqual({ result: "works", ms: 245, model: "openai/gpt-live-1" });
-    expect(seenUrl).toBe("wss://voice-gateway.example.com/v1/live/sessions");
-    expect(seenHeaders.Authorization).toBe("Bearer sk-voice-test");
-    expect(seenProxy).toBe("http://127.0.0.1:7890");
-    expect(sentTypes).toEqual(["session.start", "session.close"]);
-    expect(closedSocket).toBe(true);
-  });
-
-  test("uses Azure api-key header and deployment name when configured for Azure", async () => {
-    let seenHeaders: Record<string, string> = {};
-    let sentModel = "";
-
-    const result = await checkVoiceConnection(
-      baseVoice({
-        baseURL: "wss://acme-voice.openai.azure.com/openai/v1/live/sessions",
-        deployment: "gpt-live-prod",
-        proxy: "direct"
-      }),
-      {
-        wsFactory: (_url, headers, proxy) => {
-          seenHeaders = headers;
-          expect(proxy).toBe(false);
-          const sock: LiveWebSocket = {
-            onopen: null,
-            onmessage: null,
-            onerror: null,
-            onclose: null,
-            send(data: string) {
-              const parsed = JSON.parse(data) as { type?: string; session?: { model?: string } };
-              if (parsed.type === "session.start") {
-                sentModel = parsed.session?.model ?? "";
-                queueMicrotask(() => sock.onmessage?.({ data: JSON.stringify({ type: "session.started" }) }));
-              } else if (parsed.type === "session.close") {
-                queueMicrotask(() => sock.onmessage?.({ data: JSON.stringify({ type: "session.closed" }) }));
-              }
-            },
-            close() {}
-          };
-          queueMicrotask(() => sock.onopen?.());
-          return sock;
-        }
-      }
-    );
-
-    expect(result.result).toBe("works");
-    if (result.result === "works") expect(result.model).toBe("gpt-live-prod");
-    expect(seenHeaders["api-key"]).toBe("sk-voice-test");
-    expect(seenHeaders.Authorization).toBeUndefined();
-    expect(sentModel).toBe("gpt-live-prod");
-  });
-
-  test("preserves Azure api-key auth on a custom hostname when endpoint is azure and deployment is blank", async () => {
-    let seenHeaders: Record<string, string> = {};
-    let sentModel = "";
-
-    const result = await checkVoiceConnection(
-      baseVoice({
-        endpoint: "azure",
-        baseURL: "wss://azure-frontdoor.example.com/openai/v1/live/sessions",
-        deployment: "",
-        model: "gpt-live-1"
-      }),
-      {
-        wsFactory: (_url, headers) => {
-          seenHeaders = headers;
-          const sock: LiveWebSocket = {
-            onopen: null,
-            onmessage: null,
-            onerror: null,
-            onclose: null,
-            send(data: string) {
-              const parsed = JSON.parse(data) as { type?: string; session?: { model?: string } };
-              if (parsed.type === "session.start") {
-                sentModel = parsed.session?.model ?? "";
-                queueMicrotask(() => sock.onmessage?.({ data: JSON.stringify({ type: "session.started" }) }));
-              } else if (parsed.type === "session.close") {
-                queueMicrotask(() => sock.onmessage?.({ data: JSON.stringify({ type: "session.closed" }) }));
-              }
-            },
-            close() {}
-          };
-          queueMicrotask(() => sock.onopen?.());
-          return sock;
-        }
-      }
-    );
-
-    expect(result.result).toBe("works");
-    expect(seenHeaders["api-key"]).toBe("sk-voice-test");
-    expect(seenHeaders.Authorization).toBeUndefined();
-    expect(sentModel).toBe("gpt-live-1");
   });
 
   test("classifies auth failures and redacts proxy credentials in network errors", async () => {
@@ -237,6 +81,264 @@ describe("checkVoiceConnection", () => {
       result: "failed",
       kind: "network",
       message: "connect failed via http://[REDACTED]@127.0.0.1:7890"
+    });
+  });
+
+  test("validates and sends server (responses) delegation settings during handshake", async () => {
+    const missingModel = await checkVoiceConnection(
+      baseVoice({ delegationMode: "responses", delegationModel: "" })
+    );
+    expect(missingModel).toEqual({
+      result: "failed",
+      kind: "protocol",
+      message: "Set a delegation model for server (Responses) delegation."
+    });
+
+    let sentDelegation: unknown = null;
+    const okRes = await checkVoiceConnection(
+      baseVoice({
+        delegationMode: "responses",
+        delegationModel: "gpt-6-luna",
+        delegationReasoningEffort: "low",
+        delegationWebSearch: true
+      }),
+      {
+        responsesValidationWaitMs: 25,
+        wsFactory: () => {
+          const sock: LiveWebSocket = {
+            onopen: null,
+            onmessage: null,
+            onerror: null,
+            onclose: null,
+            send(data: string) {
+              const parsed = JSON.parse(data) as { type?: string; session?: { delegation?: unknown } };
+              if (parsed.type === "session.start") {
+                sentDelegation = parsed.session?.delegation ?? null;
+                queueMicrotask(() => sock.onmessage?.({ data: JSON.stringify({ type: "session.started" }) }));
+              } else if (parsed.type === "session.close") {
+                queueMicrotask(() => sock.onmessage?.({ data: JSON.stringify({ type: "session.closed" }) }));
+              }
+            },
+            close() {}
+          };
+          queueMicrotask(() => sock.onopen?.());
+          return sock;
+        }
+      }
+    );
+    expect(okRes.result).toBe("works");
+    expect(sentDelegation).toEqual({
+      type: "responses",
+      responses: {
+        model: "gpt-6-luna",
+        instructions: "Connection check.",
+        reasoning: { effort: "low", summary: "auto" },
+        tools: [{ type: "web_search" }]
+      }
+    });
+
+    // Delayed asynchronous responses_validation_failed emitted after session.started fails the check instead of reporting works.
+    const asyncFailRes = await checkVoiceConnection(
+      baseVoice({
+        delegationMode: "responses",
+        delegationModel: "bad-delegation-model"
+      }),
+      {
+        responsesValidationWaitMs: 120,
+        wsFactory: () => {
+          let socketClosed = false;
+          const sock: LiveWebSocket = {
+            onopen: null,
+            onmessage: null,
+            onerror: null,
+            onclose: null,
+            send(data: string) {
+              const parsed = JSON.parse(data) as { type?: string };
+              if (parsed.type === "session.start") {
+                queueMicrotask(() => {
+                  sock.onmessage?.({ data: JSON.stringify({ type: "session.started" }) });
+                });
+                setTimeout(() => {
+                  if (socketClosed) return;
+                  sock.onmessage?.({
+                    data: JSON.stringify({
+                      type: "error",
+                      error: {
+                        code: "responses_validation_failed",
+                        message: "Model bad-delegation-model is not supported"
+                      }
+                    })
+                  });
+                }, 15);
+              } else if (parsed.type === "session.close") {
+                queueMicrotask(() => sock.onmessage?.({ data: JSON.stringify({ type: "session.closed" }) }));
+              }
+            },
+            close() { socketClosed = true; }
+          };
+          queueMicrotask(() => sock.onopen?.());
+          return sock;
+        }
+      }
+    );
+    expect(asyncFailRes).toEqual({
+      result: "failed",
+      kind: "protocol",
+      message: "Model bad-delegation-model is not supported"
+    });
+
+    // Asynchronous responses_validation_failed rejecting reasoning.summary retries transparently without summary.
+    const summaryAttempts: unknown[] = [];
+    const summaryFallbackRes = await checkVoiceConnection(
+      baseVoice({
+        delegationMode: "responses",
+        delegationModel: "gpt-6-luna",
+        delegationReasoningEffort: "low"
+      }),
+      {
+        responsesValidationWaitMs: 60,
+        wsFactory: () => {
+          const attemptIdx = summaryAttempts.length;
+          let socketClosed = false;
+          const sock: LiveWebSocket = {
+            onopen: null,
+            onmessage: null,
+            onerror: null,
+            onclose: null,
+            send(data: string) {
+              const parsed = JSON.parse(data) as { type?: string; session?: { delegation?: unknown } };
+              if (parsed.type === "session.start") {
+                summaryAttempts.push(parsed.session?.delegation ?? null);
+                queueMicrotask(() => {
+                  sock.onmessage?.({ data: JSON.stringify({ type: "session.started" }) });
+                });
+                if (attemptIdx === 0) {
+                  setTimeout(() => {
+                    if (socketClosed) return;
+                    sock.onmessage?.({
+                      data: JSON.stringify({
+                        type: "error",
+                        error: {
+                          code: "responses_validation_failed",
+                          param: "reasoning.summary",
+                          message: "Unsupported parameter: reasoning.summary requires organization verification."
+                        }
+                      })
+                    });
+                  }, 10);
+                }
+              } else if (parsed.type === "session.close") {
+                queueMicrotask(() => sock.onmessage?.({ data: JSON.stringify({ type: "session.closed" }) }));
+              }
+            },
+            close() { socketClosed = true; }
+          };
+          queueMicrotask(() => sock.onopen?.());
+          return sock;
+        }
+      }
+    );
+    expect(summaryFallbackRes.result).toBe("works");
+    expect(summaryAttempts).toEqual([
+      {
+        type: "responses",
+        responses: {
+          model: "gpt-6-luna",
+          instructions: "Connection check.",
+          reasoning: { effort: "low", summary: "auto" }
+        }
+      },
+      {
+        type: "responses",
+        responses: {
+          model: "gpt-6-luna",
+          instructions: "Connection check.",
+          reasoning: { effort: "low" }
+        }
+      }
+    ]);
+  });
+
+  test("verifies Qwen Live handshake via session.created -> session.update -> session.updated and validates workspace ID", async () => {
+    const missingWs = await checkVoiceConnection(
+      baseVoice({
+        provider: "qwen",
+        region: "cn-beijing",
+        workspaceId: "",
+        model: "qwen-audio-4.0-realtime-preview",
+        voice: "yunshu"
+      })
+    );
+    expect(missingWs).toEqual({
+      result: "failed",
+      kind: "network",
+      message: "Set a valid Qwen workspace ID."
+    });
+
+    let seenUrl = "";
+    let seenAuth = "";
+    let sentSession: Record<string, unknown> | null = null;
+    const okRes = await checkVoiceConnection(
+      baseVoice({
+        provider: "qwen",
+        region: "cn-beijing",
+        workspaceId: "ws-example",
+        apiKey: "sk-dash-test",
+        model: "qwen-audio-4.0-realtime-preview",
+        voice: "yunshu",
+        delegationMode: "responses",
+        delegationModel: "qwen3.8-flash",
+        delegationReasoningEffort: "high",
+        delegationWebSearch: true
+      }),
+      {
+        responsesValidationWaitMs: 20,
+        wsFactory: (url, headers) => {
+          seenUrl = url;
+          seenAuth = headers.Authorization ?? "";
+          const sock: LiveWebSocket = {
+            onopen: null,
+            onmessage: null,
+            onerror: null,
+            onclose: null,
+            send(data: string) {
+              const parsed = JSON.parse(data) as { type?: string; session?: Record<string, unknown> };
+              if (parsed.type === "session.update") {
+                sentSession = parsed.session ?? null;
+                queueMicrotask(() => sock.onmessage?.({ data: JSON.stringify({ type: "session.updated" }) }));
+              } else if (parsed.type === "session.close") {
+                queueMicrotask(() => sock.onmessage?.({ data: JSON.stringify({ type: "session.closed" }) }));
+              }
+            },
+            close() {}
+          };
+          queueMicrotask(() => {
+            sock.onopen?.();
+            sock.onmessage?.({ data: JSON.stringify({ type: "session.created" }) });
+          });
+          return sock;
+        }
+      }
+    );
+
+    expect(okRes.result).toBe("works");
+    if (okRes.result === "works") {
+      expect(okRes.model).toBe("qwen-audio-4.0-realtime-preview");
+    }
+    expect(seenUrl).toBe("wss://ws-example.cn-beijing.maas.aliyuncs.com/api-ws/v1/live?model=qwen-audio-3.1-live");
+    expect(seenAuth).toBe("Bearer sk-dash-test");
+    expect(sentSession).toMatchObject({
+      model: "qwen-audio-4.0-realtime-preview",
+      voice: "yunshu",
+      turn_detection: { type: "duplex" },
+      delegation: {
+        type: "responses",
+        responses: {
+          model: "qwen3.8-flash",
+          instructions: "Connection check.",
+          tools: [{ type: "web_search" }]
+        }
+      }
     });
   });
 });

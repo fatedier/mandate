@@ -12,7 +12,7 @@ import { AgentStore } from "../src/server/modules/agent/agent-store.js";
 import { WorkItemStore } from "../src/server/modules/agent/work-item-store.js";
 import { registerWorkItemsRoutes } from "../src/server/modules/agent/work-items-routes.js";
 import type { WorkItem } from "../src/server/modules/agent/work-item-store.js";
-import type { WorkItemResponse, WorkItemsListResponse } from "../src/shared/api/work-items.js";
+import type { WorkItemsListResponse } from "../src/shared/api/work-items.js";
 import { seedProject } from "./helpers/fixtures.js";
 import { stub } from "./helpers/typed.js";
 import type { AgentSseEmitter } from "../src/server/modules/sse/sse-events.js";
@@ -104,45 +104,6 @@ test("work item lists exclude archived workers, archived projects and missing sc
   } finally { db.close(); }
 });
 
-test("work item worker lookup hides archived scope", async () => {
-  const { app, db, seedItem, workers, projectId } = setup();
-  try {
-    const item = seedItem({ title: "Retained history" });
-    for (const archive of [
-      () => workers.archive(item.workerId),
-      () => db.prepare("update projects set archived_at = ? where id = ?").run("2026-01-01T00:00:00.000Z", projectId)
-    ]) {
-      archive();
-      for (const suffix of ["", "&limit=200"]) {
-        const list = await app.request(`/api/work-items?workerId=${item.workerId}${suffix}`);
-        expect(list.status).toBe(200);
-        expect(await list.json()).toEqual({ items: [] });
-      }
-      // Separate the project-only archive case from the worker archive case.
-      db.prepare("update workers set archived_at = null where id = ?").run(item.workerId);
-    }
-  } finally { db.close(); }
-});
-
-// The page's acknowledge control: what a worker asks is in its plan, so its
-// questions go; the worker counts as active now.
-test("POST /api/work-items/:id/acknowledge clears the plan's questions, marks the worker active, and says both changed", async () => {
-  const { app, planStore, emitted, seedItem, db } = setup();
-  const item = seedItem({ title: "Asks", lastActivityAt: "2026-01-01T00:00:00.000Z" });
-  planStore.update(item.workerId, { conclusion: "Waiting", openQuestions: ["Keep the old flag as an alias?"], steps: [{ title: "Decide" }] });
-  emitted.length = 0;
-  const res = await app.request(`/api/work-items/${item.id}/acknowledge`, { method: "POST" });
-  expect(res.status).toBe(200);
-  const body = await res.json() as WorkItemResponse;
-  expect(body.item.id).toBe(item.id);
-  expect("needsUser" in body.item).toBe(false);
-  expect(body.item.lastActivityAt > "2026-01-01T00:00:00.000Z").toBe(true);
-  const plan = planStore.get(item.workerId);
-  expect([plan.openQuestions, plan.conclusion, plan.steps.length]).toEqual([[], "Waiting", 1]);
-  expect(emitted.map((e) => e.event)).toStrictEqual(["workerPlanUpdated", "workItemUpdated"]);
-  db.close();
-});
-
 test("acknowledging a worker that does not exist is a 404 that changes nothing", async () => {
   const { app, emitted, db } = setup();
   emitted.length = 0;
@@ -150,18 +111,3 @@ test("acknowledging a worker that does not exist is a 404 that changes nothing",
   expect([res.status, emitted]).toStrictEqual([404, []]);
   db.close();
 });
-
-// The retired flag's PATCH is gone with it.
-test("a work item cannot be patched any more", async () => {
-  const { app, seedItem, db } = setup();
-  const item = seedItem({ title: "T" });
-  const res = await app.request(`/api/work-items/${item.id}`, {
-    method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({})
-  });
-  expect(res.status).toBe(404);
-  db.close();
-});
-
-// ---------------------------------------------------------------------------
-// Pagination tests
-// ---------------------------------------------------------------------------

@@ -1,7 +1,9 @@
-import type { z } from "zod";
+import { z } from "zod";
 import { ToolDispatcher, ToolRegistry, type ToolDefinition } from "../agent/tool-registry.js";
+import { sanitizeToolJsonSchema } from "../agent/tool-set.js";
 import type { WrappedDispatcher } from "../../runtime/scope.js";
 import { isRecord } from "../../../shared/guards.js";
+import type { VoiceResponsesToolSpec } from "./voice-front.js";
 import {
   HANDOFF_TOOL_DESCRIPTION,
   HANDOFF_TOOL_NAME
@@ -9,6 +11,7 @@ import {
 import {
   voiceHandoffParams,
   voiceReadonlyAlarmsParams,
+  voiceReadonlyBookmarksParams,
   voiceReadonlyCalendarParams,
   voiceReadonlyCanvasParams,
   voiceReadonlyMemoryParams,
@@ -21,8 +24,6 @@ import {
 
 /** Standalone read-only tools permitted inside Layer 2 (strict read/write split). */
 export const VOICE_READONLY_STANDALONE_TOOLS: ReadonlySet<string> = new Set([
-  "waiting_on_you",
-  "read_plan",
   "chat_history",
   "web_search",
   "web_fetch"
@@ -48,6 +49,11 @@ const READONLY_MULTI_ACTION_SPECS: Record<
     description: "Read calendar entries by id or date range (read-only).",
     parameters: voiceReadonlyCalendarParams
   },
+  bookmarks: {
+    allowedActions: new Set(["list", "read"]),
+    description: "List or read the user's saved bookmarks (replies, canvases, threads, tasks) (read-only).",
+    parameters: voiceReadonlyBookmarksParams
+  },
   canvas: {
     allowedActions: new Set(["read", "outline"]),
     description: "Read a canvas or inspect its outline (read-only).",
@@ -64,8 +70,8 @@ const READONLY_MULTI_ACTION_SPECS: Record<
     parameters: voiceReadonlyMemoryParams
   },
   workers: {
-    allowedActions: new Set(["list", "status", "read"]),
-    description: "List active workers, check a worker's status, or read recent messages from a worker thread (read-only).",
+    allowedActions: new Set(["list", "status", "read", "plan"]),
+    description: "List active workers, check a worker's status, read recent messages from a worker thread, or read a worker's plan (read-only).",
     parameters: voiceReadonlyWorkersParams
   },
   alarms: {
@@ -107,6 +113,7 @@ export function buildVoiceAssistantTools(deps: BuildVoiceAssistantToolsDeps): {
 } {
   const now = deps.now ?? (() => Date.now());
   const recentHandoffs = new Map<string, { at: number; result: VoiceHandoffSubmitResult }>();
+  const inFlightHandoffs = new Map<string, Promise<VoiceHandoffSubmitResult>>();
   const personalByName = new Map(deps.personalTools.map((t) => [t.name, t]));
   const allowedTools: ToolDefinition[] = [];
 
@@ -136,11 +143,15 @@ export function buildVoiceAssistantTools(deps: BuildVoiceAssistantToolsDeps): {
   }
 
   // 2. Standalone read-only tools (reuse each tool's already-cataloged schema)
+  const standaloneDescriptionOverrides: Readonly<Record<string, string>> = {
+    web_fetch: "Read a web page (http or https). Returns its main text as Markdown; for longer pages, pass offset to read on."
+  };
   for (const name of VOICE_READONLY_STANDALONE_TOOLS) {
     const base = personalByName.get(name);
     if (!base) continue;
     allowedTools.push({
       ...base,
+      ...(standaloneDescriptionOverrides[name] ? { description: standaloneDescriptionOverrides[name] } : {}),
       handler: async (args, ctx) => {
         const forwarded = await deps.personalDispatcher.dispatch({ toolCallId: `voice_${name}`, toolName: name, args }, ctx);
         if (forwarded.isError) throw new Error(forwarded.error ?? `${name} failed`);
@@ -166,12 +177,27 @@ export function buildVoiceAssistantTools(deps: BuildVoiceAssistantToolsDeps): {
       if (existing && t - existing.at <= HANDOFF_DEDUPE_WINDOW_MS) {
         return { ...existing.result, deduplicated: true };
       }
-      const result = await deps.onHandoff({
-        request,
-        ...(args.context?.trim() ? { context: args.context.trim() } : {})
-      });
-      recentHandoffs.set(key, { at: t, result });
-      return result;
+      const pending = inFlightHandoffs.get(key);
+      if (pending) {
+        const result = await pending;
+        return { ...result, deduplicated: true };
+      }
+      const submission = Promise.resolve(
+        deps.onHandoff({
+          request,
+          ...(args.context?.trim() ? { context: args.context.trim() } : {})
+        })
+      );
+      inFlightHandoffs.set(key, submission);
+      try {
+        const result = await submission;
+        recentHandoffs.set(key, { at: now(), result });
+        return result;
+      } finally {
+        if (inFlightHandoffs.get(key) === submission) {
+          inFlightHandoffs.delete(key);
+        }
+      }
     }
   };
   allowedTools.push(handoffTool);
@@ -205,4 +231,58 @@ export function buildVoiceAssistantTools(deps: BuildVoiceAssistantToolsDeps): {
   };
 
   return { tools: allowedTools, dispatcher };
+}
+
+function sanitizeJsonSchemaForResponses(node: unknown): void {
+  if (!isRecord(node)) return;
+  delete node.$schema;
+  if (Array.isArray(node.anyOf)) {
+    for (const item of node.anyOf) sanitizeJsonSchemaForResponses(item);
+  }
+  if (Array.isArray(node.oneOf)) {
+    for (const item of node.oneOf) sanitizeJsonSchemaForResponses(item);
+  }
+  if (Array.isArray(node.allOf)) {
+    for (const item of node.allOf) sanitizeJsonSchemaForResponses(item);
+  }
+  if (isRecord(node.properties)) {
+    for (const prop of Object.values(node.properties)) {
+      sanitizeJsonSchemaForResponses(prop);
+    }
+  }
+  if (isRecord(node.items)) {
+    sanitizeJsonSchemaForResponses(node.items);
+  }
+}
+
+/** Converts Layer 2 read-only tools + `handoff_to_personal` into OpenAI
+ *  Responses API function tool schemas for server-side voice delegation. */
+export function buildVoiceResponsesToolSpecs(
+  tools: readonly ToolDefinition[],
+  opts: { omitLocalWebSearch?: boolean } = {}
+): VoiceResponsesToolSpec[] {
+  const specs: VoiceResponsesToolSpec[] = [];
+  for (const tool of tools) {
+    if (tool.available && !tool.available()) continue;
+    if (opts.omitLocalWebSearch && tool.name === "web_search") continue;
+    let parameters: Record<string, unknown> = { type: "object", properties: {} };
+    try {
+      const raw = z.toJSONSchema(tool.parameters, { unrepresentable: "any" });
+      if (isRecord(raw) && raw.type === "object") {
+        sanitizeJsonSchemaForResponses(raw);
+        sanitizeToolJsonSchema(raw);
+        if (!isRecord(raw.properties)) raw.properties = {};
+        parameters = raw;
+      }
+    } catch {
+      parameters = { type: "object", properties: {} };
+    }
+    specs.push({
+      type: "function",
+      name: tool.name,
+      description: tool.description,
+      parameters
+    });
+  }
+  return specs;
 }

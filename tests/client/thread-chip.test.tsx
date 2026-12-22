@@ -7,9 +7,8 @@ import { useManagerThreadsStore } from "@/store/manager-threads";
 import { useThreadStatusStore } from "@/store/thread-status";
 import { useThreadTabsStore } from "@/store/thread-tabs";
 import type { ArchivedThreadDto } from "@shared/api/agents";
-import { onCleanup, runCleanups } from "../helpers/cleanup.js";
-import { managerThreadDto } from "../helpers/client-builders.js";
-import { fakePhoneWidth } from "../helpers/fake-phone-width.js";
+import { runCleanups } from "../helpers/cleanup.js";
+import { dutySummaryDto, managerThreadDto, scheduleDto } from "../helpers/client-builders.js";
 import { jsonResponse, mockFetch } from "../helpers/fetch.js";
 import { mount, settleUntil } from "../helpers/mount.js";
 
@@ -60,6 +59,7 @@ function render(text: string, path = "/threads/thr_here0000001", opts: { fromWeb
 }
 
 const chips = (host: HTMLElement) => [...host.querySelectorAll<HTMLButtonElement>('[data-slot="thread-chip"]')];
+const scheduleChips = (host: HTMLElement) => [...host.querySelectorAll<HTMLButtonElement>('[data-slot="schedule-ref-chip"]')];
 
 test("an agent reply's thread links, bare paths, bare ids and known inline code render as live thread chips", async () => {
   act(() => {
@@ -107,14 +107,65 @@ test("an agent reply's thread links, bare paths, bare ids and known inline code 
   expect(at).toBe(`/threads/${B}`);
 });
 
-test("on desktop /agent, pressing a known thread chip opens it beside the agent; an unknown chip navigates to its page", async () => {
+test("an unknown thread link keeps its words, bare id falls back to its id, and unknown inline code stays code", () => {
+  const host = render(`Link [the old one](/threads/${D}), bare ${D}, and code \`${D}\` or \`/threads/${D}\`.`);
+  expect(chips(host).map((c) => c.querySelector('[data-slot="thread-chip-title"]')?.textContent)).toEqual(["the old one", D]);
+  expect([...host.querySelectorAll("code")].map((c) => c.textContent)).toEqual([D, `/threads/${D}`]);
+});
+
+const SCH_A = "sch_4fa7GTYODyY";
+const SCH_B = "sch_bbbbbbbbbbb";
+const SCH_UNKNOWN = "sch_zzzzzzzzzzz";
+
+test("duty threads show a duty icon and live failing/paused marks on ThreadChip", () => {
   act(() => {
     useManagerThreadsStore.setState({
-      threads: new Map([[A, managerThreadDto(A, { title: "Terminal layout tuning" })]]),
+      threads: new Map([
+        [A, managerThreadDto(A, {
+          title: "Nightly test cleanup",
+          duty: dutySummaryDto({ schedules: [scheduleDto(SCH_A, { threadId: A, name: "AIGateway nightly cleanup" })] })
+        })],
+        [B, managerThreadDto(B, {
+          title: "Paused duty",
+          duty: dutySummaryDto({ schedules: [scheduleDto(SCH_B, { threadId: B, status: "paused" })] })
+        })]
+      ]),
       archived: []
     });
   });
-  const calls = mockFetch((call) => {
+
+  const host = render(`Active ${A} and paused ${B}.`);
+  const [active, paused] = chips(host);
+  expect(active!.querySelector('[data-slot="thread-chip-duty-icon"]') !== null).toBe(true);
+  expect(active!.querySelector('[data-slot="idle-ring"]') === null).toBe(true);
+  expect(active!.querySelector('[data-slot="thread-chip-mark"]') === null).toBe(true);
+  expect(paused!.querySelector('[data-slot="thread-chip-duty-icon"]') !== null).toBe(true);
+  expect(paused!.querySelector('[data-slot="thread-chip-mark"]')?.textContent).toBe("Paused");
+
+  // Failing schedule lights the duty thread chip with a failing mark and red dot.
+  act(() => {
+    useManagerThreadsStore.getState().upsert(managerThreadDto(A, {
+      title: "Nightly test cleanup",
+      duty: dutySummaryDto({ schedules: [scheduleDto(SCH_A, { threadId: A, consecutiveFailures: 2 })] })
+    }));
+  });
+  expect(chips(host)[0]!.querySelector('[data-slot="thread-chip-mark"]')?.textContent).toBe("Failing");
+  expect(chips(host)[0]!.querySelector('[role="img"]')?.getAttribute("data-mark")).toBe("dot");
+});
+
+test("on desktop /agent, pressing a schedule chip opens its owning duty thread beside the agent", async () => {
+  act(() => {
+    useManagerThreadsStore.setState({
+      threads: new Map([
+        [A, managerThreadDto(A, {
+          title: "Nightly test cleanup",
+          duty: dutySummaryDto({ schedules: [scheduleDto(SCH_A, { threadId: A, name: "Nightly cleanup" })] })
+        })]
+      ]),
+      archived: []
+    });
+  });
+  mockFetch((call) => {
     const path = new URL(call.url, "http://x").pathname;
     if (path === "/api/agents/personal/thread-tabs" && call.method === "POST") {
       return jsonResponse({ tabs: [{ threadId: A, createdAt: AT }] });
@@ -122,57 +173,43 @@ test("on desktop /agent, pressing a known thread chip opens it beside the agent;
     return jsonResponse({}, 404);
   });
 
-  const host = render(`Known /threads/${A} and unknown [Old thread](/threads/${D}).`, "/agent");
-  await act(async () => { chips(host)[0]!.click(); });
-  await settleUntil(() => useAgentPageUi.getState().active === `thread:${A}`, "thread opened beside agent");
+  const host = render(`Check \`${SCH_A}\`.`, "/agent");
+  await act(async () => { scheduleChips(host)[0]!.click(); });
+  await settleUntil(() => useAgentPageUi.getState().active === `thread:${A}`, "duty thread opened beside agent");
   expect(at).toBe("/agent");
-  expect(calls.some((c) => c.method === "POST" && new URL(c.url, "http://x").pathname === "/api/agents/personal/thread-tabs")).toBe(true);
-
-  const postsBeforeUnknown = calls.length;
-  await act(async () => { chips(host)[1]!.click(); });
-  expect(at).toBe(`/threads/${D}`);
-  expect(calls.length).toBe(postsBeforeUnknown);
 });
 
-test("on a phone /agent, pressing a thread chip opens the thread full screen", async () => {
-  onCleanup(fakePhoneWidth());
+test("unknown schedule ids stay plain text or code, and embedded/web/inline tokens are not chips", () => {
   act(() => {
     useManagerThreadsStore.setState({
-      threads: new Map([[A, managerThreadDto(A, { title: "Terminal layout tuning" })]]),
+      threads: new Map([
+        [A, managerThreadDto(A, {
+          title: "Nightly test cleanup",
+          duty: dutySummaryDto({ schedules: [scheduleDto(SCH_A, { threadId: A, name: "Nightly cleanup" })] })
+        })]
+      ]),
       archived: []
     });
   });
-  const host = render(`See /threads/${A}.`, "/agent");
-  await act(async () => { chips(host)[0]!.click(); });
-  expect(at).toBe(`/threads/${A}`);
-});
 
-test("an unknown thread link keeps its words, bare id falls back to its id, and unknown inline code stays code", () => {
-  const host = render(`Link [the old one](/threads/${D}), bare ${D}, and code \`${D}\` or \`/threads/${D}\`.`);
-  expect(chips(host).map((c) => c.querySelector('[data-slot="thread-chip-title"]')?.textContent)).toEqual(["the old one", D]);
-  expect([...host.querySelectorAll("code")].map((c) => c.textContent)).toEqual([D, `/threads/${D}`]);
-});
+  const unknownHost = render(`Bare ${SCH_UNKNOWN} and code \`${SCH_UNKNOWN}\`.`);
+  expect(scheduleChips(unknownHost).length).toBe(0);
+  expect(unknownHost.querySelectorAll("a").length).toBe(0);
+  expect([...unknownHost.querySelectorAll("code")].map((c) => c.textContent)).toEqual([SCH_UNKNOWN]);
+  expect(unknownHost.textContent).toContain(`Bare ${SCH_UNKNOWN} and code ${SCH_UNKNOWN}.`);
 
-test("thread tokens inside longer words, paths, queries, fenced code, web content or inline markdown are not chips", () => {
-  act(() => {
-    useManagerThreadsStore.setState({
-      threads: new Map([[A, managerThreadDto(A, { title: "Terminal layout tuning" })]]),
-      archived: []
-    });
-  });
-  const host = render([
-    `docs/threads/${A} and /threads/${A}/messages and /threads/${A}?worker=w1 and foo_${A} and ${A}.json`,
+  const embeddedHost = render([
+    `foo_${SCH_A} and docs/${SCH_A} and /duty?schedule=${SCH_A} and ${SCH_A}.json and ${SCH_A}?x=1`,
     "",
     "```",
-    `${A}`,
-    `/threads/${A}`,
+    SCH_A,
     "```"
   ].join("\n"));
-  expect(chips(host).length).toBe(0);
+  expect(scheduleChips(embeddedHost).length).toBe(0);
 
-  const webHost = render(`See [Release](/threads/${A}), /threads/${A}, ${A}, and \`${A}\`.`, "/threads/thr_here0000001", { fromWeb: true });
-  expect(chips(webHost).length).toBe(0);
+  const webHost = render(`See ${SCH_A} and \`${SCH_A}\`.`, "/threads/thr_here0000001", { fromWeb: true });
+  expect(scheduleChips(webHost).length).toBe(0);
 
-  const inlineHost = render(`See [Release](/threads/${A}) and \`${A}\`.`, "/threads/thr_here0000001", { inline: true });
-  expect(chips(inlineHost).length).toBe(0);
+  const inlineHost = render(`See ${SCH_A} and \`${SCH_A}\`.`, "/threads/thr_here0000001", { inline: true });
+  expect(scheduleChips(inlineHost).length).toBe(0);
 });

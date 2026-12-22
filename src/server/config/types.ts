@@ -2,11 +2,15 @@ import type {
   AcpProviderConfig,
   AgentModelSelection,
   ModelCapabilitySettings,
+  ModelKind,
+  ModelProtocol,
   ReasoningEffort,
   ServiceTier,
-  VoiceEndpointMode
+  VoiceDelegationMode,
+  VoiceEndpointMode,
+  VoiceProviderType,
+  VoiceQwenRegion
 } from "../../shared/settings.js";
-import type { LogLevel } from "../platform/logger.js";
 import type { RetentionPolicy } from "../platform/db/retention.js";
 import type { ProviderBilling } from "../../shared/api/pricing.js";
 
@@ -27,6 +31,7 @@ export interface ProviderConfig {
   serviceTier?: string;
   billing?: ProviderBilling;
   acp?: AcpProviderConfig;
+  quotaPauseBelowPercent?: number;
   models: ModelCapabilityConfig[];
 }
 
@@ -38,12 +43,12 @@ export interface ResolvedProviderConfig {
   modelRef: string;
   reasoningEffort: ReasoningEffort;
   supportsReasoning?: boolean;
-  /** A custom provider's model on a non-default API. */
-  protocol?: "chat" | "messages";
+  /** A model's explicit wire protocol override (`openai-compatible` or `cindy`). */
+  protocol?: ModelProtocol;
   /** The API the model speaks (absent only for an unresolved selection). */
   api?: LlmApi;
-  /** A decision model (see ModelCapabilitySettings.kind). */
-  kind?: "decision";
+  /** Non-chat model kind (see ModelCapabilitySettings.kind). */
+  kind?: ModelKind;
   baseURL: string;
   proxy?: string;
   organizationId: string;
@@ -64,9 +69,11 @@ export interface MemoryConfig {
 export type RetentionConfig = RetentionPolicy;
 
 /** The routes a model chain can be set for; each is the default's unless it
- *  has its own, except two: unset, a subagent runs on the route of the agent
- *  that started it, and a page subagent (page updates) as subagents do. */
-export type AgentRoute = "manager" | "worker" | "personal" | "voiceAssistant" | "dream" | "extraction" | "subagent" | "page" | "skillReview";
+ *  has its own, except: `extraction` inherits `fast` when unset, and `page`
+ *  inherits `fast` when `fast` is set (else Personal agent's route). General
+ *  subagents always inherit the asking agent's route, and skill review / tidy
+ *  jobs always run on the `dream` route. */
+export type AgentRoute = "manager" | "worker" | "personal" | "voiceAssistant" | "dream" | "fast";
 
 /** One place notifications go: a kind's own values (a secret among them)
  *  under a name the user gave it. A kind this build lacks is kept as the
@@ -97,6 +104,38 @@ export interface RuntimeConfig {
   sseHeartbeatMs: number;
 }
 
+export interface OpenAiVoiceProfileConfig {
+  endpoint: VoiceEndpointMode;
+  apiKey: string;
+  model: string;
+  voice: string;
+  baseURL: string;
+  deployment: string;
+  proxy: string;
+  delegationMode: VoiceDelegationMode;
+  delegationModel: string;
+  delegationReasoningEffort: ReasoningEffort;
+  delegationWebSearch: boolean;
+}
+
+export interface QwenVoiceProfileConfig {
+  region: VoiceQwenRegion;
+  workspaceId: string;
+  baseURL: string;
+  apiKey: string;
+  model: string;
+  voice: string;
+  proxy: string;
+  delegationMode: VoiceDelegationMode;
+  delegationModel: string;
+  delegationWebSearch: boolean;
+}
+
+export interface VoiceProfilesConfig {
+  openai: OpenAiVoiceProfileConfig;
+  qwen: QwenVoiceProfileConfig;
+}
+
 export interface Config {
   port: number;
   host: string;
@@ -106,13 +145,6 @@ export interface Config {
   pollIntervalMs: number;
   captureLines: number;
   runtime: RuntimeConfig;
-  logging: {
-    level: LogLevel;
-    /** An error logged at debug also prints its stack. File only. */
-    stacks: boolean;
-    /** A failed model stream logs its part-by-part trace. File only. */
-    streamTrace: boolean;
-  };
   schedules: {
     /** false stops every schedule: no check runs, and none can be made or
      *  run. Read once at start, so an agent that rewrites the file cannot
@@ -134,6 +166,8 @@ export interface Config {
       modelFallbacks: AgentModelSelection[];
     };
     providers: Record<string, ProviderConfig>;
+    /** Explicit provider ordering from SQLite (survives JS numeric-key sorting). */
+    providerOrder?: string[];
     /** Price data refreshes daily unless turned off. */
     prices: { autoUpdate: boolean };
   };
@@ -159,109 +193,40 @@ export interface Config {
     dreamModel: AgentModelSelection;
     dreamModelFallbacks: AgentModelSelection[];
     dreamFallbacks: ResolvedProviderConfig[];
-    /** Memory extraction's route; unset, the default's. */
-    extractionModel: AgentModelSelection;
-    extractionModelFallbacks: AgentModelSelection[];
-    extractionFallbacks: ResolvedProviderConfig[];
-    /** The subagents' route. Resolved as the others are (the default's
-     *  chain while the file sets none: where switching it on starts), but run
-     *  only while `subagentRouteSet`; unset, a subagent runs on the route of the
-     *  agent that started it. */
-    subagentModel: AgentModelSelection;
-    subagentModelFallbacks: AgentModelSelection[];
-    subagentFallbacks: ResolvedProviderConfig[];
-    /** Whether the file sets the subagent route (subagentModel or
-     *  subagentModelFallbacks), read from the file alone: a route saved as the
-     *  default's own chain is set all the same. */
-    subagentRouteSet: boolean;
-    /** The page updates' route: Personal agent's page subagents. Resolved as the
-     *  others are, but run only while `pageRouteSet`; unset, a page subagent
-     *  runs as the other subagents do. */
-    pageModel: AgentModelSelection;
-    pageModelFallbacks: AgentModelSelection[];
-    pageFallbacks: ResolvedProviderConfig[];
-    /** Whether the file sets the page updates' route, read from the file alone. */
-    pageRouteSet: boolean;
-    /** The skill review's route: reviews of finished work an agent asked for.
-     *  Unset, it is the Dream's route (or the manager's, when only that is
-     *  set): a strong model, never the workers'. */
-    skillReviewModel: AgentModelSelection;
-    skillReviewModelFallbacks: AgentModelSelection[];
-    skillReviewFallbacks: ResolvedProviderConfig[];
-    /** Whether the file sets the skill review's route, read from the file alone. */
-    skillReviewRouteSet: boolean;
-    /** Decisions: the models Mandate asks for quick judgements (chat and
-     *  decision models mixed). Unset, an empty chain — never the default's —
-     *  and no use runs on it while `decisionsEnabled` is false. */
-    decisionsEnabled: boolean;
-    decisionsModel: AgentModelSelection;
-    decisionsModelFallbacks: AgentModelSelection[];
-    decisionsFallbacks: ResolvedProviderConfig[];
-    /** Manager request check's own route: while set it runs on it, else on Decisions
-     *  while Decisions is on (see managerRequestCheckChain). Unset, an empty chain. */
-    managerRequestCheckModel: AgentModelSelection;
-    managerRequestCheckModelFallbacks: AgentModelSelection[];
-    managerRequestCheckFallbacks: ResolvedProviderConfig[];
-    /** Whether the file sets Manager request check's own route, read from the file alone. */
-    managerRequestCheckRouteSet: boolean;
-    /** Whether manager request check runs: on unless the file switches it off. */
-    managerRequestCheckEnabled: boolean;
-    /** Manager stop check's own route, as Manager request check's (see managerStopCheckChain). */
-    managerStopCheckModel: AgentModelSelection;
-    managerStopCheckModelFallbacks: AgentModelSelection[];
-    managerStopCheckFallbacks: ResolvedProviderConfig[];
-    /** Whether the file sets Manager stop check's own route, read from the file alone. */
-    managerStopCheckRouteSet: boolean;
-    /** Whether manager stop check runs: off until the file switches it on. */
-    managerStopCheckEnabled: boolean;
-    /** Memory repeat check's own route, as Manager request check's (see memoryRepeatCheckChain). */
-    memoryRepeatCheckModel: AgentModelSelection;
-    memoryRepeatCheckModelFallbacks: AgentModelSelection[];
-    memoryRepeatCheckFallbacks: ResolvedProviderConfig[];
-    /** Whether the file sets Memory repeat check's own route, read from the file alone. */
-    memoryRepeatCheckRouteSet: boolean;
-    /** Whether memory repeat check runs: off until the file switches it on. */
-    memoryRepeatCheckEnabled: boolean;
+    /** Shared fast-tasks tier (memory extraction and page updates); unset, the default's. */
+    fastModel: AgentModelSelection;
+    fastModelFallbacks: AgentModelSelection[];
+    fastFallbacks: ResolvedProviderConfig[];
+    /** Whether the file sets the fast-tasks tier, read from the file alone. */
+    fastRouteSet: boolean;
+    /** Optional fast classifier tried first for quick judgements and screening.
+     *  Unset, empty — never inherits `models.default`. */
+    decisionModel: AgentModelSelection;
+    /** Optional fast non-ACP chat model (and fallbacks) used for quick-judgement
+     *  fallback and second-look reviews. Unset, empty — never inherits `models.default`
+     *  unless `judgementLlmFollowFast` is explicitly enabled. */
+    judgementLlmModel: AgentModelSelection;
+    judgementLlmModelFallbacks: AgentModelSelection[];
+    judgementLlmFallbacks: ResolvedProviderConfig[];
+    /** Whether Judgement LLM inherits Fast tasks (filtered to non-ACP chat models at low effort). */
+    judgementLlmFollowFast: boolean;
     /** Whether the tool-call review runs: off until the user turns it on. */
     toolReviewEnabled: boolean;
     /** The user's own rules for the review, in their words: the review and
      *  the agents read them as the user's. "" when none. */
     toolReviewRules: string;
-    /** The review's screen: its own route while set, else Decisions' chain
-     *  while Decisions is on (see toolReviewScreenChain). */
-    toolReviewScreenModel: AgentModelSelection;
-    toolReviewScreenModelFallbacks: AgentModelSelection[];
-    toolReviewScreenFallbacks: ResolvedProviderConfig[];
-    /** Whether the file sets the screen's own route, read from the file alone. */
-    toolReviewScreenRouteSet: boolean;
-    /** The review's second look: its own route's chat models while set, else
-     *  the chat models in Decisions' chain while Decisions is on. */
-    toolReviewSecondLookModel: AgentModelSelection;
-    toolReviewSecondLookModelFallbacks: AgentModelSelection[];
-    toolReviewSecondLookFallbacks: ResolvedProviderConfig[];
-    /** Whether the file sets the second look's own route, read from the file alone. */
-    toolReviewSecondLookRouteSet: boolean;
     manager: ResolvedProviderConfig;
     worker: ResolvedProviderConfig;
     personal: ResolvedProviderConfig;
     voiceAssistant: ResolvedProviderConfig;
     dream: ResolvedProviderConfig;
-    extraction: ResolvedProviderConfig;
-    subagent: ResolvedProviderConfig;
-    page: ResolvedProviderConfig;
-    skillReview: ResolvedProviderConfig;
-    decisions: ResolvedProviderConfig;
-    managerRequestCheck: ResolvedProviderConfig;
-    managerStopCheck: ResolvedProviderConfig;
-    memoryRepeatCheck: ResolvedProviderConfig;
-    toolReviewScreen: ResolvedProviderConfig;
-    toolReviewSecondLook: ResolvedProviderConfig;
+    fast: ResolvedProviderConfig;
+    decision: ResolvedProviderConfig;
+    judgementLlm: ResolvedProviderConfig;
     compressionThresholdTokens: number;
-    /** Idle compaction: on unless the file says false; how
-     *  many minutes before a thread's cache expires (1–59, default 5); the
-     *  smallest context it compacts (at least 1,000, default 200,000). */
+    /** Idle compaction: on unless the file says false; the smallest context it
+     *  compacts (at least 1,000, default 200,000). */
     idleCompactionEnabled: boolean;
-    idleCompactionLeadMinutes: number;
     idleCompactionMinTokens: number;
     /** The personal agent's name; "" until the user names it. */
     personalAgentName: string;
@@ -287,19 +252,24 @@ export interface Config {
     channels: NotificationChannelConfig[];
   };
   voice: {
-    provider: string;
+    provider: VoiceProviderType;
     providerName: string;
-    providerType: string;
+    providerType: VoiceProviderType;
     endpoint: VoiceEndpointMode;
+    region: VoiceQwenRegion;
+    workspaceId: string;
     apiKey: string;
     model: string;
     voice: string;
     language: string;
-    idleTimeoutMs: number;
     maxSessionMs: number;
-    contextMessageCount: number;
     baseURL: string;
     deployment: string;
     proxy: string;
+    delegationMode: VoiceDelegationMode;
+    delegationModel: string;
+    delegationReasoningEffort: ReasoningEffort;
+    delegationWebSearch: boolean;
+    profiles: VoiceProfilesConfig;
   };
 }

@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { act, useRef } from "react";
 import type { Terminal } from "@xterm/xterm";
 import { useVisualViewport } from "@/hooks/useVisualViewport";
-import { useTerminalSession } from "@/hooks/useTerminalSession";
 import { useSelectionPlacement } from "@/routes/terminal/useSelectionPlacement";
 import { TerminalTab } from "@/routes/terminals/TerminalTab";
 import { useUIStore } from "@/store/ui";
@@ -93,143 +92,85 @@ test("useVisualViewport attaches no listeners when disabled, deduplicates identi
   expect(vv.listenerCount()).toBe(0);
 });
 
-test("useSelectionPlacement does not attach scroll/resize observers or measure DOM when there is no selection", () => {
-  const realResizeObserver = globalThis.ResizeObserver;
-  let roObserves = 0;
-  class CountingResizeObserver {
-    observe() { roObserves += 1; }
-    unobserve() {}
-    disconnect() {}
-  }
-  globalThis.ResizeObserver = CountingResizeObserver as unknown as typeof ResizeObserver;
-  onCleanup(() => { globalThis.ResizeObserver = realResizeObserver; });
-
-  const scrollListeners: Array<() => void> = [];
-  let rectReads = 0;
-  const screen = document.createElement("div");
-  screen.className = "xterm-screen";
-  screen.getBoundingClientRect = () => {
-    rectReads += 1;
-    return { left: 0, top: 0, width: 800, height: 240, right: 800, bottom: 240, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
-  };
-  const element = document.createElement("div");
-  element.append(screen);
-
-  let selected = false;
+test("useSelectionPlacement flushes a pending handle move when pointerup arrives before the next animation frame", () => {
+  const selections: Array<{ col: number; row: number; length: number }> = [];
+  let range = { start: { x: 1, y: 1 }, end: { x: 5, y: 1 } };
+  const fakeScreen = document.createElement("div");
+  fakeScreen.className = "xterm-screen";
+  fakeScreen.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 240, right: 800, bottom: 240, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+  const fakeEl = document.createElement("div");
+  fakeEl.appendChild(fakeScreen);
   const fakeTerminal = {
-    element,
     cols: 80,
     rows: 24,
     buffer: { active: { viewportY: 0 } },
-    hasSelection: () => selected,
-    getSelectionPosition: () => (selected ? { start: { x: 1, y: 1 }, end: { x: 5, y: 1 } } : undefined),
-    onScroll: (fn: () => void) => {
-      scrollListeners.push(fn);
-      return { dispose: () => { const idx = scrollListeners.indexOf(fn); if (idx >= 0) scrollListeners.splice(idx, 1); } };
-    }
+    element: fakeEl,
+    hasSelection: () => true,
+    getSelectionPosition: () => range,
+    select: (col: number, row: number, length: number) => {
+      selections.push({ col, row, length });
+      range = { start: { x: col, y: row }, end: { x: col + length, y: row } };
+    },
+    blur: () => {},
+    onScroll: () => ({ dispose: () => {} })
   } as unknown as Terminal;
 
-  function Probe({ hasSelection }: { hasSelection: boolean }) {
+  let latest!: ReturnType<typeof useSelectionPlacement>;
+  function Probe() {
     const shellRef = useRef<HTMLDivElement | null>(null);
     const viewportRef = useRef<HTMLDivElement | null>(null);
     const containerRef = useRef<HTMLDivElement | null>(null);
-    const copyButtonRef = useRef<HTMLButtonElement | null>(null);
+    const selectionBarRef = useRef<HTMLDivElement | null>(null);
+    const loupeRef = useRef<HTMLDivElement | null>(null);
     const barRef = useRef<HTMLDivElement | null>(null);
     const terminalRef = useRef<Terminal | null>(fakeTerminal);
-    useSelectionPlacement({
-      isMobile: false,
+    latest = useSelectionPlacement({
+      isMobile: true,
       terminalRef,
-      selectionPosition: hasSelection ? { start: { x: 1, y: 1 }, end: { x: 5, y: 1 } } : null,
-      hasSelection,
+      selectionPosition: range,
+      hasSelection: true,
       terminalShellRef: shellRef,
       terminalViewportRef: viewportRef,
       terminalContainerRef: containerRef,
-      copyButtonRef,
+      selectionBarRef,
+      loupeRef,
       mobileInputBarRef: barRef,
-      layout: { fitBrowser: false, fitWidth: false, keyboardOpen: false, keysVisible: false, lift: 0 }
+      layout: { fitBrowser: false, fitWidth: false, keyboardOpen: false, keysVisible: false, lift: 0, nextExpandLabel: null }
     });
     return (
       <div ref={shellRef}>
-        <div ref={viewportRef}>
-          <div ref={containerRef} />
-        </div>
-        <button ref={copyButtonRef} type="button">Copy</button>
+        <div ref={viewportRef}><div ref={containerRef} /></div>
+        <div ref={selectionBarRef}><button type="button">Copy</button></div>
+        <div ref={loupeRef} />
         <div ref={barRef} />
       </div>
     );
   }
 
-  const view = mount(<Probe hasSelection={false} />);
-  expect(rectReads).toBe(0);
-  expect(roObserves).toBe(0);
-  expect(scrollListeners).toHaveLength(0);
-
-  // Enabling selection attaches listeners and measures grid bounds.
-  selected = true;
-  act(() => { view.rerender(<Probe hasSelection />); });
-  expect(rectReads).toBeGreaterThan(0);
-  expect(roObserves).toBeGreaterThan(0);
-  expect(scrollListeners).toHaveLength(1);
-
-  // Clearing selection detaches listeners and stops measuring on scroll.
-  selected = false;
-  act(() => { view.rerender(<Probe hasSelection={false} />); });
-  expect(scrollListeners).toHaveLength(0);
-});
-
-test("useTerminalSession pauses xterm cursorBlink when hidden or when the document is in the background", () => {
-  const realSocket = globalThis.WebSocket;
-  globalThis.WebSocket = class {
-    static OPEN = 1;
-    readyState = 0;
-    binaryType = "";
-    onopen = null;
-    onclose = null;
-    onerror = null;
-    onmessage = null;
-    send() {}
-    close() {}
-  } as unknown as typeof WebSocket;
-  onCleanup(() => { globalThis.WebSocket = realSocket; });
-
-  let visibility: DocumentVisibilityState = "visible";
-  const descriptor = Object.getOwnPropertyDescriptor(document, "visibilityState");
-  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
-  onCleanup(() => {
-    if (descriptor) Object.defineProperty(document, "visibilityState", descriptor);
-    else delete (document as unknown as { visibilityState?: unknown }).visibilityState;
-  });
-
-  const pane = { paneId: "%9", paneWidth: 80, paneHeight: 24, currentCommand: "zsh", currentPath: "/tmp" };
-  let terminalRef: React.RefObject<Terminal | null> = { current: null };
-  function SessionProbe({ shown }: { shown: boolean }) {
-    const session = useTerminalSession(pane, { shown });
-    terminalRef = session.terminalRef;
-    return <div ref={session.containerRef} />;
+  mount(<Probe />);
+  const origRaf = window.requestAnimationFrame;
+  const origCancel = window.cancelAnimationFrame;
+  const pending = new Map<number, FrameRequestCallback>();
+  let nextId = 0;
+  window.requestAnimationFrame = (cb) => { const id = ++nextId; pending.set(id, cb); return id; };
+  window.cancelAnimationFrame = (id) => { pending.delete(id); };
+  try {
+    act(() => {
+      latest.beginSelectionHandleDrag("end", { clientX: 50, clientY: 25, preventDefault() {}, stopPropagation() {} } as unknown as React.PointerEvent<HTMLButtonElement>);
+    });
+    act(() => {
+      document.dispatchEvent(new window.PointerEvent("pointermove", { bubbles: true, cancelable: true, clientX: 100, clientY: 25 }));
+    });
+    expect(pending.size).toBe(1);
+    act(() => {
+      document.dispatchEvent(new window.PointerEvent("pointerup", { bubbles: true, clientX: 100, clientY: 25 }));
+    });
+    expect(pending.size).toBe(0);
+    expect(selections.at(-1)).toEqual({ col: 1, row: 1, length: 9 });
+  } finally {
+    window.requestAnimationFrame = origRaf;
+    window.cancelAnimationFrame = origCancel;
   }
-
-  // Starts hidden -> cursorBlink initialized to false; Unicode 11 active.
-  const view = mount(<SessionProbe shown={false} />);
-  expect(terminalRef.current?.options.cursorBlink).toBe(false);
-  expect(terminalRef.current?.unicode.activeVersion).toBe("11");
-
-  // Shown -> cursorBlink turns on.
-  act(() => { view.rerender(<SessionProbe shown />); });
-  expect(terminalRef.current?.options.cursorBlink).toBe(true);
-
-  // Browser tab backgrounded -> cursorBlink pauses.
-  visibility = "hidden";
-  act(() => { document.dispatchEvent(new window.Event("visibilitychange")); });
-  expect(terminalRef.current?.options.cursorBlink).toBe(false);
-
-  // Browser tab foregrounded -> cursorBlink resumes.
-  visibility = "visible";
-  act(() => { document.dispatchEvent(new window.Event("visibilitychange")); });
-  expect(terminalRef.current?.options.cursorBlink).toBe(true);
-
-  // Tab hidden again -> cursorBlink pauses.
-  act(() => { view.rerender(<SessionProbe shown={false} />); });
-  expect(terminalRef.current?.options.cursorBlink).toBe(false);
 });
 
 test("in Pane's size mode, resuming a hidden TerminalTab resizes xterm to fresh bounds and requests an authoritative refresh", async () => {

@@ -309,9 +309,11 @@ function classifyError(
   if (
     haystack.includes("context length") ||
     haystack.includes("context window") ||
+    haystack.includes("contextwindowexceeded") ||
     haystack.includes("maximum context") ||
     haystack.includes("too many tokens") ||
-    haystack.includes("token limit")
+    haystack.includes("token limit") ||
+    /\bcan hold at most [\d,]+ tokens of conversation\b/.test(haystack)
   ) {
     return {
       category: "context_too_large",
@@ -335,7 +337,13 @@ function classifyError(
   // marks it 400, which would read as a broken request; the provider's own
   // sentence says what happened. (The retry policy gives it the one retry a
   // transient error gets.)
-  if (haystack.includes("cyber_policy") || haystack.includes("high-risk cyber activity")) {
+  if (
+    haystack.includes("cyber_policy") ||
+    haystack.includes("cyberpolicy") ||
+    haystack.includes("biopolicy") ||
+    haystack.includes("misalignmentpolicyviolation") ||
+    haystack.includes("high-risk cyber activity")
+  ) {
     return { category: "content_flagged" };
   }
   if (status === 400 || haystack.includes("bad request") || haystack.includes("invalid request")) {

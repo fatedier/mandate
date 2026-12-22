@@ -75,11 +75,7 @@ export function SkillsPane() {
     <div className="flex flex-col gap-4">
       <SettingsSection
         title="Installed skills"
-        description={
-          skills.length === 0
-            ? "None loaded."
-            : `${skills.length} skill${skills.length === 1 ? "" : "s"} available to agents.`
-        }
+        description={skills.length > 0 ? String(skills.length) : undefined}
         rows
         headerSlot={
           <Button variant="outline" size="xs" onClick={() => void load(true)} disabled={loading}>
@@ -100,10 +96,9 @@ export function SkillsPane() {
       {settingsStore && <ExtraSkillDirsBlock />}
 
       <p className="px-1 text-2xs leading-relaxed text-chrome">
-        Drop your own in{" "}
-        <code className="font-mono text-muted-foreground">~/.mandate/skills/&lt;name&gt;/SKILL.md</code>.
-        The registry rescans every 5 minutes. A user skill sharing a built-in&apos;s name overrides
-        it.
+        User skills in{" "}
+        <code className="font-mono text-muted-foreground">~/.mandate/skills/&lt;name&gt;/SKILL.md</code>{" "}
+        override built-ins (rescanned every 5m).
       </p>
       <p className="px-1 text-2xs leading-relaxed text-chrome">
         Skills agents learn are on the{" "}
@@ -136,14 +131,13 @@ function ExtraSkillDirsBlock() {
   return (
     <SettingsSection
       title="Extra directories"
-      description="Additional folders scanned for SKILL.md files. Supports ~/ and absolute paths."
       rows
       footer={unit.footer}
     >
       <SettingRow
         anchor="skills-extra-dirs"
         label="Directories"
-        description="Saving rescans the skill registry immediately."
+        description="Folders scanned for SKILL.md (~/ or absolute paths)."
         stacked
       >
         <div className="flex flex-col gap-2">
@@ -232,13 +226,12 @@ const SOURCE_LABEL: Record<SkillSummaryDto["source"], string> = {
 };
 
 function SourceBadge({ source }: { source: SkillSummaryDto["source"] }) {
-  // Built-in is the default and by far the most common — it gets no colour, so
-  // the badges that do stand for something you did.
-  const cls = {
-    builtin: "border-border-soft text-chrome",
-    user: "border-phase-done/40 text-phase-done bg-phase-done/5",
-    extra: "border-status-review/40 text-status-review bg-status-review/5"
-  }[source];
+  // Built-in is the default: only badge user/extra overrides.
+  if (source === "builtin") return null;
+  const cls =
+    source === "user"
+      ? "border-phase-done/40 text-phase-done bg-phase-done/5"
+      : "border-status-review/40 text-status-review bg-status-review/5";
   return (
     <span
       data-slot="skill-source"

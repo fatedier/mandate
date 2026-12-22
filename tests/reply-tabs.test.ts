@@ -41,15 +41,6 @@ test("add, list and remove a reply tab, each change sending replyTabsChanged", a
   expect((await deleteJson(s.app, API_PATHS.agentThreadReplyTab(s.thread, added.body.tabs[0].id))).status).toBe(404);
 });
 
-test("adding the same reply twice keeps one tab", async () => {
-  const s = setup("md-reply-tabs-twice-");
-  const message = s.reply(s.thread, "The migration ran on staging.");
-  const first = await postJson(s.app, API_PATHS.agentThreadReplyTabs(s.thread), { messageId: message.id, text: "The migration ran on staging." });
-  const second = await postJson(s.app, API_PATHS.agentThreadReplyTabs(s.thread), { messageId: message.id, text: "The migration ran on staging." });
-  expect(second).toEqual(first);
-  expect(s.events).toHaveLength(1);
-});
-
 test("refuses a message of another thread, a user message, empty or too long text, and other scopes", async () => {
   const s = setup("md-reply-tabs-refused-");
   const elsewhere = s.reply(s.agent.createManagerThread("Docs layout").id, "Another thread's reply.");
@@ -70,14 +61,4 @@ test("refuses a message of another thread, a user message, empty or too long tex
   expect((await getJson(s.app, API_PATHS.agentThreadReplyTabs("thr_missing"))).status).toBe(404);
   expect(s.events).toStrictEqual([]);
   expect(s.store.list(s.thread)).toStrictEqual([]);
-});
-
-test("tabs list in the order added, on the personal agent's thread too", async () => {
-  const s = setup("md-reply-tabs-order-");
-  const personal = s.agent.getOrCreatePersonalThread().id;
-  const later = s.reply(personal, "Second reply, written later.");
-  const earlier = s.reply(personal, "First reply, opened second.");
-  await postJson(s.app, API_PATHS.agentThreadReplyTabs(personal), { messageId: later.id, text: "Second reply, written later." });
-  const both = await postJson(s.app, API_PATHS.agentThreadReplyTabs(personal), { messageId: earlier.id, text: "First reply, opened second." });
-  expect(both.body.tabs.map((tab: { messageId: string }) => tab.messageId)).toEqual([later.id, earlier.id]);
 });

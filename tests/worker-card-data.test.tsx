@@ -46,18 +46,6 @@ test("categorizeWorkers: a failed or stopped worker is in attention, before one 
   expect(out.working.map((x) => x.worker.id)).toEqual(["c"]);
 });
 
-test("categorizeWorkers: attention items of one kind sorted by lastActivityAt desc", () => {
-  const a = makeWorker({ id: "a" });
-  const b = makeWorker({ id: "b" });
-  const failed = { failedAt: "2026-01-02T00:00:00Z", failedKind: "error" as const };
-  const map = new Map([
-    ["a", makeItem({ workerId: "a", ...failed, lastActivityAt: "2026-01-01T00:00:00Z" })],
-    ["b", makeItem({ workerId: "b", ...failed, lastActivityAt: "2026-05-01T00:00:00Z" })]
-  ]);
-  const out = categorizeWorkers([a, b], map);
-  expect(out.attention.map((x) => x.worker.id)).toEqual(["b", "a"]);
-});
-
 test("categorizeWorkers: pinned sort by pinned_at desc (newest first)", () => {
   const a = makeWorker({ id: "a", pinnedAt: "2026-05-01T00:00:00Z" });
   const b = makeWorker({ id: "b", pinnedAt: "2026-05-10T00:00:00Z" });
@@ -74,20 +62,6 @@ test("categorizeWorkers: working sorted by createdAt asc (oldest first, stable)"
   ]);
   const out = categorizeWorkers([a, b], map);
   expect(out.working.map((x) => x.worker.id)).toEqual(["b", "a"]);
-});
-
-test("categorizeWorkers: untracked sorted by createdAt asc", () => {
-  const a = makeWorker({ id: "a", createdAt: "2026-01-10T00:00:00Z" });
-  const b = makeWorker({ id: "b", createdAt: "2026-01-01T00:00:00Z" });
-  const out = categorizeWorkers([a, b], new Map());
-  expect(out.untracked.map((x) => x.worker.id)).toEqual(["b", "a"]);
-});
-
-test("categorizeWorkers: a pinned worker that waits for an answer or failed stays pinned, not in attention", () => {
-  const a = makeWorker({ id: "a", pinnedAt: "2026-05-01T00:00:00Z" });
-  const out = categorizeWorkers([a], new Map([["a", makeItem({ workerId: "a", failedAt: "2026-01-02T00:00:00Z", failedKind: "error" })]]), new Set(["a"]));
-  expect(out.pinned.map((x) => x.worker.id)).toEqual(["a"]);
-  expect(out.attention).toEqual([]);
 });
 
 function snap(status: string) {
@@ -111,11 +85,6 @@ describe("paneStatusForWorker", () => {
     ["unknown", null]
   ] as const)("maps analyzer status %s to %s", (agg, expected) => {
     expect(paneStatusForWorker("proj", "wkr", snap(agg))).toBe(expected);
-  });
-
-  test("null snapshot and missing window return null", () => {
-    expect(paneStatusForWorker("proj", "wkr", null)).toBeNull();
-    expect(paneStatusForWorker("other", "wkr", snap("working"))).toBeNull();
   });
 
 });

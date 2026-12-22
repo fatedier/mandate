@@ -11,7 +11,7 @@ export function NotesPanelTab() {
   const kept = useContext(PageShownContext);
   const visible = usePageVisible();
   return (
-    <div data-slot="notes-panel" className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pt-4 pb-8">
+    <div data-slot="notes-panel" className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <NotesWall inSight={turnedTo && kept && visible} />
     </div>
   );

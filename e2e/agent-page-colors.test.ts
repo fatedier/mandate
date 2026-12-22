@@ -77,14 +77,14 @@ test("the page takes the app's colors and fonts, follows a theme switch in place
     });
     // The dark theme's tokens (globals.css).
     const dark = await painted();
-    expect(dark).toMatchObject({ bg: "rgb(20, 20, 22)", fg: "rgb(237, 237, 240)", note: "rgb(161, 161, 170)", own: "rgb(1, 2, 3)", scheme: "dark" });
+    expect(dark).toMatchObject({ bg: "rgb(20, 20, 22)", fg: "rgb(226, 227, 232)", note: "rgb(172, 175, 185)", own: "rgb(1, 2, 3)", scheme: "dark" });
     expect(dark.font).toContain("-apple-system");
 
     // Light, in the same document: no reload.
     await frame.locator("html").evaluate(() => { (window as unknown as { __marker: number }).__marker = 1; });
     await page.emulateMedia({ colorScheme: "light" });
-    await waitUntil(async () => (await painted()).bg === "rgb(255, 255, 255)", { label: "the light ground", timeout: 5000 });
-    expect(await painted()).toMatchObject({ bg: "rgb(255, 255, 255)", fg: "rgb(26, 26, 28)", note: "rgb(95, 95, 104)", own: "rgb(1, 2, 3)", scheme: "light", marker: 1 });
+    await waitUntil(async () => (await painted()).bg === "rgb(250, 249, 246)", { label: "the light ground", timeout: 5000 });
+    expect(await painted()).toMatchObject({ bg: "rgb(250, 249, 246)", fg: "rgb(28, 26, 23)", note: "rgb(87, 82, 75)", own: "rgb(1, 2, 3)", scheme: "light", marker: 1 });
   } finally {
     await context.close();
   }

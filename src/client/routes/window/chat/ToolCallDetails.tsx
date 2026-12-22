@@ -1,5 +1,6 @@
 import { cn } from "@/lib/utils";
 import { isRecord } from "@shared/guards";
+import { unwrapDeferredToolCall } from "@shared/deferred-tools";
 import { rowStatus, type ToolRunRow } from "./tool-run-summary";
 import type { DetailLayout } from "./tool-details/blocks";
 import { BashDetails } from "./tool-details/BashDetails";
@@ -14,7 +15,11 @@ import { WebFetchDetails, WebSearchDetails } from "./tool-details/WebDetails";
  *  output — a command and what it printed, a diff, keys pressed, a screen, a
  *  file's lines, what a search found, a page read — get a view of their own;
  *  the rest share one. */
-function DetailView({ row, layout }: { row: ToolRunRow; layout: DetailLayout }) {
+function DetailView({ row: rawRow, layout }: { row: ToolRunRow; layout: DetailLayout }) {
+  const unwrapped = unwrapDeferredToolCall(rawRow.call);
+  const row = unwrapped.deferred
+    ? { ...rawRow, call: { toolCallId: rawRow.call.toolCallId, toolName: unwrapped.toolName, args: unwrapped.args } }
+    : rawRow;
   switch (row.call.toolName) {
     case "bash": return <BashDetails row={row} layout={layout} />;
     case "edit": return <EditDetails row={row} layout={layout} />;

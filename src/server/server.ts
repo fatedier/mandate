@@ -1,9 +1,11 @@
+import * as fs from "node:fs";
 import { parseArgs } from "node:util";
 import pkg from "../../package.json" with { type: "json" };
 import { installProcessErrorHandlers, logError, parseLogLevel, setLogLevel, type LogLevel } from "./platform/logger.js";
 import { setStartOverrides } from "./config/start-overrides.js";
 import { parseParentPid, watchParent } from "./platform/process/parent-watch.js";
 import { errorText } from "../shared/error-text.js";
+import { formatBindUrl, localUrl } from "./app/server-address-file.js";
 
 type ServeCli = {
   help?: boolean;
@@ -12,6 +14,7 @@ type ServeCli = {
   "data-dir"?: string;
   "log-level"?: string;
   "parent-pid"?: string;
+  open?: boolean;
 };
 
 installProcessErrorHandlers();
@@ -23,9 +26,7 @@ Usage: mandate <command> [options]
 
 Commands:
   serve                 Start the Mandate HTTP server
-  mcp-bridge            Internal stdio-to-HTTP MCP bridge for ACP agents
-  acp-droid-gate        Internal PreToolUse policy gate for Factory Droid ACP
-  acp-grok-gate         Internal PreToolUse policy gate for Grok CLI ACP
+  tmux                  List, save, or restore tmux snapshots offline
 
 Options:
   -h, --help            Show this help and exit
@@ -48,10 +49,12 @@ Options:
                         so only do this on a trusted network.
       --data-dir <path> Data directory (default: ~/.mandate, env MANDATE_DATA_DIR)
       --log-level <lvl> Runtime log level: silent, error, warn, info, debug
+      --open            Open the web UI in your browser once listening
       --parent-pid <n>  Exit when this process is gone (the desktop shell
                         passes its own pid, so a crashed shell leaves no server)
 
-Agent provider + API key live in <data-dir>/config.json.
+Open the printed URL in your browser to configure a model provider.
+Settings and provider credentials are stored in <data-dir>.
 `;
 }
 
@@ -73,6 +76,7 @@ function parseServeCli(args: string[]): ServeCli {
         "data-dir": { type: "string" },
         "log-level": { type: "string" },
         "parent-pid": { type: "string" },
+        open: { type: "boolean" }
       },
       strict: true,
       allowPositionals: false,
@@ -131,6 +135,11 @@ if (command === "acp-grok-gate") {
   const code = await runGrokGateCli(rootArgs.slice(1));
   process.exit(code);
 }
+if (command === "tmux") {
+  const { runTmuxCli } = await import("./modules/sessions/tmux-cli.js");
+  const code = await runTmuxCli(rootArgs.slice(1));
+  process.exit(code);
+}
 if (command !== "serve") {
   exitWithError(`unknown command "${command}"`, rootHelp());
 }
@@ -168,14 +177,23 @@ const [{ lockDataDir }, { resolveDataDir: dataDirInEffect }, dataDirInUse] = awa
   import("./platform/fs/data-dir.js"),
   import("./app/data-dir-in-use.js")
 ]);
-const dataDirLock = await lockDataDir(dataDirInEffect());
+const dataDirPath = dataDirInEffect();
+const dataDirExisted = fs.existsSync(dataDirPath);
+// On a brand-new data directory, verify the address before creating the
+// directory and lock file so a port conflict leaves nothing behind. When the
+// directory already exists, lock first so a duplicate instance reports exit 75.
+if (!dataDirExisted) {
+  exitIfAddressTaken(startConfig);
+}
+const dataDirLock = await lockDataDir(dataDirPath);
 if (!dataDirLock) {
-  const dir = dataDirInEffect();
-  console.error(dataDirInUse.dataDirInUseMessage(dir, dataDirInUse.runningHolder(dir)));
+  console.error(dataDirInUse.dataDirInUseMessage(dataDirPath, dataDirInUse.runningHolder(dataDirPath)));
   process.exit(dataDirInUse.DATA_DIR_IN_USE_EXIT_CODE);
 }
-if (!dataDirLock.guarded) console.error(dataDirInUse.dataDirUnguardedMessage(dataDirInEffect(), dataDirLock.reason ?? "unknown"));
-exitIfAddressTaken(startConfig);
+if (!dataDirLock.guarded) console.error(dataDirInUse.dataDirUnguardedMessage(dataDirPath, dataDirLock.reason ?? "unknown"));
+if (dataDirExisted) {
+  exitIfAddressTaken(startConfig);
+}
 
 /** The config the server starts on, or the file's problems and an exit
  *  before anything listens. */
@@ -191,12 +209,22 @@ function configOrExit() {
 const [
   { createAppContainer },
   { buildApp },
-  { formatStartupModelLines, formatStartupOriginLines },
+  {
+    formatFirstRunStartupLines,
+    formatListenLine,
+    formatStartupModelLines,
+    formatStartupOriginLines,
+    formatTmuxStartupLine,
+    hasConfiguredModel
+  },
   { removeServerAddress, writeServerAddress },
   { resolveDataDir },
   { stallWatch },
   { createConfigStore },
-  { runtimeConfigLines }
+  { runtimeConfigLines },
+  { DEFAULT_TMUX, probeTmux },
+  { systemExternalOpener },
+  { API_ROUTES }
 ] = await Promise.all([
   import("./app/container.js"),
   import("./app/http-app.js"),
@@ -205,7 +233,10 @@ const [
   import("./platform/fs/data-dir.js"),
   import("./platform/diagnostics/stall-watch.js"),
   import("./config/config-store.js"),
-  import("./config/runtime-config.js")
+  import("./config/runtime-config.js"),
+  import("./platform/tmux/tmux.js"),
+  import("./platform/os/external-opener.js"),
+  import("../shared/api/routes.js")
 ]);
 
 const container = await createAppContainer({ dataDirLock });
@@ -224,7 +255,22 @@ async function listenOrExit() {
     return Bun.serve({
       port: config.port,
       hostname: config.host,
-      fetch: honoApp.fetch,
+      // Cover slow upstream checks and single-retry quota/balance reads
+      // without hitting Bun's 10s default idle timeout.
+      idleTimeout: 60,
+      fetch: (request, bunServer) => {
+        const pathname = new URL(request.url).pathname;
+        // Multi-provider quota refreshes run with bounded concurrency (2 workers),
+        // so a batch with several slow CLI accounts can exceed the 60s default.
+        if (pathname === API_ROUTES.settingsAcpQuotas) {
+          bunServer.timeout?.(request, 255);
+        } else if (request.method === "POST" && pathname === API_ROUTES.storageCleanup) {
+          // Manual cleanup yields across chunks before VACUUM; exempt it from the
+          // 60s idle timeout so large or slow databases do not 502 mid-drain.
+          bunServer.timeout?.(request, 0);
+        }
+        return honoApp.fetch(request, bunServer);
+      },
       websocket: honoWebsocket
     });
   } catch (error) {
@@ -263,36 +309,15 @@ function exitIfAddressTaken(address: { host: string; port: number }): void {
  *  check before start-up or the bind itself found the address taken. */
 function sayCannotListen(address: { host: string; port: number }, error: unknown): void {
   const taken = (error as { code?: unknown } | null)?.code === "EADDRINUSE";
-  console.error(`mandate: could not listen on http://${address.host}:${address.port}: ${taken ? "the address is already in use" : errorText(error)}`);
+  console.error(`mandate: could not listen on ${formatBindUrl(address.host, address.port)}: ${taken ? "the address is already in use" : errorText(error)}`);
 }
 
-console.log(`Mandate listening on http://${config.host}:${server.port}`);
-// Where it listens, for whatever started it: the port is the system's choice
-// when it was started on port 0. A file that cannot be written costs only
-// that: the server runs all the same.
+const actualPort = server.port ?? config.port;
+const browserUrl = localUrl(config.host, actualPort);
 const dataDir = resolveDataDir();
-try {
-  writeServerAddress(dataDir, { pid: process.pid, host: config.host, port: server.port ?? config.port });
-} catch (e) { logError("server address", e, "could not write where the server listens"); }
-for (const line of formatStartupOriginLines(config)) {
-  console.log(line);
-}
-for (const line of formatStartupModelLines(config)) {
-  console.log(line);
-}
-// The background jobs' pacing the config file changed, as written there.
-for (const line of runtimeConfigLines(createConfigStore(dataDir).read().runtime)) {
-  console.log(line);
-}
 
-container.startBackgroundJobs();
-// A stall of the server's one thread is logged with what ran in it.
-stallWatch.start();
-console.log("[mandate] stall watch: a stall of 100 ms or more is logged with what ran in it");
-
-// Graceful shutdown: the container stops its jobs and lets the tmux runtime
-// give back fit leases and take its pipes down (tmux itself outlives us),
-// waiting at most half a second for that, before the process exits.
+// Graceful shutdown: registered before `server.json` is written so any caller
+// that sees the server listening and immediately sends SIGTERM gets a clean exit.
 let shuttingDown = false;
 async function gracefulShutdown(signal: string) {
   if (shuttingDown) return;
@@ -312,4 +337,46 @@ for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {
 }
 if (parentPid && "pid" in parentPid) {
   watchParent({ pid: parentPid.pid, onGone: () => void gracefulShutdown(`parent ${parentPid.pid} exit`) });
+}
+
+console.log(formatListenLine(config.host, actualPort));
+// Where it listens, for whatever started it: the port is the system's choice
+// when it was started on port 0. A file that cannot be written costs only
+// that: the server runs all the same.
+try {
+  writeServerAddress(dataDir, { pid: process.pid, host: config.host, port: actualPort });
+} catch (e) { logError("server address", e, "could not write where the server listens"); }
+for (const line of formatStartupOriginLines(config)) {
+  console.log(line);
+}
+if (hasConfiguredModel(config)) {
+  for (const line of formatStartupModelLines(config)) {
+    console.log(line);
+  }
+} else {
+  for (const line of formatFirstRunStartupLines(config.host, actualPort)) {
+    console.log(line);
+  }
+}
+// The background jobs' pacing the config file changed, as written there.
+for (const line of runtimeConfigLines(createConfigStore(dataDir).read().runtime)) {
+  console.log(line);
+}
+
+container.startBackgroundJobs();
+// A stall of the server's one thread is logged with what ran in it.
+stallWatch.start();
+console.log("[mandate] stall watch: a stall of 100 ms or more is logged with what ran in it");
+
+void probeTmux(DEFAULT_TMUX).then((probe) => {
+  if (shuttingDown) return;
+  const tmuxNotice = formatTmuxStartupLine(probe);
+  if (tmuxNotice) console.log(tmuxNotice);
+});
+if (cli.open) {
+  void Promise.resolve(systemExternalOpener.openUrl(browserUrl)).then((opened) => {
+    if (!shuttingDown && !opened) {
+      console.log(`Could not open a browser automatically. Open ${browserUrl} manually.`);
+    }
+  });
 }

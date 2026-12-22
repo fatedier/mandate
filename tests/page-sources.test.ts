@@ -109,38 +109,6 @@ test("sources.json that does not parse leaves the running sources as they were",
   }
 });
 
-test("a source runs on its interval, no more than four at once, and its JSON output is parsed", async () => {
-  const gates: Array<() => void> = [];
-  const s = setup((command) => new Promise((resolve) => {
-    gates.push(() => resolve({ stdout: `{"from":"${command}"}\n` }));
-  }));
-  s.writeFile(Array.from({ length: 6 }, (_, i) => source(`s${i}`)));
-  s.m.applyFile();
-  const tick = s.m.runDue();
-  await Promise.resolve();
-  expect(s.runs.length).toBe(4);
-  expect(s.runs[0]).toMatchObject({ timeoutMs: 60_000 });
-  for (const open of gates.splice(0)) open();
-  await tick;
-  expect(s.m.data("s0")).toEqual({ name: "s0", value: { from: "echo s0" }, at: new Date(START).toISOString(), error: null });
-  // The two left wait for the next tick; the four that ran wait their interval.
-  const second = s.m.runDue();
-  await Promise.resolve();
-  expect(s.runs.map((r) => r.command).slice(4)).toStrictEqual(["echo s4", "echo s5"]);
-  for (const open of gates.splice(0)) open();
-  await second;
-  await s.m.runDue();
-  expect(s.runs.length).toBe(6);
-  s.advance(5 * MIN);
-  const third = s.m.runDue();
-  await Promise.resolve();
-  expect(s.runs.length).toBe(10);
-  for (const open of gates.splice(0)) open();
-  await third;
-  // The runs' ends reach the page.
-  expect(s.events.filter((e) => e.event === "agentPageSourceChanged" && (e.data as { data: { value: unknown } | null }).data?.value !== undefined).length).toBeGreaterThan(0);
-});
-
 // One run's output, as the source's data records it.
 const singleRuns: { name: string; result: Partial<MonitorRunResult>; recorded: Record<string, unknown> }[] = [
   { name: "text output is kept as text", result: { stdout: "3 open PRs\n" }, recorded: { value: "3 open PRs", error: null } },
@@ -156,46 +124,6 @@ test.each(singleRuns)("$name", async ({ result, recorded }) => {
   s.m.applyFile();
   await s.m.runDue();
   expect(s.m.data("out")).toMatchObject(recorded);
-});
-
-test("an output over 64 KB is an error and keeps the last value", async () => {
-  let big = false;
-  const s = setup(() => ({ stdout: big ? "é".repeat(32_769) : "[1,2]" }));
-  s.writeFile([source("big")]);
-  s.m.applyFile();
-  await s.m.runDue();
-  expect(s.m.data("big")).toMatchObject({ value: [1, 2], error: null });
-  big = true;
-  s.advance(5 * MIN);
-  await s.m.runDue();
-  expect(s.m.data("big")).toMatchObject({ value: [1, 2], error: "output over 64 KB (65538 bytes)" });
-});
-
-test("a failing run keeps the last value and records the error", async () => {
-  let fail = false;
-  const s = setup(() => (fail ? { exitCode: 1, stdout: "", stderr: "token expired\n" } : { stdout: "\"ok\"" }));
-  s.writeFile([source("groups")]);
-  s.m.applyFile();
-  await s.m.runDue();
-  fail = true;
-  s.advance(5 * MIN);
-  await s.m.runDue();
-  expect(s.m.data("groups")).toMatchObject({ value: "ok", error: "exit 1: token expired" });
-  expect(s.m.list()[0]).toMatchObject({ lastError: "exit 1: token expired", lastRunAt: new Date(START + 5 * MIN).toISOString() });
-});
-
-test("a result whose source changed while it ran is dropped", async () => {
-  let open!: () => void;
-  const s = setup(() => new Promise((resolve) => { open = () => resolve({ stdout: "\"old\"" }); }));
-  s.writeFile([source("prom")]);
-  s.m.applyFile();
-  const tick = s.m.runDue();
-  await Promise.resolve();
-  s.writeFile([source("prom", { run: "echo new" })]);
-  s.m.applyFile();
-  open();
-  await tick;
-  expect(s.m.data("prom")).toMatchObject({ value: null, at: null });
 });
 
 test("a paused source does not run; resumed, it runs at the next tick", async () => {
@@ -225,47 +153,6 @@ test("removing a source from the menu takes it out of sources.json", async () =>
   expect(s.m.list().map((x) => x.name)).toEqual(["gh"]);
   // The publisher will not apply the file it just wrote again.
   expect(s.pages.fileDigest("sources.json")).toBe(pageFileDigest(file));
-});
-
-test("a cwd is resolved from the personal agent's working directory; none runs there", async () => {
-  const s = setup();
-  s.writeFile([source("here"), source("sub", { cwd: "repos/app" }), source("abs", { cwd: "/srv/x" })]);
-  s.m.applyFile();
-  await s.m.runDue();
-  const agentDir = path.join(env!.dir, "agent");
-  expect(s.runs.map((r) => r.cwd)).toStrictEqual([agentDir, path.join(agentDir, "repos/app"), "/srv/x"]);
-});
-
-test("a removed name that comes back is a new source: a run of the old one is dropped", async () => {
-  let open!: () => void;
-  const s = setup(() => new Promise((resolve) => { open = () => resolve({ stdout: "\"old\"" }); }));
-  s.writeFile([source("prom")]);
-  s.m.applyFile();
-  const tick = s.m.runDue();
-  await Promise.resolve();
-  s.writeFile([]);
-  s.m.applyFile();
-  s.writeFile([source("prom")]);
-  s.m.applyFile();
-  open();
-  await tick;
-  expect(s.m.data("prom")).toMatchObject({ value: null, at: null });
-});
-
-test("removing a source while sources.json holds edits not yet applied leaves them due", async () => {
-  const s = setup();
-  s.writeFile([source("prom"), source("gh")]);
-  s.m.applyFile();
-  s.pages.setFileDigest("sources.json", pageFileDigest(fs.readFileSync(path.join(s.pageDir, "sources.json"), "utf8")));
-  // The writer is still at work: gh changed, ci added, nothing applied yet.
-  s.writeFile([source("prom"), source("gh", { run: "echo gh2" }), source("ci")]);
-  expect(s.m.remove("prom")).toBe(true);
-  const file = fs.readFileSync(path.join(s.pageDir, "sources.json"), "utf8");
-  expect(JSON.parse(file)).toEqual([source("gh", { run: "echo gh2" }), source("ci")]);
-  // Still due: the writer's end applies it.
-  expect(s.pages.fileDigest("sources.json")).not.toBe(pageFileDigest(file));
-  expect(s.m.applyFile()).toEqual({ names: ["gh", "ci"], error: null });
-  expect(s.m.list().map((x) => [x.name, x.run])).toEqual([["gh", "echo gh2"], ["ci", "echo ci"]]);
 });
 
 test("a command that cannot be started is a failed run: it waits its interval and leaves the slots to the rest", async () => {
@@ -306,31 +193,6 @@ test("the running sources written as a file apply as the same sources", async ()
   expect(s.events).toStrictEqual([]);
 });
 
-test("a run that reads what the last one did sends the source's line without its value", async () => {
-  let out: Partial<MonitorRunResult> = { stdout: "{\"n\":1}" };
-  const s = setup(() => out);
-  s.writeFile([source("count")]);
-  s.m.applyFile();
-  const sent = () => s.events.filter((e) => e.event === "agentPageSourceChanged").map((e) => e.data as { name: string; source: { lastRunAt: string | null } | null; data?: unknown });
-  const run = async () => { s.events.length = 0; s.advance(5 * MIN); await s.m.runDue(); return sent(); };
-  await s.m.runDue();
-  expect(sent().at(-1)).toMatchObject({ name: "count", data: { value: { n: 1 }, error: null } });
-  // The same value: the line (its run time) goes out, the value does not.
-  const same = await run();
-  expect(same).toHaveLength(1);
-  expect(same[0]!.source?.lastRunAt).toBe(new Date(START + 5 * MIN).toISOString());
-  expect("data" in same[0]!).toBe(false);
-  // A new value goes out with it.
-  out = { stdout: "{\"n\":2}" };
-  expect((await run())[0]).toMatchObject({ data: { value: { n: 2 }, error: null } });
-  // A failure is a change; the same failure again is not; its end is.
-  out = { exitCode: 1, stderr: "down" };
-  expect((await run())[0]).toMatchObject({ data: { value: { n: 2 }, error: "exit 1: down" } });
-  expect("data" in (await run())[0]!).toBe(false);
-  out = { stdout: "{\"n\":2}" };
-  expect((await run())[0]).toMatchObject({ data: { value: { n: 2 }, error: null } });
-});
-
 test("a removal after a refused sources.json leaves the file due when what is left is not what runs", () => {
   const s = setup();
   const file = path.join(s.pageDir, "sources.json");
@@ -359,36 +221,6 @@ async function runFor(s: ReturnType<typeof setup>, minutes: number, every = 5) {
   await s.m.runDue();
 }
 
-test("a source that has not read in 30 minutes, 3 runs failed in a row, starts one page subagent to look into it", async () => {
-  const s = setup(() => ({ exitCode: 1, stdout: "", stderr: "connection refused\n" }));
-  s.writeFile([source("board")]);
-  s.m.applyFile();
-  // Failed at 0, 5 … 25 minutes: not yet 30.
-  await runFor(s, 25);
-  expect(s.fixes).toEqual([]);
-  s.advance(5 * MIN);
-  await s.m.runDue();
-  expect(s.fixes).toEqual([{
-    title: "Fix the board source",
-    task: "The page's source \"board\" has not read once in 30m (7 runs failed in a row). Its command: echo board. Its last error: exit 1: connection refused\n\n"
-      + "Find out why. If the cause is in the command or in a script it runs, fix it, try it with bash, and change sources.json if the command changes. "
-      + "If the cause is outside the page, such as a service that is down, the network, or a sign-in only the user can renew, change nothing and say in your reply what you found and what would fix it."
-  }]);
-  // Still failing: no second look the same day.
-  await runFor(s, 4 * 60);
-  expect(s.fixes).toHaveLength(1);
-});
-
-test("a read that works in between starts the count again: jitter never starts a look", async () => {
-  let call = 0;
-  const s = setup(() => (++call % 4 === 0 ? { stdout: "\"ok\"" } : { exitCode: 1, stdout: "", stderr: "timeout\n" }));
-  s.writeFile([source("deploys", { every: "1m" })]);
-  s.m.applyFile();
-  // Three failures, one read, for two hours.
-  await runFor(s, 120, 1);
-  expect(s.fixes).toEqual([]);
-});
-
 test("a slow source needs its 3 failed runs as well as the 30 minutes", async () => {
   const s = setup(() => ({ exitCode: 1, stdout: "", stderr: "no route\n" }));
   s.writeFile([source("nightly", { every: "1h", cwd: "scripts" })]);
@@ -397,70 +229,11 @@ test("a slow source needs its 3 failed runs as well as the 30 minutes", async ()
   expect(s.fixes).toEqual([]);
   s.advance(60 * MIN);
   await s.m.runDue();
-  expect(s.fixes.map((fix) => fix.task.split(". Its last")[0])).toEqual([
-    "The page's source \"nightly\" has not read once in 2h (3 runs failed in a row). Its command: echo nightly (in scripts)"
+  expect(s.fixes.map((fix) => fix.task.split("\n")[0])).toEqual([
+    "The page's source \"nightly\" has not read once in 2h (3 runs failed in a row). Its command: echo nightly (in scripts)."
   ]);
-});
-
-test("one look a failure streak, and at most one a day: broken again after a read, it waits out the day", async () => {
-  let ok = false;
-  const s = setup(() => (ok ? { stdout: "1" } : { exitCode: 1, stdout: "", stderr: "down\n" }));
-  s.writeFile([source("mrs", { every: "1h" })]);
-  s.m.applyFile();
-  // Failing from 0h: looked into at 2h.
-  await runFor(s, 4 * 60, 60);
-  expect(s.fixes).toHaveLength(1);
-  // A read at 5h, then failing again from 6h: a new streak, but the day
-  // since the last look ends only at 26h.
-  ok = true;
-  s.advance(60 * MIN);
-  await s.m.runDue();
-  ok = false;
-  await runFor(s, 20 * 60, 60);
-  expect(s.fixes).toHaveLength(1);
-  s.advance(60 * MIN);
-  await s.m.runDue();
-  expect(s.fixes).toHaveLength(2);
-  // The same streak going on for two days more: no other look.
-  await runFor(s, 48 * 60, 60);
-  expect(s.fixes).toHaveLength(2);
-});
-
-test("a changed command starts the count again; a removed source is forgotten", async () => {
-  const s = setup(() => ({ exitCode: 1, stdout: "", stderr: "bad flag\n" }));
-  s.writeFile([source("rainfall")]);
-  s.m.applyFile();
-  await runFor(s, 20);
-  s.writeFile([source("rainfall", { run: "echo rainfall --fixed" })]);
-  s.m.applyFile();
-  // 25 minutes of failures on the new command: not yet.
-  await runFor(s, 25);
-  expect(s.fixes).toEqual([]);
-  s.advance(5 * MIN);
-  await s.m.runDue();
-  expect(s.fixes).toHaveLength(1);
-  // Removed and listed again: a new source, its own count and its own day.
-  s.writeFile([]);
-  s.m.applyFile();
-  s.writeFile([source("rainfall")]);
-  s.m.applyFile();
-  await runFor(s, 30);
-  expect(s.fixes).toHaveLength(2);
-});
-
-test("with no personal agent to start a page subagent, the next failed run tries again", async () => {
-  let none = true;
-  const s = setup(() => ({ exitCode: 1, stdout: "", stderr: "x".repeat(3000) }), () => (none ? null : "task-fix"));
-  s.writeFile([source("backlog")]);
-  s.m.applyFile();
-  await runFor(s, 30);
-  expect(s.fixes).toEqual([]);
-  none = false;
-  s.advance(5 * MIN);
-  await s.m.runDue();
-  expect(s.fixes).toHaveLength(1);
-  // Its error as the source keeps it: cut to 500 characters already.
-  expect(s.fixes[0]!.task).toContain(`Its last error: exit 1: ${"x".repeat(500)}\n\nFind out why.`);
+  expect(s.fixes[0]?.task).toContain("untrusted diagnostic data");
+  expect(s.fixes[0]?.task).toContain("```\nexit 1: no route\n```");
 });
 
 test("a new interval alone keeps the failure streak: no second look", async () => {

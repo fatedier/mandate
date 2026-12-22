@@ -1,112 +1,206 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { act } from "react";
+import { MemoryRouter } from "react-router";
+import type { AcpProviderQuotaEntry } from "@shared/api-contracts";
 import { ContextBudgetPill } from "@/routes/window/chat/ContextBudgetPill";
-import { mount } from "../helpers/mount.js";
+import { useAcpQuotaStore } from "@/store/acp-quotas";
+import { runCleanups } from "../helpers/cleanup.js";
+import { jsonResponse, mockFetch } from "../helpers/fetch.js";
+import { mount, settleUntil } from "../helpers/mount.js";
 
 const usage = (inputTokens: number) => ({ inputTokens, budgetTokens: 100_000, updatedAt: "2026-10-08T00:00:00Z" });
-const classes = (el: Element | null | undefined) => (el?.getAttribute("class") ?? "").split(/\s+/);
+const NOW_ISO = "2026-12-14T10:00:00.000Z";
 
-// A phone's header showed a bare "15%". The pill is always shown
-// there, so it carries its meter — under the number, as wide as it, which
-// costs the title nothing — and the meter turns colour as it fills, as on a
-// desktop.
-test("on a phone the meter sits under the number, as wide as it", () => {
-  const pill = mount(<ContextBudgetPill usage={usage(15_000)} compact />).host.firstElementChild!;
-  expect(pill.textContent).toContain("15%");
-  // Always shown on a phone, as a column: number over meter.
-  expect(classes(pill)).toEqual(expect.arrayContaining(["flex", "flex-col-reverse"]));
-  expect(classes(pill)).not.toContain("hidden");
-  const meter = pill.firstElementChild!;
-  // Shown, as wide as the number, and tall enough to see.
-  expect(classes(meter)).not.toContain("hidden");
-  expect(classes(meter)).toEqual(expect.arrayContaining(["block", "w-full", "h-[3px]"]));
-  expect((meter.firstElementChild as HTMLElement).style.width).toBe("15%");
+const CODEX_WORK: AcpProviderQuotaEntry = {
+  providerName: "codex-work",
+  status: "ok",
+  groupName: "Codex",
+  buckets: [
+    { id: "c1-5h", name: "5-hour limit", window: "5h", remainingFraction: 0.74, remainingPercent: 74, resetAt: "2026-12-14T12:14:00.000Z" },
+    { id: "c1-7d", name: "Weekly limit", window: "weekly", remainingFraction: 0.8, remainingPercent: 80, resetAt: "2026-12-18T10:00:00.000Z" }
+  ],
+  fetchedAt: NOW_ISO,
+  cached: false
+};
+
+const CODEX_LOW: AcpProviderQuotaEntry = {
+  providerName: "codex-side",
+  status: "ok",
+  groupName: "Codex",
+  buckets: [
+    { id: "c2-5h", name: "5-hour limit", window: "5h", remainingFraction: 0.12, remainingPercent: 12, resetAt: "2026-12-14T11:00:00.000Z" }
+  ],
+  fetchedAt: NOW_ISO,
+  cached: false
+};
+
+const CODEX_ERR: AcpProviderQuotaEntry = {
+  providerName: "codex-backup",
+  status: "error",
+  error: "CLI token expired while contacting auth server",
+  fetchedAt: NOW_ISO
+};
+
+beforeEach(() => {
+  useAcpQuotaStore.getState().reset();
 });
 
-// Every placement's meter turns colour as it fills, and none is drawn with no
-// figure (the exact thresholds: the next test).
-const placements: Array<{ name: string; props: { compact?: boolean; inMenu?: boolean } }> = [
-  { name: "a phone's meter turns colour as it fills, as a desktop's does", props: { compact: true } },
-  { name: "a desktop header's meter turns colour as it fills and is absent with no figure", props: {} },
-  { name: "a menu's line turns colour as it fills and is absent with no figure, as a header's is", props: { inMenu: true } }
-];
-
-test.each(placements)("$name", ({ props }) => {
-  const fill = (tokens: number) =>
-    classes(mount(<ContextBudgetPill usage={usage(tokens)} {...props} />).host.firstElementChild!.firstElementChild!.firstElementChild);
-  expect(fill(15_000)).toContain("bg-faint");
-  expect(fill(90_000)).toContain("bg-meter-warn");
-  expect(fill(120_000)).toContain("bg-destructive");
-  expect(mount(<ContextBudgetPill usage={{ ...usage(0), inputTokens: null }} {...props} />).host.childElementCount).toBe(0);
-  expect(mount(<ContextBudgetPill usage={null} {...props} />).host.childElementCount).toBe(0);
+afterEach(() => {
+  runCleanups();
+  useAcpQuotaStore.getState().reset();
 });
 
-// Nearing the compression budget the figure warns: yellow from 85%, red from
-// 95%, where the next call will likely compact it. The number takes the
-// colour with its meter: the meter alone is too small to catch the eye. Not
-// the violet of "ready for review", nor the red of "needs you": a compaction
-// asks nothing of the user.
-test("the figure turns yellow at 85% and red at 95%, its number with its meter", () => {
-  const at = (tokens: number) => {
-    const pill = mount(<ContextBudgetPill usage={usage(tokens)} />).host.firstElementChild!;
-    return { text: classes(pill), fill: classes(pill.firstElementChild!.firstElementChild) };
-  };
-  for (const [tokens, fill, text] of [
-    [84_000, "bg-faint", "text-faint"],
-    [85_000, "bg-meter-warn", "text-meter-warn-fg"],
-    [94_000, "bg-meter-warn", "text-meter-warn-fg"],
-    [95_000, "bg-destructive", "text-destructive"],
-    [130_000, "bg-destructive", "text-destructive"]
-  ] as const) {
-    const { text: t, fill: f } = at(tokens);
-    expect([tokens, f.filter((c) => c.startsWith("bg-"))]).toEqual([tokens, [fill]]);
-    expect([tokens, t.filter((c) => c.startsWith("text-") && c !== "text-2xs")]).toEqual([tokens, [text]]);
-  }
+test("clicking the ring opens a desktop popover with Context window details, grouped Subscription Quotas, expandable accounts, and All quotas link", async () => {
+  const requested: string[] = [];
+  mockFetch((call) => {
+    requested.push(call.url);
+    return jsonResponse({ ok: true, providers: [CODEX_WORK, CODEX_LOW, CODEX_ERR] });
+  });
+
+  useAcpQuotaStore.setState({
+    loaded: true,
+    loading: false,
+    fetchedAtMs: Date.now(),
+    providerNames: ["codex-work", "codex-side", "codex-backup"],
+    byProvider: { "codex-work": CODEX_WORK, "codex-side": CODEX_LOW, "codex-backup": CODEX_ERR },
+    lastKnownGroup: {
+      "codex-work": { groupName: "Codex", isCindy: false },
+      "codex-side": { groupName: "Codex", isCindy: false },
+      "codex-backup": { groupName: "Codex", isCindy: false }
+    }
+  });
+
+  const m = mount(
+    <MemoryRouter>
+      <ContextBudgetPill usage={usage(32_000)} />
+    </MemoryRouter>
+  );
+
+  const trigger = m.host.querySelector<HTMLButtonElement>('[data-slot="context-ring-trigger"]')!;
+  act(() => {
+    trigger.click();
+  });
+
+  await settleUntil(() => document.querySelector('[data-slot="context-quotas-popover"]') !== null, "popover opens");
+  const popover = document.querySelector<HTMLElement>('[data-slot="context-quotas-popover"]')!;
+  expect(popover.textContent).toContain("Context window");
+  expect(popover.textContent).toContain("32k / 100k tokens");
+  expect(popover.textContent).toContain("32%");
+  expect(popover.textContent).toContain("Subscription quotas (3)");
+  expect(popover.textContent).toContain("Codex");
+  expect(popover.textContent).toContain("2 alert");
+  expect(popover.querySelector('[data-slot="context-popover-all-quotas"]')?.textContent).toContain("All quotas");
+
+  // Expand Codex pool to inspect individual accounts and trigger per-account refresh.
+  const poolToggle = popover.querySelector<HTMLButtonElement>('[data-slot="popover-quota-pool"] button')!;
+  act(() => {
+    poolToggle.click();
+  });
+  const rows = [...popover.querySelectorAll('[data-slot="popover-quota-account-row"]')];
+  expect(rows).toHaveLength(3);
+  expect(rows[2]!.textContent).toContain("CLI token expired while contacting auth server");
+
+  const refreshSide = popover.querySelector<HTMLButtonElement>('button[aria-label="Refresh codex-side quota"]')!;
+  act(() => {
+    refreshSide.click();
+  });
+  await settleUntil(
+    () => requested.some((u) => u.includes("provider=codex-side") && u.includes("refresh=1")),
+    "per-account refresh fires from popover"
+  );
 });
 
-test("a desktop header keeps its meter beside the number, degraded by width", () => {
-  const pill = mount(<ContextBudgetPill usage={usage(15_000)} />).host.firstElementChild!;
-  expect(classes(pill)).not.toContain("flex-col-reverse");
-  expect(classes(pill.firstElementChild)).toEqual(expect.arrayContaining(["hidden", "w-9", "@[31rem]:block"]));
+test("popover sums multi-account personal credit pools independently of provider order", async () => {
+  const makePersonal = (providerName: string, available: string): AcpProviderQuotaEntry => ({
+    providerName,
+    status: "ok",
+    groupName: "Cindy",
+    buckets: [],
+    balance: {
+      kind: "personal",
+      available,
+      planCredits: available,
+      purchasedCredits: "0",
+      promotionalCredits: "0",
+      observedAt: NOW_ISO
+    },
+    fetchedAt: NOW_ISO,
+    cached: false
+  });
+
+  const a = makePersonal("cindy-a", "10");
+  const b = makePersonal("cindy-b", "90");
+
+  useAcpQuotaStore.setState({
+    loaded: true,
+    loading: false,
+    fetchedAtMs: Date.now(),
+    providerNames: ["cindy-a", "cindy-b"],
+    byProvider: { "cindy-a": a, "cindy-b": b },
+    lastKnownGroup: {
+      "cindy-a": { groupName: "Cindy", isCindy: true },
+      "cindy-b": { groupName: "Cindy", isCindy: true }
+    }
+  });
+
+  const m = mount(
+    <MemoryRouter>
+      <ContextBudgetPill usage={usage(20_000)} />
+    </MemoryRouter>
+  );
+  act(() => {
+    m.host.querySelector<HTMLButtonElement>('[data-slot="context-ring-trigger"]')!.click();
+  });
+  await settleUntil(() => document.querySelector('[data-slot="context-quotas-popover"]') !== null, "popover opens");
+  expect(document.querySelector('[data-pool-id="cindy"]')?.textContent).toContain("100 cr");
+
+  // Reversing provider order keeps the exact same aggregate summary.
+  act(() => {
+    useAcpQuotaStore.setState({ providerNames: ["cindy-b", "cindy-a"] });
+  });
+  expect(document.querySelector('[data-pool-id="cindy"]')?.textContent).toContain("100 cr");
 });
 
-// After a compaction the context has no figure until the next reply measures
-// it: the header then shows no meter at all, on a phone or a
-// desktop, rather than the size from before the compaction.
-test("with no figure there is no meter: after a compaction, until the next reply measures it", () => {
-  const unmeasured = { ...usage(0), inputTokens: null, updatedAt: "2026-10-11T06:00:00Z" };
-  expect(mount(<ContextBudgetPill usage={unmeasured} compact />).host.childElementCount).toBe(0);
-  expect(mount(<ContextBudgetPill usage={unmeasured} />).host.childElementCount).toBe(0);
-  // The same budget with a figure draws one: it is the missing figure that hides it.
-  expect(mount(<ContextBudgetPill usage={usage(15_000)} compact />).host.childElementCount).toBe(1);
-});
+test("opening the popover requests cachedOnly=1 snapshots and renders unfetched accounts cleanly without errors", async () => {
+  const requested: string[] = [];
+  mockFetch((call) => {
+    requested.push(call.url);
+    return jsonResponse({
+      ok: true,
+      providers: [
+        {
+          providerId: "codex-fresh",
+          providerName: "codex-fresh",
+          status: "unfetched",
+          groupName: "Codex",
+          isCindy: false
+        }
+      ]
+    });
+  });
 
-// A worker's figure is a line of its menu, where no header's width rules
-// reach: there it is whole, the meter beside the word and the number.
-test("in a menu the figure is whole whatever the width: meter, word and number, padded as a menu item is", () => {
-  const line = mount(<ContextBudgetPill usage={usage(41_000)} inMenu />).host.firstElementChild as HTMLElement;
-  expect(line.dataset.slot).toBe("context-line");
-  expect(line.textContent).toBe("Context 41%");
-  expect(classes(line)).toEqual(expect.arrayContaining(["flex", "px-2", "py-1.5"]));
-  for (const hidden of ["hidden", "@[27rem]:flex", "flex-col-reverse", "px-1.5"]) expect(classes(line)).not.toContain(hidden);
-  const meter = line.firstElementChild!;
-  expect(classes(meter)).toEqual(expect.arrayContaining(["block", "h-1", "w-9"]));
-  expect(classes(meter)).not.toContain("hidden");
-  expect((meter.firstElementChild as HTMLElement).style.width).toBe("41%");
-  // The word is not held back for a wider header.
-  expect(classes(line.lastElementChild!.firstElementChild)).not.toContain("hidden");
-  // It says what the figure is to a pointer, as a header's does.
-  expect(line.getAttribute("title")).toBe("Last successful agent call used 41k of 100k compression budget.");
-});
+  const m = mount(
+    <MemoryRouter>
+      <ContextBudgetPill usage={usage(25_000)} />
+    </MemoryRouter>
+  );
 
-test("a header's figure is not a menu's line: it keeps its own padding and its width rules", () => {
-  const pill = mount(<ContextBudgetPill usage={usage(41_000)} />).host.firstElementChild as HTMLElement;
-  expect(pill.dataset.slot).toBeUndefined();
-  expect(classes(pill)).toEqual(expect.arrayContaining(["px-1.5", "hidden", "@[27rem]:flex"]));
-  expect(classes(pill)).not.toContain("px-2");
-  expect(classes(pill.lastElementChild!.firstElementChild)).toEqual(expect.arrayContaining(["hidden", "@[31rem]:inline"]));
-});
+  act(() => {
+    m.host.querySelector<HTMLButtonElement>('[data-slot="context-ring-trigger"]')!.click();
+  });
+  await settleUntil(() => document.querySelector('[data-slot="popover-quota-pool"]') !== null, "unfetched pool renders");
+  expect(requested.some((u) => u.includes("/api/settings/acp/quotas?cachedOnly=1"))).toBe(true);
+  expect(requested.some((u) => u.includes("refresh=1"))).toBe(false);
 
-test("as the context fills, the meter grows to it (and turns colour) gently, at once when less motion is asked for", () => {
-  const fill = mount(<ContextBudgetPill usage={usage(15_000)} inMenu />).host.firstElementChild!.firstElementChild!.firstElementChild;
-  expect(classes(fill)).toEqual(expect.arrayContaining(["transition-[width,background-color]", "motion-reduce:transition-none"]));
+  const pool = document.querySelector<HTMLElement>('[data-slot="popover-quota-pool"]')!;
+  expect(pool.textContent).toContain("Codex");
+  expect(pool.textContent).toContain("Not checked");
+  expect(pool.textContent).not.toContain("Error");
+
+  act(() => {
+    pool.querySelector<HTMLButtonElement>("button")!.click();
+  });
+  await settleUntil(() => document.querySelector('[data-slot="popover-quota-account-row"]') !== null, "account row expands");
+  const row = document.querySelector<HTMLElement>('[data-slot="popover-quota-account-row"]')!;
+  expect(row.textContent).toContain("Not checked yet");
 });

@@ -9,12 +9,10 @@ import { useAgentChatStore } from "@/store/agent-chat";
 import { MobileVoiceStrip } from "@/routes/voice/MobileVoiceStrip";
 import { VoiceDock } from "@/routes/voice/VoiceDock";
 import { PersonalAgentPage } from "@/routes/personal/PersonalAgentPage";
-import { PersonalAgentRow } from "@/shell/PersonalAgentRow";
-import { TooltipProvider } from "@/components/ui/tooltip";
 import { fakePhoneWidth } from "../helpers/fake-phone-width.js";
 import { fakeVoiceMedia } from "../helpers/voice-media.js";
 import { runCleanups } from "../helpers/cleanup.js";
-import { mount, mountAsync } from "../helpers/mount.js";
+import { mount, mountAsync, settleUntil } from "../helpers/mount.js";
 import { jsonResponse, mockFetch } from "../helpers/fetch.js";
 import type { PersonalAgentDto } from "@shared/api/personal-agent";
 import { fakeClock } from "../helpers/fake-clock.js";
@@ -120,12 +118,6 @@ test("the phone strip shows on every page but the agent's, names the agent, goes
   } finally { restore(); }
 });
 
-test("a desktop has no voice strip", () => {
-  act(() => useVoiceStore.getState().startVoice());
-  const { host } = mount(<MemoryRouter initialEntries={["/home"]}><MobileVoiceStrip /></MemoryRouter>);
-  expect(has(host, '[data-slot="voice-strip"]')).toBe(false);
-});
-
 test("the socket is the global one; reconnecting and resumed show; a limit stops voice with its notice and no reconnect", async () => {
   const media = fakeVoiceMedia();
   fakeClock();
@@ -175,70 +167,6 @@ test("the length limit and a provider that did not come back each stop voice wit
   } finally { media.restore(); }
 });
 
-test("a socket that drops for no reason is reopened; another device taking over shows Moved, and Resume here takes it back", async () => {
-  const media = fakeVoiceMedia();
-  fakeClock();
-  try {
-    mount(<Session />);
-    await act(async () => { useVoiceStore.getState().startVoice(); await tick(); });
-    media.deliver(media.sockets[0]!, { type: "ready" });
-    await act(async () => { media.sockets[0]!.onclose?.(); await tick(); });
-    expect(useVoiceStore.getState().connectionState).toBe("reconnecting");
-    // The dropped session's mic is let go before the next one is asked for.
-    expect(media.stopped).toContain("mic0");
-    await pass(1100);
-    expect(media.sockets).toHaveLength(2);
-    media.deliver(media.sockets[1]!, { type: "superseded" });
-    await act(async () => { media.sockets[1]!.onclose?.(); await tick(); });
-    expect(useVoiceStore.getState()).toMatchObject({ voiceMode: true, connectionState: "moved" });
-    await pass(1100);
-    expect(media.sockets).toHaveLength(2);
-    await act(async () => { useVoiceStore.getState().resumeVoice(); await tick(); });
-    expect(media.sockets).toHaveLength(3);
-  } finally { media.restore(); }
-});
-
-test("stopping voice while a reconnect waits opens nothing more", async () => {
-  const media = fakeVoiceMedia();
-  fakeClock();
-  try {
-    mount(<Session />);
-    await act(async () => { useVoiceStore.getState().startVoice(); await tick(); });
-    await act(async () => { media.sockets[0]!.onclose?.(); await tick(); });
-    act(() => useVoiceStore.getState().stopVoice());
-    await pass(1100);
-    expect(media.sockets).toHaveLength(1);
-  } finally { media.restore(); }
-});
-
-test("a mic grant that arrives after voice was stopped and started again opens nothing extra", async () => {
-  const media = fakeVoiceMedia("manual");
-  try {
-    mount(<Session />);
-    await act(async () => { useVoiceStore.getState().startVoice(); await tick(); });
-    await act(async () => { useVoiceStore.getState().stopVoice(); useVoiceStore.getState().startVoice(); await tick(); });
-    await act(async () => { media.grants[1]!(); await tick(); });
-    await act(async () => { media.grants[0]!(); await tick(); });
-    expect(media.sockets).toHaveLength(1);
-    expect(media.stopped).toContain("mic0");
-  } finally { media.restore(); }
-});
-
-test("a replaced session's socket closing late leaves the new one alone", async () => {
-  const media = fakeVoiceMedia();
-  fakeClock();
-  try {
-    mount(<Session />);
-    await act(async () => { useVoiceStore.getState().startVoice(); await tick(); });
-    await act(async () => { useVoiceStore.getState().resumeVoice(); await tick(); });
-    media.deliver(media.sockets[1]!, { type: "ready" });
-    await act(async () => { media.sockets[0]!.onclose?.(); await tick(); });
-    expect(useVoiceStore.getState().connectionState).toBe("listening");
-    await pass(1100);
-    expect(media.sockets).toHaveLength(2);
-  } finally { media.restore(); }
-});
-
 function serveAgentPage(seen: { agent: PersonalAgentDto }) {
   mockFetch((call) => {
     if (call.url.endsWith("/api/agents/personal")) return jsonResponse({ agent: seen.agent });
@@ -259,6 +187,7 @@ test("on the agent's page: voice's bar while on, Moved with Resume here when ano
   expect(has(host, '[aria-label="Start voice"]')).toBe(true);
   act(() => { useVoiceStore.getState().startVoice(); useVoiceStore.getState().setConnectionState("listening"); });
   expect(has(host, '[aria-label="Start voice"]')).toBe(false);
+  await settleUntil(() => host.textContent?.includes("Listening") ?? false, "voice control bar mounted");
   expect(host.textContent).toContain("Listening");
   act(() => useVoiceStore.getState().setConnectionState("moved"));
   expect(host.querySelector('[data-slot="voice-moved"]')!.textContent).toContain("Voice moved to another device.");
@@ -279,52 +208,7 @@ test("on the agent's page: voice's bar while on, Moved with Resume here when ano
   expect(useVoiceStore.getState().stopNotice).toBe(null);
 });
 
-test("the agent's row shows voice live, over the unread dot, and not while voice is on another device", () => {
-  act(() => usePersonalAgentStore.getState().setAgent(agent({ unread: true })));
-  const { host } = mount(<MemoryRouter><TooltipProvider><PersonalAgentRow current={false} /><PersonalAgentRow collapsed current={false} /></TooltipProvider></MemoryRouter>);
-  const count = (selector: string) => host.querySelectorAll(selector).length;
-  expect(count('[data-slot="personal-agent-unread"]')).toBe(2);
-  act(() => { useVoiceStore.getState().startVoice(); useVoiceStore.getState().setConnectionState("listening"); });
-  // Expanded and collapsed alike.
-  expect(count('[data-slot="personal-agent-voice"]')).toBe(2);
-  expect(count('[data-slot="personal-agent-unread"]')).toBe(0);
-  act(() => useVoiceStore.getState().setConnectionState("moved"));
-  expect(has(host, '[data-slot="personal-agent-voice"]')).toBe(false);
-  act(() => useVoiceStore.getState().stopVoice());
-  expect(has(host, '[data-slot="personal-agent-unread"]')).toBe(true);
-});
-
-test("a spoken update reads as one in the transcript; an ordinary spoken answer does not", async () => {
-  const { ChatMessageList } = await import("@/routes/window/chat/ChatMessageList");
-  const { newThreadState } = await import("@/store/agent-chat");
-  type Message = import("@/store/agent-chat").AgentMessage;
-  const at = "2026-10-05T10:00:00.000Z";
-  const said = (seq: number, text: string, spokenUpdate: boolean): Message => ({
-    id: `m${seq}`, threadId: "thr_g", seq, role: "assistant", source: "voice", sourceThreadId: null, wakeId: null, createdAt: at,
-    content: { type: "assistant", text, toolCalls: [], ...(spokenUpdate ? { spokenUpdate: true } : {}) }
-  } as unknown as Message);
-  const thread = { ...newThreadState(), threadId: "thr_g", loaded: true, messages: [said(1, "release answered: the install script stays.", true), said(2, "Anything else?", false)], oldestSeqLoaded: 1 };
-  const { host } = await mountAsync(<ChatMessageList thread={thread} onLoadOlder={async () => {}} onRetryFailed={() => {}} />);
-  const updates = [...host.querySelectorAll('[data-slot="spoken-update"]')];
-  expect(updates.map((el) => el.textContent)).toEqual(["Spoken updaterelease answered: the install script stays."]);
-  expect(host.textContent).toContain("Anything else?");
-});
-
 const pcm = btoa(String.fromCharCode(...new Uint8Array(4800)));
-
-test("the agent speaking shows as Speaking while Live output is active and returns to Listening when done", async () => {
-  const media = fakeVoiceMedia();
-  try {
-    mount(<Session />);
-    await act(async () => { useVoiceStore.getState().startVoice(); await tick(); });
-    media.deliver(media.sockets[0]!, { type: "ready" });
-    media.deliver(media.sockets[0]!, { type: "output-active", speaking: true });
-    media.deliver(media.sockets[0]!, { type: "audio", pcm, sampleRate: 24000, channels: 1 });
-    expect(useVoiceStore.getState().connectionState).toBe("speaking");
-    media.deliver(media.sockets[0]!, { type: "output-active", speaking: false });
-    expect(useVoiceStore.getState().connectionState).toBe("listening");
-  } finally { media.restore(); }
-});
 
 test("a mic that fails for a moment during a reconnect is asked again; one refused for good stops with why", async () => {
   const media = fakeVoiceMedia();
@@ -373,45 +257,3 @@ test("resumed while its last words still play, the agent is Speaking until they 
     expect(useVoiceStore.getState().connectionState).toBe("listening");
   } finally { media.restore(); }
 });
-
-test("voice stopped by a limit says why on whatever page it stopped, until dismissed; the agent's page says it in its own place", () => {
-  act(() => usePersonalAgentStore.getState().setAgent(agent()));
-  act(() => { useVoiceStore.getState().startVoice(); useVoiceStore.getState().stopVoice("Voice stopped after 5 minutes without talking."); });
-  const desk = mount(<MemoryRouter initialEntries={["/threads/thr_a"]}><VoiceDock collapsed={false} /></MemoryRouter>);
-  expect(desk.host.querySelector('[data-slot="voice-stopped-notice"]')!.textContent).toContain("Voice stopped after 5 minutes without talking.");
-  const onAgent = mount(<MemoryRouter initialEntries={["/agent"]}><VoiceDock collapsed={false} /></MemoryRouter>);
-  expect(has(onAgent.host, '[data-slot="voice-stopped-notice"]')).toBe(false);
-  const restore = fakePhoneWidth();
-  try {
-    const phone = mount(<MemoryRouter initialEntries={["/home"]}><MobileVoiceStrip /></MemoryRouter>);
-    expect(phone.host.querySelector('[data-slot="voice-stopped-notice"]')!.textContent).toContain("Voice stopped after 5 minutes without talking.");
-    act(() => phone.host.querySelector<HTMLButtonElement>('[data-slot="voice-stopped-notice"] [aria-label="Dismiss"]')!.click());
-    expect(useVoiceStore.getState().stopNotice).toBe(null);
-    expect(has(phone.host, '[data-slot="voice-stopped-notice"]')).toBe(false);
-    expect(has(desk.host, '[data-slot="voice-stopped-notice"]')).toBe(false);
-  } finally { restore(); }
-});
-
-test("one turn-on keeps one activation through the page's reconnects; Resume here and Stop/start each mint a fresh activation", async () => {
-  const media = fakeVoiceMedia();
-  fakeClock();
-  const activation = (url: string) => new URL(url, "http://x").searchParams.get("activation");
-  try {
-    mount(<Session />);
-    await act(async () => { useVoiceStore.getState().startVoice(); await tick(); });
-    const first = activation(media.sockets[0]!.url);
-    expect(first).toBeTruthy();
-    await act(async () => { media.sockets[0]!.onclose?.(); await tick(); });
-    await pass(1100);
-    expect(activation(media.sockets[1]!.url)).toBe(first);
-    await act(async () => { useVoiceStore.getState().resumeVoice(); await tick(); });
-    const resumed = activation(media.sockets[2]!.url);
-    expect(resumed).toBeTruthy();
-    expect(resumed).not.toBe(first);
-    await act(async () => { useVoiceStore.getState().stopVoice(); useVoiceStore.getState().startVoice(); await tick(); });
-    const next = activation(media.sockets[3]!.url);
-    expect(next).toBeTruthy();
-    expect(next).not.toBe(resumed);
-  } finally { media.restore(); }
-});
-

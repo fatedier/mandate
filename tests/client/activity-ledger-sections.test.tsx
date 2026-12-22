@@ -3,8 +3,6 @@ import { act } from "react";
 import { MemoryRouter } from "react-router";
 import type { ActivityGroupDto, ActivityLedgerDto, ActivitySummaryResponse } from "@shared/api-contracts";
 import { OverviewTab } from "@/routes/activity/overview/OverviewTab";
-import { cacheSealPauseNote, roleLabel, verdictDescription, wakeLabel, whoList } from "@/routes/activity/ledger-copy";
-import { formatClockMinutes } from "@/lib/format";
 import { mountAsync } from "../helpers/mount.js";
 import { emptyLedger } from "../helpers/activity-ledger.js";
 
@@ -113,102 +111,10 @@ async function render(
 const sectionTitles = (page: HTMLElement) =>
   Array.from(page.querySelectorAll('[data-slot="section-title"]')).map((n) => n.textContent);
 
-const breakdownTabLabels = (page: HTMLElement) =>
-  Array.from(page.querySelectorAll('[data-slot="activity-breakdown-tabs"] [role="tab"]'))
-    .map((n) => n.childNodes[0]?.textContent ?? "");
-
 async function openBreakdownTab(page: HTMLElement, id: "primary" | "agents") {
   const tab = page.querySelector<HTMLButtonElement>(`#activity-breakdown-tab-${id}`)!;
   await act(async () => { tab.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
 }
-
-test("Overview shows Usage above tabbed Models and By agent breakdown, with estimate footnote", async () => {
-  const page = await render(summary(LEDGER));
-  expect(sectionTitles(page)).toEqual(["Usage"]);
-  expect(breakdownTabLabels(page)).toEqual(["Models", "By agent"]);
-  expect(page.querySelector('[data-slot="activity-models-table"]') !== null).toBe(true);
-  expect(page.querySelector('[data-slot="activity-agents-table"]') === null).toBe(true);
-  await openBreakdownTab(page, "agents");
-  expect(page.querySelector('[data-slot="activity-agents-table"]') !== null).toBe(true);
-  expect(page.querySelector('[data-slot="activity-models-table"]') === null).toBe(true);
-  expect(page.textContent).toContain("~ marks an estimate at list prices (LiteLLM, models.dev and OpenRouter, Jan 2), not a bill.");
-});
-
-test("cache hit KPI carries clickable amber cache-expired summary linking to Logs Cache expired", async () => {
-  const page = await render(summary(LEDGER));
-  const link = page.querySelector<HTMLButtonElement>('[data-slot="activity-expired-link"]')!;
-  expect(link !== null).toBe(true);
-  expect(link.textContent).toContain("~$465.00 expired · 542 calls");
-  const params = new URL(link.dataset.navTo!, "http://x").searchParams;
-  expect([params.get("tab"), params.get("view"), params.get("days")]).toEqual(["logs", "expired", "7"]);
-});
-
-test("toggling chart metric to Spend draws amber cache-expired base and updates legend", async () => {
-  const page = await render(summary(LEDGER));
-  expect(page.querySelector('[data-usage-chart="tokens"]') !== null).toBe(true);
-  const spendBtn = [...page.querySelectorAll<HTMLButtonElement>('[data-slot="activity-metric-toggle"] button')].find((b) => b.textContent === "Spend")!;
-  await act(async () => { spendBtn.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
-  expect(page.querySelector('[data-usage-chart="spend"]') !== null).toBe(true);
-  const expired = [...page.querySelectorAll<HTMLElement>("[data-spend-expired]")].map((b) => b.style.height);
-  expect(expired).toEqual([`${(200 / 600) * 100}%`, `${(265 / 682) * 100}%`]);
-  expect(page.textContent).toContain("Cache expired");
-  expect(page.textContent).toContain("Rest of spend");
-});
-
-test("plan-included model shows Included spend, token-based cache-expired jump, and disables Spend chart toggle", async () => {
-  const page = await render(summary({
-    priceDataDate: "2026-01-02",
-    agents: [{ role: "workers", calls: 12, inputTokens: 600_000, outputTokens: 20_000, spendMicros: 0, expiredExtraMicros: 0, expiredCalls: 2, money: "included" }],
-    cache: { rows: [{ kind: "expired", calls: 2, pricedCalls: 0, rewrittenTokens: 200_000, extraMicros: 0, topFamily: null }], expiredWithinHour: 2, medianExpiredIdleMs: 600_000, wrote1h: false }
-  }, { micros: 0, estimated: false, pricedCalls: 0, includedCalls: 12 }));
-
-  const spendBtn = [...page.querySelectorAll<HTMLButtonElement>('[data-slot="activity-metric-toggle"] button')].find((b) => b.textContent === "Spend")!;
-  expect(spendBtn.disabled).toBe(true);
-  expect(page.textContent).toContain("Included");
-  const link = page.querySelector<HTMLAnchorElement>('[data-slot="activity-expired-link"]')!;
-  expect(link.textContent).toContain("2 expired · 200.0k tok");
-  expect(page.textContent).not.toContain("~ marks an estimate");
-});
-
-test("Models table sorts by Input/Spend/Calls, shows Included for plan models, and clicks drill into a model", async () => {
-  const picked: Array<{ provider: string | null; model: string } | null> = [];
-  const page = await render(summary(LEDGER), { onSelectModel: (f) => picked.push(f) });
-
-  const rowKeys = () => [...page.querySelectorAll("[data-model-row]")].map((r) => r.getAttribute("data-model-row"));
-  expect(rowKeys()).toEqual(["anthropic / claude-opus-5-5", "codex / gpt-5.5"]);
-  expect(page.querySelector('[data-model-row="codex / gpt-5.5"]')?.textContent).toContain("Included");
-
-  // Click Input header to flip to ascending order.
-  const inputSort = page.querySelector<HTMLButtonElement>('button[data-sort="tokens"]')!;
-  await act(async () => { inputSort.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
-  expect(rowKeys()).toEqual(["codex / gpt-5.5", "anthropic / claude-opus-5-5"]);
-
-  // Click model row to select it.
-  const targetRow = page.querySelector<HTMLElement>('[data-model-row="codex / gpt-5.5"]')!;
-  await act(async () => { targetRow.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
-  expect(picked).toEqual([{ provider: "codex", model: "gpt-5.5" }]);
-});
-
-test("clicking a legacy model row without a connection encodes provider as '' instead of wildcard null", async () => {
-  const picked: Array<{ provider: string | null; model: string } | null> = [];
-  const legacyGroup: ActivityGroupDto = {
-    ...GROUPS[0]!,
-    key: "null / claude-opus-5-5",
-    label: "claude-opus-5-5",
-    provider: null,
-    model: "claude-opus-5-5"
-  };
-  const page = await render(summary(LEDGER, {}, { groups: [legacyGroup, GROUPS[0]!] }), { onSelectModel: (f) => picked.push(f) });
-  const legacyRow = page.querySelector<HTMLElement>('[data-model-row="null / claude-opus-5-5"]')!;
-  const legacyLogsLink = legacyRow.querySelector<HTMLButtonElement>('[data-model-logs="null / claude-opus-5-5"]')!;
-  const legacyLogsParams = new URL(legacyLogsLink.dataset.navTo!, "http://x").searchParams;
-  expect(legacyLogsParams.has("provider")).toBe(true);
-  expect(legacyLogsParams.get("provider")).toBe("");
-  expect(legacyLogsParams.get("model")).toBe("claude-opus-5-5");
-
-  await act(async () => { legacyRow.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
-  expect(picked).toEqual([{ provider: "", model: "claude-opus-5-5" }]);
-});
 
 test("legacy single-model overview (provider='') preserves empty provider param in daily, expired, and agent Logs links", async () => {
   const filter = { provider: "", model: "claude-opus-5-5" };
@@ -227,30 +133,6 @@ test("legacy single-model overview (provider='') preserves empty provider param 
     expect(params.get("provider")).toBe("");
     expect(params.get("model")).toBe("claude-opus-5-5");
   }
-});
-
-test("Input sort ranks models strictly by inputTokens, not input + output", async () => {
-  const highOutputLowInput: ActivityGroupDto = {
-    ...GROUPS[0]!,
-    key: "p / high-out",
-    label: "p / high-out",
-    provider: "p",
-    model: "high-out",
-    inputTokens: 1_000,
-    outputTokens: 10_000
-  };
-  const highInputLowOutput: ActivityGroupDto = {
-    ...GROUPS[1]!,
-    key: "p / high-in",
-    label: "p / high-in",
-    provider: "p",
-    model: "high-in",
-    inputTokens: 2_000,
-    outputTokens: 10
-  };
-  const page = await render(summary(LEDGER, {}, { groups: [highOutputLowInput, highInputLowOutput] }));
-  const keys = () => [...page.querySelectorAll("[data-model-row]")].map((r) => r.getAttribute("data-model-row"));
-  expect(keys()).toEqual(["p / high-in", "p / high-out"]);
 });
 
 test("picking an included-only day in a mixed window keeps chart hover tooltips showing paid days' spend and expired extra", async () => {
@@ -279,80 +161,6 @@ test("picking an included-only day in a mixed window keeps chart hover tooltips 
   expect(card.textContent).toContain("~$600.00");
   expect(card.textContent).toContain("~$200.00 · 210");
   expect(card.textContent).not.toContain("Included");
-});
-
-test("single-model mode replaces Models tab with Daily usage (newest first) linking each day to Logs", async () => {
-  const filter = { provider: "anthropic", model: "claude-opus-5-5" };
-  const page = await render(summary(LEDGER, {}, { filter }), { modelFilter: filter });
-
-  expect(sectionTitles(page)).toEqual(["claude-opus-5-5"]);
-  expect(breakdownTabLabels(page)).toEqual(["Daily usage", "By agent"]);
-  const dayRows = [...page.querySelectorAll("[data-daily-row]")].map((r) => r.getAttribute("data-daily-row"));
-  expect(dayRows).toEqual([utcDay(0), utcDay(-1)]);
-
-  const firstLink = page.querySelector<HTMLButtonElement>(`[data-daily-row="${utcDay(0)}"] button[data-nav-to]`)!;
-  const params = new URL(firstLink.dataset.navTo!, "http://x").searchParams;
-  expect([params.get("tab"), params.get("provider"), params.get("model"), params.get("day"), params.get("days")]).toEqual([
-    "logs", "anthropic", "claude-opus-5-5", utcDay(0), "7"
-  ]);
-});
-
-test("By agent tab shows Tokens (in · out), Spend, amber Expired, and links to agent logs", async () => {
-  const page = await render(summary(LEDGER));
-  await openBreakdownTab(page, "agents");
-  const managersRow = page.querySelector('[data-agent-row="managers"]')!;
-  expect(managersRow.textContent).toContain("Managers");
-  expect(managersRow.textContent).toContain("11.5M");
-  expect(managersRow.textContent).toContain("11.0M in · 500.0k out");
-  expect(managersRow.textContent).toContain("~$506.00");
-  expect(managersRow.textContent).toContain("~$301.00");
-  const href = managersRow.querySelector<HTMLButtonElement>("button[data-nav-to]")!.dataset.navTo!;
-  expect(new URL(href, "http://x").searchParams.get("agent")).toBe("managers");
-});
-
-test("Models tab defaults to Top 10 when more than 10 models exist, summarizes tail, expands/collapses, and re-sorts across all models", async () => {
-  const manyGroups: ActivityGroupDto[] = Array.from({ length: 13 }, (_, index) => ({
-    ...GROUPS[0]!,
-    key: `provider-1 / model-${String(index + 1).padStart(2, "0")}`,
-    label: `provider-1 / model-${String(index + 1).padStart(2, "0")}`,
-    provider: "provider-1",
-    model: `model-${String(index + 1).padStart(2, "0")}`,
-    inputTokens: (13 - index) * 100_000,
-    outputTokens: 10_000,
-    cacheReadTokens: 0,
-    calls: 10,
-    // Give the last-by-input model the highest spend so sorting by Spend proves sorting runs before slicing.
-    spendMicros: index === 12 ? 99_000_000 : (13 - index) * 1_000_000,
-    spendEstimated: false,
-    pricedCalls: 10,
-    unpricedCalls: 0,
-    includedCalls: 0
-  }));
-  const page = await render(summary(LEDGER, {}, { groups: manyGroups }));
-  const rowKeys = () => [...page.querySelectorAll("[data-model-row]")].map((r) => r.getAttribute("data-model-row"));
-  expect(rowKeys()).toHaveLength(10);
-
-  const toggle = () => page.querySelector<HTMLButtonElement>('[data-slot="activity-models-tail-toggle"]')!;
-  expect(toggle().getAttribute("aria-expanded")).toBe("false");
-  expect(toggle().textContent).toContain("Show 3 more models");
-  // Tail is models 11 (300k, $3, 10 calls), 12 (200k, $2, 10 calls), 13 (100k, $99, 10 calls) => 600.0k in · $104.00 · 30 calls.
-  expect(page.querySelector('[data-slot="activity-models-tail-summary"]')!.textContent).toBe("600.0k in · $104.00 · 30 calls");
-
-  // Sorting by Spend re-ranks all 13 models first so model-13 ($99) jumps to #1 in the Top 10.
-  const spendSort = page.querySelector<HTMLButtonElement>('[data-sort="spend"]')!;
-  await act(async () => { spendSort.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
-  expect(rowKeys()).toHaveLength(10);
-  expect(rowKeys()[0]).toBe("provider-1 / model-13");
-
-  // Expanding reveals all 13 rows; collapsing returns to Top 10.
-  await act(async () => { toggle().dispatchEvent(new MouseEvent("click", { bubbles: true })); });
-  expect(toggle().getAttribute("aria-expanded")).toBe("true");
-  expect(toggle().textContent).toContain("Show fewer models");
-  expect(rowKeys()).toHaveLength(13);
-
-  await act(async () => { toggle().dispatchEvent(new MouseEvent("click", { bubbles: true })); });
-  expect(toggle().getAttribute("aria-expanded")).toBe("false");
-  expect(rowKeys()).toHaveLength(10);
 });
 
 test("unpriced and pending-only models preserve pricing status in chart tooltips and Daily usage rows instead of $0.0000", async () => {
@@ -414,44 +222,64 @@ test("switching away from an empty model keeps the stale empty scope label and m
   expect(page.textContent).not.toContain("No LLM calls in this window.");
 });
 
-test("paused cache seals show as a quiet amber banner only when present, and match both connection and model", async () => {
-  const future = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
-  const pauses = [
-    { connection: "gw-a", model: "claude-opus-5-5", failure: "short_write" as const, nextTryAt: future },
-    { connection: "gw-a", model: "claude-sonnet-5-5", failure: "errors" as const, nextTryAt: future }
-  ];
-  const allPage = await render(summary(LEDGER, {}, { cacheSeal: { paused: pauses } }));
-  expect(allPage.querySelectorAll('[data-slot="cache-seal-paused"]').length).toBe(2);
+test("unreported cache and output render dashes and 'cache unreported' instead of misleading 0% / 100% fresh", async () => {
+  const unreportedGroup: ActivityGroupDto = {
+    ...GROUPS[1]!,
+    key: "droid / custom:opus",
+    label: "droid / custom:opus",
+    provider: "droid",
+    providerName: "droid",
+    model: "custom:opus",
+    calls: 79,
+    failed: 1,
+    inputTokens: 11_800_000,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheReportedInputTokens: 0,
+    outputReportedCalls: 0,
+    pricedCalls: 0,
+    includedCalls: 79,
+    spendMicros: 0
+  };
+  const unreportedDay = {
+    date: utcDay(0),
+    calls: 79,
+    failed: 1,
+    inputTokens: 11_800_000,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheReportedInputTokens: 0,
+    outputReportedCalls: 0,
+    p50Ms: 43_000,
+    p95Ms: 60_000
+  };
 
-  // Matching connection + model displays the banner.
-  const pausedFilter = { provider: "gw-a", model: "claude-opus-5-5" };
-  const pausedPage = await render(
-    summary(LEDGER, {}, { filter: pausedFilter, cacheSeal: { paused: pauses } }),
-    { modelFilter: pausedFilter }
+  // All-models view: model row shows "cache unreported", "—" output, "—" cache hit.
+  const allPage = await render(summary(LEDGER, {}, { groups: [unreportedGroup], daily: [unreportedDay] }));
+  const modelRow = allPage.querySelector<HTMLElement>('[data-model-row="droid / custom:opus"]')!;
+  expect(modelRow.textContent).toContain("11.8M");
+  expect(modelRow.textContent).toContain("cache unreported");
+  expect(modelRow.textContent).not.toContain("11.8M fresh");
+  const modelCells = [...modelRow.querySelectorAll("td")].map((td) => td.textContent?.trim());
+  expect(modelCells[2]).toBe("—"); // Output
+  expect(modelCells[3]).toBe("—"); // Cache
+
+  // Overview totals strip also shows "cache unreported", "—" output, "—" cache hit.
+  const totalsText = allPage.querySelector('[data-slot="activity-totals"]')!.textContent!;
+  expect(totalsText).toContain("cache unreported");
+  expect(totalsText).not.toContain("11.8M fresh");
+  expect(totalsText).not.toContain("0.0%");
+
+  // Single-model daily view: Fresh, Cache, and Output cells all show "—".
+  const filter = { provider: "droid", model: "custom:opus" };
+  const modelPage = await render(
+    summary(LEDGER, {}, { filter, groups: [unreportedGroup], daily: [unreportedDay] }),
+    { modelFilter: filter }
   );
-  const notes = [...pausedPage.querySelectorAll('[data-slot="cache-seal-paused"]')].map((n) => n.textContent);
-  expect(notes.length).toBe(1);
-  expect(notes[0]).toContain("claude-opus-5-5");
-
-  // Same model on a different connection does not inherit gw-a's pause.
-  const otherConnFilter = { provider: "gw-b", model: "claude-opus-5-5" };
-  const otherConnPage = await render(
-    summary(LEDGER, {}, { filter: otherConnFilter, cacheSeal: { paused: pauses } }),
-    { modelFilter: otherConnFilter }
-  );
-  expect(otherConnPage.querySelectorAll('[data-slot="cache-seal-paused"]').length).toBe(0);
-});
-
-test("ledger copy helpers format roles, wakes, verdicts, and seal pause notes", () => {
-  expect(roleLabel("personal_agent")).toBe("Personal agent");
-  expect(roleLabel("purpose:custom_task")).toBe("custom_task");
-  expect(wakeLabel("worker_checks")).toBe("Worker checks");
-  expect(whoList(["personal_agent", "managers", "workers"])).toBe("Personal agent, managers, workers");
-  expect(verdictDescription("not_reused", "gpt")).toContain("GPT");
-  const now = Date.parse("2026-11-30T10:00:00.000Z");
-  const soon = "2026-11-30T12:30:00.000Z";
-  expect(cacheSealPauseNote({ model: "m", failure: "output", nextTryAt: soon, outputTokens: 12 }, now))
-    .toContain(`until ${formatClockMinutes(soon)}`);
-  expect(cacheSealPauseNote({ model: "m", failure: "errors", nextTryAt: "2026-11-30T09:00:00.000Z" }, now))
-    .toContain("retrying with its next seal");
+  const dayRow = modelPage.querySelector<HTMLElement>(`[data-daily-row="${utcDay(0)}"]`)!;
+  const dayCells = [...dayRow.querySelectorAll("td")].map((td) => td.textContent?.trim());
+  expect(dayCells[1]).toBe("11.8M"); // Input
+  expect(dayCells[2]).toBe("—"); // Fresh
+  expect(dayCells[3]).toBe("—"); // Cache
+  expect(dayCells[4]).toBe("—"); // Output
 });

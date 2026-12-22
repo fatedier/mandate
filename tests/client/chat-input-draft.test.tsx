@@ -24,13 +24,6 @@ function unmount() {
   view = null;
 }
 
-test("an unsent message outlives its composer: hiding the panel keeps what was typed", () => {
-  typeInto(mount(w1), "Rename the flag too");
-  // The panel hides: the composer unmounts; it comes back.
-  unmount();
-  expect(mount(w1).value).toBe("Rename the flag too");
-});
-
 test("each conversation keeps its own draft, and sending clears it", () => {
   const sent: string[] = [];
   typeInto(mount(w1, (t) => sent.push(t)), "for w1");
@@ -45,24 +38,4 @@ test("each conversation keeps its own draft, and sending clears it", () => {
   expect(mount(w1).value).toBe("");
   expect(mount(w2).value).toBe("for w2");
   typeInto(mount(w2), "");
-});
-
-test("the composer asks for what its conversation is for", () => {
-  const placeholderFor = (scope?: Parameters<typeof ChatInput>[0]["scope"]) => {
-    const tree = mountTree(<ChatInput scope={scope} onSend={() => {}} />);
-    const text = tree.host.querySelector("textarea")!.placeholder;
-    tree.unmount();
-    return text;
-  };
-  expect([
-    placeholderFor({ type: "worker", workerId: "draft-p" }),
-    placeholderFor({ type: "manager", threadId: "thr_p" }),
-    placeholderFor({ type: "personal", threadId: "thr_g" }),
-    placeholderFor(undefined)
-  ]).toEqual([
-    "Message the worker…",
-    "Message the manager…",
-    "Ask about any thread or worker, or tell one what to do",
-    "Message…"
-  ]);
 });

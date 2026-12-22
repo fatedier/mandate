@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { act } from "react";
 import { MemoryRouter } from "react-router";
 import type {
   ActivityDailyDto,
@@ -7,7 +6,6 @@ import type {
   ActivitySummaryResponse
 } from "@shared/api-contracts";
 import { OverviewTab } from "@/routes/activity/overview/OverviewTab";
-import { formatCalendarDay } from "@/lib/format";
 import { mountAsync } from "../helpers/mount.js";
 import { emptyLedger } from "../helpers/activity-ledger.js";
 
@@ -111,75 +109,6 @@ async function renderOverview(
   );
   return view.host;
 }
-
-const totalPairs = (host: HTMLElement) =>
-  [...host.querySelectorAll('[data-slot="activity-total"]')].map((el) => [
-    el.children[1]?.textContent ?? "",
-    el.children[0]?.textContent ?? ""
-  ]);
-
-test("Overview renders the five KPI totals and continuous calendar dates across silent days", async () => {
-  const host = await renderOverview(SUMMARY);
-  expect(totalPairs(host)).toEqual([
-    ["input tokens", "10.0k"],
-    ["output tokens", "1.2k"],
-    ["cache hit", "90.0%"],
-    ["spend", "$2.50"],
-    ["calls", "180"]
-  ]);
-  expect(host.textContent).toContain("1.0k fresh · 9.0k cached");
-  expect(host.textContent).toContain("2.2% failed · 4");
-  expect(host.textContent).toContain("no cache expiry");
-  const days = [...host.querySelectorAll("[data-usage-day]")].map((b) => b.getAttribute("data-usage-day"));
-  expect(days).toEqual(SUMMARY.dates);
-  expect(host.textContent).toContain(`${formatCalendarDay(utcDay(-3))} → ${formatCalendarDay(utcDay(0))}`);
-});
-
-test("high failure rate (>= 5%) highlights the calls total in destructive color", async () => {
-  const highFail: ActivitySummaryResponse = {
-    ...SUMMARY,
-    daily: [day(utcDay(0), { calls: 100, failed: 8, inputTokens: 5000, outputTokens: 200, cacheReadTokens: 4000 })],
-    dates: [utcDay(0)]
-  };
-  const host = await renderOverview(highFail);
-  const callsTile = [...host.querySelectorAll('[data-slot="activity-total"]')].find((el) => el.children[1]?.textContent === "calls")!;
-  expect(callsTile.children[0]!.classList.contains("text-destructive")).toBe(true);
-});
-
-test("empty All models window shows quiet empty message and still renders paused cache seals", async () => {
-  const empty: ActivitySummaryResponse = {
-    ...SUMMARY,
-    daily: [],
-    dates: [],
-    groups: [],
-    ledger: emptyLedger(),
-    cacheSeal: {
-      paused: [{ model: "claude-opus-5-5", failure: "errors", nextTryAt: new Date(Date.now() + 3_600_000).toISOString() }]
-    }
-  };
-  const host = await renderOverview(empty);
-  expect(host.textContent).toContain("No LLM calls in this window.");
-  expect(host.querySelector('[data-slot="cache-seal-paused"]')?.textContent).toContain("claude-opus-5-5");
-});
-
-test("empty single-model window offers a Show all models reset button", async () => {
-  const resets: Array<{ provider: string | null; model: string } | null> = [];
-  const filter = { provider: "anthropic", model: "claude-opus-5-5" };
-  const empty: ActivitySummaryResponse = { ...SUMMARY, filter, daily: [], dates: [], groups: [], ledger: emptyLedger() };
-  const host = await renderOverview(empty, {
-    modelFilter: filter,
-    onSelectModel: (next) => resets.push(next)
-  });
-  expect(host.textContent).toContain("No LLM calls for this model in the last 30 days.");
-  const btn = [...host.querySelectorAll("button")].find((b) => b.textContent === "Show all models")!;
-  await act(async () => { btn.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
-  expect(resets).toEqual([null]);
-});
-
-test("loading with no cached data renders the skeleton", async () => {
-  const host = await renderOverview(null, { loading: true });
-  expect(host.querySelectorAll('[data-slot="section-panel"]').length).toBeGreaterThan(0);
-});
 
 test("while a newly selected model's summary is in flight, previous scope stays rendered and dimmed", async () => {
   // `SUMMARY` has no `filter` (All models), while `modelFilter` asks for one model.

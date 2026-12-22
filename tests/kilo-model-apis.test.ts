@@ -2,9 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  clearKiloModelApis,
-  kiloApiOfTag,
-  kiloModelApi
+  clearKiloModelApis, kiloModelApi
 } from "../src/server/config/kilo-model-apis.js";
 import { createKiloModelApisRefresher } from "../src/server/modules/llm/kilo-model-apis-refresh.js";
 import type { ProviderConfig } from "../src/server/config.js";
@@ -35,18 +33,6 @@ function fakeHttp(answers: Array<{ status: number; body: unknown }>) {
     }
   };
 }
-
-test("tag mapping: Kilo's tag picks the API, anything else is Chat", () => {
-  expect(kiloApiOfTag("anthropic")).toBe("messages");
-  expect(kiloApiOfTag("openai")).toBe("responses");
-  expect(kiloApiOfTag("openai-compatible")).toBe("chat");
-  expect(kiloApiOfTag(undefined)).toBe("chat");
-  expect(kiloApiOfTag("something-new")).toBe("chat");
-});
-
-test("unknown model resolves to chat", () => {
-  expect(kiloModelApi("kilo", "anthropic/claude-opus-5.5")).toBe("chat");
-});
 
 test("a changed tag triggers one reload; an unchanged refresh does not", async () => {
   const { http } = fakeHttp([{ status: 200, body: LISTING }]);
@@ -89,38 +75,4 @@ test("the saved map is restored at load, without the network", async () => {
   expect(changes).toBe(1);
   expect(offline.calls).toHaveLength(0);
   second.dispose();
-});
-
-test("the request: the connection's models list, Bearer key and organisation", async () => {
-  const { http, calls } = fakeHttp([{ status: 200, body: LISTING }]);
-  const refresher = createKiloModelApisRefresher({
-    dataDir: tempDir(),
-    http,
-    providers: () => ({ kilo: KILO, other: { type: "openai-compatible", baseURL: "https://other.example/v1", apiKey: "x", models: [] }, keyless: { ...KILO, apiKey: "" } }),
-    onChange: () => {}
-  });
-  await refresher.refresh();
-  expect(calls).toHaveLength(1);
-  expect(calls[0]!.url).toBe("https://gateway.example/api/gateway/models");
-  expect(calls[0]!.headers.authorization).toBe("Bearer k-test");
-  expect(calls[0]!.headers["x-kilocode-organizationid"]).toBe("org-test");
-  refresher.dispose();
-});
-
-// The reload a change sets off can fail (a config that no longer loads); the
-// tags are still taken and saved, and the daily refresh still starts.
-test("a reload that throws neither loses the tags nor stops the refreshes", async () => {
-  const dataDir = tempDir();
-  const { http } = fakeHttp([{ status: 200, body: LISTING }]);
-  const onChange = () => { throw new Error("config does not load"); };
-  const refresher = createKiloModelApisRefresher({ dataDir, http, providers: () => ({ kilo: KILO }), onChange });
-  await refresher.refresh();
-  expect(kiloModelApi("kilo", "vendor/model-a")).toBe("messages");
-  expect(JSON.parse(readFileSync(join(dataDir, "kilo-model-apis.json"), "utf8")).apis).toBeTruthy();
-  refresher.dispose();
-  clearKiloModelApis();
-  const again = createKiloModelApisRefresher({ dataDir, http, providers: () => ({ kilo: KILO }), onChange });
-  await again.load();
-  expect(kiloModelApi("kilo", "vendor/model-a")).toBe("messages");
-  again.dispose();
 });

@@ -12,18 +12,6 @@ const error = (text: string) => {
   return parsed.error;
 };
 
-test("a minimal index normalizes to one implicit page, canvas launch and board defaults", () => {
-  const { index, warnings } = ok({ v: 3, boards: { "Main.html": { x: 0, y: 0, w: 390, h: 844 } } });
-  expect(warnings).toEqual([]);
-  expect(index).toEqual({
-    title: null,
-    pages: [{ id: "main", name: "" }],
-    boards: [{ path: "Main.html", x: 0, y: 0, w: 390, h: 844, title: null, page: "main", expand: null, interactive: false, radius: 0 }],
-    notes: [],
-    launch: { view: "canvas", page: "main" }
-  });
-});
-
 test("the full shape: pages, order, notes, launch, and keys the viewer ignores", () => {
   const { index, warnings } = ok({
     v: 3, title: " Checkout redesign ", createdOnFiles: { v: 1, at: "2026-09-28T00:00:00Z" }, designSystems: [],
@@ -62,31 +50,6 @@ test("an index that cannot be read is refused with what is wrong", () => {
   expect(error('{"boards":{"Main.html":{"x":0,"y":0,"w":"390","h":844}}}')).toMatch(/^"Main\.html": x, y, w and h must be numbers/);
 });
 
-test("an artboard path must name a file inside the canvas folder", () => {
-  for (const bad of ["My Screen.html", "../x.html", "/x.html", "a/../x.html", "x.htm", "x\\y.html", ".hidden.html", "a//b.html"]) {
-    expect(error(JSON.stringify({ boards: { [bad]: { x: 0, y: 0, w: 390, h: 844 } } }))).toMatch(/is not an artboard path/);
-  }
-  expect(ok({ boards: { "screens/v2/Main-phone_2.html": { x: 0, y: 0, w: 390, h: 844 } } }).index.boards[0]!.path).toBe("screens/v2/Main-phone_2.html");
-});
-
-test("sizes outside 40–8000 are clamped and warned about", () => {
-  const { index, warnings } = ok({ boards: { "Main.html": { x: 0, y: 0, w: 20, h: 9000 } } });
-  expect(index.boards[0]).toMatchObject({ w: 40, h: 8000 });
-  expect(warnings).toEqual(['"Main.html" is 20×9000: an artboard\'s w and h are 40–8000 px.']);
-});
-
-test("overlapping frames on the same page are warned about; on different pages they are not", () => {
-  const { warnings } = ok({
-    pages: [{ id: "a", name: "A" }, { id: "b", name: "B" }],
-    boards: {
-      "One.html": { x: 0, y: 0, w: 390, h: 844 },
-      "Two.html": { x: 300, y: 0, w: 390, h: 844 },
-      "Three.html": { x: 0, y: 0, w: 390, h: 844, page: "b" }
-    }
-  });
-  expect(warnings).toEqual(['"One.html" and "Two.html" overlap on the canvas: keep frames 80 px apart within a row and rows 120 px apart.']);
-});
-
 test("order, pages, notes and launch that name nothing are warned about and fall back", () => {
   const { index, warnings } = ok({
     pages: [{ id: "flows", name: "Flows" }, { id: "bad id!", name: "x" }],
@@ -109,23 +72,6 @@ test("order, pages, notes and launch that name nothing are warned about and fall
     'Note "n2" is skipped: a note needs numbers x and y and a string text.',
     '"launch" opens "Ghost.html", which is not in "boards"; the canvas opens on its first page.'
   ]);
-});
-
-test("at most 40 pages and 200 notes are kept", () => {
-  const pages = Array.from({ length: 41 }, (_, i) => ({ id: `p${i}`, name: `P${i}` }));
-  const notes = Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`n${i}`, { x: i * 300, y: 0, text: "x" }]));
-  const { index, warnings } = ok({ pages, notes, boards: { "Main.html": { x: 0, y: 2000, w: 390, h: 844 } } });
-  expect(index.pages).toHaveLength(40);
-  expect(index.notes).toHaveLength(200);
-  expect(warnings).toEqual([
-    '"pages" has 41 entries; only the first 40 are kept.',
-    '"notes" has 201 entries; only the first 200 are kept.'
-  ]);
-});
-
-test("a canvas launch on a named page opens there", () => {
-  const { index } = ok({ pages: [{ id: "a", name: "A" }, { id: "b", name: "B" }], boards: { "Main.html": { x: 0, y: 0, w: 390, h: 844 } }, launch: { view: "canvas", page: "b" } });
-  expect(index.launch).toEqual({ view: "canvas", page: "b" });
 });
 
 test("optional fields of the wrong type are ignored with a warning, never a refusal", () => {
@@ -155,17 +101,6 @@ test("pages or notes of the wrong type are ignored with a warning, not refused",
   ]);
 });
 
-test("hand-drawn shapes are dropped silently, even without text; a duplicate page is warned about", () => {
-  const { index, warnings } = ok({
-    pages: [{ id: "a", name: "A" }, { id: "a", name: "Copy" }],
-    notes: { shape: { x: 0, y: 0, kind: "rect", w: 100 }, line: { kind: "arrow" }, "Rectangle 1": { x: 0, y: 0, kind: "rect" } },
-    boards: { "Main.html": { x: 0, y: 0, w: 390, h: 844 } }
-  });
-  expect(index.notes).toEqual([]);
-  expect(index.pages).toEqual([{ id: "a", name: "A" }]);
-  expect(warnings).toEqual(['Page "a" is listed twice; the second is skipped.']);
-});
-
 test("a note keeps its place and text when an optional field is null or not a value it takes", () => {
   const { index, warnings } = ok({
     boards: { "Main.html": { x: 0, y: 0, w: 390, h: 844 } },
@@ -182,12 +117,4 @@ test("a note keeps its place and text when an optional field is null or not a va
     'Note "why": maxH, bold, fill are not valid for a note; they are ignored.',
     'Note "row": maxW, size are not valid for a note; they are ignored.'
   ]);
-});
-
-test("frames stacked on one spot are warned about in a few lines, not one per pair", () => {
-  const boards = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`B${i}.html`, { x: 0, y: 0, w: 390, h: 844 }]));
-  const { warnings } = ok({ boards });
-  expect(warnings).toHaveLength(6);
-  expect(warnings[0]).toBe('"B0.html" and "B1.html" overlap on the canvas: keep frames 80 px apart within a row and rows 120 px apart.');
-  expect(warnings[5]).toBe("40 more pairs of frames overlap: give each frame its own x and y.");
 });

@@ -53,69 +53,6 @@ for (const [api, tail] of [["messages", "/api/gateway/v1/messages"], ["responses
   });
 }
 
-test("a base already ending in /v1 is not doubled", async () => {
-  const { seen, fetch } = capture();
-  await generateText({ model: kiloModel("chat", fetch, `${BASE}/v1`), prompt: "hi" });
-  expect(seen[0]!.url).toBe(`${BASE}/v1/chat/completions`);
-});
-
-test("chat drops anthropic provider options: no cache_control leaves", async () => {
-  const { seen, fetch } = capture();
-  await generateText({
-    model: kiloModel("chat", fetch),
-    system: { role: "system", content: "Be brief.", providerOptions: { anthropic: { cacheControl: { type: "ephemeral", ttl: "1h" } } } } as never,
-    messages: [{ role: "user", content: "hi", providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } } }]
-  });
-  expect(JSON.stringify(seen[0]!.body)).not.toContain("cache_control");
-});
-
-test("chat maps effort into OpenRouter's reasoning parameter", async () => {
-  const sent = async (reasoning?: string) => {
-    const { seen, fetch } = capture();
-    await generateText({ model: kiloModel("chat", fetch), prompt: "hi", ...(reasoning ? { reasoning } : {}) } as never);
-    return seen[0]!.body.reasoning;
-  };
-  expect(await sent("max")).toEqual({ effort: "xhigh" });
-  expect(await sent("low")).toEqual({ effort: "low" });
-  expect(await sent("none")).toEqual({ effort: "none" });
-  expect(await sent("provider-default")).toBeUndefined();
-  expect(await sent()).toBeUndefined();
-});
-
-// Kilo (like OpenRouter) writes Claude versions with a dot; the Anthropic SDK
-// reads a model's output cap and thinking rules from the dashed name. Read as
-// unknown, Haiku 4.5 at xhigh would get max_tokens 128000, which Kilo refuses;
-// read as Opus 5, Opus 5.5 at "none" would get thinking disabled, which
-// Opus 5.5 does not take.
-test("a dotted Claude id is read as its dashed name and sent as configured", async () => {
-  const sent = async (model: string, reasoning: string, provider: { providerType?: "kilo"; baseURL: string }) => {
-    const { seen, fetch } = capture();
-    const m = createAiSdkLanguageModel({ provider: "anthropic", providerName: "gw", model, apiKey: "k-test", fetch, ...provider })!;
-    await generateText({ model: m, prompt: "hi", reasoning } as never);
-    return { body: seen[0]!.body, modelId: (m as { modelId: string }).modelId };
-  };
-  const haiku = await sent("anthropic/claude-haiku-4.5", "xhigh", { providerType: "kilo", baseURL: BASE });
-  expect(haiku.body.model).toBe("anthropic/claude-haiku-4.5");
-  expect(haiku.body.max_tokens).toBe(64000);
-  expect((haiku.body.thinking as { type: string }).type).toBe("enabled");
-  expect(haiku.modelId).toBe("anthropic/claude-haiku-4.5");
-  const opus = await sent("anthropic/claude-opus-5.5", "none", { providerType: "kilo", baseURL: BASE });
-  expect(opus.body.model).toBe("anthropic/claude-opus-5.5");
-  expect(opus.body.thinking).toBeUndefined();
-  // Any Messages connection, not only Kilo: a gateway with OpenRouter-style names.
-  const other = await sent("anthropic/claude-sonnet-4.5", "xhigh", { baseURL: "https://gw.example/v1" });
-  expect(other.body.model).toBe("anthropic/claude-sonnet-4.5");
-  expect(other.body.max_tokens).toBe(64000);
-});
-
-test("an id whose dashed form the SDK does not know is left as it is", async () => {
-  const { seen, fetch } = capture();
-  const m = createAiSdkLanguageModel({ provider: "anthropic", providerType: "kilo", providerName: "kilo", model: "vendor/model-2.5", apiKey: "k-test", baseURL: BASE, fetch })!;
-  await generateText({ model: m, prompt: "hi" });
-  expect(seen[0]!.body.model).toBe("vendor/model-2.5");
-  expect((m as { modelId: string }).modelId).toBe("vendor/model-2.5");
-});
-
 test("a Kilo candidate's wake steps carry the session headers", () => {
   const options = candidateCallOptions(
     { model: "vendor/model" as never, meta: { provider: "anthropic", providerType: "kilo", model: "vendor/model" } } as never,

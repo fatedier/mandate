@@ -5,13 +5,13 @@ import type { SkillScope } from "./skill-frontmatter.js";
 
 /**
  * An agent's skills section with what it is told about learned skills after
- * the list. The personal agent and managers always read theirs (it says when
- * to ask for a review, which is how the first skill comes); a worker reads
- * its line only when it has skills to follow.
+ * the list. The personal agent reads full management guidance (including when
+ * to ask for a review, which is how the first skill comes); managers and
+ * workers read the read-only line only when they have skills to follow.
  */
 export function withLearnedSkillGuidance(scope: SkillScope, manifest: string): string {
   const list = manifest.trim();
-  if (scope === "worker") return list ? `${list}\n\n${renderPromptFile(workerPromptPath).trim()}` : "";
+  if (scope !== "personal") return list ? `${list}\n\n${renderPromptFile(workerPromptPath).trim()}` : "";
   const lead = renderPromptFile(leadPromptPath).trim();
   return list ? `${list}\n\n${lead}` : lead;
 }

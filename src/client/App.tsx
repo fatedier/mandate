@@ -3,12 +3,12 @@ import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate, type 
 import { LazyBoundary } from "@/components/LazyBoundary";
 import { AppShell } from "@/shell/AppShell";
 import { CoveredRouteContext, HistoryLocationContext } from "@/lib/covered-route";
-import { ActivityPage } from "@/routes/activity/ActivityPage";
+import { useUIStore } from "@/store/ui";
 
-// Personal agent (/agent) is the landing route. Activity also loads eagerly so its summary request
-// starts at mount instead of waiting for the lazy route's Suspense retry (~300ms).
-// The remaining routes load on demand to keep the terminal emulator, markdown
-// renderer and secondary panes off the initial loading path.
+// Personal agent (/agent) is the landing route. Secondary routes (including
+// Activity, Settings, Terminal, and Canvas) load on demand to keep heavy
+// charts, terminal emulators, and editors off the initial bundle.
+const ActivityPage = lazy(() => import("@/routes/activity/ActivityPage").then((m) => ({ default: m.ActivityPage })));
 const ProjectsPage = lazy(() => import("@/routes/projects/ProjectsPage").then((m) => ({ default: m.ProjectsPage })));
 const ProjectPage = lazy(() => import("@/routes/projects/ProjectPage").then((m) => ({ default: m.ProjectPage })));
 const SideChatPage = lazy(() => import("@/routes/side-chat/SideChatPage").then((m) => ({ default: m.SideChatPage })));
@@ -18,6 +18,8 @@ const TerminalPage = lazy(() => import("@/routes/terminal/TerminalPage").then((m
 const DutyPage = lazy(() => import("@/routes/duty/DutyPage").then((m) => ({ default: m.DutyPage })));
 const TasksPage = lazy(() => import("@/routes/task-board/TasksPage").then((m) => ({ default: m.TasksPage })));
 const NotesPage = lazy(() => import("@/routes/sticky-notes/NotesPage").then((m) => ({ default: m.NotesPage })));
+const BookmarksPage = lazy(() => import("@/routes/bookmarks/BookmarksPage").then((m) => ({ default: m.BookmarksPage })));
+const CanvasesPage = lazy(() => import("@/routes/canvas/CanvasesPage").then((m) => ({ default: m.CanvasesPage })));
 const CalendarPage = lazy(() => import("@/routes/calendar/CalendarPage").then((m) => ({ default: m.CalendarPage })));
 const WindowDetailPage = lazy(() => import("@/routes/terminals/WindowDetailPage").then((m) => ({ default: m.WindowDetailPage })));
 const SettingsPage = lazy(() => import("@/routes/settings/SettingsPage").then((m) => ({ default: m.SettingsPage })));
@@ -79,7 +81,10 @@ function AppRoutes() {
           <Route path="/duty" element={<DutyPage />} />
           <Route path="/tasks" element={<TasksPage />} />
           <Route path="/tasks/:taskId" element={<TasksPage />} />
+          <Route path="/desk" element={<DeskRedirect />} />
           <Route path="/notes" element={<NotesPage />} />
+          <Route path="/bookmarks" element={<BookmarksPage />} />
+          <Route path="/canvases" element={<CanvasesPage />} />
           <Route path="/calendar" element={<CalendarPage />} />
           <Route path="/activity" element={<ActivityPage />} />
           <Route path="/settings" element={<SettingsPage />} />
@@ -104,6 +109,11 @@ function AppRoutes() {
       )}
     </>
   );
+}
+
+function DeskRedirect() {
+  const lastDeskTab = useUIStore((s) => s.lastDeskTab);
+  return <Navigate to={`/${lastDeskTab}`} replace />;
 }
 
 function isRouterLocation(value: unknown): value is Location {

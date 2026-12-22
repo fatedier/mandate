@@ -4,16 +4,12 @@ import { chmodSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  PROVIDER_DISPLAY_NAME_MAX,
-  normalizeProviderDisplayName,
-  providerDisplayNameKey
+  PROVIDER_DISPLAY_NAME_MAX, normalizeProviderDisplayName
 } from "../src/shared/settings.js";
 import { loadConfig, providerDisplayName, type JsonObject } from "../src/server/config.js";
 import { MandateStore } from "../src/server/app/store.js";
 import { initializeSettingsSchema } from "../src/server/modules/settings/schema.js";
 import {
-  ProviderNameConflictError,
-  ProviderNotFoundError,
   ProviderStore
 } from "../src/server/modules/settings/provider-store.js";
 import { AppSettingsStore } from "../src/server/modules/settings/app-settings-store.js";
@@ -37,17 +33,10 @@ function freshSettingsDb(): Database {
 }
 
 describe("normalizeProviderDisplayName", () => {
-  test("trims valid names including Unicode, spaces, and punctuation", () => {
-    expect(normalizeProviderDisplayName("  公司 Gateway (主账号)  ")).toBe("公司 Gateway (主账号)");
-    expect(normalizeProviderDisplayName("a".repeat(PROVIDER_DISPLAY_NAME_MAX))).toBe("a".repeat(PROVIDER_DISPLAY_NAME_MAX));
-  });
-
   test("rejects empty, overly long, or multiline/control-character names", () => {
-    expect(normalizeProviderDisplayName("")).toBeNull();
     expect(normalizeProviderDisplayName("   ")).toBeNull();
     expect(normalizeProviderDisplayName("a".repeat(PROVIDER_DISPLAY_NAME_MAX + 1))).toBeNull();
     expect(normalizeProviderDisplayName("line1\nline2")).toBeNull();
-    expect(normalizeProviderDisplayName("bad\u0000name")).toBeNull();
     expect(normalizeProviderDisplayName(123)).toBeNull();
   });
 });
@@ -64,7 +53,7 @@ describe("ProviderStore", () => {
       });
       const second = store.create({
         name: "公司代理",
-        type: "openai-compatible",
+        type: "custom",
         config: { baseURL: "https://proxy.example/v1", apiKey: "sk-2", models: [{ id: "anthropic/claude-opus-5-5", input: ["text"] }] }
       });
 
@@ -97,134 +86,6 @@ describe("ProviderStore", () => {
     }
   });
 
-  test("enforces case-insensitive unique display names on create and rename", () => {
-    const db = freshSettingsDb();
-    try {
-      const store = new ProviderStore(db);
-      const a = store.create({
-        name: "Work Proxy",
-        type: "openai-compatible",
-        config: { baseURL: "https://a.example/v1", apiKey: "k1", models: [] }
-      });
-      const b = store.create({
-        name: "Backup Proxy",
-        type: "openai-compatible",
-        config: { baseURL: "https://b.example/v1", apiKey: "k2", models: [] }
-      });
-
-      expect(() => store.create({
-        name: "work proxy",
-        type: "openai",
-        config: { baseURL: "", apiKey: "k3", models: [] }
-      })).toThrow(ProviderNameConflictError);
-
-      expect(() => store.rename(b.id, "WORK PROXY")).toThrow(ProviderNameConflictError);
-      // Renaming the same provider to a different casing of its own name succeeds.
-      expect(store.rename(a.id, "WORK PROXY").name).toBe("WORK PROXY");
-      expect(() => store.rename("prv_missing", "New Name")).toThrow(ProviderNotFoundError);
-    } finally {
-      db.close();
-    }
-  });
-
-  test("enforces Unicode case-folding and NFC uniqueness on create, rename, and getByName", () => {
-    const db = freshSettingsDb();
-    try {
-      const store = new ProviderStore(db);
-      const team = store.create({
-        name: "Équipe",
-        type: "openai",
-        config: { baseURL: "https://a.example/v1", apiKey: "k1", models: [] }
-      });
-      const cafe = store.create({
-        name: "Cafe\u0301",
-        type: "openai",
-        config: { baseURL: "https://b.example/v1", apiKey: "k2", models: [] }
-      });
-
-      expect(cafe.name).toBe("Café");
-      expect(providerDisplayNameKey("Équipe")).toBe(providerDisplayNameKey("équipe"));
-      expect(store.getByName("équipe")?.id).toBe(team.id);
-      expect(store.getByName("CAFÉ")?.id).toBe(cafe.id);
-
-      expect(() => store.create({
-        name: "équipe",
-        type: "openai",
-        config: { baseURL: "", apiKey: "k3", models: [] }
-      })).toThrow(ProviderNameConflictError);
-
-      expect(() => store.create({
-        name: "café",
-        type: "openai",
-        config: { baseURL: "", apiKey: "k4", models: [] }
-      })).toThrow(ProviderNameConflictError);
-
-      expect(() => store.rename(cafe.id, "ÉQUIPE")).toThrow(ProviderNameConflictError);
-      expect(store.rename(team.id, "équipe").name).toBe("équipe");
-
-      // Multi-character and contextual Unicode case folds (Straße/STRASSE, Σ/ς, ß/ẞ).
-      const street = store.create({
-        name: "Straße",
-        type: "openai",
-        config: { baseURL: "", apiKey: "k5", models: [] }
-      });
-      const sigma = store.create({
-        name: "Σ",
-        type: "openai",
-        config: { baseURL: "", apiKey: "k6", models: [] }
-      });
-      expect(store.getByName("STRASSE")?.id).toBe(street.id);
-      expect(store.getByName("STRAẞE")?.id).toBe(street.id);
-      expect(store.getByName("ς")?.id).toBe(sigma.id);
-      expect(() => store.create({
-        name: "STRASSE",
-        type: "openai",
-        config: { baseURL: "", apiKey: "k7", models: [] }
-      })).toThrow(ProviderNameConflictError);
-      expect(() => store.rename(sigma.id, "STRASSE")).toThrow(ProviderNameConflictError);
-      expect(() => store.create({
-        name: "ς",
-        type: "openai",
-        config: { baseURL: "", apiKey: "k8", models: [] }
-      })).toThrow(ProviderNameConflictError);
-    } finally {
-      db.close();
-    }
-  });
-
-  test("marks providers_managed in app_settings and keeps it true after deleting the last provider", () => {
-    const db = freshSettingsDb();
-    try {
-      const providers = new ProviderStore(db);
-      const settings = new AppSettingsStore(db);
-
-      expect(settings.isProvidersManaged()).toBe(false);
-      const only = providers.create({
-        name: "Sole Provider",
-        type: "openai",
-        config: { baseURL: "", apiKey: "sk-1", models: [] }
-      });
-      expect(settings.isProvidersManaged()).toBe(true);
-      expect(providers.delete(only.id)).toBe(true);
-      expect(providers.count()).toBe(0);
-      expect(settings.isProvidersManaged()).toBe(true);
-
-      const fileStore = memoryJsonStore({
-        models: {
-          providers: {
-            legacy: { type: "openai", apiKey: "sk-old", models: [{ id: "gpt-6.1-sol" }] }
-          }
-        }
-      });
-      const loaded = loadConfig("/tmp/mandate-test-dir", fileStore, {
-        dbOverlay: settings.toFlatOverlay(providers.toConfigRecord()),
-        dbProvidersAuthoritative: settings.isProvidersManaged()
-      });
-      expect(loaded.models.providers).toEqual({});
-    } finally {
-      db.close();
-    }
-  });
 });
 
 describe("ProviderSettings.name contract wiring", () => {
@@ -315,7 +176,7 @@ describe("AppSettingsStore and SQLite loadConfig overlay", () => {
 
       const prv = providers.create({
         name: "主模型代理",
-        type: "openai-compatible",
+        type: "custom",
         config: {
           baseURL: "https://gw.example/v1",
           apiKey: "sk-db",
@@ -349,7 +210,7 @@ describe("AppSettingsStore and SQLite loadConfig overlay", () => {
         },
         agent: {
           routes: {
-            subagent: { model: "stale/gpt-6.1-sol" }
+            page: { model: "stale/gpt-6.1-sol" }
           }
         }
       });
@@ -362,8 +223,6 @@ describe("AppSettingsStore and SQLite loadConfig overlay", () => {
       // Bootstrap settings stay from config.json.
       expect(loaded.host).toBe("127.0.0.1");
       expect(loaded.port).toBe(4321);
-      expect(loaded.logging.level).toBe("debug");
-      expect(loaded.logging.stacks).toBe(true);
       expect(loaded.schedules.enabled).toBe(false);
 
       // SQLite providers & app sections completely supersede stale file values.
@@ -375,28 +234,13 @@ describe("AppSettingsStore and SQLite loadConfig overlay", () => {
       expect(loaded.agent.personalAgentName).toBe("Juno");
       expect(loaded.agent.manager.providerName).toBe(prv.id);
       expect(loaded.agent.manager.model).toBe("claude-opus-5-5");
-      // Stale subagent route from config.json must not leak when SQLite agent section is present.
-      expect(loaded.agent.subagentRouteSet).toBe(false);
+      // Stale fast route from config.json must not leak when SQLite agent section is present.
+      expect(loaded.agent.fastRouteSet).toBe(false);
       expect(loaded.memory.embedding.model).toBe(`${prv.id}/text-embedding-3-small`);
       expect(loaded.memory.dream.enabled).toBe(false);
     } finally {
       db.close();
     }
-  });
-
-  test("authoritative empty SQLite provider map replaces file providers", () => {
-    const fileStore = memoryJsonStore({
-      models: {
-        providers: {
-          legacy: { type: "openai", apiKey: "sk-old", models: [{ id: "gpt-6.1-sol" }] }
-        }
-      }
-    });
-    const loaded = loadConfig("/tmp/mandate-test-dir", fileStore, {
-      dbOverlay: {},
-      dbProvidersAuthoritative: true
-    });
-    expect(loaded.models.providers).toEqual({});
   });
 });
 

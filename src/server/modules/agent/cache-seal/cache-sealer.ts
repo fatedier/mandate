@@ -130,6 +130,7 @@ export class CacheSealer {
    *  goes back (a thread forgotten and called again gets a new one): a seal
    *  built or sent across a call is dropped. */
   private readonly calls = new Map<string, number>();
+  private readonly ephemeralEpochs = new Map<string, number>();
   private callSeq = 0;
   private disposed = false;
   private lastSweepAt: number;
@@ -165,6 +166,7 @@ export class CacheSealer {
     for (const threadId of new Set([...this.calls.keys(), ...this.open.keys(), ...this.dropped.keys()])) {
       if (this.pending.has(threadId) || this.building.has(threadId) || this.deps.threadSealable(threadId)) continue;
       this.calls.delete(threadId);
+      this.ephemeralEpochs.delete(threadId);
       this.open.delete(threadId);
       this.dropped.delete(threadId);
       this.deps.ledger.releaseProbeForThread(threadId);
@@ -178,6 +180,15 @@ export class CacheSealer {
     const open = this.open.get(threadId);
     if (open) open.excused = true;
     this.deps.ledger.releaseProbeForThread(threadId);
+  }
+
+  /** Wake-local ephemeral prompt annotations (such as personal-chat lookup
+   *  nudges) were cleared when the wake ended: any seal built with them must
+   *  not judge a subsequent wake whose prompt omits them as `prefix_changed`. */
+  noteEphemeralPrefixCleared(threadId: string): void {
+    this.ephemeralEpochs.set(threadId, (this.ephemeralEpochs.get(threadId) ?? 0) + 1);
+    const open = this.open.get(threadId);
+    if (open) open.excused = true;
   }
 
   /** A wake step whose call did not answer: its entries were written (or
@@ -397,6 +408,7 @@ export class CacheSealer {
     let fingerprint: string;
     let toolsFingerprint: string;
     let stepCached: { readTokens: number; hourWriteTokens: number; fiveMinuteWriteTokens: number } | undefined;
+    const ephemeralEpochBeforeBuild = this.ephemeralEpochs.get(threadId) ?? 0;
     try {
       prompt = await this.deps.stepPromptFor(threadId);
       candidate = prompt.candidates[0];
@@ -470,7 +482,7 @@ export class CacheSealer {
         sealedCount: sealed.sealedCount,
         sealedTokens: result.cacheReadTokens + result.cacheWriteTokens,
         finishedAt: result.finishedAt,
-        excused: false
+        excused: (this.ephemeralEpochs.get(threadId) ?? 0) !== ephemeralEpochBeforeBuild
       });
     }
     // One that rewrote, or an unproven try, wrote for an hour all the same:

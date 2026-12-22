@@ -9,26 +9,14 @@ import { subagentParams, personalSubagentParams, stopTaskParams, listTasksParams
 /** What the model reads of `subagent`: what it is for, how to brief it, and
  *  how to wait for its result. */
 const SUBAGENT_DESCRIPTION = [
-  "Start a subagent: a separate agent that does one self-contained job in the background and reports back. This call returns at once; its result arrives later as a message in this conversation. The user can watch it run and stop it.",
-  "",
-  "It works with files and the shell as you do (read, write, edit, bash). Use it for work whose steps would crowd your context — tracking down how something works, checking a hypothesis across many files, surveying options, reviewing a change, a self-contained change — or to do several such things at once. Not for a lookup you can do in a step or two, or for work that needs back-and-forth.",
-  "",
-  "A subagent starts with no context. It has not seen this conversation; it knows your task text and what it reads, nothing else. Brief it like a capable colleague who just walked in:",
-  "- what you are trying to accomplish, and why;",
-  "- what you already know or have ruled out, with paths and names;",
-  "- whether it should change files or only look: it does not know your intent;",
-  "- what to hand back, and how short (\"under 200 words\", \"a list of the call sites\").",
-  "Do the understanding yourself: write a brief that shows you understood (paths, line numbers, what to change), never \"based on your findings, fix it\".",
-  "",
-  `While it runs, carry on with other work. You know nothing of its result until its message arrives: do not report, assume or describe it before then, and if the user asks, say it is still running. Its answer says what it meant to do, not necessarily what it did: check what you rely on. At most ${SUBAGENT_LIMITS.perThread} of this conversation's subagents run at once; more wait their turn and start by themselves.`
+  "Start a background subagent for one self-contained job (returns immediately; result arrives later as a message). Has file/shell tools, read-only skills/memory/chat_history, web_fetch (and web_search/mcp when configured); use when many steps would crowd your context or to run independent jobs in parallel — not for quick lookups or back-and-forth work.",
+  "It sees only `task` and what it reads (no prior chat). Include: goal/why, known paths/facts, whether to edit files or only read, and desired output format/length. Specify concrete targets rather than \"based on findings, fix it\".",
+  `Do not report or assume results before its message arrives, and verify claims you rely on. Max ${SUBAGENT_LIMITS.perThread} concurrent per conversation (extras queue automatically).`
 ].join("\n");
 
 /** The personal agent's `subagent` alone: its page subagent. */
-const PAGE_TYPE_DESCRIPTION = [
-  "type picks the kind of subagent:",
-  "- general (the default): the job described above.",
-  "- page: changes your page. Put in task what should change and what it should say, with what it needs to know: it knows the page and its rules, not this conversation. It writes only the page. Its result reaches you as a note: it wakes you when you started it while answering the user, or when it fails; otherwise you read it on your next turn. Page subagents run one at a time, in the order started."
-].join("\n");
+const PAGE_TYPE_DESCRIPTION =
+  "`type`: `general` (default) or `page` (updates your page only; sees page rules, not chat; runs serially; wakes you if started while answering the user or on failure, otherwise arrives as a note).";
 
 const STOP_TASK_DESCRIPTION =
   "Stop a background task this conversation started — a subagent or a background command — by the taskId it returned: when it is no longer needed, or it went wrong (for a subagent whose brief was wrong, start a new one with a better brief). A queued subagent never starts; a command is killed with what it started. Files already changed stay as they are.";

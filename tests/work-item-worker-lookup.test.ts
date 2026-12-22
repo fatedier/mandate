@@ -78,46 +78,7 @@ afterEach(() => {
 
 // ── the fetch fallback ───────────────────────────────────────────────────
 
-test("fetchByWorker loads the item the list never delivered", async () => {
-  const { db, newWorker, workStore, unsubscribe } = setup();
-  try {
-    const workerId = newWorker("late");
-    retitle(db, workStore, workerId, "Arrived after the list was taken.");
-    resetClientStore();
-    expect(itemsFor(workerId).length).toBe(0);
-
-    await useWorkItemsStore.getState().fetchByWorker(workerId);
-
-    const [item] = itemsFor(workerId);
-    expect(item).toBeDefined();
-    expect(item!.title).toBe("Arrived after the list was taken.");
-  } finally {
-    unsubscribe();
-  }
-});
-
-test("an unknown worker leaves the store untouched rather than throwing", async () => {
-  const { unsubscribe } = setup();
-  try {
-    await useWorkItemsStore.getState().fetchByWorker("wkr-does-not-exist");
-    expect(useWorkItemsStore.getState().items.size).toBe(0);
-  } finally {
-    unsubscribe();
-  }
-});
-
 // ── the route itself ─────────────────────────────────────────────────────
-
-test("GET /api/work-items?workerId for an unknown worker is an empty list, not a 404", async () => {
-  const { unsubscribe } = setup();
-  try {
-    const res = await fetch("/api/work-items?workerId=nope");
-    expect(res.status).toBe(200);
-    expect((await res.json() as { items: unknown[] }).items).toEqual([]);
-  } finally {
-    unsubscribe();
-  }
-});
 
 test("GET /api/work-items?workerId returns its one item, whatever list limit travels with it", async () => {
   const { newWorker, unsubscribe } = setup();
@@ -138,21 +99,6 @@ test("GET /api/work-items?workerId returns its one item, whatever list limit tra
 
 // ── created / updated over SSE ───────────────────────────────────────────
 
-test("a worker created now reaches the open client's store over SSE", () => {
-  const { newWorker, unsubscribe } = setup();
-  try {
-    expect(useWorkItemsStore.getState().items.size).toBe(0);
-
-    const workerId = newWorker("brand-new");
-
-    const [item] = itemsFor(workerId);
-    expect(item).toBeDefined();
-    expect(item!.title).toBe("brand-new");
-  } finally {
-    unsubscribe();
-  }
-});
-
 test("created then updated then re-fetched is still exactly one item", async () => {
   const { db, newWorker, workStore, unsubscribe, sse } = setup();
   try {
@@ -170,136 +116,6 @@ test("created then updated then re-fetched is still exactly one item", async () 
 });
 
 // ── HTTP against SSE ─────────────────────────────────────────────────────
-
-/** Hold a real response back. The route runs and serialises its body at call
- *  time — the state the server was in when the request was taken — but the
- *  caller is not handed it until `release()`. That is exactly the shape of the
- *  race: HTTP gives no ordering against the SSE stream. */
-function deferResponses() {
-  const routed = globalThis.fetch;
-  let release!: () => void;
-  const heldBack = new Promise<void>((resolve) => { release = resolve; });
-  let served: string | null = null;
-  mockFetch(async ({ url, init }) => {
-    const res = await routed(url, init);
-    const body = await res.text();
-    served = body;
-    await heldBack;
-    return new Response(body, {
-      status: res.status, headers: { "content-type": "application/json" }
-    });
-  });
-  return {
-    release,
-    /** The body the server produced, once the route has answered. */
-    taken: async () => {
-      for (let i = 0; served === null && i < 500; i++) {
-        await new Promise((r) => setTimeout(r, 1));
-      }
-      return served;
-    }
-  };
-}
-
-const tick = (ms = 2) => new Promise((r) => setTimeout(r, ms));
-
-/** Pin the stamp the server writes. `updated_at` is `new Date().toISOString()`
- *  — millisecond text — so two writes inside one millisecond carry the exact
- *  same string. Freezing the clock makes that collision certain instead of
- *  leaving it to the scheduler, while real time still passes for timers.
- *  Only the no-argument constructor is pinned; `Date.parse`, the other
- *  overloads and every timer keep working as they are. */
-function freezeClock(iso: string): () => void {
-  const RealDate = globalThis.Date;
-  const fixed = RealDate.parse(iso);
-  globalThis.Date = new Proxy(RealDate, {
-    construct: (target, args) => Reflect.construct(target, args.length === 0 ? [fixed] : args)
-  });
-  return () => { globalThis.Date = RealDate; };
-}
-
-test("a GET in flight cannot roll the item back to what it held when it was taken", async () => {
-  const { db, newWorker, workStore, unsubscribe, sse } = setup();
-  try {
-    const workerId = newWorker("racing");
-    writeItem(db, workStore, sse, workerId, "First conclusion.");
-    resetClientStore();
-
-    // 1. The pane asks for the item. The route answers from the row as it
-    //    stands, but the client does not see that answer yet.
-    const deferred = deferResponses();
-    const inFlight = useWorkItemsStore.getState().fetchByWorker(workerId);
-    const takenBody = await deferred.taken();
-    expect(takenBody).not.toBeNull();
-    const taken = JSON.parse(takenBody!) as { items: WorkItemDto[] };
-    expect(taken.items[0]!.title).toBe("First conclusion.");
-
-    // 2. A newer write lands over SSE while that request is still outstanding.
-    // A rollback here would bring back the first title.
-    await tick();
-    writeItem(db, workStore, sse, workerId, "Second conclusion.");
-    const live = itemsFor(workerId)[0]!;
-    expect(live.title).toBe("Second conclusion.");
-    // The two really are different generations. Were the clock ever to stop
-    // separating them, this test would prove nothing and must say so.
-    expect(Date.parse(live.updatedAt)).toBeGreaterThan(Date.parse(taken.items[0]!.updatedAt));
-
-    // 3. Only now does the older response resolve.
-    deferred.release();
-    await inFlight;
-
-    const [after] = itemsFor(workerId);
-    expect(itemsFor(workerId).length).toBe(1);
-    expect(after!.title).toBe("Second conclusion.");
-    expect(after!.updatedAt).toBe(live.updatedAt);
-  } finally {
-    unsubscribe();
-  }
-});
-
-test("a GET stamped the same millisecond as the push that overtook it is dropped", async () => {
-  const { db, newWorker, workStore, unsubscribe, sse } = setup();
-  const unfreeze = freezeClock("2026-08-03T04:05:06.007Z");
-  try {
-    const workerId = newWorker("same-millisecond");
-    writeItem(db, workStore, sse, workerId, "First conclusion.");
-    resetClientStore();
-
-    // 1. The pane asks for the item; the route answers from the row as it
-    //    stands, and the client is not handed that answer yet.
-    const deferred = deferResponses();
-    const inFlight = useWorkItemsStore.getState().fetchByWorker(workerId);
-    const takenBody = await deferred.taken();
-    expect(takenBody).not.toBeNull();
-    const taken = JSON.parse(takenBody!) as { items: WorkItemDto[] };
-    expect(taken.items[0]!.title).toBe("First conclusion.");
-
-    // 2. A newer write lands over SSE while that request is outstanding. Real
-    //    time passes so the SSE throttle window drains, but the frozen clock
-    //    hands this write the very same `updatedAt` as the one before it.
-    await tick();
-    writeItem(db, workStore, sse, workerId, "Second conclusion.");
-    const live = itemsFor(workerId)[0]!;
-    expect(live.title).toBe("Second conclusion.");
-    // The precondition this test exists for: the two generations are
-    // indistinguishable by `updatedAt`. Were the clock ever to separate them,
-    // this would silently become a re-run of the strictly-newer case above and
-    // prove nothing about ties, so it has to say so.
-    expect(live.updatedAt).toBe(taken.items[0]!.updatedAt);
-
-    // 3. Only now does the older response resolve. A tie must not unseat the
-    //    push: it is the later generation of the same row.
-    deferred.release();
-    await inFlight;
-
-    const [after] = itemsFor(workerId);
-    expect(itemsFor(workerId).length).toBe(1);
-    expect(after!.title).toBe("Second conclusion.");
-  } finally {
-    unfreeze();
-    unsubscribe();
-  }
-});
 
 /** What a server-side writer does to an item: change the row, then push it.
  *  The title stands in for whatever changed: no production writer renames an

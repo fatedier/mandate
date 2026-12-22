@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { shareImageScale } from "@/routes/window/chat/share-image";
+import { includeInShareImage, shareImageScale } from "@/routes/window/chat/share-image";
 
 // The image is drawn at twice the card's size, unless a canvas that large is
 // more than a browser draws: iOS Safari's holds 16,777,216 pixels, and none
@@ -21,4 +21,19 @@ test("a card is drawn at twice its size while that fits a canvas, and at what fi
     // As large as fits, near enough: a tenth more would not.
     expect(fits(480, height, scale * 1.1)).toBe(false);
   }
+});
+
+test("includeInShareImage omits chrome buttons (e.g. Copy code) while keeping inline nav chips", () => {
+  const copyBtn = document.createElement("button");
+  copyBtn.setAttribute("aria-label", "Copy code");
+  expect(includeInShareImage(copyBtn)).toBe(false);
+
+  const chipBtn = document.createElement("button");
+  chipBtn.setAttribute("data-nav-to", "/tasks/tsk_1");
+  chipBtn.setAttribute("data-slot", "task-chip");
+  expect(includeInShareImage(chipBtn)).toBe(true);
+
+  const link = document.createElement("a");
+  link.setAttribute("data-slot", "mention-tag");
+  expect(includeInShareImage(link)).toBe(true);
 });

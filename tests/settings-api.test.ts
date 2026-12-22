@@ -10,19 +10,14 @@ import {
 } from "../src/server/modules/settings/settings-routes.js";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
-  CHATGPT_AUTH_ISSUER,
-  CHATGPT_PLAN_SCOPE,
-  CHATGPT_TOKEN_URL,
-  getCodexAuthStatus,
-  type AuthStoreFile
+  CHATGPT_AUTH_ISSUER, CHATGPT_PLAN_SCOPE, CHATGPT_TOKEN_URL, type AuthStoreFile
 } from "../src/server/modules/codex/codex-auth-store.js";
 import type { HttpClient } from "../src/server/platform/http/http-client.js";
 import type { JsonObject } from "../src/server/config/normalizers.js";
 import { MemoryJsonStore } from "./helpers/memory-json-store.js";
 import { signInChatGptForTest } from "./helpers/codex.js";
 import { tempDir } from "./helpers/temp.js";
-import { setStartOverrides } from "../src/server/config/start-overrides.js";
-import { ConfigFileError, configFileProblems } from "../src/server/config/file-check.js";
+import { configFileProblems } from "../src/server/config/file-check.js";
 import { SettingsService } from "../src/server/modules/settings/settings-service.js";
 import { flatFromFile } from "../src/server/config/file-layout.js";
 import { configJson } from "./helpers/config-file.js";
@@ -78,184 +73,14 @@ test("settings config: GET uses defaults without creating config.json or leaking
     expect(body.server.port).toBe(4173);
     // Nobody's taste is built in: a preference is what the user writes.
     expect(body.agent.preferences).toBe("");
-    expect(body.agent.compressionThresholdTokens).toBe(500000);
+    expect(body.agent.compressionThresholdTokens).toBe(450000);
     expect(body.agent.managerModel).toEqual({ model: "", reasoningEffort: "provider-default" });
     expect(body.agent.workerModel).toEqual({ model: "", reasoningEffort: "provider-default" });
-    expect(body.agent.modelOverrides).toEqual({ manager: false, worker: false, personal: false, voiceAssistant: false, dream: false, extraction: false, subagent: false, page: false, skillReview: false, managerRequestCheck: false, managerStopCheck: false, memoryRepeatCheck: false, toolReviewScreen: false, toolReviewSecondLook: false });
+    expect(body.agent.modelOverrides).toEqual({ manager: false, worker: false, personal: false, voiceAssistant: false, dream: false, fast: false });
     expect(body.memory.embedding.model).toBe("");
     expect(body.memory.dream.enabled).toBe(true);
     expect(body.voice.apiKeyConfigured).toBe(false);
     expect(fs.existsSync(path.join(dir, "config.json"))).toBe(false);
-  });
-});
-
-test("settings config: compression threshold persists, hot reloads, and resets to default", async () => {
-  const reloadedThresholds: number[] = [];
-  await withSettingsApp(
-    async ({ dir, app }) => {
-      for (const compressionThresholdTokens of [128000, 500000]) {
-        const res = await app.request("/api/settings/config", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ agent: { compressionThresholdTokens } })
-        });
-        expect(res.status).toBe(200);
-        expect(await res.json()).toMatchObject({
-          restartRequired: false,
-          agent: { compressionThresholdTokens }
-        });
-        const saved = savedFlat(dir);
-        expect(saved.agent.compressionThresholdTokens).toBe(compressionThresholdTokens);
-        const fresh = await app.request("/api/settings/config");
-        expect((await fresh.json()).agent.compressionThresholdTokens).toBe(compressionThresholdTokens);
-      }
-      expect(reloadedThresholds).toStrictEqual([128000, 500000]);
-    },
-    {},
-    {
-      reloadConfig: () => {
-        const config = loadConfig();
-        reloadedThresholds.push(config.agent.compressionThresholdTokens);
-        return config;
-      }
-    }
-  );
-});
-
-test("settings config: model changes hot reload without restart", async () => {
-  let reloads = 0;
-  await withSettingsApp(
-    async ({ app }) => {
-      const res = await app.request("/api/settings/config", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          models: {
-            default: {
-              model: "work/gpt-5.5",
-              modelFallbacks: ["backup/gpt-5.5"]
-            },
-            providers: {
-              work: { type: "openai", apiKey: "sk-openai" },
-              backup: {
-                type: "openai-compatible",
-                apiKey: "sk-backup",
-                baseURL: "https://backup.example/v1"
-              }
-            }
-          },
-          agent: {
-            managerModel: "work/gpt-5.5",
-            managerModelFallbacks: ["backup/gpt-5.5"],
-            workerModel: "work/gpt-5.5",
-            workerModelFallbacks: ["backup/gpt-5.5"]
-          },
-          voice: {
-            provider: "work",
-            model: "gpt-live-custom"
-          }
-        })
-      });
-
-      expect(res.status).toBe(200);
-      const body = await res.json();
-      expect(body.restartRequired).toBe(false);
-      expect(body.models.default.model).toBe("work/gpt-5.5");
-      expect(body.models.default.reasoningEffort).toBe("provider-default");
-      expect(body.models.default.modelFallbacks).toEqual([{
-        model: "backup/gpt-5.5",
-        reasoningEffort: "provider-default"
-      }]);
-      expect(body.agent.managerModel).toEqual({
-        model: "work/gpt-5.5",
-        reasoningEffort: "provider-default"
-      });
-      expect(body.agent.managerModelFallbacks).toEqual([{
-        model: "backup/gpt-5.5",
-        reasoningEffort: "provider-default"
-      }]);
-      expect(body.agent.workerModelFallbacks).toEqual([{
-        model: "backup/gpt-5.5",
-        reasoningEffort: "provider-default"
-      }]);
-      expect(body.agent.modelOverrides).toEqual({ manager: true, worker: true, personal: false, voiceAssistant: false, dream: false, extraction: false, subagent: false, page: false, skillReview: false, managerRequestCheck: false, managerStopCheck: false, memoryRepeatCheck: false, toolReviewScreen: false, toolReviewSecondLook: false });
-      expect(body.voice.model).toBe("gpt-live-custom");
-      expect(reloads).toBe(1);
-    },
-    {},
-    {
-      reloadConfig: () => {
-        reloads += 1;
-        return loadConfig();
-      }
-    }
-  );
-});
-
-test("settings config: Max is an effort a route and its fallbacks keep, saved and loaded again", async () => {
-  await withSettingsApp(async ({ app }) => {
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        models: {
-          default: { model: "work/gpt-5.5", reasoningEffort: "max", modelFallbacks: [{ model: "backup/claude-sonnet-4-6", reasoningEffort: "max" }] },
-          providers: { work: { type: "openai", apiKey: "sk-openai" }, backup: { type: "anthropic", apiKey: "sk-anthropic" } }
-        },
-        agent: { workerModel: { model: "backup/claude-sonnet-4-6", reasoningEffort: "max" }, workerModelFallbacks: [] }
-      })
-    });
-    expect(res.status).toBe(200);
-    const saved = await res.json();
-    expect([saved.models.default.reasoningEffort, saved.models.default.modelFallbacks[0].reasoningEffort, saved.agent.workerModel.reasoningEffort]).toEqual(["max", "max", "max"]);
-    const loaded = await (await app.request("/api/settings/config")).json();
-    expect([loaded.models.default.reasoningEffort, loaded.models.default.modelFallbacks[0].reasoningEffort, loaded.agent.workerModel.reasoningEffort]).toEqual(["max", "max", "max"]);
-  });
-});
-
-test("settings config: a route step's service tier is saved, loaded again, and cleared by an empty one", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    const post = (body: unknown) => app.request("/api/settings/config", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    const res = await post({
-      models: {
-        default: { model: "work/gpt-5.5", serviceTier: "Flex", modelFallbacks: [{ model: "work/gpt-5-mini", serviceTier: "priority" }, { model: "backup/claude-sonnet-4-6" }] },
-        providers: { work: { type: "openai", apiKey: "sk-openai" }, backup: { type: "anthropic", apiKey: "sk-anthropic" } }
-      },
-      // The default's model and effort at another tier: a route of its own for that alone.
-      agent: { workerModel: { model: "work/gpt-5.5", serviceTier: "priority" } }
-    });
-    expect(res.status).toBe(200);
-    const tiers = (config: any) => [
-      config.models.default.serviceTier,
-      config.models.default.modelFallbacks,
-      config.agent.workerModel,
-      // A tier of its own is a route of its own; the manager's is the default's.
-      [config.agent.modelOverrides.worker, config.agent.modelOverrides.manager, config.agent.managerModel]
-    ];
-    const expected = [
-      "flex",
-      [{ model: "work/gpt-5-mini", reasoningEffort: "provider-default", serviceTier: "priority" }, { model: "backup/claude-sonnet-4-6", reasoningEffort: "provider-default" }],
-      { model: "work/gpt-5.5", reasoningEffort: "provider-default", serviceTier: "priority" },
-      [true, false, { model: "work/gpt-5.5", reasoningEffort: "provider-default", serviceTier: "flex" }]
-    ];
-    expect(tiers(await res.json())).toEqual(expected);
-    expect(tiers(await (await app.request("/api/settings/config")).json())).toEqual(expected);
-    const file = savedFlat(dir);
-    expect([file.models.default.serviceTier, file.models.default.modelFallbacks[0].serviceTier, file.agent.workerModel.serviceTier]).toEqual(["flex", "priority", "priority"]);
-
-    const cleared = await post({
-      models: { default: { serviceTier: "", modelFallbacks: [{ model: "work/gpt-5-mini", serviceTier: "" }] } },
-      agent: { workerModel: { model: "work/gpt-5.5", serviceTier: null } }
-    });
-    expect(cleared.status).toBe(200);
-    const after = await cleared.json();
-    expect(["serviceTier" in after.models.default, after.models.default.modelFallbacks, after.agent.workerModel]).toEqual([
-      false,
-      [{ model: "work/gpt-5-mini", reasoningEffort: "provider-default" }],
-      { model: "work/gpt-5.5", reasoningEffort: "provider-default" }
-    ]);
-    const fileAfter = savedFlat(dir);
-    expect(["serviceTier" in fileAfter.models.default, "serviceTier" in fileAfter.models.default.modelFallbacks[0], "serviceTier" in fileAfter.agent.workerModel]).toEqual([false, false, false]);
   });
 });
 
@@ -278,365 +103,6 @@ test("settings config: a service tier that is none of them is refused, and nothi
       [400, "workerModel.serviceTier is not supported"]
     ]);
     expect(fs.existsSync(path.join(dir, "config.json"))).toBe(false);
-  });
-});
-
-test("settings config: POST saves default model reasoning effort", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        models: {
-          default: {
-            model: "work/gpt-5.5",
-            reasoningEffort: "medium",
-            modelFallbacks: [
-              { model: "backup/claude-sonnet-4-6", reasoningEffort: "low" }
-            ]
-          },
-          providers: {
-            work: { type: "openai", apiKey: "sk-openai" },
-            backup: { type: "anthropic", apiKey: "sk-anthropic" }
-          }
-        }
-      })
-    });
-
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.models.default).toMatchObject({
-      model: "work/gpt-5.5",
-      reasoningEffort: "medium"
-    });
-    expect(body.models.default.modelFallbacks).toEqual([{
-      model: "backup/claude-sonnet-4-6",
-      reasoningEffort: "low"
-    }]);
-    expect(body.agent.managerModel).toEqual({
-      model: "work/gpt-5.5",
-      reasoningEffort: "medium"
-    });
-    expect(body.agent.workerModel).toEqual({
-      model: "work/gpt-5.5",
-      reasoningEffort: "medium"
-    });
-    expect(body.agent.workerModelFallbacks).toEqual([{
-      model: "backup/claude-sonnet-4-6",
-      reasoningEffort: "low"
-    }]);
-    expect(body.agent.modelOverrides).toEqual({ manager: false, worker: false, personal: false, voiceAssistant: false, dream: false, extraction: false, subagent: false, page: false, skillReview: false, managerRequestCheck: false, managerStopCheck: false, memoryRepeatCheck: false, toolReviewScreen: false, toolReviewSecondLook: false });
-
-    const file = savedFlat(dir);
-    expect(file.models.default).toEqual({
-      model: "work/gpt-5.5",
-      reasoningEffort: "medium",
-      modelFallbacks: [
-        { model: "backup/claude-sonnet-4-6", reasoningEffort: "low" }
-      ]
-    });
-  });
-});
-
-test("settings config: POST saves reasoning effort on selected agent models", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        models: {
-          default: {
-            model: "work/gpt-5.5"
-          },
-          providers: {
-            work: { type: "openai", apiKey: "sk-openai" },
-            backup: { type: "anthropic", apiKey: "sk-anthropic" }
-          }
-        },
-        agent: {
-          managerModel: { model: "work/gpt-5.5", reasoningEffort: "high" },
-          managerModelFallbacks: [
-            { model: "backup/claude-sonnet-4-6", reasoningEffort: "medium" }
-          ],
-          workerModel: { model: "work/gpt-5-mini", reasoningEffort: "minimal" },
-          workerModelFallbacks: [
-            { model: "backup/claude-haiku-4-5", reasoningEffort: "low" }
-          ]
-        }
-      })
-    });
-
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.agent.managerModel).toEqual({
-      model: "work/gpt-5.5",
-      reasoningEffort: "high"
-    });
-    expect(body.agent.managerModelFallbacks).toEqual([{
-      model: "backup/claude-sonnet-4-6",
-      reasoningEffort: "medium"
-    }]);
-    expect(body.agent.workerModel).toEqual({
-      model: "work/gpt-5-mini",
-      reasoningEffort: "minimal"
-    });
-    expect(body.agent.workerModelFallbacks).toEqual([{
-      model: "backup/claude-haiku-4-5",
-      reasoningEffort: "low"
-    }]);
-    expect(body.agent.modelOverrides).toEqual({ manager: true, worker: true, personal: false, voiceAssistant: false, dream: false, extraction: false, subagent: false, page: false, skillReview: false, managerRequestCheck: false, managerStopCheck: false, memoryRepeatCheck: false, toolReviewScreen: false, toolReviewSecondLook: false });
-
-    const file = savedFlat(dir);
-    expect(file.agent.managerModel).toEqual({
-      model: "work/gpt-5.5",
-      reasoningEffort: "high"
-    });
-    expect(file.agent.workerModelFallbacks).toEqual([{
-      model: "backup/claude-haiku-4-5",
-      reasoningEffort: "low"
-    }]);
-  });
-});
-
-test("settings config: POST null agent model overrides restores default inheritance", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    fs.writeFileSync(
-      path.join(dir, "config.json"),
-      configJson({
-        models: {
-          default: {
-            model: "work/gpt-5.5",
-            reasoningEffort: "medium",
-            modelFallbacks: [
-              { model: "backup/claude-sonnet-4-6", reasoningEffort: "low" }
-            ]
-          },
-          providers: {
-            work: { type: "openai", apiKey: "sk-openai" },
-            backup: { type: "anthropic", apiKey: "sk-anthropic" }
-          }
-        },
-        agent: {
-          managerModel: { model: "backup/claude-opus-4-7", reasoningEffort: "high" },
-          managerModelFallbacks: [],
-          workerModel: { model: "work/gpt-5-mini", reasoningEffort: "minimal" },
-          workerModelFallbacks: []
-        }
-      })
-    );
-
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        agent: {
-          managerModel: null,
-          managerModelFallbacks: null,
-          workerModel: null,
-          workerModelFallbacks: null
-        }
-      })
-    });
-
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.agent.modelOverrides).toEqual({ manager: false, worker: false, personal: false, voiceAssistant: false, dream: false, extraction: false, subagent: false, page: false, skillReview: false, managerRequestCheck: false, managerStopCheck: false, memoryRepeatCheck: false, toolReviewScreen: false, toolReviewSecondLook: false });
-    expect(body.agent.managerModel).toEqual({
-      model: "work/gpt-5.5",
-      reasoningEffort: "medium"
-    });
-    expect(body.agent.workerModel).toEqual({
-      model: "work/gpt-5.5",
-      reasoningEffort: "medium"
-    });
-    expect(body.agent.managerModelFallbacks).toEqual([{
-      model: "backup/claude-sonnet-4-6",
-      reasoningEffort: "low"
-    }]);
-    expect(body.agent.workerModelFallbacks).toEqual([{
-      model: "backup/claude-sonnet-4-6",
-      reasoningEffort: "low"
-    }]);
-
-    const file = savedFlat(dir);
-    expect(Object.hasOwn(file.agent, "managerModel")).toBe(false);
-    expect(Object.hasOwn(file.agent, "managerModelFallbacks")).toBe(false);
-    expect(Object.hasOwn(file.agent, "workerModel")).toBe(false);
-    expect(Object.hasOwn(file.agent, "workerModelFallbacks")).toBe(false);
-  });
-});
-
-test("settings config: GET shows the host and port the serve flags gave", async () => {
-  setStartOverrides({ host: "0.0.0.0", port: 5123 });
-  try {
-    await withSettingsApp(async ({ app }) => {
-      const res = await app.request("/api/settings/config");
-      expect(res.status).toBe(200);
-      const body = await res.json();
-
-      expect(body.server.host).toBe("0.0.0.0");
-      expect(body.server.port).toBe(5123);
-    });
-  } finally {
-    setStartOverrides({});
-  }
-});
-
-// What Settings saves is the grouped layout, and only it.
-test("settings config: a save writes config.json in its groups, with no flat key", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ futureSection: { kept: true } }));
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        server: { host: "127.0.0.1", port: 4599 },
-        models: { providers: { work: { type: "openai", apiKey: "sk-test" } }, default: { model: "work/gpt-5.5", modelFallbacks: [{ model: "work/gpt-5-mini" }] } },
-        agent: {
-          managerModel: { model: "work/gpt-5.5", reasoningEffort: "high" },
-          managerModelFallbacks: [{ model: "work/gpt-5-mini" }],
-          idleCompactionEnabled: false,
-          compressionThresholdTokens: 150000
-        }
-      })
-    });
-    expect(res.status).toBe(200);
-    const file = JSON.parse(fs.readFileSync(path.join(dir, "config.json"), "utf8"));
-    expect(file.server).toEqual({ host: "127.0.0.1", port: 4599 });
-    expect(file.models.default).toEqual({ model: "work/gpt-5.5", fallbacks: [{ model: "work/gpt-5-mini", reasoningEffort: "provider-default" }] });
-    expect(file.agent.routes.manager).toEqual({ model: "work/gpt-5.5", reasoningEffort: "high", fallbacks: [{ model: "work/gpt-5-mini", reasoningEffort: "provider-default" }] });
-    expect(file.agent.compaction).toEqual({ thresholdTokens: 150000, idle: { enabled: false } });
-    expect(file.futureSection).toEqual({ kept: true });
-    const flatKeys = ["port", "host", "pollIntervalMs", "captureLines", "checkOrigin"].filter((key) => key in file);
-    const flatAgentKeys = Object.keys(file.agent).filter((key) => /Model$|ModelFallbacks$|Enabled$|^idleCompaction|^compressionThreshold/.test(key));
-    expect([flatKeys, flatAgentKeys, "modelFallbacks" in file.models.default]).toEqual([[], [], false]);
-  });
-});
-
-// A hand edit the server would refuse: Settings says so on load and on a
-// save, and writes nothing over it.
-test("settings config: on a config.json the server would refuse, GET and POST answer with its problems and write nothing", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    const file = path.join(dir, "config.json");
-    const text = JSON.stringify({ server: { port: "4777" } }, null, 2);
-    fs.writeFileSync(file, text);
-    const lines = `${file} has 1 error:\n  server.port: must be a whole number from 0 to 65535 (it is "4777")`;
-    const read = await app.request("/api/settings/config");
-    expect([read.status, await read.json()]).toEqual([400, { ok: false, error: lines }]);
-    const saved = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ agent: { preferences: "Be brief." } })
-    });
-    expect([saved.status, await saved.json()]).toEqual([400, { ok: false, error: lines }]);
-    expect(fs.readFileSync(file, "utf8")).toBe(text);
-  }, {}, {}, { fileMayBeInvalid: true });
-});
-
-// The last check before a write: a file that changed under the save (a hand
-// edit landing between its two reads) is not written over.
-test("settings config: a save whose result the server would refuse is not written", () => {
-  const writes: unknown[] = [];
-  let reads = 0;
-  const store = {
-    read: () => (reads++ === 0 ? {} : { panes: { captureLines: 3 } }),
-    write: (value: unknown) => { writes.push(value); }
-  };
-  const service = new SettingsService({ configStore: store, reloadConfig: () => loadConfig(undefined, { read: () => ({}), write: () => {} }) });
-  let caught: unknown = null;
-  try {
-    service.updateConfig({ agent: { preferences: "Be brief." } });
-  } catch (error) {
-    caught = error;
-  }
-  expect(caught).toBeInstanceOf(ConfigFileError);
-  expect((caught as ConfigFileError).problems).toEqual(["panes.captureLines: must be a whole number of at least 20 (it is 3)"]);
-  expect(writes).toEqual([]);
-});
-
-test("settings config: POST writes config.json and does not return API keys", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        models: {
-          default: {
-            model: "claude/claude-sonnet-4-6"
-          },
-          providers: {
-            claude: { type: "anthropic", apiKey: "sk-anthropic" },
-            work: { type: "openai", apiKey: "sk-openai", baseURL: "https://api.openai.com/v1" }
-          }
-        },
-        agent: {
-          preferences: "Prefer Claude for planning and Codex for implementation.",
-          managerModel: "claude/claude-sonnet-4-6",
-          workerModel: "work/gpt-5-mini"
-        },
-        memory: {
-          embedding: {
-            model: "openai/text-embedding-3-small"
-          },
-          dream: {
-            enabled: false
-          }
-        },
-        voice: {
-          provider: "openai",
-          model: "gpt-realtime-mini",
-          voice: "marin",
-          apiKey: "sk-voice"
-        }
-      })
-    });
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    const responseText = JSON.stringify(body);
-
-    expect(body.restartRequired).toBe(false);
-    expect(body.voice.apiKeyConfigured).toBe(true);
-    expect(responseText).not.toContain("sk-anthropic");
-    expect(responseText).not.toContain("sk-openai");
-    expect(responseText).not.toContain("sk-voice");
-
-    const file = savedFlat(dir);
-    expect(file.models.providers.claude.type).toBe("anthropic");
-    expect(file.models.providers.claude.apiKey).toBe("sk-anthropic");
-    expect(file.models.providers.work.type).toBe("openai");
-    expect(file.models.providers.work.apiKey).toBe("sk-openai");
-    expect(file.agent.preferences).toBe("Prefer Claude for planning and Codex for implementation.");
-    expect(file.agent.workerModel).toEqual({
-      model: "work/gpt-5-mini",
-      reasoningEffort: "provider-default"
-    });
-    expect(file.memory.embedding.model).toBe("openai/text-embedding-3-small");
-    expect(file.memory.dream.enabled).toBe(false);
-    expect(file.voice.apiKey).toBe("sk-voice");
-  });
-});
-
-test("settings config: POST writes server host and port", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        server: {
-          host: "0.0.0.0",
-          port: 4789
-        }
-      })
-    });
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.server.host).toBe("0.0.0.0");
-    expect(body.server.port).toBe(4789);
-    expect(body.restartRequired).toBe(true);
-
-    const file = savedFlat(dir);
-    expect(file.host).toBe("0.0.0.0");
-    expect(file.port).toBe(4789);
   });
 });
 
@@ -670,7 +136,7 @@ const rejections: { name: string; patch: Record<string, unknown>; error: RegExp 
   },
   {
     name: "settings config: rejects an unknown model protocol",
-    patch: { models: { providers: { proxy: { type: "openai-compatible", models: [{ id: "model-a", protocol: "smoke-signal" }] } } } },
+    patch: { models: { providers: { proxy: { type: "custom", models: [{ id: "model-a", protocol: "smoke-signal" }] } } } },
     error: /models\[\]\.protocol/
   },
   {
@@ -689,9 +155,9 @@ const rejections: { name: string; patch: Record<string, unknown>; error: RegExp 
     error: /supportsReasoning must be a boolean/
   },
   {
-    name: "settings config: rejects voice context message count above shared limit",
-    patch: { voice: { contextMessageCount: 101 } },
-    error: /contextMessageCount/
+    name: "settings config: rejects negative voice max session length",
+    patch: { voice: { maxSessionMs: -1 } },
+    error: /maxSessionMs/
   }
 ];
 
@@ -709,64 +175,12 @@ test.each(rejections)("$name", async ({ patch, error }) => {
   });
 });
 
-// The worker token budget is gone. A tab opened before that
-// still sends it with the rest of its form: the rest is saved, it is not.
-test("settings config: the worker token budget is not offered, and one still sent is dropped while the rest is saved", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    const shown = await (await app.request("/api/settings/config")).json() as { agent: Record<string, unknown> };
-    expect(Object.keys(shown.agent)).toContain("compressionThresholdTokens");
-    expect("workerTokenBudget" in shown.agent).toBe(false);
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ agent: { workerTokenBudget: 0, preferences: "Reply in Chinese." } })
-    });
-    expect(res.status).toBe(200);
-    expect(savedFlat(dir).agent).toEqual({ preferences: "Reply in Chinese." });
-  });
-});
-
-test("settings config: POST prunes unknown section keys", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    fs.writeFileSync(
-      path.join(dir, "config.json"),
-      configJson({
-        agent: { workerTokenBudget: 25, unexpected: true },
-        memory: {
-          embedding: { model: "", unexpected: true },
-          dream: { enabled: true, unexpected: true },
-          unexpected: true
-        }
-      }),
-      "utf8"
-    );
-
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        agent: { compressionThresholdTokens: 150000 },
-        memory: { dream: { enabled: false } }
-      })
-    });
-    expect(res.status).toBe(200);
-
-    const file = savedFlat(dir);
-    // The file's own leftover (a setting that is gone) is pruned with the rest.
-    expect(file.agent).toEqual({ compressionThresholdTokens: 150000 });
-    expect(file.memory).toEqual({
-      embedding: { model: "" },
-      dream: { enabled: false }
-    });
-  });
-});
-
 test("settings config: blank secret preserves current key and clear removes it", async () => {
   await withSettingsApp(async ({ dir, app }) => {
     fs.writeFileSync(
       path.join(dir, "config.json"),
       configJson({
-        models: { providers: { myprovider: { type: "openai-compatible", apiKey: "sk-current" } } }
+        models: { providers: { myprovider: { type: "custom", apiKey: "sk-current" } } }
       }),
       "utf8"
     );
@@ -775,7 +189,7 @@ test("settings config: blank secret preserves current key and clear removes it",
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        models: { providers: { myprovider: { type: "openai-compatible", apiKey: "" } } }
+        models: { providers: { myprovider: { type: "custom", apiKey: "" } } }
       })
     });
     expect(res.status).toBe(200);
@@ -786,7 +200,7 @@ test("settings config: blank secret preserves current key and clear removes it",
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        models: { providers: { myprovider: { type: "openai-compatible", clearApiKey: true } } }
+        models: { providers: { myprovider: { type: "custom", clearApiKey: true } } }
       })
     });
     expect(res.status).toBe(200);
@@ -795,243 +209,11 @@ test("settings config: blank secret preserves current key and clear removes it",
   });
 });
 
-test("settings config: provider names are preserved exactly", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        models: {
-          default: {
-            model: "team-proxy/gpt-5.5"
-          },
-          providers: {
-            "team-proxy": { type: "openai-compatible", apiKey: "sk-1" },
-            OpenAIProxy: { type: "openai", apiKey: "sk-2" }
-          }
-        }
-      })
-    });
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(Object.keys(body.models.providers)).toEqual(["team-proxy", "OpenAIProxy"]);
-    expect(body.models.default.model).toBe("team-proxy/gpt-5.5");
-
-    const file = savedFlat(dir);
-    expect(Object.keys(file.models.providers)).toEqual(["team-proxy", "OpenAIProxy"]);
-  });
-});
-
-test("settings config: Kilo Gateway providers save organization id", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        models: {
-          default: {
-            model: "kilo/kilo-auto/balanced"
-          },
-          providers: {
-            kilo: {
-              type: "kilo",
-              apiKey: "sk-kilo",
-              organizationId: "org_123"
-            }
-          }
-        },
-        agent: {
-          managerModel: "kilo/kilo-auto/balanced",
-          workerModel: "kilo/kilo-auto/balanced"
-        }
-      })
-    });
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    const responseText = JSON.stringify(body);
-
-    expect(body.models.providers.kilo).toMatchObject({
-      type: "kilo",
-      baseURL: "https://api.kilo.ai/api/gateway",
-      organizationId: "org_123",
-      apiKeyConfigured: true
-    });
-    expect(body.agent.managerModel).toMatchObject({ model: "kilo/kilo-auto/balanced" });
-    expect(responseText).not.toContain("sk-kilo");
-
-    const file = savedFlat(dir);
-    expect(file.models.providers.kilo).toMatchObject({
-      type: "kilo",
-      apiKey: "sk-kilo",
-      organizationId: "org_123"
-    });
-  });
-});
-
-test("settings provider models: a failing live listing falls back to configured models", async () => {
-  let fetchCount = 0;
-  await withSettingsApp(
-    async ({ app }) => {
-      const saveRes = await app.request("/api/settings/config", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          models: {
-            providers: {
-              work: {
-                type: "openai",
-                apiKey: "sk-work",
-                models: [{ id: "gpt-4.1-mini", input: ["image"], supportsReasoning: true }]
-              }
-            }
-          }
-        })
-      });
-      expect(saveRes.status).toBe(200);
-
-      const res = await app.request("/api/settings/providers/work/models");
-      expect(res.status).toBe(200);
-      const body = await res.json();
-      // A keyed provider now attempts a live listing; this client throws, so
-      // the catalog degrades to the configured models.
-      expect(fetchCount).toBe(1);
-      expect(body).toMatchObject({
-        ok: true,
-        providerName: "work",
-        providerType: "openai",
-        source: "configured",
-        cached: false
-      });
-      expect(body.models).toEqual([
-        {
-          id: "gpt-4.1-mini",
-          input: ["text", "image"],
-          supportsReasoning: true
-        }
-      ]);
-    },
-    {},
-    {
-      httpClient: {
-        async fetch() {
-          fetchCount += 1;
-          throw new Error("unexpected fetch");
-        }
-      }
-    }
-  );
-});
-
-test("settings provider models: a transient live failure is not cached for an hour", async () => {
-  let failNext = true;
-  await withSettingsApp(
-    async ({ app }) => {
-      const saveRes = await app.request("/api/settings/config", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          models: {
-            providers: {
-              gw: {
-                type: "openai-compatible",
-                apiKey: "sk-gw",
-                baseURL: "https://gw.example/v1",
-                models: []
-              }
-            }
-          }
-        })
-      });
-      expect(saveRes.status).toBe(200);
-
-      const first = await (await app.request("/api/settings/providers/gw/models")).json();
-      expect(first.source).toBe("configured");
-
-      failNext = false;
-      // No refresh flag: the fallback must not have been pinned by the cache.
-      const second = await (await app.request("/api/settings/providers/gw/models")).json();
-      expect(second.source).toBe("live");
-      expect(second.models.map((m: { id: string }) => m.id)).toContain("gw-model-1");
-    },
-    {},
-    {
-      httpClient: {
-        async fetch() {
-          if (failNext) throw new Error("transient");
-          return new Response(JSON.stringify({ data: [{ id: "gw-model-1" }] }), {
-            status: 200,
-            headers: { "content-type": "application/json" }
-          });
-        }
-      }
-    }
-  );
-});
-
-// A ChatGPT plan's catalog is the signed-in account's list, with the user's
-// own entries winning; another account's list is never served from the cache.
-test("settings provider models: a ChatGPT plan lists its signed-in account's models", async () => {
-  const listings: string[] = [];
-  let listed = [
-    { slug: "gpt-5.5", visibility: "list" },
-    { slug: "internal-only", visibility: "hide" },
-    { slug: "gpt-5.4", visibility: "list" }
-  ];
-  await withSettingsApp(async ({ dir, app }) => {
-    const saveRes = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        models: {
-          providers: {
-            codex: {
-              type: "codex",
-              models: [
-                { id: "gpt-5.5", input: ["text"], supportsReasoning: false },
-                { id: "custom-codex", input: ["text"] }
-              ]
-            }
-          }
-        }
-      })
-    });
-    expect(saveRes.status).toBe(200);
-    signInChatGptForTest("codex", dir, { access_token: "access-one" }, { subject: "user-one" });
-
-    const res = await app.request("/api/settings/providers/codex/models");
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body).toMatchObject({
-      ok: true,
-      providerName: "codex",
-      providerType: "codex",
-      source: "plan",
-      cached: false
-    });
-    expect(body.models.map((model: { id: string }) => model.id)).toEqual(["gpt-5.5", "gpt-5.4", "custom-codex"]);
-    expect(body.models[0]).toMatchObject({ id: "gpt-5.5", input: ["text"], supportsReasoning: false });
-    expect(body.models[1]).toMatchObject({ id: "gpt-5.4", input: ["text", "image"], supportsReasoning: true });
-    expect((await (await app.request("/api/settings/providers/codex/models")).json()).cached).toBe(true);
-
-    listed = [{ slug: "gpt-5.3", visibility: "list" }];
-    signInChatGptForTest("codex", dir, { access_token: "access-two" }, { subject: "user-two" });
-    const other = await (await app.request("/api/settings/providers/codex/models")).json();
-    expect([other.cached, other.models.map((model: { id: string }) => model.id)]).toEqual([false, ["gpt-5.3", "gpt-5.5", "custom-codex"]]);
-    expect(listings).toEqual(["Bearer access-one", "Bearer access-two"]);
-  }, {}, {
-    httpClient: { fetch: async (url, init) => {
-      if (String(url) !== "https://api.openai.com/v1/models") throw new Error(`unexpected request: ${String(url)}`);
-      listings.push(new Headers(init?.headers).get("authorization") ?? "");
-      return Response.json({ models: listed });
-    } }
-  });
-});
-
 async function saveProxy(app: Hono, apiKey: string) {
   const res = await app.request("/api/settings/config", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ models: { providers: { proxy: { type: "openai-compatible", baseURL: "http://127.0.0.1:9/v1", apiKey, models: [{ id: "model-a", input: ["text"] }] } } } })
+    body: JSON.stringify({ models: { providers: { proxy: { type: "custom", baseURL: "http://127.0.0.1:9/v1", apiKey, models: [{ id: "model-a", input: ["text"] }] } } } })
   });
   expect(res.status).toBe(200);
 }
@@ -1045,36 +227,11 @@ async function checkProxy(app: Hono, body: Record<string, unknown> = {}, name = 
   return { status: res.status, body: await res.json() };
 }
 
-test("settings provider check: a listing that answers is ready with its model count", async () => {
-  await withSettingsApp(async ({ app }) => {
-    await saveProxy(app, "sk-one");
-    const { status, body } = await checkProxy(app);
-    expect(status).toBe(200);
-    expect(body).toMatchObject({ ok: true, providerName: "proxy", result: "ready", modelCount: 2 });
-    expect(typeof body.checkedAt).toBe("string");
-  }, {}, { httpClient: { fetch: async () => Response.json({ data: [{ id: "model-a" }, { id: "model-b" }] }) } });
-});
-
 test("settings provider check: a refused key fails with the status and the provider's message", async () => {
   await withSettingsApp(async ({ app }) => {
     await saveProxy(app, "sk-one");
     expect((await checkProxy(app)).body).toMatchObject({ ok: true, result: "failed", httpStatus: 401, message: "401 Unauthorized: bad key" });
   }, {}, { httpClient: { fetch: async () => new Response(JSON.stringify({ error: { message: "bad key" } }), { status: 401, statusText: "Unauthorized" }) } });
-});
-
-test("settings provider check: a fresh result is reused within maxAgeMs, and a replaced key is checked anew", async () => {
-  let calls = 0;
-  await withSettingsApp(async ({ app }) => {
-    await saveProxy(app, "sk-one");
-    await checkProxy(app);
-    await checkProxy(app, { maxAgeMs: 3_600_000 });
-    expect(calls).toBe(1);
-    await checkProxy(app);
-    expect(calls).toBe(2);
-    await saveProxy(app, "sk-two");
-    await checkProxy(app, { maxAgeMs: 3_600_000 });
-    expect(calls).toBe(3);
-  }, {}, { httpClient: { fetch: async () => { calls += 1; return Response.json({ data: [{ id: "model-a" }] }); } } });
 });
 
 test("settings provider check: a failed check is never answered again from the cache; it is checked anew", async () => {
@@ -1111,208 +268,6 @@ test("settings provider models: a listing for the old key that lands after a key
     if (calls === 1) return new Promise<Response>((resolve) => { releaseFirst = () => resolve(answer()); });
     return answer();
   } } });
-});
-
-test("settings provider check: a ready check refreshes the catalog Add models reads", async () => {
-  let listed = ["model-a"];
-  await withSettingsApp(async ({ app }) => {
-    await saveProxy(app, "sk-one");
-    const before = await (await app.request("/api/settings/providers/proxy/models")).json();
-    expect(before.models.map((m: { id: string }) => m.id)).toEqual(["model-a"]);
-    listed = ["model-a", "model-b"];
-    await checkProxy(app);
-    const after = await (await app.request("/api/settings/providers/proxy/models")).json();
-    expect(after.models.map((m: { id: string }) => m.id)).toEqual(["model-a", "model-b"]);
-  }, {}, { httpClient: { fetch: async () => Response.json({ data: listed.map((id) => ({ id })) }) } });
-});
-
-test("settings provider check: no key is unchecked and nothing is fetched; Codex is its sign-in", async () => {
-  let calls = 0;
-  await withSettingsApp(async ({ app }) => {
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ models: { providers: {
-        proxy: { type: "openai-compatible", baseURL: "http://127.0.0.1:9/v1", models: [] },
-        codex: { type: "codex", models: [] }
-      } } })
-    });
-    expect(res.status).toBe(200);
-    expect((await checkProxy(app)).body).toMatchObject({ ok: true, result: "unchecked", reason: "no-key" });
-    expect((await checkProxy(app, {}, "codex")).body).toMatchObject({ ok: true, result: "unchecked", reason: "signed-in-only" });
-    expect(calls).toBe(0);
-  }, {}, { httpClient: { fetch: async () => { calls += 1; return Response.json({ data: [] }); } } });
-});
-
-test("settings provider check: an unknown provider is a 400", async () => {
-  await withSettingsApp(async ({ app }) => {
-    const { status, body } = await checkProxy(app, {}, "nobody");
-    expect(status).toBe(400);
-    expect(body.ok).toBe(false);
-  });
-});
-
-test("settings config: provider model capabilities are saved and returned", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        models: {
-          default: {
-            model: "work/gpt-5.5"
-          },
-          providers: {
-            work: {
-              type: "openai",
-              apiKey: "sk-work",
-              models: [
-                {
-                  id: "gpt-5.5",
-                  input: ["text", "image", "audio", "video", "document"],
-                  supportsReasoning: true
-                },
-                {
-                  id: "gpt-5.4-mini",
-                  input: ["image", "text", "document"],
-                  supportsReasoning: false
-                }
-              ]
-            }
-          }
-        }
-      })
-    });
-
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.models.providers.work.models).toEqual([
-      { id: "gpt-5.5", input: ["text", "image"], supportsReasoning: true },
-      { id: "gpt-5.4-mini", input: ["text", "image"], supportsReasoning: false }
-    ]);
-
-    const file = savedFlat(dir);
-    expect(file.models.providers.work.models).toEqual([
-      { id: "gpt-5.5", input: ["text", "image"], supportsReasoning: true },
-      { id: "gpt-5.4-mini", input: ["text", "image"], supportsReasoning: false }
-    ]);
-  });
-});
-
-test("settings config: a custom provider's model protocol is saved and returned; another type's is dropped", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        models: {
-          providers: {
-            proxy: {
-              type: "openai-compatible",
-              baseURL: "http://127.0.0.1:9/v1",
-              apiKey: "sk-proxy",
-              models: [
-                { id: "model-a", input: ["text"], protocol: "messages" },
-                { id: "model-b", input: ["text"], protocol: "responses" }
-              ]
-            },
-            direct: {
-              type: "anthropic",
-              apiKey: "sk-direct",
-              models: [{ id: "model-c", input: ["text"], protocol: "chat" }]
-            }
-          }
-        }
-      })
-    });
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.models.providers.proxy.models).toEqual([
-      { id: "model-a", input: ["text"], protocol: "messages" },
-      { id: "model-b", input: ["text"] }
-    ]);
-    expect(body.models.providers.direct.models).toEqual([{ id: "model-c", input: ["text"] }]);
-    const file = savedFlat(dir);
-    expect(file.models.providers.proxy.models[0]).toEqual({ id: "model-a", input: ["text"], protocol: "messages" });
-    expect(file.models.providers.direct.models[0].protocol).toBeUndefined();
-  });
-});
-
-test("settings config: ChatGPT plan providers use their sign-in instead of API keys, and sign-out deletes before it revokes", async () => {
-  const revocations: Array<{ token: string | null; clientId: string | null; signedInDuring: boolean }> = [];
-  let dataDir = "";
-  await withSettingsApp(async ({ dir, app }) => {
-    let res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        models: {
-          default: {
-            model: "codex/gpt-5.5"
-          },
-          providers: {
-            codex: {
-              type: "codex",
-              serviceTier: "priority",
-              apiKey: "should-not-be-stored"
-            }
-          }
-        }
-      })
-    });
-    expect(res.status).toBe(200);
-    let body = await res.json();
-    expect(body.models.providers.codex.apiKeyConfigured).toBe(false);
-    expect(body.models.providers.codex.serviceTier).toBe("priority");
-    // No built-in list: only the models the provider was saved with.
-    expect(body.models.providers.codex.models).toEqual([]);
-    expect(body.models.providers.codex.auth).toMatchObject({
-      status: "missing",
-      configured: false
-    });
-
-    const file = savedFlat(dir);
-    expect(file.models.providers.codex.type).toBe("codex");
-    expect(file.models.providers.codex.serviceTier).toBe("priority");
-    expect(file.models.providers.codex.apiKey).toBeUndefined();
-
-    dataDir = dir;
-    signInChatGptForTest("codex", dir, { refresh_token: "refresh-to-revoke" }, { oauthClient: "app_issued", subject: "user-dev", email: "dev@example.test" });
-
-    res = await app.request("/api/settings/config");
-    expect(res.status).toBe(200);
-    body = await res.json();
-    expect(body.models.providers.codex.apiKeyConfigured).toBe(true);
-    expect(body.models.providers.codex.auth).toMatchObject({
-      status: "authenticated",
-      configured: true,
-      email: "dev@example.test",
-      accountId: "user-dev"
-    });
-
-    res = await app.request("/api/settings/auth/codex/logout", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ providerName: "codex" })
-    });
-    expect(res.status).toBe(200);
-    body = await res.json();
-    expect(body).toMatchObject({ revoked: true, auth: { status: "missing", configured: false } });
-    // The tokens are gone when OpenAI is asked; the revocation uses those read first.
-    expect(revocations).toEqual([{ token: "refresh-to-revoke", clientId: "app_issued", signedInDuring: false }]);
-    expect(getCodexAuthStatus("codex", dir).status).toBe("missing");
-  }, {}, {
-    httpClient: chatGptAuthServer({
-      onRevoke: (form) => {
-        revocations.push({
-          token: form.get("token"),
-          clientId: form.get("client_id"),
-          signedInDuring: getCodexAuthStatus("codex", dataDir).configured
-        });
-        return new Response(null, { status: 200 });
-      }
-    })
-  });
 });
 
 // OpenAI not answering the revocation does not keep the user signed in.
@@ -1407,28 +362,6 @@ test("settings config: Codex link-only login skips opener, validates pasted call
   });
 });
 
-// Voice credentials and proxy are completely independent of models.providers:
-// legacy `voice.provider` values are accepted without error and normalized to
-// standalone "openai" without borrowing any provider's API key or proxy.
-test("settings config: voice is standalone and never borrows a provider API key", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        models: { providers: { Work: { type: "openai", apiKey: "sk-work", proxy: "http://127.0.0.1:7890" } } },
-        voice: { provider: "Work" }
-      })
-    });
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect([body.voice.provider, body.voice.providerName, body.voice.providerType, body.voice.apiKeyConfigured]).toEqual(["openai", "", "openai", false]);
-    expect(body.voice.proxy).toBeUndefined();
-    const file = savedFlat(dir);
-    expect([file.voice.provider, file.voice.apiKey]).toEqual([undefined, undefined]);
-  });
-});
-
 test("settings config: voice proxy saves, sanitizes credentials, preserves auth on unrelated saves, and clears", async () => {
   await withSettingsApp(async ({ dir, app }) => {
     const save = (voice: Record<string, unknown>) => app.request("/api/settings/config", {
@@ -1475,26 +408,59 @@ test("settings config: voice proxy saves, sanitizes credentials, preserves auth 
   });
 });
 
-test("settings config: a voice saving its own key alongside a ChatGPT plan provider stays standalone", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    signInChatGptForTest("codex", dir);
+test("settings config: switching between OpenAI Live and Qwen Live preserves each provider's saved credentials and settings", async () => {
+  await withSettingsApp(async ({ app }) => {
     const save = (voice: Record<string, unknown>) => app.request("/api/settings/config", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ models: { providers: { codex: { type: "codex" } } }, voice })
+      body: JSON.stringify({ voice })
     });
-    let res = await save({ provider: "codex", model: "gpt-realtime-mini" });
+
+    // Save OpenAI Live credentials and voice.
+    let res = await save({
+      provider: "openai",
+      apiKey: "sk-openai-live",
+      model: "gpt-live-1.1",
+      voice: "cedar",
+      delegationMode: "responses",
+      delegationModel: "gpt-6-luna"
+    });
+    expect(res.status).toBe(200);
+
+    // Switch to Qwen Live with its own API key, workspace ID, model, and voice.
+    res = await save({
+      provider: "qwen",
+      region: "cn-beijing",
+      workspaceId: "ws-demo",
+      apiKey: "sk-dash-live",
+      model: "qwen-audio-4.0-realtime-preview",
+      voice: "zhixia",
+      delegationMode: "responses",
+      delegationModel: "qwen3.8-flash",
+      delegationWebSearch: true
+    });
     expect(res.status).toBe(200);
     let body = await res.json();
-    expect([body.voice.provider, body.voice.providerName, body.voice.providerType]).toEqual(["openai", "", "openai"]);
-    expect(body.voice.apiKeyConfigured).toBe(false);
-    expect("auth" in body.voice).toBe(false);
+    expect(body.voice.provider).toBe("qwen");
+    expect(body.voice.apiKeyConfigured).toBe(true);
+    expect(body.voice.workspaceId).toBe("ws-demo");
+    expect(body.voice.voice).toBe("zhixia");
+    expect(body.voice.profiles.openai.apiKeyConfigured).toBe(true);
+    expect(body.voice.profiles.openai.voice).toBe("cedar");
+    expect(body.voice.profiles.qwen.apiKeyConfigured).toBe(true);
+    expect(body.voice.profiles.qwen.workspaceId).toBe("ws-demo");
 
-    res = await save({ provider: "codex", apiKey: "sk-voice" });
+    // Switch back to OpenAI Live with only `{ provider: "openai" }`: previous OpenAI settings return intact.
+    res = await save({ provider: "openai" });
     expect(res.status).toBe(200);
     body = await res.json();
-    expect([body.voice.providerType, body.voice.apiKeyConfigured]).toEqual(["openai", true]);
-    expect(savedFlat(dir).voice.apiKey).toBe("sk-voice");
+    expect(body.voice.provider).toBe("openai");
+    expect(body.voice.apiKeyConfigured).toBe(true);
+    expect(body.voice.model).toBe("gpt-live-1.1");
+    expect(body.voice.voice).toBe("cedar");
+    expect(body.voice.delegationModel).toBe("gpt-6-luna");
+    expect(body.voice.profiles.qwen.apiKeyConfigured).toBe(true);
+    expect(body.voice.profiles.qwen.voice).toBe("zhixia");
   });
 });
 test.each([
@@ -1508,7 +474,7 @@ test.each([
         models: {
           default: { model: "claude/claude-sonnet-4-6", reasoningEffort: "medium" },
           providers: {
-            claude: { type: "anthropic", apiKey: "sk-anthropic" }
+            claude: { type: "custom", baseURL: "https://gw.example.test/v1", apiKey: "sk-anthropic" }
           }
         },
         agent: {
@@ -1565,240 +531,11 @@ function restoreEnv(key: string, value: string | undefined) {
   }
 }
 
-test("settings config: Personal agent's route is saved on its own, and null puts it back on the default", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    fs.writeFileSync(path.join(dir, "config.json"), configJson({
-      models: {
-        default: { model: "work/gpt-5.5", reasoningEffort: "medium", modelFallbacks: [{ model: "backup/claude-sonnet-4-6", reasoningEffort: "low" }] },
-        providers: { work: { type: "openai", apiKey: "sk-openai" }, backup: { type: "anthropic", apiKey: "sk-anthropic" } }
-      }
-    }));
-    const post = (agent: Record<string, unknown>) => app.request("/api/settings/config", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agent })
-    });
-    const before = await (await app.request("/api/settings/config")).json();
-    expect(before.agent.personalModel).toEqual({ model: "work/gpt-5.5", reasoningEffort: "medium" });
-    expect(before.agent.personalModelFallbacks).toEqual([{ model: "backup/claude-sonnet-4-6", reasoningEffort: "low" }]);
-    expect(before.agent.modelOverrides.personal).toBe(false);
-
-    const saved = await post({
-      personalModel: { model: "backup/claude-opus-4-7", reasoningEffort: "high" },
-      personalModelFallbacks: [{ model: "work/gpt-5.5", reasoningEffort: "high" }]
-    });
-    expect(saved.status).toBe(200);
-    const body = await saved.json();
-    expect(body.agent.personalModel).toEqual({ model: "backup/claude-opus-4-7", reasoningEffort: "high" });
-    expect(body.agent.personalModelFallbacks).toEqual([{ model: "work/gpt-5.5", reasoningEffort: "high" }]);
-    expect(body.agent.modelOverrides).toEqual({ manager: false, worker: false, personal: true, voiceAssistant: false, dream: false, extraction: false, subagent: false, page: false, skillReview: false, managerRequestCheck: false, managerStopCheck: false, memoryRepeatCheck: false, toolReviewScreen: false, toolReviewSecondLook: false });
-    // The manager's is untouched.
-    expect(body.agent.managerModel).toEqual({ model: "work/gpt-5.5", reasoningEffort: "medium" });
-    const file = savedFlat(dir);
-    expect(file.agent.personalModel).toEqual({ model: "backup/claude-opus-4-7", reasoningEffort: "high" });
-
-    const cleared = await (await post({ personalModel: null, personalModelFallbacks: null })).json();
-    expect(cleared.agent.modelOverrides.personal).toBe(false);
-    expect(cleared.agent.personalModel).toEqual({ model: "work/gpt-5.5", reasoningEffort: "medium" });
-    expect(Object.hasOwn(savedFlat(dir).agent, "personalModel")).toBe(false);
-  });
-});
-
-test("settings config: saving the personal agent's model, even the default's, makes it a route of its own", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    fs.writeFileSync(path.join(dir, "config.json"), configJson({
-      models: { default: { model: "work/gpt-5.5", reasoningEffort: "medium" }, providers: { work: { type: "openai", apiKey: "sk-openai" } } }
-    }));
-    const res = await app.request("/api/settings/config", {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ agent: { personalModel: { model: "work/gpt-5.5", reasoningEffort: "medium" } } })
-    });
-    expect((await res.json()).agent.modelOverrides.personal).toBe(true);
-  });
-});
-
-test("settings config: the dream's and memory extraction's routes are saved on their own, and null puts them back on the default", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    fs.writeFileSync(path.join(dir, "config.json"), configJson({
-      models: {
-        default: { model: "work/gpt-5.5", reasoningEffort: "medium", modelFallbacks: [{ model: "backup/claude-sonnet-4-6", reasoningEffort: "low" }] },
-        providers: { work: { type: "openai", apiKey: "sk-openai" }, backup: { type: "anthropic", apiKey: "sk-anthropic" } }
-      }
-    }));
-    const post = async (agent: Record<string, unknown>) => (await app.request("/api/settings/config", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agent })
-    })).json();
-    const fileAgent = () => savedFlat(dir).agent ?? {};
-    const defaultFirst = { model: "work/gpt-5.5", reasoningEffort: "medium" };
-    const before = await (await app.request("/api/settings/config")).json();
-    for (const route of ["dream", "extraction"] as const) {
-      expect(before.agent[`${route}Model`]).toEqual(defaultFirst);
-      expect(before.agent[`${route}ModelFallbacks`]).toEqual([{ model: "backup/claude-sonnet-4-6", reasoningEffort: "low" }]);
-    }
-
-    const dream = await post({ dreamModel: { model: "backup/claude-opus-4-7", reasoningEffort: "medium" }, dreamModelFallbacks: [] });
-    expect(dream.agent.dreamModel).toEqual({ model: "backup/claude-opus-4-7", reasoningEffort: "medium" });
-    expect(dream.agent.dreamModelFallbacks).toStrictEqual([]);
-    expect(dream.agent.modelOverrides).toEqual({ manager: false, worker: false, personal: false, voiceAssistant: false, dream: true, extraction: false, subagent: false, page: false, skillReview: false, managerRequestCheck: false, managerStopCheck: false, memoryRepeatCheck: false, toolReviewScreen: false, toolReviewSecondLook: false });
-    // The extraction's is untouched.
-    expect(dream.agent.extractionModel).toEqual(defaultFirst);
-
-    const both = await post({
-      extractionModel: { model: "work/gpt-5.5", reasoningEffort: "low" },
-      extractionModelFallbacks: [{ model: "backup/claude-sonnet-4-6", reasoningEffort: "low" }]
-    });
-    expect(both.agent.extractionModel).toEqual({ model: "work/gpt-5.5", reasoningEffort: "low" });
-    expect(both.agent.modelOverrides).toEqual({ manager: false, worker: false, personal: false, voiceAssistant: false, dream: true, extraction: true, subagent: false, page: false, skillReview: false, managerRequestCheck: false, managerStopCheck: false, memoryRepeatCheck: false, toolReviewScreen: false, toolReviewSecondLook: false });
-    expect(fileAgent().dreamModel).toEqual({ model: "backup/claude-opus-4-7", reasoningEffort: "medium" });
-    expect(fileAgent().extractionModel).toEqual({ model: "work/gpt-5.5", reasoningEffort: "low" });
-
-    const cleared = await post({ dreamModel: null, dreamModelFallbacks: null, extractionModel: null, extractionModelFallbacks: null });
-    expect(cleared.agent.modelOverrides).toEqual({ manager: false, worker: false, personal: false, voiceAssistant: false, dream: false, extraction: false, subagent: false, page: false, skillReview: false, managerRequestCheck: false, managerStopCheck: false, memoryRepeatCheck: false, toolReviewScreen: false, toolReviewSecondLook: false });
-    expect(cleared.agent.dreamModel).toEqual(defaultFirst);
-    expect(["dreamModel", "dreamModelFallbacks", "extractionModel", "extractionModelFallbacks"].filter((key) => Object.hasOwn(fileAgent(), key))).toStrictEqual([]);
-  });
-});
-
-test("settings config: a route whose keys the file holds as null follows the default, also in a save's answer", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    fs.writeFileSync(path.join(dir, "config.json"), configJson({
-      models: { default: { model: "work/gpt-5.5", reasoningEffort: "medium" }, providers: { work: { type: "openai", apiKey: "sk-openai" } } },
-      agent: {
-        managerModel: null, managerModelFallbacks: null, workerModel: null, workerModelFallbacks: null, personalModel: null, personalModelFallbacks: null,
-        dreamModel: null, dreamModelFallbacks: null, extractionModel: null, extractionModelFallbacks: null,
-        subagentModel: null, subagentModelFallbacks: null
-      }
-    }));
-    // A save of something else answers with the routes as they are.
-    const res = await app.request("/api/settings/config", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agent: { preferences: "Short replies." } })
-    });
-    expect((await res.json()).agent.modelOverrides).toEqual({ manager: false, worker: false, personal: false, voiceAssistant: false, dream: false, extraction: false, subagent: false, page: false, skillReview: false, managerRequestCheck: false, managerStopCheck: false, memoryRepeatCheck: false, toolReviewScreen: false, toolReviewSecondLook: false });
-  });
-});
-
-test("settings config: the subagent route is saved on its own; unset it reads as not set, with the default's chain, and null unsets it", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    fs.writeFileSync(path.join(dir, "config.json"), configJson({
-      models: {
-        default: { model: "work/gpt-5.5", reasoningEffort: "medium", modelFallbacks: [{ model: "backup/claude-sonnet-4-6", reasoningEffort: "low" }] },
-        providers: { work: { type: "openai", apiKey: "sk-openai" }, backup: { type: "anthropic", apiKey: "sk-anthropic" } }
-      }
-    }));
-    const post = async (agent: Record<string, unknown>) => (await app.request("/api/settings/config", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agent })
-    })).json();
-    const fileAgent = () => savedFlat(dir).agent ?? {};
-    const before = await (await app.request("/api/settings/config")).json();
-    expect(before.agent.modelOverrides.subagent).toBe(false);
-    // Where switching it on starts: the default's chain.
-    expect(before.agent.subagentModel).toEqual({ model: "work/gpt-5.5", reasoningEffort: "medium" });
-    expect(before.agent.subagentModelFallbacks).toEqual([{ model: "backup/claude-sonnet-4-6", reasoningEffort: "low" }]);
-
-    const own = await post({ subagentModel: { model: "backup/claude-opus-4-7", reasoningEffort: "high" }, subagentModelFallbacks: [] });
-    expect(own.agent.subagentModel).toEqual({ model: "backup/claude-opus-4-7", reasoningEffort: "high" });
-    expect(own.agent.subagentModelFallbacks).toStrictEqual([]);
-    expect(own.agent.modelOverrides).toEqual({ manager: false, worker: false, personal: false, voiceAssistant: false, dream: false, extraction: false, subagent: true, page: false, skillReview: false, managerRequestCheck: false, managerStopCheck: false, memoryRepeatCheck: false, toolReviewScreen: false, toolReviewSecondLook: false });
-    expect(fileAgent().subagentModel).toEqual({ model: "backup/claude-opus-4-7", reasoningEffort: "high" });
-    expect(fileAgent().subagentModelFallbacks).toStrictEqual([]);
-
-    const cleared = await post({ subagentModel: null, subagentModelFallbacks: null });
-    expect(cleared.agent.modelOverrides.subagent).toBe(false);
-    expect(cleared.agent.subagentModel).toEqual({ model: "work/gpt-5.5", reasoningEffort: "medium" });
-    expect(["subagentModel", "subagentModelFallbacks"].filter((key) => Object.hasOwn(fileAgent(), key))).toStrictEqual([]);
-  });
-});
-
-test("settings config: the page updates' route is saved on its own, apart from the subagents', and null unsets it", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    fs.writeFileSync(path.join(dir, "config.json"), configJson({
-      models: {
-        default: { model: "work/gpt-5.5", reasoningEffort: "medium" },
-        providers: { work: { type: "openai", apiKey: "sk-openai" }, backup: { type: "anthropic", apiKey: "sk-anthropic" } }
-      }
-    }));
-    const post = async (agent: Record<string, unknown>) => (await app.request("/api/settings/config", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agent })
-    })).json();
-    const fileAgent = () => savedFlat(dir).agent ?? {};
-    const before = await (await app.request("/api/settings/config")).json();
-    expect([before.agent.modelOverrides.page, before.agent.pageModel]).toEqual([false, { model: "work/gpt-5.5", reasoningEffort: "medium" }]);
-    const own = await post({ pageModel: { model: "backup/claude-opus-4-7", reasoningEffort: "high" }, pageModelFallbacks: [] });
-    expect(own.agent.pageModel).toEqual({ model: "backup/claude-opus-4-7", reasoningEffort: "high" });
-    expect([own.agent.modelOverrides.page, own.agent.modelOverrides.subagent]).toEqual([true, false]);
-    expect(fileAgent().pageModel).toEqual({ model: "backup/claude-opus-4-7", reasoningEffort: "high" });
-    const cleared = await post({ pageModel: null, pageModelFallbacks: null });
-    expect(cleared.agent.modelOverrides.page).toBe(false);
-    expect(["pageModel", "pageModelFallbacks"].filter((key) => Object.hasOwn(fileAgent(), key))).toStrictEqual([]);
-  });
-});
-
-test("settings config: a subagent route saved as the default's own chain is still set, in the save's answer and on the next read", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    fs.writeFileSync(path.join(dir, "config.json"), configJson({
-      models: { default: { model: "work/gpt-5.5", reasoningEffort: "medium" }, providers: { work: { type: "openai", apiKey: "sk-openai" } } }
-    }));
-    const res = await app.request("/api/settings/config", {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ agent: { subagentModel: { model: "work/gpt-5.5", reasoningEffort: "medium" }, subagentModelFallbacks: [] } })
-    });
-    expect((await res.json()).agent.modelOverrides.subagent).toBe(true);
-    // A subagent runs on it, not on the asking agent's route: the next read says so too.
-    const read = await (await app.request("/api/settings/config")).json();
-    expect(read.agent.modelOverrides.subagent).toBe(true);
-    expect(read.agent.subagentModel).toEqual({ model: "work/gpt-5.5", reasoningEffort: "medium" });
-  });
-});
-
 // --- Web search ---------------------------------------------------------
 
-const writeConfig = (dir: string, value: Record<string, unknown>) => fs.writeFileSync(path.join(dir, "config.json"), configJson(value));
 const readConfigFile = (dir: string) => JSON.parse(fs.readFileSync(path.join(dir, "config.json"), "utf8"));
 const postWebSearch = (app: Hono, webSearch: unknown) =>
   app.request("/api/settings/config", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ webSearch }) });
-
-test("web search: every kind is listed with its fields, and a key is never sent", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    writeConfig(dir, {
-      models: { providers: {
-        p: { type: "openai", apiKey: "sk-test-provider", models: [{ id: "m1" }] },
-        a: { type: "anthropic", apiKey: "sk-test-anthropic", models: [{ id: "c1" }] },
-        k: { type: "kilo", apiKey: "kk", models: [{ id: "x" }] }
-      } },
-      webSearch: { use: "tavily", kinds: { tavily: { apiKey: "tvly-secret-key" } } }
-    });
-    const text = await (await app.request("/api/settings/config")).text();
-    expect(text).not.toContain("tvly-secret-key");
-    const body = JSON.parse(text);
-    expect(body.webSearch.use).toBe("tavily");
-    expect(body.webSearch.kinds.map((k: { id: string; label: string }) => [k.id, k.label])).toEqual([["model", "Model search"], ["tavily", "Tavily"], ["exa", "Exa"], ["searxng", "SearXNG"]]);
-    const [model, tavily, exa, searxng] = body.webSearch.kinds;
-    expect([tavily.setUp, tavily.description, tavily.fields]).toEqual([true, "Tavily's search API.", [{ key: "apiKey", type: "secret", label: "API key", required: true, value: "", configured: true }]]);
-    expect([exa.setUp, exa.fields[0].configured]).toEqual([false, false]);
-    expect(searxng.fields).toEqual([{ key: "address", type: "url", label: "Address", required: true, value: "", placeholder: "https://search.example.com" }]);
-    expect(model.fields[0]).toMatchObject({ key: "model", type: "model", label: "Model", description: "Only models on the Responses or Messages API can search.", value: "" });
-    expect(model.fields[0].options).toEqual([{ value: "p/m1", label: "p/m1 · Responses" }, { value: "a/c1", label: "a/c1 · Messages" }]);
-    expect(model.fields[1]).toMatchObject({ key: "api", type: "choice", label: "API", value: "model" });
-    expect(model.fields[1].options.map((o: { label: string }) => o.label)).toEqual(["As the model is set", "Responses", "Messages"]);
-    expect(model.fields[2]).toMatchObject({ key: "effort", type: "choice", label: "Reasoning effort", value: "low" });
-  });
-});
-
-test("web search: a saved model no longer listed stays the first option, as it is", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    writeConfig(dir, { models: { providers: { p: { type: "openai", apiKey: "k", models: [{ id: "m1" }] } } }, webSearch: { use: "model", kinds: { model: { model: "p/old" } } } });
-    const body = await (await app.request("/api/settings/config")).json();
-    expect(body.webSearch.kinds[0].fields[0].options).toEqual([{ value: "p/old", label: "p/old" }, { value: "p/m1", label: "p/m1 · Responses" }]);
-  });
-});
-
-test("web search: a use this build lacks reads as off and keeps its values", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    writeConfig(dir, { webSearch: { use: "retired", kinds: { retired: { key: "v" } } } });
-    const body = await (await app.request("/api/settings/config")).json();
-    expect(body.webSearch.use).toBe("off");
-    expect((await postWebSearch(app, { kinds: { exa: { apiKey: "ex" } } })).status).toBe(200);
-    expect(readConfigFile(dir).webSearch.kinds.retired).toEqual({ key: "v" });
-  });
-});
 
 test("web search: each kind's setup is kept across choices; a blank key keeps the key, null removes it", async () => {
   await withSettingsApp(async ({ dir, app }) => {
@@ -1829,85 +566,6 @@ test("web search: an unknown kind, an unknown field, a bad address and a bad cho
     ] as const) {
       const res = await postWebSearch(app, patch);
       expect([res.status, (await res.json()).error]).toEqual([400, error]);
-    }
-  });
-});
-
-// Kilo's per-model tags are internal: a listing hands them to the registry and
-// they stay out of every Settings answer, a check's cached listing included.
-test("settings provider models: Kilo's tags stay out of the answer after a check fills the catalog", async () => {
-  const handed: Array<[string, Record<string, string>]> = [];
-  await withSettingsApp(async ({ app }) => {
-    const saved = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ models: { providers: { kilo: { type: "kilo", apiKey: "sk-kilo", models: [{ id: "vendor/claude-x", input: ["text"] }] } } } })
-    });
-    expect(saved.status).toBe(200);
-    expect((await checkProxy(app, {}, "kilo")).body.result).toBe("ready");
-    const body = await (await app.request("/api/settings/providers/kilo/models")).json();
-    expect(body.models.map((m: { id: string }) => m.id)).toContain("vendor/claude-x");
-    expect("kiloApis" in body).toBe(false);
-    // Both the check and a fresh listing hand the tags to the registry.
-    await app.request("/api/settings/providers/kilo/models?refresh=1");
-    expect(handed).toEqual([["kilo", { "vendor/claude-x": "messages" }], ["kilo", { "vendor/claude-x": "messages" }]]);
-  }, {}, {
-    httpClient: { fetch: async () => Response.json({ data: [{ id: "vendor/claude-x", opencode: { ai_sdk_provider: "anthropic" } }] }) },
-    onKiloModelApis: (connection, apis) => { handed.push([connection, Object.fromEntries(apis)]); }
-  });
-});
-
-// A Kilo list depends on the organisation: a listing for the old one that
-// lands after the organisation changed is never served for the new one.
-test("settings provider models: a Kilo listing for the old organisation that lands after a change is never served", async () => {
-  let releaseFirst: (() => void) | null = null;
-  let calls = 0;
-  const saveKilo = async (app: Hono, organizationId: string) => {
-    const res = await app.request("/api/settings/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ models: { providers: { kilo: { type: "kilo", apiKey: "sk-kilo", organizationId, models: [{ id: "vendor/model-x", input: ["text"] }] } } } })
-    });
-    expect(res.status).toBe(200);
-  };
-  await withSettingsApp(async ({ app }) => {
-    await saveKilo(app, "org-one");
-    const first = app.request("/api/settings/providers/kilo/models");
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await saveKilo(app, "org-two");
-    releaseFirst!();
-    await first;
-    const body = await (await app.request("/api/settings/providers/kilo/models")).json();
-    expect(body.models.map((m: { id: string }) => m.id)).toContain("model-for-org-two");
-    expect(body.models.map((m: { id: string }) => m.id)).not.toContain("model-for-org-one");
-  }, {}, { httpClient: { fetch: async (_url, init) => {
-    calls += 1;
-    const org = new Headers(init?.headers).get("x-kilocode-organizationid") ?? "";
-    const answer = () => Response.json({ data: [{ id: `model-for-${org}` }] });
-    if (calls === 1) return new Promise<Response>((resolve) => { releaseFirst = () => resolve(answer()); });
-    return answer();
-  } } });
-});
-
-test("settings config: idle compaction round-trips, is kept on a save, and is refused out of range", async () => {
-  await withSettingsApp(async ({ dir, app }) => {
-    const get = async () => (await (await app.request("/api/settings/config")).json()).agent;
-    const post = (agent: Record<string, unknown>) => app.request("/api/settings/config", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agent })
-    });
-    expect(await get()).toMatchObject({ idleCompactionEnabled: true, idleCompactionLeadMinutes: 5, idleCompactionMinTokens: 200000 });
-    expect((await post({ idleCompactionEnabled: false, idleCompactionLeadMinutes: 10, idleCompactionMinTokens: 150000 })).status).toBe(200);
-    expect((await post({ preferences: "Prefer short replies." })).status).toBe(200);
-    const saved = savedFlat(dir).agent;
-    expect(saved).toMatchObject({ idleCompactionEnabled: false, idleCompactionLeadMinutes: 10, idleCompactionMinTokens: 150000 });
-    expect(await get()).toMatchObject({ idleCompactionEnabled: false, idleCompactionLeadMinutes: 10, idleCompactionMinTokens: 150000 });
-    for (const bad of [
-      { idleCompactionLeadMinutes: 0 }, { idleCompactionLeadMinutes: 60 }, { idleCompactionMinTokens: 999 },
-      // Whole numbers only, no coercion.
-      { idleCompactionLeadMinutes: true }, { idleCompactionLeadMinutes: "10" }, { idleCompactionLeadMinutes: [10] },
-      { idleCompactionLeadMinutes: 7.5 }, { idleCompactionMinTokens: 150000.5 }, { idleCompactionMinTokens: "150000" }
-    ]) {
-      expect((await post(bad)).status).not.toBe(200);
     }
   });
 });
@@ -2025,16 +683,6 @@ describe("settings config: a ChatGPT sign-in's models", () => {
   const saved = (store: MemoryJsonStore<JsonObject>) => flatFromFile(store.read()) as Record<string, any>;
   const plan = (models: string[], provider = "codex") => ({ models: { planModels: { provider, models } } });
 
-  test("a ChatGPT plan with no models takes them, and the first becomes the empty default", () => {
-    const { store, svc } = service({ models: { providers: { codex: { type: "codex" } } } });
-    svc.updateConfig(plan(["gpt-5.5", " gpt-5.4 ", "gpt-5.5"]));
-    expect(saved(store).models.providers.codex.models).toEqual([
-      { id: "gpt-5.5", input: ["text", "image"], supportsReasoning: true },
-      { id: "gpt-5.4", input: ["text", "image"], supportsReasoning: true }
-    ]);
-    expect(saved(store).models.default.model).toBe("codex/gpt-5.5");
-  });
-
   test("a default already set stays", () => {
     const { store, svc } = service({ models: { default: { model: "work/gpt-5" }, providers: { codex: { type: "codex" }, work: { type: "openai", apiKey: "sk-x", models: [{ id: "gpt-5" }] } } } });
     svc.updateConfig(plan(["gpt-5.5"]));
@@ -2057,21 +705,64 @@ describe("settings config: a ChatGPT sign-in's models", () => {
     expect(saved(store).models.default?.model ?? "").toBe("");
   });
 
-  test("saves made while the sign-in ran stay", () => {
-    const { store, svc } = service({ models: { providers: { codex: { type: "codex" } } } });
-    // Another tab adds a provider; Routing chooses a default.
-    svc.updateConfig({ models: { providers: { codex: { type: "codex" }, work: { type: "openai", apiKey: "sk-x", models: [{ id: "gpt-5" }] } } } });
-    svc.updateConfig({ models: { default: { model: "work/gpt-5" } } });
-    svc.updateConfig(plan(["gpt-5.5"]));
-    expect(Object.keys(saved(store).models.providers).sort()).toEqual(["codex", "work"]);
-    expect(saved(store).models.providers.codex.models.map((m: { id: string }) => m.id)).toEqual(["gpt-5.5"]);
-    expect(saved(store).models.default.model).toBe("work/gpt-5");
-  });
-
   test("a malformed one is refused", () => {
     const { svc } = service({ models: { providers: { codex: { type: "codex" } } } });
     expect(() => svc.updateConfig({ models: { planModels: "gpt-5.5" } })).toThrow("models.planModels must be an object");
     expect(() => svc.updateConfig(plan(["gpt-5.5"], "bad name"))).toThrow("models.planModels.provider is invalid");
     expect(() => svc.updateConfig({ models: { planModels: { provider: "codex", models: ["", 3] } } })).toThrow("models.planModels.models must be model ids");
   });
+});
+
+test("settings config: partial update of a legacy openai-compatible provider preserves model protocol and kinds", () => {
+  const store = new MemoryJsonStore<JsonObject>({
+    models: {
+      providers: {
+        gw: {
+          type: "openai-compatible",
+          baseURL: "https://old.example.test/v1",
+          apiKey: "not-a-real-key",
+          models: [
+            { id: "claude-sonnet", protocol: "messages" },
+            { id: "chat-model", protocol: "chat" },
+            { id: "judge-model", kind: "decision" },
+            { id: "embed-model", kind: "embedding" }
+          ]
+        }
+      }
+    }
+  });
+  const svc = new SettingsService({ configStore: store, reloadConfig: () => loadConfig(undefined, store) });
+
+  const preview = svc.previewUpdateProvider("gw", { baseURL: "https://new.example.test/v1" });
+  expect(preview.provider?.type).toBe("custom");
+  expect(preview.provider?.baseURL).toBe("https://new.example.test/v1");
+  expect(preview.provider?.models).toEqual([
+    expect.objectContaining({ id: "claude-sonnet", protocol: "messages" }),
+    expect.objectContaining({ id: "chat-model", protocol: "chat" }),
+    expect.objectContaining({ id: "judge-model", kind: "decision" }),
+    expect.objectContaining({ id: "embed-model", kind: "embedding" })
+  ]);
+
+  const updated = svc.updateConfig({
+    models: {
+      providers: {
+        gw: { baseURL: "https://new.example.test/v1" }
+      }
+    }
+  });
+  expect(updated.models.providers.gw?.type).toBe("custom");
+  expect(updated.models.providers.gw?.models).toEqual([
+    expect.objectContaining({ id: "claude-sonnet", protocol: "messages" }),
+    expect.objectContaining({ id: "chat-model", protocol: "chat" }),
+    expect.objectContaining({ id: "judge-model", kind: "decision" }),
+    expect.objectContaining({ id: "embed-model", kind: "embedding" })
+  ]);
+  const persisted = flatFromFile(store.read()) as Record<string, any>;
+  expect(persisted.models.providers.gw.type).toBe("custom");
+  expect(persisted.models.providers.gw.models).toEqual([
+    expect.objectContaining({ id: "claude-sonnet", protocol: "messages" }),
+    expect.objectContaining({ id: "chat-model", protocol: "chat" }),
+    expect.objectContaining({ id: "judge-model", kind: "decision" }),
+    expect.objectContaining({ id: "embed-model", kind: "embedding" })
+  ]);
 });

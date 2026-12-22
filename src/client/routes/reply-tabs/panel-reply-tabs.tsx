@@ -63,7 +63,8 @@ export function usePanelReplyTabs(threadId: string, options: PanelReplyTabsOptio
         const store = useReplyTabsStore.getState();
         void store.remove(threadId, tab.id).catch(() => store.load(threadId));
       },
-      dataReplyTab: tab.id
+      dataReplyTab: tab.id,
+      bookmark: { kind: "reply", targetId: tab.messageId, threadId: tab.threadId, text: tab.text }
     };
   });
   const activeReply = tabs.find((tab) => replyTabId(tab.id) === active) ?? null;

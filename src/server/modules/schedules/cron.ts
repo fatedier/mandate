@@ -107,13 +107,19 @@ export function describeCron(cron: string): string {
   const weekdays = isWeekdays(dow);
   const everyDay = dow === "*";
 
-  // Fixed time: Daily / Weekdays / single day of week (Mon 09:00).
+  // Fixed time: Daily / Weekdays / single or comma-separated days of week (Mon 09:00, Tue, Fri 05:30).
   if (minVal !== null && hourVal !== null) {
     const time = clock(hourVal, minVal);
     if (everyDay) return `Daily ${time}`;
     if (weekdays) return `Weekdays ${time}`;
-    const day = DAY_BY_TOKEN[dow.toUpperCase()];
-    if (day) return `${day} ${time}`;
+    const dayTokens = dow.split(",");
+    const days: string[] = [];
+    for (const token of dayTokens) {
+      const day = DAY_BY_TOKEN[token.toUpperCase()];
+      if (!day) return raw;
+      if (!days.includes(day)) days.push(day);
+    }
+    if (days.length > 0) return `${days.join(", ")} ${time}`;
     return raw;
   }
 
@@ -121,16 +127,41 @@ export function describeCron(cron: string): string {
   if (!everyDay && !weekdays) return raw;
   const withPrefix = (body: string) => (weekdays ? `Weekdays, ${body[0]!.toLowerCase()}${body.slice(1)}` : body);
 
-  // Every N minutes, all day or inside an hour window (e.g. */10 9-21 * * *).
-  const everyMin = /^\*\/(\d{1,2})$/.exec(minute);
-  if (everyMin) {
-    const step = parseIntIn(everyMin[1]!, 1, 59);
-    if (step === null) return raw;
-    if (hour === "*") return withPrefix(`Every ${step} min`);
+  // Every minute (*), every N minutes (*/N), or offset stepped range (3-58/5).
+  let minStep: { start: number; end: number; step: number } | null = null;
+  if (minute === "*") {
+    minStep = { start: 0, end: 59, step: 1 };
+  } else {
+    const everyMin = /^\*\/(\d{1,2})$/.exec(minute);
+    if (everyMin) {
+      const step = parseIntIn(everyMin[1]!, 1, 59);
+      if (step === null) return raw;
+      minStep = { start: 0, end: 59, step };
+    } else {
+      const rangedMin = /^(\d{1,2})-(\d{1,2})\/(\d{1,2})$/.exec(minute);
+      if (rangedMin) {
+        const start = parseIntIn(rangedMin[1]!, 0, 59);
+        const end = parseIntIn(rangedMin[2]!, 0, 59);
+        const step = parseIntIn(rangedMin[3]!, 1, 59);
+        if (start === null || end === null || step === null || start >= end) return raw;
+        const last = start + Math.floor((end - start) / step) * step;
+        // Only describe as "Every N min" when the range wraps across the hour
+        // at the same cadence (e.g. 3-58/5 -> :03,:08,...,:58), not a partial
+        // sub-hour window like 10-20/5.
+        if (start >= step || last + step < 60) return raw;
+        minStep = { start, end, step };
+      }
+    }
+  }
+  if (minStep) {
+    const lastMin = minStep.start + Math.floor((minStep.end - minStep.start) / minStep.step) * minStep.step;
+    if (hour === "*") {
+      if (minStep.start === 0 && minStep.end === 59) return withPrefix(`Every ${minStep.step} min`);
+      return raw;
+    }
     const range = parseHourRange(hour);
     if (range && range.step === 1) {
-      const lastMin = Math.floor(59 / step) * step;
-      return withPrefix(`Every ${step} min, ${clock(range.start, 0)}–${clock(range.end, lastMin)}`);
+      return withPrefix(`Every ${minStep.step} min, ${clock(range.start, minStep.start)}–${clock(range.end, lastMin)}`);
     }
     return raw;
   }

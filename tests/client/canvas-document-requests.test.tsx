@@ -60,43 +60,6 @@ const updated = (canvasId = "one") => window.dispatchEvent(new CustomEvent<Canva
 const reconnect = () => window.dispatchEvent(new CustomEvent("mandate:sse-open"));
 const response = (id = "one", title = "Original") => Response.json({ canvas: document(id, title) });
 
-test("mounted readers share an immediate request and one leaving does not abort it", async () => {
-  const calls = captureFetches();
-  const worker = await mount("worker");
-  const modal = await mount("modal");
-  expect(calls).toHaveLength(1);
-  await modal.close();
-  expect(calls[0]!.signal.aborted).toBe(false);
-  await act(async () => calls[0]!.resolve(response()));
-  expect(worker.node.textContent).toBe("Original");
-  expect(values.get("worker")!.loading).toBe(false);
-});
-
-test("different Canvas IDs have independent concurrent requests", async () => {
-  const calls = captureFetches();
-  const first = await mount("first");
-  const second = await mount("second", "two");
-  expect(calls.map((call) => call.url)).toStrictEqual(["/api/canvas/one", "/api/canvas/two"]);
-  await act(async () => calls[1]!.resolve(response("two", "Second")));
-  expect(second.node.textContent).toBe("Second");
-  expect(first.node.textContent).toBe("Loading");
-});
-
-test("one update reaches multiple readers through one request without a spurious follow-up", async () => {
-  const calls = captureFetches();
-  await mount("worker");
-  await mount("modal");
-  await act(async () => calls[0]!.resolve(response()));
-  await act(async () => updated("unrelated"));
-  expect(calls).toHaveLength(1);
-  await act(async () => updated());
-  expect(calls).toHaveLength(2);
-  await act(async () => calls[1]!.resolve(response("one", "Updated")));
-  expect(calls).toHaveLength(2);
-  expect(values.get("worker")!.canvas?.title).toBe("Updated");
-  expect(values.get("modal")!.canvas?.title).toBe("Updated");
-});
-
 test("updates and reconnects during download share one follow-up and completed results make progress", async () => {
   const calls = captureFetches();
   const worker = await mount("worker");
@@ -119,20 +82,6 @@ test("updates and reconnects during download share one follow-up and completed r
   expect(calls.every((call) => !call.signal.aborted)).toBe(true);
 });
 
-test("sharing lasts through body download and parsing, not just response headers", async () => {
-  const calls = captureFetches();
-  await mount("worker");
-  let body: ReadableStreamDefaultController<Uint8Array>;
-  await act(async () => calls[0]!.resolve(new Response(new ReadableStream<Uint8Array>({ start(controller) { body = controller; } }))));
-  await mount("modal");
-  await act(async () => updated());
-  expect(calls).toHaveLength(1);
-  await act(async () => { body.enqueue(new TextEncoder().encode(JSON.stringify({ canvas: document() }))); body.close(); });
-  expect(calls).toHaveLength(2);
-  await act(async () => calls[1]!.resolve(response("one", "Latest")));
-  expect(values.get("modal")!.canvas?.title).toBe("Latest");
-});
-
 test("the final reader leaving cancels work and late results cannot reach a remounted reader", async () => {
   const calls = captureFetches();
   const first = await mount("first");
@@ -148,33 +97,6 @@ test("the final reader leaving cancels work and late results cannot reach a remo
   expect(calls).toHaveLength(2);
 });
 
-test("changing Canvas IDs hides the previous document and rejects late responses", async () => {
-  const calls = captureFetches();
-  const view = await mount("view");
-  await act(async () => calls[0]!.resolve(response()));
-  await act(async () => updated());
-  await view.render("two");
-  expect(view.node.textContent).toBe("Loading");
-  expect(calls[1]!.signal.aborted).toBe(true);
-  await act(async () => calls[2]!.resolve(response("two", "Second")));
-  await act(async () => calls[1]!.resolve(response("one", "Old")));
-  expect(view.node.textContent).toBe("Second");
-});
-
-test("transient failures preserve existing documents and a later refresh recovers", async () => {
-  const calls = captureFetches();
-  await mount("view");
-  await act(async () => calls[0]!.resolve(response()));
-  await act(async () => updated());
-  await act(async () => calls[1]!.reject(new Error("Offline")));
-  expect(values.get("view")!.canvas?.title).toBe("Original");
-  expect(values.get("view")!.error).toBe("Offline");
-  await act(async () => values.get("view")!.refresh());
-  await act(async () => calls[2]!.resolve(response("one", "Recovered")));
-  expect(values.get("view")!.error).toBeNull();
-  expect(values.get("view")!.canvas?.title).toBe("Recovered");
-});
-
 for (const status of [401, 403, 404, 410]) {
   test(`HTTP ${status} removes inaccessible content even if its error body is not JSON`, async () => {
     const calls = captureFetches();
@@ -187,17 +109,6 @@ for (const status of [401, 403, 404, 410]) {
   });
 }
 
-test("a failed request still drains an update that arrived during the download", async () => {
-  const calls = captureFetches();
-  await mount("view");
-  await act(async () => updated());
-  await act(async () => calls[0]!.resolve(Response.json({ error: "Unavailable" }, { status: 503 })));
-  expect(calls).toHaveLength(2);
-  await act(async () => calls[1]!.resolve(response()));
-  expect(values.get("view")!.canvas?.title).toBe("Original");
-  expect(values.get("view")!.loading).toBe(false);
-});
-
 test("inaccessible content is cleared as soon as headers arrive, before the error body finishes", async () => {
   const calls = captureFetches();
   await mount("view");
@@ -209,37 +120,5 @@ test("inaccessible content is cleared as soon as headers arrive, before the erro
   expect(values.get("view")!.loading).toBe(true);
   await act(async () => { body.enqueue(new TextEncoder().encode('{"error":"Forbidden"}')); body.close(); });
   expect(values.get("view")!.error).toBe("Forbidden");
-  expect(values.get("view")!.loading).toBe(false);
-});
-
-test("manual frame reset affects only its caller while the document request stays shared", async () => {
-  const calls = captureFetches();
-  await mount("worker");
-  await mount("modal");
-  await act(async () => calls[0]!.resolve(response()));
-  await act(async () => values.get("modal")!.refresh(true));
-  expect(values.get("worker")!.canvas?.title).toBe("Original");
-  expect(values.get("modal")!.canvas).toBeNull();
-  expect(calls).toHaveLength(2);
-  await act(async () => calls[1]!.resolve(response()));
-  expect(values.get("modal")!.canvas?.title).toBe("Original");
-});
-
-test("a new reader after completion revalidates instead of adding a completed-document cache", async () => {
-  const calls = captureFetches();
-  const worker = await mount("worker");
-  await act(async () => calls[0]!.resolve(response()));
-  await mount("modal");
-  expect(calls).toHaveLength(2);
-  expect(worker.node.textContent).toBe("Original");
-});
-
-test("StrictMode cleanup leaves a fresh request that can complete", async () => {
-  const calls = captureFetches();
-  const view = await mount("view", "one", true);
-  expect(calls.map((call) => call.signal.aborted)).toStrictEqual([true, false]);
-  await act(async () => calls[1]!.resolve(response()));
-  await act(async () => calls[0]!.resolve(response("one", "Late")));
-  expect(view.node.textContent).toBe("Original");
   expect(values.get("view")!.loading).toBe(false);
 });

@@ -8,27 +8,48 @@ interface Baseline {
   windows: Map<string, string>;
 }
 
+export interface PreparedSnapshot {
+  manifest: ReturnType<typeof sessionManifest>;
+  baseline: Baseline;
+  snapshotJson: string;
+}
+
+/** Pre-serializes a workspace snapshot once per SSE fan-out so N connected
+ *  clients share the serialized baseline instead of stringifying N times. */
+export function prepareWorkspaceSnapshot(snapshot: unknown): PreparedSnapshot | null {
+  if (!isWorkspaceSnapshot(snapshot)) return null;
+  const manifest = sessionManifest(snapshot);
+  const windows = snapshotWindows(snapshot);
+  // Serialized comparisons survive mutation of objects held by producers.
+  const baseline: Baseline = {
+    fields: new Map(
+      Object.entries(snapshot)
+        .filter(([key, value]) => key !== "sessions" && value !== undefined)
+        .map(([key, value]) => [key, JSON.stringify(value)])
+    ),
+    sessions: JSON.stringify(manifest),
+    windows: new Map([...windows].map(([key, window]) => [key, JSON.stringify(window)]))
+  };
+  return {
+    manifest,
+    baseline,
+    snapshotJson: JSON.stringify(snapshot)
+  };
+}
+
 /** Compare against exactly what this connection received, not the last poll. */
 export class SnapshotStreamEncoder {
   private baseline: Baseline | null = null;
   private revision = 0;
 
-  encode(snapshot: unknown): { event: string; data: string } {
+  encode(snapshot: unknown, prepared?: PreparedSnapshot | null): { event: string; data: string } {
     if (!isWorkspaceSnapshot(snapshot)) {
       this.baseline = null;
       return { event: SSE_EVENTS.snapshot, data: JSON.stringify(snapshot) };
     }
     const revision = ++this.revision;
-    const full = { event: SSE_EVENTS.snapshotFull, data: JSON.stringify({ revision, snapshot }) };
-    const manifest = sessionManifest(snapshot);
-    const windows = snapshotWindows(snapshot);
-    // Serialized comparisons survive mutation of objects held by producers.
-    const next: Baseline = {
-      fields: new Map(Object.entries(snapshot).filter(([key, value]) => key !== "sessions" && value !== undefined)
-        .map(([key, value]) => [key, JSON.stringify(value)])),
-      sessions: JSON.stringify(manifest),
-      windows: new Map([...windows].map(([key, window]) => [key, JSON.stringify(window)]))
-    };
+    const { manifest, baseline: next, snapshotJson } = prepared ?? prepareWorkspaceSnapshot(snapshot)!;
+    const full = { event: SSE_EVENTS.snapshotFull, data: `{"revision":${revision},"snapshot":${snapshotJson}}` };
     const previous = this.baseline;
     this.baseline = next;
     if (!previous) return full;

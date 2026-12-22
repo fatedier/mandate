@@ -3,6 +3,7 @@ mandate.db-*
 .env*
 config.json
 auth.json
+cindy-auth.json
 # Secrets kept for agents, wherever a data directory is.
 **/private/secrets/
 .superpowers/

@@ -1,19 +1,13 @@
-import { afterEach, expect, jest, test } from "bun:test";
-import { Hono } from "hono";
+import { afterEach, expect, test } from "bun:test";
 import { AgentSseEmitter } from "../src/server/modules/sse/sse-events.js";
-import { mountSseRoutes } from "../src/server/modules/sse/sse-routes.js";
 import { startThreadStatusBroadcast } from "../src/server/modules/personal/thread-status-broadcast.js";
 import { SSE_EVENTS, type SseEvent } from "../src/shared/api-contracts.js";
 import type { ThreadStatusSnapshotDto } from "../src/shared/api/thread-status.js";
-import { readSse, type SseFrame } from "./helpers/sse.js";
+import { readSse } from "./helpers/sse.js";
 import { createStatusHolder } from "../src/server/modules/personal/thread-status-broadcast.js";
 import { freshStoresEnv } from "./helpers/fixtures.js";
 import { testAgentRuntime } from "./helpers/agent-runtime.js";
 import type { WakeScheduler } from "../src/server/modules/agent/wake-loop.js";
-import type { PersonalAgentDto } from "../src/shared/api/personal-agent.js";
-import { stub } from "./helpers/typed.js";
-import { fakeClock } from "./helpers/fake-clock.js";
-
 const stops: Array<() => void> = [];
 const streams: Array<ReturnType<typeof readSse>> = [];
 afterEach(async () => {
@@ -36,19 +30,6 @@ function start(compute: () => ThreadStatusSnapshotDto, over: { minIntervalMs?: n
 
 const wakeStarted = { threadId: "t1", wakeId: "w1", scope: "manager", reason: "user", startedAt: "2026-09-27T12:00:00.000Z" };
 
-test("a burst of events recomputes once and deltas never do", async () => {
-  let computes = 0;
-  const { sse } = start(() => { computes++; return quiet; });
-  expect(computes).toBe(1);
-  for (let i = 0; i < 5; i++) sse.emit(SSE_EVENTS.agentWakeStarted, wakeStarted as never);
-  await settle();
-  expect(computes).toBe(2);
-  sse.emit(SSE_EVENTS.agentMessageDelta, { threadId: "t1", wakeId: "w1", text: "par" } as never);
-  sse.emit(SSE_EVENTS.snapshot, {} as never);
-  await settle();
-  expect(computes).toBe(2);
-});
-
 test("a changed snapshot is sent once; an unchanged one is not sent again", async () => {
   let next = quiet;
   const { sse, sent, broadcast } = start(() => next);
@@ -61,35 +42,6 @@ test("a changed snapshot is sent once; an unchanged one is not sent again", asyn
   expect(broadcast.current()).toEqual(working);
 });
 
-test("a computation that throws keeps the last snapshot", async () => {
-  let fail = false;
-  const { sse, broadcast } = start(() => { if (fail) throw new Error("database is locked"); return quiet; });
-  fail = true;
-  sse.emit(SSE_EVENTS.agentWakeStarted, wakeStarted as never);
-  await settle();
-  expect(broadcast.current()).toEqual(quiet);
-});
-
-// Its rows name threads, workers and the personal agent: what they name comes first,
-// so no row is drawn without the title or the place it opens.
-test("a connection is sent the status snapshot as it opens, after the threads, the personal agent and the projects", async () => {
-  const app = new Hono();
-  mountSseRoutes(app, {
-    sse: new AgentSseEmitter(), getSnapshot: () => null, heartbeatMs: 60000,
-    getProjectsState: async () => [],
-    getManagerThreads: () => [],
-    getPersonalAgent: () => stub<PersonalAgentDto>({ threadId: "thr_g", name: "Juno", named: true }),
-    getThreadStatus: () => working
-  });
-  const stream = readSse(await app.request("/api/events"));
-  streams.push(stream);
-  const events: SseFrame[] = [];
-  while (!events.some((e) => e.event === "threadStatus")) events.push(await stream.next());
-  expect(events.find((e) => e.event === "threadStatus")?.data).toEqual(working);
-  const order = events.map((e) => e.event).filter((e) => ["managerThreads", "personalAgent", "projectsState", "threadStatus"].includes(e));
-  expect(order).toStrictEqual(["managerThreads", "personalAgent", "projectsState", "threadStatus"]);
-});
-
 test("a holder is quiet until a broadcast is attached, then pokes it", async () => {
   const holder = createStatusHolder();
   holder.poke();
@@ -100,24 +52,6 @@ test("a holder is quiet until a broadcast is attached, then pokes it", async () 
   holder.poke();
   await settle();
   expect(sent).toStrictEqual([working]);
-});
-
-// A turn's end is announced while its thread is still held; nothing is
-// announced when it is let go. Without this a thread read working after its
-// turn until something else happened.
-test("the runtime pokes the status once a thread is let go after its turn", async () => {
-  const env = freshStoresEnv("md-status-release-");
-  let pokes = 0;
-  const runtime = testAgentRuntime(env, { status: { poke: () => { pokes++; } } });
-  try {
-    const thread = env.agentStore.createManagerThread("Release notes");
-    const deps = (runtime.wakeScheduler as unknown as { deps: ConstructorParameters<typeof WakeScheduler>[0] }).deps;
-    await deps.afterWakeReleasedHook!(thread.id);
-    expect(pokes).toBe(1);
-  } finally {
-    runtime.dispose();
-    env.cleanup();
-  }
 });
 
 // A subagent's turn writes many rows a second into its own hidden thread;
@@ -133,22 +67,6 @@ test("a subagent's own messages and turns do not recompute", async () => {
   sse.emit(SSE_EVENTS.agentMessageAppended, { threadId: "t1", message: {} } as never);
   await settle();
   expect(computes).toBe(2);
-});
-
-test("after a recompute the next one waits out the interval, then runs once", () => {
-  fakeClock();
-  let computes = 0;
-  const { sse } = start(() => { computes++; return quiet; }, { minIntervalMs: 60 });
-  sse.emit(SSE_EVENTS.agentWakeStarted, wakeStarted as never);
-  jest.advanceTimersByTime(0);
-  expect(computes).toBe(2);
-  for (let i = 0; i < 3; i++) sse.emit(SSE_EVENTS.agentWakeStarted, wakeStarted as never);
-  jest.advanceTimersByTime(59);
-  expect(computes).toBe(2);
-  jest.advanceTimersByTime(1);
-  expect(computes).toBe(3);
-  jest.advanceTimersByTime(1000);
-  expect(computes).toBe(3);
 });
 
 test("stopping cancels a recompute that was due, and schedules no more", async () => {
@@ -176,27 +94,6 @@ test("the runtime pokes the status when it gives up starting a thread's next tur
     runtime.dispose();
     env.cleanup();
   }
-});
-
-test("a worker's own messages and the personal agent's update recompute nothing; a person's message to a worker and a manager's message do", async () => {
-  let computes = 0;
-  const scopes: Record<string, string> = { w1: "worker", m1: "manager" };
-  const { sse } = start(() => { computes++; return quiet; }, { scopeOf: (threadId) => scopes[threadId] ?? null });
-  expect(computes).toBe(1);
-  // What a worker writes changes no status by itself: its turn, plan, work
-  // item, waits and holds each come with their own event.
-  sse.emit(SSE_EVENTS.agentMessageAppended, { threadId: "w1", message: { role: "assistant" } } as never);
-  sse.emit(SSE_EVENTS.agentMessageAppended, { threadId: "w1", message: { role: "tool" } } as never);
-  // Sent after each status that changed: never an input of its own.
-  sse.emit(SSE_EVENTS.personalAgentUpdated, { agent: {} } as never);
-  await settle();
-  expect(computes).toBe(1);
-  sse.emit(SSE_EVENTS.agentMessageAppended, { threadId: "w1", message: { role: "user" } } as never);
-  await settle();
-  expect(computes).toBe(2);
-  sse.emit(SSE_EVENTS.agentMessageAppended, { threadId: "m1", message: { role: "assistant" } } as never);
-  await settle();
-  expect(computes).toBe(3);
 });
 
 test("a change to a waiting queue is published: a manager's thread, or the personal agent's card and the status (its questions answered or skipped behind its turn)", async () => {

@@ -80,6 +80,71 @@ function anchorFor(placedAfter: Map<number, number>, after: number | undefined):
   return after === undefined ? undefined : placedAfter.get(after) ?? after;
 }
 
+/** How an update's step patches were read before they were checked. */
+interface ResolvedSteps {
+  steps: PlanStepPatch[];
+  /** Steps sent without a usable id and matched by their exact title. */
+  matchedByTitle: number[];
+  /** Ids not in the plan, sent with a title, and so added as new steps. */
+  unknownIdsAdded: number[];
+}
+
+/** Reads each step patch as the model most plausibly meant it, before any
+ *  check. Models commonly re-send the whole step list without ids, or guess
+ *  the id a new step will get; both are read here instead of being refused.
+ *  A title is matched only when exactly one step can be meant; anything
+ *  ambiguous is read as before title matching existed (a new step, or the
+ *  usual refusal), so no call ends worse than it did then:
+ *  - a known id is that step; an id not in the plan, sent with a title, is
+ *    read as if it had no id;
+ *  - one sent as done, with no note or the same note and without `after`,
+ *    is the one done step of the current work with that title, re-sent (not
+ *    when the call changes the goal, which starts new work);
+ *  - otherwise, the one step not done with that title (other than the step
+ *    it is placed after) is updated, and moved when `after` says so;
+ *  - anything else is a new step.
+ *  Unmentioned steps stay unchanged: nothing here deletes. */
+function resolveStepPatches(current: WorkerPlanDto, input: PlanUpdateInput): ResolvedSteps {
+  const byId = new Map(current.steps.map((s) => [s.id, s]));
+  const deleting = new Set(input.delete ?? []);
+  const claimed = new Set<number>();
+  for (const patch of input.steps ?? []) if (patch.id !== undefined && byId.has(patch.id)) claimed.add(patch.id);
+  const goalChanges = input.goal !== undefined && (input.goal.trim() || null) !== current.goal;
+  const currentWorkFrom = current.goalHistory.at(-1)?.changedAt ?? "";
+  const only = (steps: PlanStepDto[]) => (steps.length === 1 ? steps[0] : undefined);
+  const matchedByTitle: number[] = [];
+  const unknownIdsAdded: number[] = [];
+  const steps = (input.steps ?? []).map((patch): PlanStepPatch => {
+    if (patch.id !== undefined && byId.has(patch.id)) return patch;
+    const title = patch.title?.trim();
+    // No title: nothing to match or add by; the checks name what is missing.
+    if (!title) return patch;
+    const { id: guessedId, ...rest } = patch;
+    // A step is never the one it is placed after.
+    const same = current.steps.filter((s) => s.title.trim() === title && s.id !== patch.after && !deleting.has(s.id) && !claimed.has(s.id));
+    let match: PlanStepDto | undefined;
+    let ambiguous = false;
+    if (patch.status === "done" && patch.after === undefined && !goalChanges) {
+      const note = patch.note?.trim();
+      const replays = same.filter((s) => s.status === "done" && s.createdAt >= currentWorkFrom && (note === undefined || note === (s.note ?? "")));
+      match = only(replays);
+      // A replay of one of several finished steps is still a replay: it must
+      // not fall through to finishing an open step of the same title.
+      ambiguous = replays.length > 1;
+    }
+    if (!ambiguous) match ??= only(same.filter((s) => s.status !== "done"));
+    if (match) {
+      claimed.add(match.id);
+      matchedByTitle.push(match.id);
+      const { title: _same, ...change } = rest;
+      return { ...change, id: match.id };
+    }
+    if (guessedId !== undefined) unknownIdsAdded.push(guessedId);
+    return rest;
+  });
+  return { steps, matchedByTitle, unknownIdsAdded };
+}
+
 /** Everything wrong with an update, checked against the plan as the call
  *  would leave it; empty when it can be applied. */
 function planUpdateErrors(current: WorkerPlanDto, input: PlanUpdateInput, openQuestions: string[] | undefined): string[] {
@@ -363,6 +428,8 @@ export class PlanStore {
     const openQuestions = input.openQuestions === undefined
       ? undefined
       : [...new Set(input.openQuestions.map((q) => q.trim()).filter(Boolean))];
+    const resolved = resolveStepPatches(current, input);
+    input = { ...input, ...(input.steps ? { steps: resolved.steps } : {}) };
     const errors = planUpdateErrors(current, input, openQuestions);
     if (errors.length > 0) return { ok: false, errors };
 
@@ -409,7 +476,12 @@ export class PlanStore {
       ...changes.steps,
       ...(changes.deleted.length ? [`deleted ${changes.deleted.map((id) => `#${id}`).join(", ")}`] : [])
     ];
-    const summary = parts.length ? `Plan updated: ${parts.join("; ")} (${done} of ${total} done)` : `Plan unchanged (${done} of ${total} done)`;
+    const readAs = [
+      ...(resolved.matchedByTitle.length ? [`matched by title: ${resolved.matchedByTitle.map((id) => `#${id}`).join(", ")}`] : []),
+      ...(resolved.unknownIdsAdded.length ? [`ids not in the plan, added as new steps: ${resolved.unknownIdsAdded.join(", ")}`] : [])
+    ];
+    const base = parts.length ? `Plan updated: ${parts.join("; ")} (${done} of ${total} done)` : `Plan unchanged (${done} of ${total} done)`;
+    const summary = readAs.length ? `${base} [${readAs.join("; ")}]` : base;
     return { ok: true, plan, summary, changed: parts.length > 0 };
   }
 

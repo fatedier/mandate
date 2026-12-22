@@ -70,149 +70,6 @@ afterEach(async () => {
 });
 
 describe("AcpTaskRunner and side-chat ACP support", () => {
-  test("AcpTaskRunner executes 0-tool one-shot tasks, records llm_calls, and terminates subprocess", async () => {
-    const dir = makeTempDir("mandate-acp-task-0tool-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-
-    const clientManager = new AcpClientManager();
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(() => clientManager.dispose());
-    cleanups.push(() => mcpServer.dispose());
-
-    const runner = new AcpTaskRunner({ clientManager, mcpServer });
-    const target = mockAcpTarget();
-    const recorder = new AgentLlmCallRecorder({
-      store,
-      provider: target.providerName,
-      model: target.model,
-      baseURL: "",
-      apiMode: "acp"
-    });
-
-    const outcome = await runner.run({
-      runId: "acp_extract_1",
-      target,
-      cwd: dir,
-      system: "Extract structured memory JSON.",
-      prompt: "Summarize this conversation.",
-      purpose: "memory_extraction",
-      scopeType: "agent_thread",
-      scopeId: "thr_extract_1",
-      recorder
-    });
-
-    expect(outcome.cutOff).toBe(false);
-    expect(outcome.stopReason).toBe("end_turn");
-    expect(outcome.text).toContain("ECHO(mock-pro/medium): Summarize this conversation.");
-    expect(outcome.callId).toBeTruthy();
-    // Ephemeral subprocess is terminated immediately after completion.
-    expect(clientManager.hasLiveProcess("acp_extract_1")).toBe(false);
-
-    const row = store.db
-      .query("SELECT purpose, scope_type, scope_id, status, provider, model FROM llm_calls WHERE id = ?")
-      .get(outcome.callId!) as {
-      purpose: string;
-      scope_type: string;
-      scope_id: string;
-      status: string;
-      provider: string;
-      model: string;
-    };
-    expect(row).toEqual({
-      purpose: "memory_extraction",
-      scope_type: "agent_thread",
-      scope_id: "thr_extract_1",
-      status: "succeeded",
-      provider: "mockacp",
-      model: "mock-pro"
-    });
-  });
-
-  test("AcpTaskRunner executes scoped MCP tools with spoolResults=false and enforces beforeToolCall gate", async () => {
-    const dir = makeTempDir("mandate-acp-task-tools-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-
-    const clientManager = new AcpClientManager();
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(() => clientManager.dispose());
-    cleanups.push(() => mcpServer.dispose());
-
-    const runner = new AcpTaskRunner({ clientManager, mcpServer });
-    const target = mockAcpTarget();
-    const recorder = new AgentLlmCallRecorder({
-      store,
-      provider: target.providerName,
-      model: target.model,
-      baseURL: "",
-      apiMode: "acp"
-    });
-
-    // Exceeds both MandateMcpServer's 8 KiB cap and ToolDispatcher's 30k default cap.
-    const bigPayload = "X".repeat(40_000);
-    const registry = new ToolRegistry();
-    registry.register({
-      name: "echo_note",
-      description: "Echo a large payload without spooling",
-      parameters: z.object({ note: z.string() }),
-      handler: async ({ note }) => ({ echoed: note, payload: bigPayload })
-    });
-    const dispatcher = new ToolDispatcher(registry);
-    const executed: string[] = [];
-
-    const okOutcome = await runner.run({
-      runId: "acp_tidy_1",
-      target,
-      cwd: dir,
-      system: "Tidy skills using provided tools.",
-      prompt: "TEST_MCP_TOOL",
-      purpose: "skill_tidy",
-      scopeType: "skill_tidy",
-      scopeId: "tidy_1",
-      recorder,
-      tools: {
-        definitions: registry.definitions,
-        dispatcher,
-        toolScope: { kind: "manager", managerDir: dir, projectWorkingDirs: [] },
-        spoolResults: false,
-        onToolExecuted: (event) => executed.push(event.call.toolName)
-      }
-    });
-
-    expect(executed).toEqual(["echo_note"]);
-    // With spoolResults=false, the 40KB payload stays inline through both ToolDispatcher and MandateMcpServer.
-    expect(okOutcome.text).toContain("MCP_OK");
-    expect(okOutcome.text.length).toBeGreaterThan(40_000);
-    expect(okOutcome.text).not.toContain("Output saved to");
-    expect(clientManager.hasLiveProcess("acp_tidy_1")).toBe(false);
-
-    // beforeToolCall gate rejects disallowed calls before dispatch.
-    const gatedExecuted: string[] = [];
-    const gatedOutcome = await runner.run({
-      runId: "acp_dream_gated",
-      target,
-      cwd: dir,
-      system: "Dream memory check.",
-      prompt: "TEST_MCP_TOOL",
-      purpose: "memory_dream",
-      scopeType: "memory",
-      scopeId: "global",
-      recorder,
-      tools: {
-        definitions: registry.definitions,
-        dispatcher,
-        toolScope: { kind: "manager", managerDir: dir, projectWorkingDirs: [] },
-        beforeToolCall: (call) => (call.toolName === "echo_note" ? "Room used up; call write_brief now." : null),
-        onToolExecuted: (event) => {
-          if (!("isError" in event.outcome)) gatedExecuted.push(event.call.toolName);
-        }
-      }
-    });
-    expect(gatedExecuted).toEqual([]);
-    expect(gatedOutcome.text).toContain("Room used up; call write_brief now.");
-  });
-
   test("AcpTaskRunner recovers from silent built-in tool rejection and reports max_tokens cutOff", async () => {
     const dir = makeTempDir("mandate-acp-task-recover-");
     const store = new MandateStore(dir);
@@ -621,113 +478,448 @@ describe("AcpTaskRunner and side-chat ACP support", () => {
     expect(pausedTried).toEqual(["acp:mockacp/mock-pro", "native:vision-model"]);
   });
 
-  test("AcpTaskRunner aborts in-flight MCP tool on total timeout and preserves cancelled usage", async () => {
-    const dir = makeTempDir("mandate-acp-task-edge-");
+  test("AcpTaskRunner counts maxSteps per tool wave, allows soft-limit finish tools, and enforces hard tool-call caps", async () => {
+    const dir = makeTempDir("mandate-acp-task-waves-");
     const store = new MandateStore(dir);
     cleanups.push(() => store.db.close());
 
-    const target = mockAcpTarget();
     const mcpServer = new MandateMcpServer();
     cleanups.push(() => mcpServer.dispose());
 
-    // 1) Cancellation preserves provider-reported usage on failed call record.
-    const recorded: Array<{ status?: string; usage?: unknown }> = [];
-    const fakeCancelManager = {
-      ensureProcess: async () => ({ config: target.acp!, initResult: { agentCapabilities: {} }, closed: false }),
-      beginTurn() {},
-      endTurn() {},
-      terminateThread() {},
-      terminateProcess() {},
-      cancel: async () => {},
-      releaseSession() {},
-      createSession: async () => ({ sessionId: "sess_cancel", configOptions: [], availableModelIds: [], currentModelId: null, systemPromptApplied: true }),
-      applyModelAndEffort: async () => ({ modelId: target.model, thoughtLevel: null }),
-      subscribeSession: () => () => {},
-      subscribePermissionRejection: () => () => {},
-      prompt: async () => ({ stopReason: "cancelled", usage: { inputTokens: 600, outputTokens: 25 } })
-    } as unknown as AcpClientManager;
-
-    const cancelRunner = new AcpTaskRunner({ clientManager: fakeCancelManager, mcpServer });
-    await expect(
-      cancelRunner.run({
-        runId: "acp_cancel_usage",
-        target,
-        cwd: dir,
-        system: "sys",
-        prompt: "hi",
-        purpose: "memory_extraction",
-        scopeType: "agent_thread",
-        scopeId: "thr_c",
-        recorder: {
-          startCall: () => "call_c",
-          finishCall: (_id: string | null, res: { status?: string; usage?: unknown }) => recorded.push(res)
-        } as unknown as AgentLlmCallRecorder
-      })
-    ).rejects.toThrow("Stopped by user.");
-    expect(recorded[0]?.status).toBe("failed");
-    expect((recorded[0]?.usage as { inputTokens?: number; outputTokens?: number })?.inputTokens).toBe(600);
-    expect((recorded[0]?.usage as { inputTokens?: number; outputTokens?: number })?.outputTokens).toBe(25);
-
-    // 2) Total timeout aborts cancellation-aware in-flight MCP tool so drainTurn finishes promptly.
-    let toolAborted = false;
-    const registry = new ToolRegistry();
-    registry.register({
-      name: "slow_tool",
-      description: "Waits until aborted",
-      parameters: z.object({}),
-      handler: async (_args, ctx) =>
-        new Promise<string>((resolve) => {
-          ctx.signal?.addEventListener("abort", () => {
-            toolAborted = true;
-            resolve("aborted");
-          }, { once: true });
-        })
+    const codexTarget = mockAcpTarget({ acp: mockAcpConfig({ preset: "codex" }) });
+    const recorder = new AgentLlmCallRecorder({
+      store,
+      provider: codexTarget.providerName,
+      model: codexTarget.model,
+      baseURL: "",
+      apiMode: "acp"
     });
-    const dispatcher = new ToolDispatcher(registry);
-    let invokeRef: ((name: string, args: unknown) => Promise<unknown>) | undefined;
-    const fakeTimeoutManager = {
-      ensureProcess: async () => ({ config: { ...target.acp!, preset: "codex" as const }, initResult: { agentCapabilities: {} }, closed: false }),
-      beginTurn() {},
-      endTurn() {},
-      terminateThread() {},
-      terminateProcess() {},
-      cancel: async () => {},
-      releaseSession() {},
-      createSession: async (_m: unknown, opts: { invokeTool?: (name: string, args: unknown) => Promise<unknown> }) => {
-        invokeRef = opts.invokeTool;
-        return { sessionId: "sess_to", configOptions: [], availableModelIds: [], currentModelId: null, systemPromptApplied: true };
-      },
-      applyModelAndEffort: async () => ({ modelId: target.model, thoughtLevel: null }),
-      subscribeSession: () => () => {},
-      subscribePermissionRejection: () => () => {},
-      prompt: async () => {
-        // Resolve prompt immediately while local MCP tool stays in-flight to verify
-        // drainTurn() also honors totalTimeoutMs and aborts the handler.
-        void invokeRef?.("slow_tool", {});
-        return { stopReason: "end_turn" as const };
-      }
-    } as unknown as AcpClientManager;
 
-    const timeoutRunner = new AcpTaskRunner({ clientManager: fakeTimeoutManager, mcpServer });
-    await expect(
-      timeoutRunner.run({
-        runId: "acp_timeout_tool",
-        target: mockAcpTarget({ acp: mockAcpConfig({ preset: "codex" }) }),
+    interface FakeScriptCtx {
+      invoke: (toolName: string, args: unknown) => Promise<{ isError?: boolean; content: Array<{ type: string; text?: string }> }>;
+      emit: (update: Record<string, unknown>) => void;
+      emitPermissionRejection: (label: string) => void;
+      advanceClock: (ms: number) => void;
+      cancelCount: () => number;
+    }
+
+    const runScript = async (opts: {
+      runId: string;
+      tools: {
+        definitions: ReturnType<ToolRegistry["definitions"]["slice"]>;
+        dispatcher: ToolDispatcher;
+        maxSteps?: number;
+        maxToolCalls?: number;
+        allowOnStepLimit?: (call: { toolCallId: string; toolName: string; args: unknown }) => boolean;
+        beforeToolCall?: (call: { toolCallId: string; toolName: string; args: unknown }) => string | null;
+        isComplete?: () => boolean;
+        onToolExecuted?: (event: { call: { toolName: string }; step: number }) => void;
+      };
+      failOnCutOff?: boolean;
+      idleTimeoutMs?: number;
+      cancelGraceMs?: number;
+      waveCoalesceMs?: number;
+      signal?: AbortSignal;
+      script: (ctx: FakeScriptCtx) => Promise<{ stopReason: string }>;
+    }) => {
+      let clock = 1_000;
+      let invokeFn!: FakeScriptCtx["invoke"];
+      let sessionCb: ((update: Record<string, unknown>) => void) | null = null;
+      let permCb: ((label: string) => void) | null = null;
+      let cancels = 0;
+
+      const fakeClientManager = {
+        ensureProcess: async () => ({
+          config: codexTarget.acp,
+          initResult: { agentCapabilities: {} },
+          closed: false
+        }),
+        beginTurn() {},
+        endTurn() {},
+        terminateThread() {},
+        terminateProcess() {},
+        releaseSession() {},
+        cancel: async () => {
+          cancels++;
+        },
+        createSession: async (
+          _m: unknown,
+          sessionOpts: { invokeTool?: FakeScriptCtx["invoke"] }
+        ) => {
+          invokeFn = sessionOpts.invokeTool!;
+          return {
+            sessionId: `sess_${opts.runId}`,
+            configOptions: [],
+            availableModelIds: [],
+            currentModelId: null,
+            systemPromptApplied: true
+          };
+        },
+        applyModelAndEffort: async () => ({ modelId: codexTarget.model, thoughtLevel: null }),
+        subscribeSession: (_m: unknown, _s: string, cb: (update: Record<string, unknown>) => void) => {
+          sessionCb = cb;
+          return () => {
+            sessionCb = null;
+          };
+        },
+        subscribePermissionRejection: (_m: unknown, _s: string, cb: (label: string) => void) => {
+          permCb = cb;
+          return () => {
+            permCb = null;
+          };
+        },
+        prompt: async () =>
+          await opts.script({
+            invoke: (toolName, args) => invokeFn(toolName, args),
+            emit: (update) => sessionCb?.(update),
+            emitPermissionRejection: (label) => permCb?.(label),
+            advanceClock: (ms) => {
+              clock += ms;
+            },
+            cancelCount: () => cancels
+          })
+      } as unknown as AcpClientManager;
+
+      const runner = new AcpTaskRunner({
+        clientManager: fakeClientManager,
+        mcpServer,
+        cancelGraceMs: opts.cancelGraceMs ?? 25,
+        waveCoalesceMs: opts.waveCoalesceMs ?? 150,
+        now: () => clock
+      });
+
+      const outcome = await runner.run({
+        runId: opts.runId,
+        target: codexTarget,
         cwd: dir,
         system: "sys",
-        prompt: "hi",
+        prompt: "go",
         purpose: "memory_dream",
         scopeType: "memory",
         scopeId: "global",
-        totalTimeoutMs: 40,
+        failOnCutOff: opts.failOnCutOff,
+        idleTimeoutMs: opts.idleTimeoutMs,
+        signal: opts.signal,
         tools: {
-          definitions: registry.definitions,
-          dispatcher,
-          toolScope: { kind: "manager", managerDir: dir, projectWorkingDirs: [] }
+          definitions: opts.tools.definitions,
+          dispatcher: opts.tools.dispatcher,
+          toolScope: { kind: "manager", managerDir: dir, projectWorkingDirs: [] },
+          maxSteps: opts.tools.maxSteps,
+          maxToolCalls: opts.tools.maxToolCalls,
+          allowOnStepLimit: opts.tools.allowOnStepLimit,
+          beforeToolCall: opts.tools.beforeToolCall,
+          isComplete: opts.tools.isComplete,
+          onToolExecuted: opts.tools.onToolExecuted
         },
-        recorder: { startCall: () => "call_t", finishCall: () => {} } as unknown as AgentLlmCallRecorder
+        recorder
+      });
+      return { outcome, cancels };
+    };
+
+    const makeTools = (opts?: { onFinish?: () => void; slowMs?: number }) => {
+      const registry = new ToolRegistry();
+      let reads = 0;
+      let finished = false;
+      registry.register({
+        name: "read_item",
+        description: "Read an item",
+        parameters: z.object({ id: z.string() }),
+        handler: async ({ id }) => {
+          reads++;
+          if (opts?.slowMs) await new Promise((r) => setTimeout(r, opts.slowMs));
+          return `item:${id}`;
+        }
+      });
+      registry.register({
+        name: "finish_task",
+        description: "Finish the task",
+        parameters: z.object({ summary: z.string() }),
+        handler: async ({ summary }) => {
+          finished = true;
+          opts?.onFinish?.();
+          return `finished:${summary}`;
+        }
+      });
+      return {
+        registry,
+        dispatcher: new ToolDispatcher(registry),
+        reads: () => reads,
+        isFinished: () => finished
+      };
+    };
+
+    // 1. Parallel concurrent calls, coalesced sequential calls, elapsed gap, and model-activity boundaries.
+    const t1 = makeTools();
+    const recordedSteps: Array<{ name: string; step: number }> = [];
+    const r1 = await runScript({
+      runId: "wave_counting",
+      tools: {
+        definitions: t1.registry.definitions,
+        dispatcher: t1.dispatcher,
+        maxSteps: 3,
+        onToolExecuted: (ev) => recordedSteps.push({ name: ev.call.toolName, step: ev.step })
+      },
+      script: async ({ invoke, emit, advanceClock }) => {
+        // Wave 1: 3 concurrent calls + 1 sequential call within waveCoalesceMs (150ms).
+        await Promise.all([
+          invoke("read_item", { id: "a" }),
+          invoke("read_item", { id: "b" }),
+          invoke("read_item", { id: "c" })
+        ]);
+        advanceClock(50);
+        await invoke("read_item", { id: "d" });
+
+        // Wave 2: separated by >= waveCoalesceMs (no model activity required).
+        advanceClock(200);
+        await invoke("read_item", { id: "e" });
+
+        // Wave 3: separated by idle model activity even with 0ms clock advance.
+        emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } });
+        await invoke("read_item", { id: "f" });
+
+        return { stopReason: "end_turn" };
+      }
+    });
+    expect(r1.outcome.stepCount).toBe(3);
+    expect(r1.outcome.toolSteps).toBe(6);
+    expect(t1.reads()).toBe(6);
+    expect(recordedSteps.map((s) => s.step)).toEqual([1, 1, 1, 1, 2, 3]);
+
+    // 2. Model activity arriving while a tool is still in-flight does not split the active wave.
+    const t2 = makeTools({ slowMs: 15 });
+    const steps2: number[] = [];
+    const r2 = await runScript({
+      runId: "wave_inflight_activity",
+      tools: {
+        definitions: t2.registry.definitions,
+        dispatcher: t2.dispatcher,
+        maxSteps: 2,
+        onToolExecuted: (ev) => steps2.push(ev.step)
+      },
+      script: async ({ invoke, emit }) => {
+        const p1 = invoke("read_item", { id: "slow" });
+        // Emit usage/thought while p1 is still running; second call starts concurrently.
+        emit({ sessionUpdate: "usage_update", used: 1200 });
+        emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "mid-wave" } });
+        const p2 = invoke("read_item", { id: "peer" });
+        await Promise.all([p1, p2]);
+        return { stopReason: "end_turn" };
+      }
+    });
+    expect(r2.outcome.stepCount).toBe(1);
+    expect(r2.outcome.toolSteps).toBe(2);
+    expect(steps2).toEqual([1, 1]);
+
+    // 3. Soft turn limit nudges on first over-limit non-finish tool and lets allowOnStepLimit finish succeed.
+    const t3 = makeTools();
+    let softRejectError: boolean | undefined;
+    let softNudgeText = "";
+    let softFinishError: boolean | undefined;
+    const r3 = await runScript({
+      runId: "soft_limit_finish",
+      tools: {
+        definitions: t3.registry.definitions,
+        dispatcher: t3.dispatcher,
+        maxSteps: 2,
+        allowOnStepLimit: (c) => c.toolName === "finish_task",
+        isComplete: t3.isFinished
+      },
+      script: async ({ invoke, emit }) => {
+        // Wave 1 (2 calls) + Wave 2 (2 calls) -> 4 calls, 2 steps.
+        await Promise.all([invoke("read_item", { id: "1" }), invoke("read_item", { id: "2" })]);
+        emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "turn 2" } });
+        await Promise.all([invoke("read_item", { id: "3" }), invoke("read_item", { id: "4" })]);
+        // Wave 3 (over soft limit): non-finish call is rejected with finish nudge, no cancel yet.
+        emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "turn 3" } });
+        const rejected = await invoke("read_item", { id: "5" });
+        softRejectError = rejected.isError;
+        softNudgeText = rejected.content[0]?.text ?? "";
+        // Wave 4: model heeds nudge and calls finish_task -> succeeds.
+        emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "turn 4" } });
+        const done = await invoke("finish_task", { summary: "all good" });
+        softFinishError = done.isError;
+        return { stopReason: "end_turn" };
+      }
+    });
+    expect(softRejectError).toBe(true);
+    expect(softNudgeText).toContain("call your finish tool now");
+    expect(softFinishError).toBeFalsy();
+    expect(r3.outcome.stepLimitHit).toBe(false);
+    expect(r3.outcome.stopReason).toBe("end_turn");
+    expect(t3.isFinished()).toBe(true);
+
+    // 4. Ignoring the soft nudge on a subsequent turn cancels and latches cancel against late finish calls.
+    const t4 = makeTools();
+    let rej1Error: boolean | undefined;
+    let cancelsAfterRej1 = -1;
+    let rej2Error: boolean | undefined;
+    let cancelsAfterRej2 = -1;
+    let lateFinishError: boolean | undefined;
+    const r4 = await runScript({
+      runId: "soft_limit_cancel_latch",
+      tools: {
+        definitions: t4.registry.definitions,
+        dispatcher: t4.dispatcher,
+        maxSteps: 1,
+        allowOnStepLimit: (c) => c.toolName === "finish_task",
+        isComplete: t4.isFinished
+      },
+      script: async ({ invoke, emit, cancelCount }) => {
+        await invoke("read_item", { id: "1" });
+        // Turn 2: soft reject (no cancel yet).
+        emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "t2" } });
+        const rej1 = await invoke("read_item", { id: "2" });
+        rej1Error = rej1.isError;
+        cancelsAfterRej1 = cancelCount();
+        // Turn 3: disobeys again -> cancels and latches.
+        emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "t3" } });
+        const rej2 = await invoke("read_item", { id: "3" });
+        rej2Error = rej2.isError;
+        cancelsAfterRej2 = cancelCount();
+        // Late finish_task during cancel grace is also rejected because cancel is latched.
+        const lateFinish = await invoke("finish_task", { summary: "too late" });
+        lateFinishError = lateFinish.isError;
+        return { stopReason: "cancelled" };
+      }
+    });
+    expect(rej1Error).toBe(true);
+    expect(cancelsAfterRej1).toBe(0);
+    expect(rej2Error).toBe(true);
+    expect(cancelsAfterRej2).toBe(1);
+    expect(lateFinishError).toBe(true);
+    expect(t4.isFinished()).toBe(false);
+    expect(r4.cancels).toBe(1);
+    expect(r4.outcome.stepLimitHit).toBe(true);
+    expect(r4.outcome.stepLimitKind).toBe("turn");
+
+    // 5. Hard maxToolCalls ceiling rejects even allowOnStepLimit finish tools, cancels, and records acpStepLimitKind.
+    const t5 = makeTools();
+    let hardRejectError: boolean | undefined;
+    let hardRejectMsg = "";
+    let hardCancels = -1;
+    const r5 = await runScript({
+      runId: "hard_tool_call_cap",
+      tools: {
+        definitions: t5.registry.definitions,
+        dispatcher: t5.dispatcher,
+        maxSteps: 10,
+        maxToolCalls: 3,
+        allowOnStepLimit: (c) => c.toolName === "finish_task",
+        isComplete: t5.isFinished
+      },
+      script: async ({ invoke, cancelCount }) => {
+        // 3 calls in wave 1 hit maxToolCalls=3 while turnSteps is still 1 (< maxSteps=10).
+        await Promise.all([
+          invoke("read_item", { id: "1" }),
+          invoke("read_item", { id: "2" }),
+          invoke("read_item", { id: "3" })
+        ]);
+        const blockedFinish = await invoke("finish_task", { summary: "over hard cap" });
+        hardRejectError = blockedFinish.isError;
+        hardRejectMsg = blockedFinish.content[0]?.text ?? "";
+        hardCancels = cancelCount();
+        throw new Error("CLI disconnected during cancel");
+      }
+    });
+    expect(hardRejectError).toBe(true);
+    expect(hardRejectMsg).toContain("Tool call limit (3) reached");
+    expect(hardCancels).toBe(1);
+    expect(t5.isFinished()).toBe(false);
+    expect(r5.outcome.stepLimitHit).toBe(true);
+    expect(r5.outcome.stepLimitKind).toBe("tool_call");
+    expect(r5.outcome.toolSteps).toBe(3);
+    const hardRow = store.db
+      .query("SELECT status, metadata_json FROM llm_calls WHERE id = ?")
+      .get(r5.outcome.callId!) as { status: string; metadata_json: string };
+    expect(hardRow.status).toBe("succeeded");
+    expect(JSON.parse(hardRow.metadata_json).acpStepLimitKind).toBe("tool_call");
+
+    // 6. beforeToolCall rejections count toward maxToolCalls, and built-in rejection recovery stops once hard cap is reached.
+    const t6 = makeTools();
+    let promptAttempts6 = 0;
+    const r6 = await runScript({
+      runId: "hard_cap_before_tool_and_no_recovery",
+      tools: {
+        definitions: t6.registry.definitions,
+        dispatcher: t6.dispatcher,
+        maxSteps: 10,
+        maxToolCalls: 2,
+        beforeToolCall: () => "blocked by policy"
+      },
+      script: async ({ invoke, emitPermissionRejection }) => {
+        promptAttempts6++;
+        await invoke("read_item", { id: "1" });
+        await invoke("read_item", { id: "2" });
+        // Emit a built-in permission rejection with no subsequent progress; recovery must be skipped at hard cap.
+        emitPermissionRejection("Bash");
+        return { stopReason: "end_turn" };
+      }
+    });
+    expect(promptAttempts6).toBe(1);
+    expect(r6.outcome.stepLimitHit).toBe(true);
+    expect(r6.outcome.stepLimitKind).toBe("tool_call");
+    expect(r6.outcome.toolSteps).toBe(2);
+
+    // 7. Provider failures and watchdog timeouts during post-soft-limit finish turn propagate honestly (not masked as step_limit).
+    const t7 = makeTools();
+    await expect(
+      runScript({
+        runId: "soft_limit_provider_error",
+        tools: {
+          definitions: t7.registry.definitions,
+          dispatcher: t7.dispatcher,
+          maxSteps: 1,
+          allowOnStepLimit: (c) => c.toolName === "finish_task",
+          isComplete: t7.isFinished
+        },
+        script: async ({ invoke, emit }) => {
+          await invoke("read_item", { id: "1" });
+          emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "t2" } });
+          await invoke("read_item", { id: "2" }); // soft nudge only; cancel not requested yet
+          throw Object.assign(new Error("rate limited"), { status: 429 });
+        }
       })
-    ).rejects.toThrow("exceeded total timeout");
-    expect(toolAborted).toBe(true);
+    ).rejects.toThrow("rate limited");
+
+    // 8. Explicit max_tokens (failOnCutOff) and refusal still throw even after soft step limit was exceeded.
+    const t8 = makeTools();
+    await expect(
+      runScript({
+        runId: "soft_limit_max_tokens",
+        failOnCutOff: true,
+        tools: {
+          definitions: t8.registry.definitions,
+          dispatcher: t8.dispatcher,
+          maxSteps: 1,
+          allowOnStepLimit: (c) => c.toolName === "finish_task",
+          isComplete: t8.isFinished
+        },
+        script: async ({ invoke, emit }) => {
+          await invoke("read_item", { id: "1" });
+          emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "t2" } });
+          await invoke("read_item", { id: "2" });
+          return { stopReason: "max_tokens" };
+        }
+      })
+    ).rejects.toThrow("output token limit");
+
+    await expect(
+      runScript({
+        runId: "soft_limit_refusal",
+        tools: {
+          definitions: t8.registry.definitions,
+          dispatcher: t8.dispatcher,
+          maxSteps: 1,
+          allowOnStepLimit: (c) => c.toolName === "finish_task",
+          isComplete: t8.isFinished
+        },
+        script: async ({ invoke, emit }) => {
+          await invoke("read_item", { id: "1" });
+          emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "t2" } });
+          await invoke("read_item", { id: "2" });
+          return { stopReason: "refusal" };
+        }
+      })
+    ).rejects.toThrow("refusal");
   });
 });

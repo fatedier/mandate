@@ -63,11 +63,17 @@ export function removeServerAddress(dataDir: string, pid: number): void {
   fs.rmSync(serverAddressPath(dataDir), { force: true });
 }
 
+/** Formats a bound host + port as an HTTP URL, bracketing IPv6 literals. */
+export function formatBindUrl(host: string, port: number): string {
+  const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  return `http://${bare.includes(":") ? `[${bare}]` : bare}:${port}`;
+}
+
 /** The address a program on this machine opens: a server listening on every
  *  address is reached on the loopback one, and an IPv6 address goes in
  *  brackets. */
 export function localUrl(host: string, port: number): string {
   const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
   const reachable = bare === "0.0.0.0" ? "127.0.0.1" : bare === "::" ? "::1" : bare;
-  return `http://${reachable.includes(":") ? `[${reachable}]` : reachable}:${port}`;
+  return formatBindUrl(reachable, port);
 }

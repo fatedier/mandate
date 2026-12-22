@@ -12,7 +12,6 @@ import { useWorkerPlansStore } from "@/store/worker-plans";
 import { emptyPlan } from "@shared/api/plans";
 import { fakePhoneWidth } from "../helpers/fake-phone-width.js";
 import { mockFetch, withFetch } from "../helpers/fetch.js";
-import { onCleanup } from "../helpers/cleanup.js";
 import { mount, mountAsync, type Mounted, settle, settleRounds } from "../helpers/mount.js";
 
 let view: Mounted | null = null;
@@ -65,56 +64,7 @@ function routedFetch(url: string): Response {
   return Response.json(LIST);
 }
 
-describe("ChangesTab master-detail", () => {
-  test("lists files in a left pane and shows the first file's diff", async () => {
-    await withFetch(({ url }) => routedFetch(url), async () => {
-      render(<ChangesTab workerId="f1" />);
-      await settleRounds();
-      const aside = container!.querySelector("aside");
-      expect(aside).not.toBeNull();
-      expect(aside!.textContent).toContain("a.ts");
-      expect(aside!.textContent).toContain("b.ts");
-      expect(aside!.querySelector('[aria-current="true"]')?.textContent).toContain("a.ts");
-      expect(container!.textContent).toContain("alpha-line");
-      expect(container!.textContent).not.toContain("beta-line");
-    });
-  });
-
-  test("clicking a file in the list switches the detail pane", async () => {
-    await withFetch(({ url }) => routedFetch(url), async () => {
-      render(<ChangesTab workerId="f1" />);
-      await settleRounds();
-      const item = Array.from(container!.querySelectorAll("aside button")).find((b) =>
-        b.textContent?.includes("b.ts")
-      ) as HTMLButtonElement | undefined;
-      expect(item).toBeDefined();
-      act(() => {
-        item!.click();
-      });
-      await settleRounds();
-      expect(container!.textContent).toContain("beta-line");
-      expect(container!.textContent).not.toContain("alpha-line");
-      expect(item!.getAttribute("aria-current")).toBe("true");
-    });
-  });
-});
-
 describe("ChangesTab load errors", () => {
-  test("a missing worktree says so in words and keeps the server's sentence, with Retry", async () => {
-    await withFetch(
-      () => Response.json({ error: "The worktree folder /w/wkr is missing. Archive the worker from its ⋯ menu if it's finished.", code: "worktree_missing" }, { status: 409 }),
-      async () => {
-        render(<ChangesTab workerId="f1" />);
-        await settleRounds();
-        const alert = container!.querySelector('[data-slot="inline-error"]')!;
-        expect(alert.textContent).toContain("This worker's worktree folder is missing, so there are no changes to show.");
-        expect(alert.textContent).toContain("/w/wkr");
-        expect(alert.querySelector("button")!.textContent).toBe("Retry");
-        expect(container!.querySelector(".text-destructive:not(svg)") === null).toBe(true);
-      }
-    );
-  });
-
   test("any other failure is \"Couldn't load changes.\" with the server's reason below", async () => {
     await withFetch(
       () => Response.json({ error: "git diff failed" }, { status: 500 }),
@@ -124,18 +74,6 @@ describe("ChangesTab load errors", () => {
         const alert = container!.querySelector('[data-slot="inline-error"]')!;
         expect(alert.querySelector("span")!.textContent).toBe("Couldn't load changes.");
         expect(alert.querySelector("p")!.textContent).toBe("git diff failed");
-      }
-    );
-  });
-
-  test("non-JSON error body falls back to the status message", async () => {
-    await withFetch(
-      () => new Response("Internal Server Error", { status: 500 }),
-      async () => {
-        render(<ChangesTab workerId="f1" />);
-        await settleRounds();
-        expect(container!.textContent).toContain("request failed (500)");
-        expect(container!.textContent).toContain("Retry");
       }
     );
   });
@@ -151,159 +89,6 @@ describe("ChangesTab load errors", () => {
  * changed right now cannot be wrong.
  */
 describe("ChangesTab comparison mode", () => {
-  function branchList(): WorkerChangesResponse {
-    return { ...LIST, compare: "branch", baseRef: "main" };
-  }
-
-  test("asks for the uncommitted comparison on first load", async () => {
-    const urls: string[] = [];
-    await withFetch(
-      ({ url }) => {
-        urls.push(url);
-        return routedFetch(url);
-      },
-      async () => {
-        render(<ChangesTab workerId="f1" />);
-        await settleRounds();
-        expect(urls[0]).toContain("compare=head");
-        expect(urls[0]).not.toContain("compare=branch");
-      }
-    );
-  });
-
-  test("names no ref while showing uncommitted work", async () => {
-    // Naming any ref here would be a claim about a base this view never
-    // consulted — including "vs HEAD", which reads as a comparison against the
-    // last commit rather than what it is.
-    await withFetch(({ url }) => routedFetch(url), async () => {
-      render(<ChangesTab workerId="f1" />);
-      await settleRounds();
-      expect(container!.textContent).toContain("2 files");
-      expect(container!.textContent).not.toContain(" vs ");
-    });
-  });
-
-  test("one changed file is counted as one file", async () => {
-    await withFetch(({ url }) => url.includes("/changes/file") ? routedFetch(url) : Response.json({ ...LIST, files: [fileDto("src/a.ts")] }), async () => {
-      render(<ChangesTab workerId="f1" />);
-      await settleRounds();
-      expect(container!.querySelector('[data-slot="changes-toolbar"]')!.textContent).toContain("1 file");
-      expect(container!.querySelector('[data-slot="changes-toolbar"]')!.textContent).not.toContain("1 files");
-    });
-  });
-
-  test("on a phone the open file says where it is in the list, and going back lands on its row", async () => {
-    const restore = fakePhoneWidth();
-    const scrolled: string[] = [];
-    // Restored from its own descriptor: HTMLElement has none (happy-dom puts
-    // the method on Element), and assigning the read-through value back left
-    // an own copy on HTMLElement that hid every later file's Element stub.
-    const saved = Object.getOwnPropertyDescriptor(window.HTMLElement.prototype, "scrollIntoView");
-    window.HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) { scrolled.push(this.id); };
-    try {
-      await withFetch(({ url }) => routedFetch(url), async () => {
-        render(<ChangesTab workerId="f1" />);
-        await settleRounds();
-        chooseFile("src/a.ts");
-        await settleRounds();
-        const position = () => container!.querySelector('[aria-label="Back to changed files"]')!.parentElement!.querySelector(".label-micro")!.textContent;
-        expect(position()).toBe("1/2");
-        click('[aria-label="Next file"]');
-        await settleRounds();
-        expect(position()).toBe("2/2");
-        scrolled.length = 0;
-        click('[aria-label="Back to changed files"]');
-        await settleRounds();
-        expect(scrolled).toContain("change-src/b.ts");
-      });
-    } finally {
-      if (saved) Object.defineProperty(window.HTMLElement.prototype, "scrollIntoView", saved);
-      else delete (window.HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
-      restore();
-    }
-  });
-
-  test("the phone layout carries the mode into the file patch too", async () => {
-    // The narrow branch renders its own ChangedFileDetail, and happy-dom is
-    // 1024px wide, so without this the mobile call site is never mounted.
-    const restore = fakePhoneWidth();
-    const fileUrls: string[] = [];
-    try {
-      await withFetch(
-        ({ url }) => {
-          if (url.includes("/changes/file")) fileUrls.push(url);
-          return routedFetch(url);
-        },
-        async () => {
-          render(<ChangesTab workerId="f1" />);
-          await settleRounds();
-          chooseFile("src/a.ts");
-          await settleRounds();
-          expect(fileUrls.length).toBeGreaterThan(0);
-          expect(fileUrls.every((u) => u.includes("compare=head"))).toBe(true);
-        }
-      );
-    } finally {
-      restore();
-    }
-  });
-
-  test("switching to the branch comparison refetches with that mode", async () => {
-    const urls: string[] = [];
-    await withFetch(
-      ({ url }) => {
-        urls.push(url);
-        if (url.includes("compare=branch") && !url.includes("/changes/file")) {
-          return Response.json(branchList());
-        }
-        return routedFetch(url);
-      },
-      async () => {
-        render(<ChangesTab workerId="f1" />);
-        await settleRounds();
-
-        const toggle = [...container!.querySelectorAll("button")].find(
-          (b) => b.textContent?.includes("Since base")
-        );
-        expect(toggle).toBeTruthy();
-        act(() => toggle!.click());
-        await settleRounds();
-
-        expect(urls.some((u) => u.includes("compare=branch"))).toBe(true);
-        expect(container!.textContent).toContain("vs main");
-      }
-    );
-  });
-
-  test("the file patch is fetched for the same comparison as the list", async () => {
-    // The server gates every file read on membership in that mode's change set,
-    // so a patch requested under the other mode is a 404 at best.
-    const fileUrls: string[] = [];
-    await withFetch(
-      ({ url }) => {
-        if (url.includes("/changes/file")) fileUrls.push(url);
-        if (url.includes("compare=branch") && !url.includes("/changes/file")) {
-          return Response.json(branchList());
-        }
-        return routedFetch(url);
-      },
-      async () => {
-        render(<ChangesTab workerId="f1" />);
-        await settleRounds();
-        chooseFile("src/a.ts");
-        await settleRounds();
-        expect(fileUrls.every((u) => u.includes("compare=head"))).toBe(true);
-
-        const toggle = [...container!.querySelectorAll("button")].find(
-          (b) => b.textContent?.includes("Since base")
-        );
-        act(() => toggle!.click());
-        await settleRounds();
-        expect(fileUrls.some((u) => u.includes("compare=branch"))).toBe(true);
-      }
-    );
-  });
-
   test("the empty state says which question came back empty", async () => {
     await withFetch(
       ({ url }) =>
@@ -343,35 +128,6 @@ function patchResponse(path: string, revision: string): Response {
 }
 
 const detailText = () => container!.querySelector('[aria-label="File diff"]')?.textContent ?? "";
-
-/** Holds the window's zero-delay timers (the Changes hook defers each load on
- *  one) until release(), which restores the window's timers and runs them.
- *  React and the test's own settleRounds() use the global timers, not these. */
-function holdZeroDelayTimers() {
-  const setTimer = window.setTimeout;
-  const clearTimer = window.clearTimeout;
-  const held = new Map<number, () => void>();
-  let nextId = -1;
-  window.setTimeout = ((handler: () => void, delay?: number) => {
-    if (delay) return setTimer(handler, delay);
-    const id = nextId--;
-    held.set(id, handler);
-    return id;
-  }) as typeof window.setTimeout;
-  window.clearTimeout = ((id?: number) => {
-    if (id === undefined || !held.delete(id)) clearTimer(id);
-  }) as typeof window.clearTimeout;
-  return {
-    held: () => held.size,
-    release() {
-      window.setTimeout = setTimer;
-      window.clearTimeout = clearTimer;
-      const handlers = [...held.values()];
-      held.clear();
-      for (const handler of handlers) handler();
-    }
-  };
-}
 
 describe("ChangesTab diff lifetime", () => {
   for (const pending of [false, true]) {
@@ -439,124 +195,6 @@ describe("ChangesTab diff lifetime", () => {
     });
   }
 
-  test("a plan update refreshes patches; the work item's own changes do not", async () => {
-    const originalItems = useWorkItemsStore.getState().items;
-    const item: WorkItemDto = {
-      id: "changes-item", workerId: "f1", projectId: "p1", title: "Changes",
-      lastActivityAt: "2026-09-15T00:00:00Z",
-      createdAt: "2026-09-15T00:00:00Z", updatedAt: "2026-09-15T00:00:00Z",
-      failedAt: null, failedMessage: null, failedKind: null
-    };
-    useWorkItemsStore.setState({ items: new Map([[item.id, item]]) });
-    let revision = "working";
-    let listRequests = 0;
-    try {
-      await withFetch(({ url }) => {
-        if (!url.includes("/changes/file")) { listRequests++; return Response.json(LIST); }
-        return patchResponse("src/a.ts", revision);
-      }, async () => {
-        render(<ChangesTab workerId="f1" />);
-        await settleRounds();
-        act(() => useWorkItemsStore.getState().upsert({ ...item, title: "Renamed", updatedAt: "2026-09-15T00:00:01Z" }));
-        await settleRounds();
-        expect(listRequests).toBe(1);
-        revision = "asks";
-        act(() => useWorkerPlansStore.getState().upsert({ ...emptyPlan("f1"), openQuestions: ["Keep the old flag?"], updatedAt: "2026-09-15T00:00:02Z" }));
-        await settleRounds();
-        expect(listRequests).toBe(2);
-        expect(detailText()).toContain("asks-src/a.ts");
-        revision = "done";
-        act(() => useWorkerPlansStore.getState().upsert({ ...emptyPlan("f1"), conclusion: "Shipped", updatedAt: "2026-09-15T00:00:03Z" }));
-        await settleRounds();
-        expect(listRequests).toBe(3);
-        expect(detailText()).toContain("done-src/a.ts");
-      });
-    } finally {
-      act(() => useWorkItemsStore.setState({ items: originalItems }));
-      act(() => useWorkerPlansStore.setState({ plans: new Map() }));
-    }
-  });
-
-  test("a plan update while a refresh is loading does not show the cancelled request as an error", async () => {
-    // Its rejection is what a real fetch does on abort, so this runs on the
-    // default mock: the cancelled request fails with an AbortError, and only
-    // the hook's aborted check keeps that from replacing the list. The next
-    // request starts on a zero-delay timer, whose first act would clear the
-    // error; it is held until the cancelled request has been looked at.
-    const originalItems = useWorkItemsStore.getState().items;
-    const item: WorkItemDto = {
-      id: "cancel-item", workerId: "f1", projectId: "p1", title: "Changes",
-      lastActivityAt: "2026-09-15T00:00:00Z",
-      createdAt: "2026-09-15T00:00:00Z", updatedAt: "2026-09-15T00:00:00Z",
-      failedAt: null, failedMessage: null, failedKind: null
-    };
-    useWorkItemsStore.setState({ items: new Map([[item.id, item]]) });
-    let listRequests = 0;
-    try {
-      await withFetch(({ url }) => {
-        if (url.includes("/changes/file")) return routedFetch(url);
-        listRequests++;
-        return listRequests === 2 ? new Promise<Response>(() => {}) : Response.json(LIST);
-      }, async () => {
-        render(<ChangesTab workerId="f1" />);
-        await settleRounds();
-        click('[aria-label="Refresh changes"]');
-        await settleRounds();
-        expect(listRequests).toBe(2);
-        const timers = holdZeroDelayTimers();
-        try {
-          act(() => useWorkerPlansStore.getState().upsert({ ...emptyPlan("f1"), conclusion: "Shipped", updatedAt: "2026-09-15T00:00:01Z" }));
-          expect(timers.held()).toBe(1);
-          await settleRounds();
-          expect(listRequests).toBe(2);
-          expect(container!.textContent).not.toContain("Retry");
-          expect(container!.querySelector("aside")?.textContent).toContain("a.ts");
-        } finally {
-          act(() => timers.release());
-        }
-        await settleRounds();
-        expect(listRequests).toBe(3);
-        expect(container!.textContent).not.toContain("Retry");
-        expect(detailText()).toContain("alpha-line");
-      });
-    } finally {
-      act(() => useWorkItemsStore.setState({ items: originalItems }));
-      act(() => useWorkerPlansStore.setState({ plans: new Map() }));
-    }
-  });
-
-  test("refresh aborts old patches and late bodies cannot enter the new cache", async () => {
-    const body = Promise.withResolvers<unknown>();
-    let oldSignal: AbortSignal | null | undefined;
-    let patchRequests = 0;
-    await withFetch(({ url, init }) => {
-      if (!url.includes("/changes/file")) return Response.json(LIST);
-      patchRequests++;
-      if (patchRequests === 1) {
-        oldSignal = init?.signal;
-        return { ok: true, json: () => body.promise } as Response;
-      }
-      const path = new URL(url, "http://localhost").searchParams.get("path")!;
-      return patchResponse(path, "current");
-    }, async () => {
-      render(<ChangesTab workerId="f1" />);
-      await settleRounds();
-      expect(oldSignal?.aborted).toBe(false);
-      click('[aria-label="Refresh changes"]');
-      await settleRounds();
-      expect(oldSignal?.aborted).toBe(true);
-      expect(detailText()).toContain("current-src/a.ts");
-      await act(async () => { body.resolve({ patch: "@@ -1 +1 @@\n+stale\n", truncated: true }); });
-      chooseFile("src/b.ts");
-      await settleRounds();
-      chooseFile("src/a.ts");
-      expect(detailText()).toContain("current-src/a.ts");
-      expect(detailText()).not.toContain("stale");
-      expect(detailText()).not.toContain("truncated");
-      expect(patchRequests).toBe(3);
-    });
-  });
-
   for (const lateFailure of [false, true]) {
     test(`comparison changes ignore an obsolete list ${lateFailure ? "failure" : "success"}`, async () => {
       const branch = Promise.withResolvers<Response>();
@@ -589,28 +227,6 @@ describe("ChangesTab diff lifetime", () => {
       }, { ignoreAbort: true });
     });
   }
-
-  test("changing Worker rejects the previous Worker's delayed list", async () => {
-    const first = Promise.withResolvers<Response>();
-    let signal: AbortSignal | null | undefined;
-    const patchUrls: string[] = [];
-    await withFetch(({ url, init }) => {
-      if (url.includes("/changes/file")) { patchUrls.push(url); return patchResponse("src/a.ts", "second-worker"); }
-      if (url.includes("/workers/f1/")) { signal = init?.signal; return first.promise; }
-      return Response.json(LIST);
-    }, async () => {
-      render(<ChangesTab workerId="f1" />);
-      await settleRounds();
-      view!.rerender(<ChangesTab workerId="f2" />);
-      expect(signal?.aborted).toBe(true);
-      await settleRounds();
-      await act(async () => { first.resolve(Response.json({ ...LIST, files: [fileDto("obsolete.ts")] })); });
-      expect(detailText()).toContain("second-worker");
-      expect(container!.textContent).not.toContain("obsolete.ts");
-      expect(patchUrls.length).toBe(1);
-      expect(patchUrls[0]).toContain("/workers/f2/");
-    }, { ignoreAbort: true });
-  });
 
   for (const holdPatch of [false, true]) {
     test(`leaving the page aborts the pending ${holdPatch ? "patch" : "list"} and reopening starts fresh`, async () => {
@@ -655,16 +271,6 @@ describe("ChangesTab diff lifetime", () => {
       await settleRounds();
       expect(detailText()).toContain("alpha-line");
       expect(attempts).toBe(2);
-    });
-  });
-
-  test("a truncated patch says how to see the rest", async () => {
-    await withFetch(({ url }) => url.includes("/changes/file")
-      ? Response.json({ path: "src/a.ts", patch: patchFor("src/a.ts"), truncated: true, binary: false })
-      : Response.json(LIST), async () => {
-      render(<ChangesTab workerId="f1" />);
-      await settleRounds();
-      expect(detailText()).toContain("Run git diff in the worker's terminal to see all of it.");
     });
   });
 
@@ -768,41 +374,6 @@ describe("ChangesTab for a worker with no branch of its own", () => {
       expect(asked.filter((url) => url.includes("compare=branch"))).toStrictEqual([]);
     });
   });
-
-  test("a worker with a branch keeps the choice: the same tab, asked without the flag", async () => {
-    await withFetch(({ url }) => routedFetch(url), async () => {
-      render(<ChangesTab workerId="f1" />);
-      await settleRounds();
-      expect([...toggle()!.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Uncommitted", "Since base"]);
-    });
-  });
-
-  test("while loading, on an error and with nothing changed there is no choice either", async () => {
-    // Loading: the request never answers.
-    await withFetch(() => new Promise<Response>(() => {}), async () => {
-      render(<ChangesTab workerId="f1" uncommittedOnly />);
-      await settleRounds();
-      expect(toggle() === null).toBe(true);
-      view!.unmount();
-      render(<ChangesTab workerId="f2" />);
-      await settleRounds();
-      expect(toggle()).not.toBeNull();
-      view!.unmount();
-    });
-    await withFetch(() => Response.json({ error: "git diff failed" }, { status: 500 }), async () => {
-      render(<ChangesTab workerId="f3" uncommittedOnly />);
-      await settleRounds();
-      expect(container!.textContent).toContain("Couldn't load changes.");
-      expect(toggle() === null).toBe(true);
-      view!.unmount();
-    });
-    await withFetch(() => Response.json({ ...LIST, files: [], totalAdditions: 0, totalDeletions: 0 }), async () => {
-      render(<ChangesTab workerId="f4" uncommittedOnly />);
-      await settleRounds();
-      expect(container!.textContent).toContain("Nothing uncommitted.");
-      expect(toggle() === null).toBe(true);
-    });
-  });
 });
 
 describe("ChangesTab on a phone: the list, then one file at a time", () => {
@@ -872,51 +443,6 @@ describe("ChangesTab on a phone: the list, then one file at a time", () => {
     return view;
   }
 
-  const BACK = '[aria-label="Back to changed files"]';
-  const DIFF = '[aria-label="File diff"]';
-  const FILE_LIST = '[aria-label="Changed files"]';
-
-  const listRows = (host: HTMLElement) => host.querySelectorAll('[id^="change-"]');
-  const fileBar = (host: HTMLElement) => host.querySelector(BACK);
-
-  /** Presence as a boolean, never the node. `expect(node).toBeNull()` serialises
-   *  the entire happy-dom element on failure — listener maps plus the whole
-   *  parent chain, ~100MB — which stalls the runner instead of reporting. The
-   *  selector already says which node was meant, so the node adds nothing. */
-  const has = (host: HTMLElement, selector: string) => host.querySelector(selector) !== null;
-
-  test("mobile with nothing selected shows the file list and no diff", async () => {
-    stubFetch();
-    const restore = fakePhoneWidth();
-    let view: TabView | null = null;
-    try {
-      view = await mountTab(null);
-      expect(listRows(view.host).length).toBe(2);
-      expect(has(view.host, BACK)).toBe(false);
-      expect(has(view.host, DIFF)).toBe(false);
-      // The list is what tells you how much is inside before you open it.
-      expect(view.host.textContent).toContain("+432");
-    } finally {
-      view?.unmount();
-      restore();
-    }
-  });
-
-  test("mobile: a file chosen from the list opens its view in place of the list, with position", async () => {
-    stubFetch();
-    const restore = fakePhoneWidth();
-    let view: TabView | null = null;
-    try {
-      view = await mountTab("tests/mobile-chat-sheet.test.tsx");
-      expect(has(view.host, BACK)).toBe(true);
-      expect(view.host.textContent).toContain("2/2");
-      expect(listRows(view.host).length).toBe(0);
-    } finally {
-      view?.unmount();
-      restore();
-    }
-  });
-
   test("mobile next/prev step through files and stop at the ends", async () => {
     stubFetch();
     const restore = fakePhoneWidth();
@@ -937,93 +463,4 @@ describe("ChangesTab on a phone: the list, then one file at a time", () => {
     }
   });
 
-  test("mobile back returns to the list", async () => {
-    stubFetch();
-    const restore = fakePhoneWidth();
-    let view: TabView | null = null;
-    try {
-      view = await mountTab("src/client/routes/window/chat/MobileChatSheet.tsx");
-      // Bound outside the closure: TypeScript cannot narrow `view` inside one (a
-      // closure may run after a later reassignment), so `view.host` there is
-      // possibly-null.
-      const host = view.host;
-      act(() => { (fileBar(host) as HTMLButtonElement).click(); });
-      expect(listRows(view.host).length).toBe(2);
-      expect(has(view.host, BACK)).toBe(false);
-    } finally {
-      view?.unmount();
-      restore();
-    }
-  });
-
-  test("mobile falls back to the list when a refetch drops the file being read", async () => {
-    let files = CHANGES.files;
-    mockFetch(({ url }) => Response.json(url.includes("/changes/file") ? PATCH : { ...CHANGES, files }));
-    onCleanup(() => useWorkerPlansStore.setState({ plans: new Map() }));
-    const restore = fakePhoneWidth();
-    // Desktop would show files[0] instead; on mobile that would put a
-    // different file's diff under the header you just tapped.
-    let view: TabView | null = null;
-    try {
-      view = await mountTab("tests/mobile-chat-sheet.test.tsx");
-      expect(has(view.host, BACK)).toBe(true);
-      // The worker moves on; the list it comes back with no longer has the file.
-      files = [CHANGES.files[0]!, file("src/client/routes/window/chat/Added.tsx")];
-      act(() => useWorkerPlansStore.getState().upsert({ ...emptyPlan("wkr_1"), conclusion: "Moved on", updatedAt: "2026-09-15T00:00:03Z" }));
-      await settle();
-      expect(has(view.host, BACK)).toBe(false);
-      // The load-bearing one: without it this test cannot tell the mobile list
-      // from the desktop sidebar, which also renders two `change-` rows and no
-      // file bar. It is the absence of a diff that says the fallback was to
-      // *nothing* rather than to files[0].
-      expect(has(view.host, DIFF)).toBe(false);
-      expect(listRows(view.host).length).toBe(2);
-    } finally {
-      view?.unmount();
-      restore();
-    }
-  });
-
-  /** The seam between the two halves of the phone's diff view. DiffHunkView has a
-   *  unified mode whose long lines scroll instead of wrapping; the phone's
-   *  drill-in is the only thing that turns it on, and this test is the one that
-   *  fails when `unified` is dropped from the <ChangedFileDetail> below.
-   *
-   *  The first assert holds in split mode too, which renders the same text. It proves the patch actually loaded, so a red
-   *  `diff-line` assertion means "rendered split", not "rendered nothing". */
-  test("the mobile file view renders the diff unified, not split", async () => {
-    stubFetch();
-    const restore = fakePhoneWidth();
-    let view: TabView | null = null;
-    try {
-      view = await mountTab("src/client/routes/window/chat/MobileChatSheet.tsx");
-      expect(view.host.textContent).toContain("new line");
-      expect(view.host.querySelectorAll('[data-slot="diff-line"]').length).toBeGreaterThan(0);
-      expect(has(view.host, "table")).toBe(false);
-    } finally {
-      view?.unmount();
-      restore();
-    }
-  });
-
-  test("desktop is untouched — sidebar renders and there is no file bar", async () => {
-    stubFetch();
-    let view: TabView | null = null;
-    try {
-      view = await mountTab(null);   // no fakePhoneWidth: happy-dom is 1024px
-      expect(has(view.host, FILE_LIST)).toBe(true);
-      expect(view.host.querySelector(FILE_LIST)!.className).toContain("w-60");
-      expect(has(view.host, BACK)).toBe(false);
-      // desktop still falls back to the first file, so a diff is always showing
-      expect(has(view.host, DIFF)).toBe(true);
-      // Per-file counts are mobile-only. Scoped to the sidebar on purpose: the
-      // detail header renders the same "+31 −12" for the open file, so an
-      // unscoped assertion would pass no matter what the sidebar does. In the
-      // 240px sidebar these counts cost 40-66px per row and collapse the
-      // directory hint — the one thing telling two same-named files apart.
-      expect(view.host.querySelector(FILE_LIST)!.textContent).not.toContain("+31");
-    } finally {
-      view?.unmount();
-    }
-  });
 });

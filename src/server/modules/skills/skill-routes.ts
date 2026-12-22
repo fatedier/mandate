@@ -14,7 +14,8 @@ import {
 import type { AgentStore } from "../agent/agent-store.js";
 import type { ProjectsStore } from "../projects/projects-store.js";
 import type { WorkersStore } from "../workers/workers-store.js";
-import type { LearnedSkill, LearnedSkillStore, LearnedSkillVersion, LearnedSkillVersionMeta, LearnedSkillWhere } from "./learned-skill-store.js";
+import { UNUSED_ARCHIVE_DAYS, type LearnedSkill, type LearnedSkillStore, type LearnedSkillVersion, type LearnedSkillVersionMeta, type LearnedSkillWhere } from "./learned-skill-store.js";
+import { evaluateSkillIdleLifecycle, type SkillActiveDaysSince } from "./skill-activity.js";
 import { referencePatches, revisionPatch } from "./learned-skill-patch.js";
 
 const DAY_MS = 86_400_000;
@@ -26,6 +27,7 @@ export interface LearnedSkillRouteDeps {
   projectName: (id: string) => string | null;
   activeProjects: () => Array<{ id: string; name: string }>;
   thread: (threadId: string) => Pick<LearnedSkillAuthorDto, "threadTitle" | "threadKind">;
+  activeDaysSince?: SkillActiveDaysSince;
   now?: () => Date;
 }
 
@@ -34,11 +36,13 @@ export function learnedSkillRouteDeps(input: {
   projectsStore: Pick<ProjectsStore, "getById" | "listActive">;
   agentStore: Pick<AgentStore, "getThreadById">;
   workersStore: Pick<WorkersStore, "getById">;
+  activeDaysSince?: SkillActiveDaysSince;
 }): LearnedSkillRouteDeps {
   return {
     store: input.store,
     projectName: (id) => input.projectsStore.getById(id)?.name ?? null,
     activeProjects: () => input.projectsStore.listActive().map((p) => ({ id: p.id, name: p.name })),
+    ...(input.activeDaysSince ? { activeDaysSince: input.activeDaysSince } : {}),
     thread: (threadId) => {
       const thread = input.agentStore.getThreadById(threadId);
       if (!thread) return { threadTitle: null, threadKind: null };
@@ -87,14 +91,25 @@ export function mountSkillRoutes(app: Hono, deps: SkillRoutesDeps): void {
     name: v.name, description: v.description, status: v.status, ...whereFields(v.where), runId: v.runId
   });
   const summary = (skill: LearnedSkill): LearnedSkillSummaryDto => {
-    const now = (learned.now?.() ?? new Date()).getTime();
+    const current = learned.now?.() ?? new Date();
+    const now = current.getTime();
     const { first, newest } = learned.store.ends(skill.id)!;
+    const idleLifecycle = evaluateSkillIdleLifecycle({
+      status: skill.status,
+      where: skill.where,
+      lastUsedAt: skill.lastUsedAt,
+      updatedAt: skill.updatedAt,
+      now: current,
+      archiveDays: UNUSED_ARCHIVE_DAYS,
+      activeDaysSince: learned.activeDaysSince
+    });
     return {
       id: skill.id, name: skill.name, description: skill.description, ...whereFields(skill.where), status: skill.status,
       archivedReason: skill.archivedReason, revision: skill.revision, referenceCount: learned.store.referenceCount(skill.id),
       createdAt: skill.createdAt, updatedAt: skill.updatedAt, lastUsedAt: skill.lastUsedAt,
       uses30: learned.store.usesSince(skill.id, new Date(now - 30 * DAY_MS).toISOString()),
       uses90: learned.store.usesSince(skill.id, new Date(now - 90 * DAY_MS).toISOString()),
+      ...(idleLifecycle ? { idleLifecycle } : {}),
       // Revision 1 is always kept: who made the skill.
       createdBy: author(first.by, first.threadId),
       lastChange: { ...author(newest.by, newest.threadId), at: newest.at, reason: newest.reason, change: newest.change }

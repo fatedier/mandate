@@ -13,7 +13,14 @@ const threadIdParam = z.string().trim()
   .describe("For withdraw: another open thread's id whose secret request should be withdrawn. Omit for this conversation.");
 
 function validateSecretsInput(
-  input: { action: "list" | "ask" | "withdraw"; name?: string; for?: string; why?: string; requestId?: string; threadId?: string },
+  input: {
+    action: "list" | "ask" | "withdraw";
+    name?: string | null;
+    for?: string | null;
+    why?: string | null;
+    requestId?: string | null;
+    threadId?: string | null;
+  },
   ctx: z.RefinementCtx
 ): void {
   if (input.action === "ask") {
@@ -37,19 +44,19 @@ function validateSecretsInput(
 
 export const secretsAskParams = z.object({
   action: z.enum(["list", "ask", "withdraw"]),
-  name: nameParam.optional(),
-  for: forParam.optional(),
-  why: whyParam.optional(),
-  requestId: requestIdParam.optional()
+  name: nameParam.nullable().optional(),
+  for: forParam.nullable().optional(),
+  why: whyParam.nullable().optional(),
+  requestId: requestIdParam.nullable().optional()
 }).strict().superRefine(validateSecretsInput);
 
 export const secretsPersonalParams = z.object({
   action: z.enum(["list", "ask", "withdraw"]),
-  name: nameParam.optional(),
-  for: forParam.optional(),
-  why: whyParam.optional(),
-  requestId: requestIdParam.optional(),
-  threadId: threadIdParam.optional()
+  name: nameParam.nullable().optional(),
+  for: forParam.nullable().optional(),
+  why: whyParam.nullable().optional(),
+  requestId: requestIdParam.nullable().optional(),
+  threadId: threadIdParam.nullable().optional()
 }).strict().superRefine(validateSecretsInput);
 
 export const secretsListParams = z.object({ action: z.enum(["list"]) }).strict();

@@ -48,7 +48,7 @@ export function useConversationDraft(draftKey: string | null) {
 export function useAutoFitTextarea(
   taRef: RefObject<HTMLTextAreaElement | null>,
   value: string,
-  { maxLines = INPUT_MAX_LINES, minHeight = INPUT_MIN_HEIGHT_PX, shown = true }: { maxLines?: number; minHeight?: number; shown?: boolean } = {}
+  { maxLines = INPUT_MAX_LINES, minHeight = INPUT_MIN_HEIGHT_PX, shown = true, resizeKey }: { maxLines?: number; minHeight?: number; shown?: boolean; resizeKey?: number } = {}
 ): void {
   const fit = useCallback(() => {
     const ta = taRef.current;
@@ -63,7 +63,7 @@ export function useAutoFitTextarea(
     ta.style.height = "auto";
     const style = getComputedStyle(ta);
     const px = (v: string) => parseFloat(v) || 0;
-    const lineHeight = parseInt(style.lineHeight, 10) || 20;
+    const lineHeight = parseFloat(style.lineHeight) || 20;
     // scrollHeight counts the padding, not the border, which the box's height includes.
     const maxHeight = lineHeight * maxLines + px(style.paddingTop) + px(style.paddingBottom);
     const border = px(style.borderTopWidth) + px(style.borderBottomWidth);
@@ -71,7 +71,7 @@ export function useAutoFitTextarea(
     ta.style.overflowY = ta.scrollHeight > maxHeight ? "auto" : "hidden";
     if (holder) holder.style.minHeight = held;
   }, [taRef, maxLines, minHeight]);
-  useEffect(() => { fit(); }, [value, fit, shown]);
+  useEffect(() => { fit(); }, [value, fit, shown, resizeKey]);
   useEffect(() => {
     const ta = taRef.current;
     if (!ta || typeof ResizeObserver === "undefined") return;

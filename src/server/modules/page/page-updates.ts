@@ -185,22 +185,38 @@ export class PageUpdateManager {
     this.ticking = true;
     try {
       const now = new Date(this.now());
+      const nowIso = now.toISOString();
       const due = this.deps.db.prepare(
         "select * from agent_page_updates where paused = 0 and next_run_at is not null and next_run_at <= ? order by next_run_at, position"
-      ).all(now.toISOString()) as Row[];
+      ).all(nowIso) as Row[];
       if (due.length === 0) return;
       let digest: string | null = null;
-      for (const row of due) {
-        const next = this.nextAfter(row.cron, now);
+      for (const initialRow of due) {
+        if (this.disposed) return;
+        let row = this.row(initialRow.name);
+        if (!row || row.paused !== 0 || !row.next_run_at || row.next_run_at > nowIso) continue;
+        let next = this.nextAfter(row.cron, now);
         if (this.stillRunning(row.name)) {
           this.deps.db.prepare("update agent_page_updates set next_run_at = ? where name = ?").run(next, row.name);
           continue;
         }
-        digest ??= await this.deps.changeDigest();
+        if (digest === null) {
+          digest = await this.deps.changeDigest();
+          if (this.disposed) return;
+          // Re-read eligibility after awaiting the async digest in case the update
+          // was paused, removed, edited, or started running while digesting.
+          row = this.row(initialRow.name);
+          if (!row || row.paused !== 0 || !row.next_run_at || row.next_run_at > nowIso) continue;
+          next = this.nextAfter(row.cron, now);
+          if (this.stillRunning(row.name)) {
+            this.deps.db.prepare("update agent_page_updates set next_run_at = ? where name = ?").run(next, row.name);
+            continue;
+          }
+        }
         if (row.last_digest === digest) {
           this.deps.db.prepare(
             "update agent_page_updates set next_run_at = ?, last_run_at = ?, last_outcome = 'unchanged', last_error = null where name = ?"
-          ).run(next, now.toISOString(), row.name);
+          ).run(next, nowIso, row.name);
           continue;
         }
         let taskId: string | null;
@@ -209,14 +225,14 @@ export class PageUpdateManager {
         } catch (err) {
           this.deps.db.prepare(
             "update agent_page_updates set next_run_at = ?, last_run_at = ?, last_outcome = 'failed', last_error = ? where name = ?"
-          ).run(next, now.toISOString(), errorText(err), row.name);
+          ).run(next, nowIso, errorText(err), row.name);
           continue;
         }
         if (taskId !== null) this.deps.db.prepare("insert or replace into agent_page_update_runs (task_id, name) values (?, ?)").run(taskId, row.name);
         this.deps.db.prepare("update agent_page_updates set next_run_at = ?, last_digest = ? where name = ?")
           .run(next, taskId === null ? row.last_digest : digest, row.name);
       }
-      this.emit();
+      if (!this.disposed) this.emit();
     } finally {
       this.ticking = false;
     }
@@ -333,19 +349,19 @@ export class PageUpdateManager {
 }
 
 /** Every file under the notes, by path, size and time: what the notes are. */
-function notesSeen(dir: string, root = dir, seen: string[] = []): string[] {
+async function notesSeen(dir: string, root = dir, seen: string[] = []): Promise<string[]> {
   let entries: fs.Dirent[];
   try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
   } catch {
     return seen;
   }
   for (const entry of entries) {
     const file = path.join(dir, entry.name);
-    if (entry.isDirectory()) notesSeen(file, root, seen);
+    if (entry.isDirectory()) await notesSeen(file, root, seen);
     else if (entry.isFile()) {
       try {
-        const stat = fs.statSync(file);
+        const stat = await fs.promises.stat(file);
         seen.push(`${path.relative(root, file)}\0${stat.size}\0${stat.mtimeMs}`);
       } catch {
         // Gone between the listing and the look.
@@ -364,6 +380,6 @@ export const PAGE_CHANGE_BUILTINS = ["threads", "waiting", "canvases", "question
  *  notes, as one digest: the same while nothing of either changed. */
 export async function pageChangeDigest(input: { data: () => Promise<unknown>; notesDir: string }): Promise<string> {
   const data = JSON.stringify(await input.data());
-  const notes = notesSeen(input.notesDir).sort().join("\n");
+  const notes = (await notesSeen(input.notesDir)).sort().join("\n");
   return createHash("sha256").update(data).update("\n\0\n").update(notes).digest("hex");
 }

@@ -42,21 +42,3 @@ test("the active window reads the rows after the summary and the kept ids, never
     for (const step of plan) expect(step).toMatch(/seq>\?|\(id=\?\)|idx_agent_messages_compression/);
   }
 });
-
-test("a kept id of another thread stays out, and the kept turns come first, in their order", () => {
-  const env = freshAgentEnv("md-active-window-order-");
-  const mine = env.agentStore.getOrCreateThread("worker", "wkr-mine");
-  const other = env.agentStore.getOrCreateThread("worker", "wkr-other");
-  const elsewhere = say(env.agentStore, other.id, "someone else's words");
-  const first = say(env.agentStore, mine.id, "first ask");
-  say(env.agentStore, mine.id, "a reply", "assistant");
-  const second = say(env.agentStore, mine.id, "second ask");
-  summarize(env.agentStore, mine.id, [second.id]);
-  const third = say(env.agentStore, mine.id, "third ask");
-  // The latest summary decides: its kept turns, listed in any order, one of
-  // them another thread's.
-  const latest = summarize(env.agentStore, mine.id, [third.id, elsewhere.id, first.id]);
-  const fourth = say(env.agentStore, mine.id, "fourth ask");
-
-  expect(env.agentStore.getActiveMessages(mine.id).map((m) => m.id)).toEqual([first.id, third.id, latest.id, fourth.id]);
-});

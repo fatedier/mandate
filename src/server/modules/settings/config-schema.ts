@@ -1,7 +1,6 @@
 import { isJsonObject, type JsonObject } from "../../config/normalizers.js";
 import {
   applyAgentPatch,
-  applyLoggingPatch,
   applyMemoryPatch,
   applyModelsPatch,
   applyRetentionPatch,
@@ -46,9 +45,6 @@ export function applySettingsConfigPatch(
   }
   if (Object.hasOwn(payload, "notifications")) {
     applyNotificationsPatch(next, payload.notifications);
-  }
-  if (Object.hasOwn(payload, "logging")) {
-    applyLoggingPatch(next, payload.logging);
   }
   if (Object.hasOwn(payload, "schedules")) {
     applySchedulesPatch(next, payload.schedules);

@@ -287,9 +287,9 @@ test("keyboard focus anywhere in an older reply's row shows its line and how lon
 }, 20_000);
 
 // A touch screen cannot hover, and a tap to reveal the duration was one step
-// too many: it shows with the line. Copy's 44px touch
-// area must clear the tool run line that ends the reply (WCAG 2.5.5,
-// e2e/helpers/touch-targets.ts).
+// too many: it shows with the line. Copy's 36px touch
+// area must clear the tool run line that ends the reply
+// (e2e/helpers/touch-targets.ts).
 test("on a touch screen a long turn's reply says how long it worked without a tap, and Copy's touch area clears the run line above", async () => {
   const fixture = startWorkspaceFixture();
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
@@ -309,8 +309,8 @@ test("on a touch screen a long turn's reply says how long it worked without a ta
       const buttons = [...line.querySelectorAll("button")];
       const copy = buttons[0]!.getBoundingClientRect();
       const worked = line.querySelector('[data-slot="row-worked"]')!.getBoundingClientRect();
-      // Copy's touch area: 44px tall, centred on it.
-      return { controls: buttons.length, runBottom: run.bottom, areaTop: copy.top - (44 - copy.height) / 2, workedRight: worked.right, rowRight: row.getBoundingClientRect().right };
+      // Copy's touch area: 36px tall, centred on it.
+      return { controls: buttons.length, runBottom: run.bottom, areaTop: copy.top - (36 - copy.height) / 2, workedRight: worked.right, rowRight: row.getBoundingClientRect().right };
     });
     await look(page, "phone-long-turn");
     // Copy, and Share as image beside it.

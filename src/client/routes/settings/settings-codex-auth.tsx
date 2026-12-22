@@ -10,7 +10,7 @@ import type { CodexAuthStatus, CodexLoginMode, CodexLoginSession } from "./codex
 const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
 
 /** Why a ChatGPT plan cannot be used until it is signed in again. */
-const CHATGPT_NO_PLAN_TEXT = "This sign-in did not allow ChatGPT plan usage. Sign in again and allow it.";
+export const CHATGPT_NO_PLAN_TEXT = "This sign-in did not allow ChatGPT plan usage. Sign in again and allow it.";
 
 /** Inline waiting panel shared by Settings → Providers and FirstRunOnboarding:
  *  shows the copyable/openable sign-in URL, an optional paste-back callback URL
@@ -24,16 +24,17 @@ export function CodexPendingPanel({
   onSubmitCallback: (callbackUrl: string) => void;
   onCancel: () => void;
 }) {
-  const [pasteOpen, setPasteOpen] = useState(session.mode === "link");
+  const [pasteOpen, setPasteOpen] = useState(session.mode === "link" || !session.opened);
   const [callbackInput, setCallbackInput] = useState("");
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => () => {
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
   }, []);
 
-  const showPaste = session.mode === "link" || pasteOpen || Boolean(session.callbackError);
+  const showPaste = session.mode === "link" || !session.opened || pasteOpen || Boolean(session.callbackError);
   const busyAction = session.submittingCallback || session.cancelling || session.finishing;
   const heading = session.finishing
     ? "Completing sign-in…"
@@ -43,9 +44,15 @@ export function CodexPendingPanel({
 
   const handleCopy = async () => {
     const ok = await copyTextToClipboard(session.url);
-    if (!ok) return;
-    setCopied(true);
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    if (!ok) {
+      setCopied(false);
+      setCopyFailed(true);
+      copyTimerRef.current = setTimeout(() => setCopyFailed(false), 2200);
+      return;
+    }
+    setCopyFailed(false);
+    setCopied(true);
     copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
   };
 
@@ -80,7 +87,7 @@ export function CodexPendingPanel({
         </span>
         <Button type="button" variant="outline" size="xs" onClick={() => void handleCopy()}>
           {copied ? <Check className="size-3" /> : <Copy className="size-3" />}
-          <span>{copied ? "Copied" : "Copy"}</span>
+          <span>{copied ? "Copied" : copyFailed ? "Select URL" : "Copy"}</span>
         </Button>
         <Button variant="outline" size="xs" asChild>
           <a href={session.url} target="_blank" rel="noopener noreferrer">
@@ -95,7 +102,7 @@ export function CodexPendingPanel({
           type="button"
           data-slot="codex-show-paste"
           onClick={() => setPasteOpen(true)}
-          className="self-start text-left text-xs text-muted-foreground underline underline-offset-2 transition-colors hover:text-foreground pointer-coarse:min-h-11"
+          className="hit relative self-start text-left text-xs text-muted-foreground underline underline-offset-2 transition-colors hover:text-foreground pointer-coarse:min-h-8"
         >
           Can't reach localhost after signing in? Paste callback URL
         </button>
@@ -113,7 +120,7 @@ export function CodexPendingPanel({
               onChange={(event) => setCallbackInput(event.target.value)}
               placeholder="http://127.0.0.1:1455/auth/callback?code=..."
               disabled={busyAction}
-              className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2.5 font-mono text-xs text-foreground outline-none transition-colors focus:border-ring focus:ring-[3px] focus:ring-ring/20 pointer-coarse:h-11"
+              className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2.5 font-mono text-xs text-foreground outline-none transition-colors focus:border-ring focus:ring-[3px] focus:ring-ring/20 pointer-coarse:h-9"
               {...DISABLE_TEXT_ASSIST_PROPS}
             />
             <Button
@@ -165,17 +172,15 @@ export function CodexAuthBox({
       ? auth?.email || auth?.accountId || "Signed in"
       : "Not signed in";
   const detail = session
-    ? session.mode === "link"
-      ? "Open the link in any browser, or paste the callback URL below."
-      : "Complete sign-in in your browser, or use the link below."
+    ? ""
     : configured
-      ? "Authenticated"
+      ? ""
       : auth?.status === "reauth"
         ? "Sign in again"
         : auth?.status === "noPlan"
           ? CHATGPT_NO_PLAN_TEXT
           : canAuth
-            ? "Signs in through your browser."
+            ? ""
             : saveFirstText;
 
   return (
@@ -191,10 +196,12 @@ export function CodexAuthBox({
           >
             {statusText}
           </div>
-          {/* The plan's refusal is a sentence to read whole, not a label to cut. */}
-          <div className={cn("text-xs text-muted-foreground", auth?.status === "noPlan" && !configured ? "" : "truncate")}>
-            {detail}
-          </div>
+          {detail ? (
+            /* The plan's refusal is a sentence to read whole, not a label to cut. */
+            <div className={cn("text-xs text-muted-foreground", auth?.status === "noPlan" && !configured ? "" : "truncate")}>
+              {detail}
+            </div>
+          ) : null}
         </div>
         {session ? null : configured ? (
           <div className="flex shrink-0 items-center gap-2">

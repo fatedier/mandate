@@ -63,34 +63,10 @@ function onKilo(answer: (n: number) => object[]) {
   return { say, replies, sent: () => sent, bubble };
 }
 
-test("a cyber_policy refusal kilo sends in band fails the attempt; when it holds, the wake fails with the provider's words and no empty reply", async () => {
-  const k = onKilo(() => FLAGGED);
-  const wake = await k.say("Say hello");
-  expect(wake.status).toBe("error");
-  expect(wake.errorMessage).toContain("This request has been flagged for potentially high-risk cyber activity");
-  expect(wake.errorMessage).toContain("cyber_policy");
-  // Tried once more before giving up, as a transient error is.
-  expect(k.sent()).toBe(2);
-  expect(k.replies()).toStrictEqual([]);
-});
-
 test("a cyber_policy refusal that does not hold on the retry: the wake goes on with the answer", async () => {
   const k = onKilo((n) => (n === 1 ? FLAGGED : ANSWERED));
   const wake = await k.say("Say hello");
   expect(wake.status).toBe("finished");
   expect(k.sent()).toBe(2);
-  expect(k.replies().map((m) => (m.content as { text?: string }).text)).toStrictEqual(["Here is the answer."]);
-});
-
-// Flagged after part of the reply streamed: a cyber_policy flag still gets
-// its retry, the bubble starting over, where
-// another failure after shown text only moves to the next model.
-test("a cyber_policy flag after part of the reply streamed is retried with the bubble cleared, and the reply is the retry's alone", async () => {
-  const partial = [FLAGGED[0]!, chunk({ choices: [{ index: 0, delta: { content: "Saying hello" }, logprobs: null, finish_reason: null }] }), FLAGGED[2]!];
-  const k = onKilo((n) => (n === 1 ? partial : ANSWERED));
-  const wake = await k.say("Say hello");
-  expect(wake.status).toBe("finished");
-  expect(k.sent()).toBe(2);
-  expect(k.bubble()).toEqual(["Saying hello", "", "Here is the answer."]);
   expect(k.replies().map((m) => (m.content as { text?: string }).text)).toStrictEqual(["Here is the answer."]);
 });

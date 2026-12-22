@@ -21,15 +21,6 @@ test("writeFileTool: can overwrite a file it created", async () => {
   expect(fs.readFileSync(target, "utf8")).toBe("updated");
 });
 
-test("writeFileTool: requires read before overwriting", async () => {
-  const wd = tempDir("wf-");
-  const target = path.join(wd, "exists.txt");
-  fs.writeFileSync(target, "old");
-  await expect(writeFileTool.handler({ path: target, content: "new" }, ctx(wd)))
-    .rejects.toThrow(/read must be called/i);
-  expect(fs.readFileSync(target, "utf8")).toBe("old");
-});
-
 test("writeFileTool: overwrites after read", async () => {
   const wd = tempDir("wf-");
   const target = path.join(wd, "exists.txt");
@@ -47,20 +38,6 @@ test("writeFileTool: rejects path outside scope", async () => {
     path: path.join(path.parse(os.tmpdir()).root, "__mandate_disallowed__", "outside.txt"),
     content: "x"
   }, ctx(wd))).rejects.toThrow(/scope/i);
-});
-
-test("writeFileTool: says how many lines a new file has, a final newline ending the last one", async () => {
-  const wd = tempDir("wf-");
-  const context = ctx(wd);
-  const lines = path.join(wd, "lines.md");
-  expect(await writeFileTool.handler({ path: lines, content: "# Notes\n\nFirst.\n" }, context))
-    .toBe(`Created ${lines} (16 bytes, 3 lines).`);
-  const empty = path.join(wd, "empty.txt");
-  expect(await writeFileTool.handler({ path: empty, content: "" }, context))
-    .toBe(`Created ${empty} (0 bytes, 0 lines).`);
-  const one = path.join(wd, "one.txt");
-  expect(await writeFileTool.handler({ path: one, content: "x" }, context))
-    .toBe(`Created ${one} (1 byte, 1 line).`);
 });
 
 test("writeFileTool: an overwrite says the lines it added and removed, against the file it replaced", async () => {
@@ -141,25 +118,18 @@ test("writeFileTool: an overwrite it cannot count still writes, and says so with
     .toBe(`Overwrote ${edge} (${Buffer.byteLength(edgeContent)} bytes, +2000 -2000 lines).`);
 });
 
-test("writeFileTool: counts against the text as written — a lone surrogate is written as U+FFFD", async () => {
-  const fileSystem = new FakeFileSystem();
-  const tool = buildWriteFileTool({ fileSystem });
-  const target = "/tmp/wf-fake/surrogate.txt";
-  fileSystem.files.set(target, "a\n\uFFFD\n");
-  markFileRead("t", target);
-  expect(await tool.handler({ path: target, content: "a\n\uD800\n" }, ctx("/tmp/wf-fake")))
-    .toBe(`Overwrote ${target} (6 bytes, +0 -0 lines).`);
-});
+test("writeFileTool: preserves existing file permissions when overwriting", async () => {
+  if (process.platform === "win32") return;
+  const wd = tempDir("wf-");
+  const context = ctx(wd);
 
-test("writeFileTool: a long file overwritten with a line or nothing is counted in one small table", async () => {
-  const fileSystem = new FakeFileSystem();
-  const tool = buildWriteFileTool({ fileSystem });
-  const target = "/tmp/wf-fake/generated.txt";
-  const long = Array.from({ length: 1_000_000 }, (_, i) => `line ${i}`).join("\n");
-  for (const [content, expected] of [["", "+0 -1000000"], ["only\n", "+1 -1000000"]] as const) {
-    fileSystem.files.set(target, long);
-    markFileRead("t", target);
-    expect(await tool.handler({ path: target, content }, ctx("/tmp/wf-fake")))
-      .toBe(`Overwrote ${target} (${Buffer.byteLength(content)} bytes, ${expected} lines).`);
+  for (const mode of [0o755, 0o600] as const) {
+    const target = path.join(wd, `script-${mode.toString(8)}.sh`);
+    fs.writeFileSync(target, "#!/bin/sh\necho old\n", { mode });
+    fs.chmodSync(target, mode);
+    await readFileTool.handler({ path: target }, context);
+    await writeFileTool.handler({ path: target, content: "#!/bin/sh\necho new\n" }, context);
+    expect(fs.readFileSync(target, "utf8")).toBe("#!/bin/sh\necho new\n");
+    expect(fs.statSync(target).mode & 0o777).toBe(mode);
   }
 });

@@ -13,6 +13,7 @@ export function buildProjectToolPacks(input: {
   gitClient: GitClient;
   sessionDataDir?: string;
   publishLifecycle: LifecyclePublisher;
+  readOnly?: boolean;
 }): ToolPack[] {
   return [
     toolPack("projects.catalog", ["manager"], [
@@ -22,7 +23,8 @@ export function buildProjectToolPacks(input: {
         tmuxClient: input.tmuxClient,
         gitClient: input.gitClient,
         sessionDataDir: input.sessionDataDir,
-        broadcast: input.publishLifecycle
+        broadcast: input.publishLifecycle,
+        ...(input.readOnly ? { readOnly: true } : {})
       })
     ])
   ];

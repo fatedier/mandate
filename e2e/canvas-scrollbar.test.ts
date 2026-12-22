@@ -52,7 +52,7 @@ const ROOT_GROUND = page("Root ground", "#405060", "#e6e9ef", "html{background:#
 const GRADIENT = `<title>Gradient</title><style>body{background:linear-gradient(#101214,#1a1d21);color:#e6e9ef}p{margin:0;height:120px;width:200px}</style>${BOXES}${FILL}`;
 
 /** The app's own ground in each theme: what shows through a clear track. */
-const APP = { dark: [20, 20, 22], light: [255, 255, 255] } as const;
+const APP = { dark: [20, 20, 22], light: [247, 248, 250] } as const;
 
 async function openReport(html: string, app: "dark" | "light" = "dark", prepare?: (context: BrowserContext) => Promise<unknown>) {
   const fixture = startWorkspaceFixture();

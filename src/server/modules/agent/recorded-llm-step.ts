@@ -13,7 +13,7 @@ import { ANTHROPIC_CACHE_CONTROL } from "../llm/anthropic-cache.js";
 import type { ModelPauses } from "../llm/model-pauses.js";
 import { throwIfCutOff } from "../llm/output-limit-failure.js";
 import { reasoningForAiSdk } from "../llm/reasoning.js";
-import { llmAttemptMetadata, runLlmCandidates } from "../llm/run-candidates.js";
+import { llmAttemptMetadata, runLlmCandidates, type FallbackOrigin } from "../llm/run-candidates.js";
 import { idleGuardedStreamOptions } from "../llm/stream-timeout.js";
 import { LLM_STREAM_IDLE_TIMEOUT_MS, MEMORY_DREAM_STEP_LLM_TIMEOUT } from "../llm/timeouts.js";
 import { toolImageMessage, type ImageCapableCandidate, type ToolImageTurn } from "./loop-images.js";
@@ -37,6 +37,24 @@ export interface RecordedCallScope {
   purpose: string;
   scopeType: string;
   scopeId: string;
+}
+
+/** Scope metadata attached to failover switch events for recorded background calls. */
+export function fallbackScopeForRecordedCall(record: RecordedCallScope): {
+  scopeType: string;
+  scopeId: string;
+  scopeLabel: string;
+} {
+  return {
+    scopeType: record.scopeType,
+    scopeId: record.scopeId,
+    scopeLabel:
+      record.purpose === "memory_dream"
+        ? "Memory dream"
+        : record.purpose === "skill_review"
+          ? "Skill review"
+          : record.purpose.replaceAll("_", " ")
+  };
 }
 
 export type CollectedStream = Awaited<ReturnType<typeof collectStream>>;
@@ -121,6 +139,8 @@ export async function runRecordedLlmStep<TCandidate extends RecordedLlmCandidate
   candidateIndexOffset?: number;
   /** Paused candidates skipped in earlier segments (for Activity metadata). */
   priorSkipped?: ReadonlyArray<{ model: string; until: string }>;
+  /** Shared failure origin carried across native/ACP segments of one background run. */
+  fallbackOrigin?: { current: FallbackOrigin | null };
   record: RecordedCallScope;
   metadata: Record<string, unknown>;
   system: SystemModelMessage;
@@ -146,7 +166,9 @@ export async function runRecordedLlmStep<TCandidate extends RecordedLlmCandidate
           pauses: {
             record: pauses,
             modelOf: (candidate: TCandidate) => candidate.recorder?.modelRef() ?? null,
-            ...(input.hasExternalUnpaused ? { hasExternalUnpaused: true } : {})
+            ...(input.hasExternalUnpaused ? { hasExternalUnpaused: true } : {}),
+            fallbackScope: fallbackScopeForRecordedCall(input.record),
+            ...(input.fallbackOrigin ? { fallbackOrigin: input.fallbackOrigin } : {})
           }
         }
       : {}),

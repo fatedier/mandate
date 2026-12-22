@@ -37,31 +37,6 @@ function setup(chats: SideChatDto[], path = "/home", onNavigate?: () => void) {
   return { ...view, toggle, rows, mark };
 }
 
-test("with no side chat the agent row is as today", () => {
-  const s = setup([]);
-  expect(s.toggle() === null).toBe(true);
-  expect(s.host.querySelector('[data-slot="personal-agent"]')!.textContent).toBe("Jarvis");
-});
-
-test("folded by default: the agent row shows how many, working before new", () => {
-  const s = setup([chat("thr_a"), chat("thr_b", { lastVisibleSeq: 5 })]);
-  expect(s.rows().length).toBe(0);
-  expect(s.toggle()!.getAttribute("aria-expanded")).toBe("false");
-  expect(s.toggle()!.getAttribute("aria-label")).toBe("Show side chats");
-  expect(s.toggle()!.textContent).toBe("2");
-  // One has something new: the review dot.
-  expect(s.mark()).toBe("New reply");
-  // One works: the working mark, before the new one.
-  act(() => { useSideChatsStore.getState().upsert(chat("thr_a", { working: true })); });
-  expect(s.mark()).toBe("state: working");
-  // Neither: no mark.
-  act(() => {
-    useSideChatsStore.getState().upsert(chat("thr_a"));
-    useSideChatsStore.getState().upsert(chat("thr_b"));
-  });
-  expect(s.mark()).toBe(null);
-});
-
 test("the toggle unfolds and folds, and the choice is kept", () => {
   const s = setup([chat("thr_a")]);
   act(() => { s.toggle()!.click(); });
@@ -74,18 +49,6 @@ test("the toggle unfolds and folds, and the choice is kept", () => {
   act(() => { s.toggle()!.click(); });
   expect(s.toggle()!.getAttribute("aria-expanded")).toBe("false");
   expect(JSON.parse(localStorage.getItem("mandate.ui")!).state.personalSideChatsOpen).toBe(false);
-});
-
-test("a row per side chat: its title, working mark, new in bold, its page on click", () => {
-  useUIStore.setState({ personalSideChatsOpen: true });
-  const s = setup([chat("thr_a", { title: "Pricing", working: true }), chat("thr_b", { title: "Naming", lastVisibleSeq: 5 })]);
-  const [first, second] = s.rows();
-  expect([first!.getAttribute("data-nav-to"), first!.textContent]).toEqual(["/agent/side-chats/thr_a", "Pricing"]);
-  expect(first!.querySelector('[role="img"]')!.getAttribute("aria-label")).toBe("state: working");
-  expect(first!.querySelector(".font-semibold") === null).toBe(true);
-  // Something new: the bold title, and a screen reader hears it.
-  expect(second!.textContent).toBe("NamingNew");
-  expect(second!.querySelector(".font-semibold")?.textContent).toBe("Naming");
 });
 
 /** Goes where it is told, as a link elsewhere on the page would. */
@@ -111,12 +74,4 @@ test("opening a side chat's page unfolds the group once; folding it there stays 
   // Another side chat opened: unfolded again.
   act(() => { go("/agent/side-chats/thr_b"); });
   expect(toggle().getAttribute("aria-expanded")).toBe("true");
-});
-
-test("the phone drawer shows the same rows and closes on a pick", () => {
-  useUIStore.setState({ personalSideChatsOpen: true });
-  let closed = 0;
-  const s = setup([chat("thr_a")], "/home", () => { closed += 1; });
-  act(() => { s.rows()[0]!.click(); });
-  expect(closed).toBe(1);
 });

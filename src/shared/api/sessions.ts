@@ -1,5 +1,22 @@
 import type { ApiErrorResponse } from "./common.js";
 
+export type TmuxCommandKind = "ai" | "process" | "last" | "idle";
+
+/** Passive recovery hint attached to a freshly restored tmux pane. */
+export interface TerminalRestoreHintDto {
+  paneId: string;
+  pid: number;
+  sessionName: string;
+  windowName: string;
+  cwd: string;
+  lastCommand: string | null;
+  resumeCommand: string | null;
+  summary: string | null;
+  commandKind: TmuxCommandKind;
+  lastSeenAt: string | null;
+  restoredAt: string;
+}
+
 export interface SessionPaneDto {
   paneId: string;
   index: number;
@@ -17,7 +34,97 @@ export interface SessionPaneDto {
     description: string;
     updatedAt: string;
   };
+  /** Passive hint from a recent tmux restore (never auto-executed). */
+  restoreHint?: TerminalRestoreHintDto | null;
 }
+
+export interface TmuxSnapshotPaneDto {
+  paneIndex: number;
+  active: boolean;
+  cwd: string;
+  currentCommand: string;
+  title: string | null;
+  metadata?: {
+    name: string;
+    description: string;
+  };
+  lastCommand: string | null;
+  resumeCommand: string | null;
+  summary: string | null;
+  commandKind: TmuxCommandKind;
+  lastSeenAt: string | null;
+}
+
+export interface TmuxSnapshotWindowDto {
+  windowIndex: number;
+  name: string;
+  active: boolean;
+  layout: string;
+  panes: TmuxSnapshotPaneDto[];
+}
+
+export interface TmuxSnapshotSessionDto {
+  name: string;
+  ownership: "managed" | "unmanaged";
+  windows: TmuxSnapshotWindowDto[];
+}
+
+export interface TmuxSnapshotSummaryDto {
+  id: string;
+  createdAt: string;
+  reason: "auto" | "manual";
+  sessionCount: number;
+  windowCount: number;
+  paneCount: number;
+  aiCount: number;
+  archivedIgnored: number;
+}
+
+export interface TmuxSnapshotDetailDto extends TmuxSnapshotSummaryDto {
+  sessions: TmuxSnapshotSessionDto[];
+}
+
+export type TmuxSnapshotsResponse =
+  | {
+      snapshots: TmuxSnapshotSummaryDto[];
+      selected: TmuxSnapshotDetailDto | null;
+      frozen: boolean;
+      lastCapturedAt: string | null;
+    }
+  | ApiErrorResponse;
+
+export type TmuxSnapshotCreateResponse =
+  | { snapshot: TmuxSnapshotDetailDto | null; message?: string }
+  | ApiErrorResponse;
+
+export interface TmuxRestoreRequest {
+  snapshotId?: string;
+  sessionNames?: string[];
+  banner?: boolean;
+}
+
+export interface TmuxRestoreSessionResultDto {
+  name: string;
+  status: "restored" | "skipped_exists" | "failed";
+  windowsRestored: number;
+  panesRestored: number;
+  error?: string;
+}
+
+export interface TmuxRestoreResultDto {
+  snapshotId: string;
+  snapshotCreatedAt: string;
+  restoredSessions: number;
+  skippedSessions: number;
+  restoredWindows: number;
+  restoredPanes: number;
+  sessions: TmuxRestoreSessionResultDto[];
+  hints: TerminalRestoreHintDto[];
+}
+
+export type TmuxRestoreResponse = { result: TmuxRestoreResultDto } | ApiErrorResponse;
+
+export type TerminalRestoreHintDismissResponse = { ok: true } | ApiErrorResponse;
 
 export interface SessionWindowDto {
   name: string;
@@ -67,3 +174,11 @@ export type NewTerminalResponse = { paneId: string; pid: number } | ApiErrorResp
 export type SessionWindowResponse = {
   window: WindowDetailDto;
 } | ApiErrorResponse;
+
+/** Maximum byte size accepted by POST /api/terminals/images (20 MiB). */
+export const TERMINAL_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
+
+/** POST /api/terminals/images: local temporary file path ready to paste into a terminal. */
+export type TerminalImageResponse =
+  | { path: string; mediaType: string; sizeBytes: number }
+  | ApiErrorResponse;

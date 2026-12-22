@@ -121,14 +121,14 @@ export class HandoffService {
    *  `answers`, the message answers that question of the thread's manager to
    *  the user, found by its id: the manager
    *  reads it as the answer, and only that question closes. */
-  sendToThread(input: { personalThreadId: string; threadId?: string; newThreadTitle?: string; text: string; spoken: boolean; answers?: string; taskId?: string; onLanded?: () => void }): PersonalHandoffDto {
+  sendToThread(input: { personalThreadId: string; threadId?: string; newThreadTitle?: string; longLived?: boolean; text: string; spoken: boolean; answers?: string; taskId?: string; onLanded?: () => void }): PersonalHandoffDto {
     if (Boolean(input.threadId) === (input.newThreadTitle !== undefined)) throw new Error("give exactly one of threadId and newThreadTitle");
     const title = input.newThreadTitle === undefined ? null : normalizeThreadTitle(input.newThreadTitle);
     if (input.newThreadTitle !== undefined && !title) throw new Error("newThreadTitle must be 1-80 characters on one line");
     if (input.threadId && !this.isOpenManagerThread(input.threadId)) throw new Error(`thread not found: ${input.threadId}`);
     // Checked before anything is sent or opened: a new thread has asked nothing.
     const answers = input.answers === undefined ? [] : [this.answered(input.threadId ? this.deps.agentStore.openQuestions(input.threadId) : [], input.answers)];
-    const threadId = input.threadId ?? this.deps.agentStore.createManagerThread(title!).id;
+    const threadId = input.threadId ?? this.deps.agentStore.createManagerThread(title!, { longLived: input.longLived === true }).id;
     const row = this.store.insert({
       personalThreadId: input.personalThreadId, kind: "thread", state: "queued", text: input.text,
       spoken: input.spoken, workerId: null, targetThreadId: threadId, newThreadTitle: title
@@ -610,12 +610,14 @@ export class HandoffService {
     this.endWaits(this.store.listByTarget(threadId, OPEN), "archived", reason);
   }
 
-  /** At start-up, once the wakes for queued mail have started. The
-   *  user-message queue lives in memory: what it held is gone. Every other
-   *  open wait is judged now: its target may have stopped while the server
-   *  was down. */
-  cleanupAtStartup(): void {
-    this.endWaits(this.store.listByState(["queued"]), "failed", "Mandate restarted before it was delivered");
+  /** At start-up, once the wakes for queued mail and queued user messages have
+   *  started. Fail any `queued` handoff whose message is no longer queued for
+   *  delivery (those still backed by a persisted queued message remain `queued`
+   *  until the running turn flushes them). Every other open wait is judged now:
+   *  its target may have stopped while the server was down. */
+  cleanupAtStartup(stillQueued: ReadonlySet<string> = new Set()): void {
+    const lost = this.store.listByState(["queued"]).filter((handoff) => !stillQueued.has(handoff.id));
+    this.endWaits(lost, "failed", "Mandate restarted before it was delivered");
     this.failGone();
     const targets = new Set(this.store.listByState(AWAITING).flatMap((h) => (h.targetThreadId ? [h.targetThreadId] : [])));
     for (const threadId of targets) this.checkTarget(threadId);

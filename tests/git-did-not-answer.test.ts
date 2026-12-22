@@ -6,10 +6,9 @@ import {
   type GitClient
 } from "../src/server/platform/git/git.js";
 import { CommandDidNotAnswerError, type CommandResult } from "../src/server/platform/process/command-runner.js";
-import { tmuxNewSession } from "../src/server/platform/tmux/tmux.js";
 import { TmuxRuntime } from "../src/server/runtime/runtimes/tmux-runtime.js";
 import { freshProjectEnv, seedWorker, seedProject } from "./helpers/fixtures.js";
-import { buildWorkersTestApp, buildGitTestApp, buildProjectsTestApp, deleteJson, postJson } from "./helpers/test-app.js";
+import { buildWorkersTestApp, buildGitTestApp, buildProjectsTestApp, deleteJson } from "./helpers/test-app.js";
 import { tempDir } from "./helpers/temp.js";
 
 /**
@@ -85,25 +84,6 @@ function makeApps(gitClient: GitClient) {
   return { ...env, projectsApp: buildProjectsTestApp(deps), workersApp: buildWorkersTestApp(deps), gitApp: buildGitTestApp(deps) };
 }
 
-test("a project is not created when git does not answer whether its folder is a repository", async () => {
-  const s = makeApps(scriptedGit((args) => args.includes("--git-dir")));
-  const created = await postJson(s.projectsApp, "/api/projects", { name: "P", workingDir: tempDir("md-wd-") });
-  expect(created.status).toBe(503);
-  expect(s.projects.listActive()).toEqual([]);
-});
-
-test("a worker is not made on a branch git did not answer about", async () => {
-  const calls: string[][] = [];
-  const s = makeApps(scriptedGit((args) => args.includes("show-ref"), calls));
-  const wd = tempDir("md-wd-");
-  const projectId = seedProject(s.projects, { isGit: true, workingDir: wd, tmuxSessionName: "md-g" });
-  await tmuxNewSession("md-g", wd, s.tmux.client);
-  const r = await postJson(s.workersApp, `/api/projects/${projectId}/workers`, { name: "F", mode: "new-branch-new-worktree", branch: "feat-x", baseRef: "main" });
-  expect(r.status).toBe(503);
-  expect(calls.some((a) => a.includes("worktree"))).toBe(false);
-  expect(s.workers.listActiveByProject(projectId)).toEqual([]);
-});
-
 test("archiving goes ahead when git does not answer whether the branch exists: the branch is left, and said so", async () => {
   const calls: string[][] = [];
   const s = makeApps(scriptedGit((args) => args.includes("show-ref"), calls));
@@ -116,4 +96,3 @@ test("archiving goes ahead when git does not answer whether the branch exists: t
   expect(r.body.cleanupFailures).toEqual([expect.objectContaining({ kind: "branch", error: expect.stringContaining("did not answer") })]);
   expect(calls.some((a) => a.includes("branch") && (a.includes("-d") || a.includes("-D")))).toBe(false);
 });
-

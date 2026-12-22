@@ -26,8 +26,11 @@ export function TabMark({ selected }: { selected: string | null }) {
     if (!mark || !row) return;
     const place = (slide: boolean) => {
       const tab = row.querySelector<HTMLElement>(CHOSEN);
-      if (!tab) {
+      // A sticky pinned tab paints its own background; keeping an absolute mark
+      // at its sticky offsetLeft would leave a ghost highlight behind on scroll.
+      if (!tab || tab.hasAttribute("data-pinned-tab")) {
         mark.style.visibility = "hidden";
+        shownOnce.current = false;
         return;
       }
       const width = `${tab.offsetWidth}px`;

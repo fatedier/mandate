@@ -50,8 +50,8 @@ const PAGE_PATH_MAX_CHARS = 1024;
 export const PAGE_FIELDS_MAX = 200;
 export const PAGE_FIELD_VALUE_MAX_CHARS = 20_000;
 
-/** The pages of Mandate a page may open: Personal agent, Projects, legacy Home, a thread (a worker in it), a canvas. */
-const MANDATE_PATH = /^\/(?:agent|projects|home|threads\/[A-Za-z0-9_-]+(?:\?worker=[A-Za-z0-9_-]+)?|canvas\/[A-Za-z0-9_-]+)$/;
+/** The pages of Mandate a page may open: Personal agent, Projects, Tasks, legacy Home, a thread (a worker in it), a canvas. */
+const MANDATE_PATH = /^\/(?:agent|projects|home|tasks(?:\/[A-Za-z0-9_-]+)?|threads\/[A-Za-z0-9_-]+(?:\?worker=[A-Za-z0-9_-]+)?|canvas\/[A-Za-z0-9_-]+)$/;
 
 /** The path, when it is one of Mandate's a page may open; null otherwise
  *  (another site, a script URL, a relative path, anything deeper). */

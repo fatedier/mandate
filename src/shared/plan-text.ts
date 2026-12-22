@@ -58,7 +58,8 @@ export function planHeadLines(plan: WorkerPlanDto): string[] {
 
 /** The plan as a model reads it: in the worker's initial context and in
  *  read_plan's result (the reminder shows less: plan-reminder). */
-export function renderPlanText(plan: WorkerPlanDto, opts: { includeHistory?: boolean } = {}): string {
+export function renderPlanText(plan: WorkerPlanDto, opts: { includeHistory?: boolean; readTool?: string } = {}): string {
+  const readTool = opts.readTool ?? "read_plan";
   const history = opts.includeHistory ? plan.goalHistory : [];
   const { current, earlier } = planRounds(plan);
   const countedEarlier = !opts.includeHistory && plan.earlierWork !== undefined
@@ -79,11 +80,11 @@ export function renderPlanText(plan: WorkerPlanDto, opts: { includeHistory?: boo
       // listed, its own older done steps folded as before.
       if (countedEarlier) {
         const { goals, steps } = countedEarlier;
-        lines.push(`  (earlier work: ${goals} goal${goals === 1 ? "" : "s"}, ${steps} step${steps === 1 ? "" : "s"} done; read_plan with includeHistory lists ${steps === 1 ? "it" : "them"})`);
+        lines.push(`  (earlier work: ${goals} goal${goals === 1 ? "" : "s"}, ${steps} step${steps === 1 ? "" : "s"} done; ${readTool} with includeHistory lists ${steps === 1 ? "it" : "them"})`);
       }
       const { shown, earlierDone } = foldSteps(current);
       if (earlierDone > 0) {
-        lines.push(`  (${earlierDone} step${earlierDone === 1 ? "" : "s"} done earlier; read_plan with includeHistory lists ${earlierDone === 1 ? "it" : "them"})`);
+        lines.push(`  (${earlierDone} step${earlierDone === 1 ? "" : "s"} done earlier; ${readTool} with includeHistory lists ${earlierDone === 1 ? "it" : "them"})`);
       }
       lines.push(...shown.map(stepLine));
     }

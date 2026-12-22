@@ -94,7 +94,7 @@ export function setup(opts: ConstructorParameters<typeof ModelCallHost>[0] = {})
 }
 
 export const snapshot = (url: string, model = "fast"): AgentProviderSnapshot => ({
-  provider: "openai-compatible", providerType: "openai-compatible", providerName: "stub", model, apiKey: "k", baseURL: url,
+  provider: "openai-compatible", providerType: "custom", providerName: "stub", model, apiKey: "k", baseURL: url,
   openaiModelApi: "chat", reasoningEffort: "provider-default"
 });
 export const anthropic = (url: string): AgentProviderSnapshot => ({ provider: "anthropic", model: "claude-x", apiKey: "k", baseURL: url, reasoningEffort: "high", supportsReasoning: true });

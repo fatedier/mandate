@@ -53,7 +53,7 @@ export function TopBar() {
             {seg.href ? (
               <NavButton
                 to={seg.href}
-                className={cn("hit relative min-w-0 text-sm text-chrome hover:text-foreground transition-colors pointer-coarse:min-w-11", seg.mono && "font-mono text-xs")}
+                className={cn("hit relative min-w-0 text-sm text-chrome hover:text-foreground transition-colors pointer-coarse:min-w-9", seg.mono && "font-mono text-xs")}
               >
                 {/* Truncated inside: overflow on the button would clip its touch area. */}
                 <span className="block truncate">{seg.label}</span>

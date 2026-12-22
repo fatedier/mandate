@@ -4,6 +4,12 @@ export const API_ROUTES = {
   activityCall: "/api/activity/calls/:id",
   activitySummary: "/api/activity/summary",
   activityFilterOptions: "/api/activity/filter-options",
+  /** GET ?days=&type=&model=: live model health, threads on fallback, and switch/pause history. */
+  activityFailover: "/api/activity/failover",
+  /** GET: currently paused models (pure in-memory read for Overview banner & tab badge). */
+  activityFailoverPauses: "/api/activity/failover/pauses",
+  /** POST { modelRef }: manually clear an active pause cooldown on one model. */
+  activityFailoverResume: "/api/activity/failover/resume",
   /** POST a PresenceReport: where a window is, for where notices go. */
   notificationsPresence: "/api/notifications/presence",
   /** POST {channelId} or {channel}: sends a test notice. */
@@ -82,6 +88,10 @@ export const API_ROUTES = {
   stickyNoteRestore: "/api/sticky-notes/:id/restore",
   /** POST {notes: [{id, version}]}: these notes, as they were then, were shown to the user. */
   stickyNotesSeen: "/api/sticky-notes/seen",
+  /** GET: all saved bookmarks (metadata only); POST: save a bookmark. */
+  bookmarks: "/api/bookmarks",
+  /** GET: bookmark detail including saved reply body; DELETE: remove a bookmark. */
+  bookmarkById: "/api/bookmarks/:id",
   /** GET: the user's secrets, without their values. */
   secrets: "/api/secrets",
   /** PUT {value?, for?, create?}: a secret written; DELETE: removed. */
@@ -124,6 +134,8 @@ export const API_ROUTES = {
   agentPageUpdates: "/api/agent-page/updates",
   /** PATCH {paused} / DELETE: the user pauses, resumes or removes an update. */
   agentPageUpdate: "/api/agent-page/updates/:name",
+  /** GET ?limit=<n>: recent woken & failed duty checks across all active schedules, newest first. */
+  dutyWakes: "/api/schedules/wakes",
   /** GET: a schedule's last checks, newest first. Schedules change through
    *  the personal agent; the owner may only pause, resume or run one now (below). */
   scheduleRuns: "/api/schedules/:id/runs",
@@ -133,6 +145,7 @@ export const API_ROUTES = {
   scheduleRun: "/api/schedules/:id/run",
   /** PUT / DELETE: a duty thread in or out of the owner's sidebar. */
   dutySidebar: "/api/agents/manager/threads/:threadId/sidebar",
+  canvases: "/api/canvases",
   canvasById: "/api/canvas/:id",
   canvasTitles: "/api/canvases/titles",
   canvasMentions: "/api/canvases/mentions",
@@ -180,12 +193,20 @@ export const API_ROUTES = {
   terminal: "/api/terminal",
   /** GET: every tmux session and the pins; POST: a new shell. */
   terminals: "/api/terminals",
+  /** POST raw image bytes: save to a temporary host file and return its local path. */
+  terminalImages: "/api/terminals/images",
   /** POST { paneId, pid }: pin a pane. */
   terminalPins: "/api/terminals/pins",
   /** PUT { pins: [{ paneId, pid }] }: the pins in the order dragged into. */
   terminalPinsOrder: "/api/terminals/pins/order",
   /** DELETE: unpin a pane. */
   terminalPin: "/api/terminals/pins/:paneId",
+  /** GET / POST: list saved tmux snapshots or capture one manually. */
+  terminalSnapshots: "/api/terminals/snapshots",
+  /** POST: rebuild selected tmux sessions/windows from a snapshot (no auto-exec). */
+  terminalSnapshotsRestore: "/api/terminals/snapshots/restore",
+  /** DELETE: dismiss a pane's passive restore hint. */
+  terminalRestoreHint: "/api/terminals/hints/:paneId",
   /** GET: one window's panes and layout, by tmux window id. */
   terminalWindow: "/api/terminals/windows/:windowId",
   tmuxSessions: "/api/tmux/sessions",
@@ -197,20 +218,45 @@ export const API_ROUTES = {
   workerPin: "/api/workers/:id/pin",
   workerPanes: "/api/workers/:id/panes",
   settingsConfig: "/api/settings/config",
+  settingsDecisionCalibration: "/api/settings/decision-calibration",
+  settingsDecisionCalibrationReset: "/api/settings/decision-calibration/reset",
+  settingsPinnedModels: "/api/settings/pinned-models",
   settingsProviders: "/api/settings/providers",
   settingsProvider: "/api/settings/providers/:providerId",
+  settingsProviderOrder: "/api/settings/providers/order",
   setupStatus: "/api/setup/status",
   codexAuthStart: "/api/settings/auth/codex/start",
   codexAuthStatus: "/api/settings/auth/codex/status",
   codexAuthComplete: "/api/settings/auth/codex/complete",
   codexAuthCancel: "/api/settings/auth/codex/cancel",
   codexAuthLogout: "/api/settings/auth/codex/logout",
+  cindyAuthProviders: "/api/settings/auth/cindy/providers",
+  cindyAuthPhoneSend: "/api/settings/auth/cindy/phone/send",
+  cindyAuthPhoneVerify: "/api/settings/auth/cindy/phone/verify",
+  cindyAuthSsoDiscover: "/api/settings/auth/cindy/sso/discover",
+  cindyAuthBrowserStart: "/api/settings/auth/cindy/browser/start",
+  cindyAuthBrowserStatus: "/api/settings/auth/cindy/browser/status",
+  cindyAuthBrowserCancel: "/api/settings/auth/cindy/browser/cancel",
+  cindyAuthSelectAccount: "/api/settings/auth/cindy/select-account",
+  cindyAuthSsoVerify: "/api/settings/auth/cindy/sso/verify",
+  cindyAuthLogout: "/api/settings/auth/cindy/logout",
+  cindyBalance: "/api/settings/cindy/balance",
   settingsProviderModels: "/api/settings/providers/:providerName/models",
   settingsProviderProbeModels: "/api/settings/providers/probe-models",
   settingsProviderCheck: "/api/settings/providers/:providerName/check",
   settingsAcpQuotas: "/api/settings/acp/quotas",
   settingsWebSearchCheck: "/api/settings/web-search/check",
   settingsVoiceCheck: "/api/settings/voice/check",
+  settingsVoicePreview: "/api/settings/voice/preview",
+  settingsVoiceTestWs: "/api/settings/voice/test-ws",
+  settingsMcp: "/api/settings/mcp",
+  settingsMcpServer: "/api/settings/mcp/:id",
+  settingsMcpTest: "/api/settings/mcp/:id/test",
+  settingsMcpOAuthStart: "/api/settings/mcp/:id/oauth/start",
+  settingsMcpOAuthLogout: "/api/settings/mcp/:id/oauth/logout",
+  settingsMcpOAuthStatus: "/api/settings/mcp/oauth/status",
+  settingsMcpOAuthComplete: "/api/settings/mcp/oauth/complete",
+  settingsMcpOAuthCancel: "/api/settings/mcp/oauth/cancel",
   storageStatus: "/api/storage",
   storageCleanup: "/api/storage/cleanup",
   workItems: "/api/work-items",
@@ -256,6 +302,8 @@ export const API_PATHS = {
   agentPageData: (name: string) => `/api/agent-page/data/${encodeURIComponent(name)}`,
   agentPageSource: (name: string) => `/api/agent-page/sources/${encodeURIComponent(name)}`,
   agentPageUpdate: (name: string) => `/api/agent-page/updates/${encodeURIComponent(name)}`,
+  dutyWakes: (opts: { limit?: number } = {}) =>
+    opts.limit !== undefined ? `/api/schedules/wakes?limit=${encodeURIComponent(String(opts.limit))}` : "/api/schedules/wakes",
   scheduleRuns: (id: string) => `/api/schedules/${encodeURIComponent(id)}/runs`,
   schedulePause: (id: string) => `/api/schedules/${encodeURIComponent(id)}/pause`,
   file: (filePath: string, opts: { part?: "start" | "end"; line?: number } = {}) => {
@@ -290,6 +338,8 @@ export const API_PATHS = {
   stickyNoteDone: (id: string) => `/api/sticky-notes/${encodeURIComponent(id)}/done`,
   stickyNoteRestore: (id: string) => `/api/sticky-notes/${encodeURIComponent(id)}/restore`,
   stickyNotesSeen: () => "/api/sticky-notes/seen",
+  bookmarks: () => "/api/bookmarks",
+  bookmarkById: (id: string) => `/api/bookmarks/${encodeURIComponent(id)}`,
   secrets: () => "/api/secrets",
   secret: (name: string) => `/api/secrets/${encodeURIComponent(name)}`,
   secretRequests: (threadId: string) => `/api/secrets/requests?threadId=${encodeURIComponent(threadId)}`,
@@ -320,6 +370,7 @@ export const API_PATHS = {
   workerById: (id: string) => `/api/workers/${encodeURIComponent(id)}`,
   workerPin: (id: string) => `/api/workers/${encodeURIComponent(id)}/pin`,
   terminalPin: (paneId: string) => `/api/terminals/pins/${encodeURIComponent(paneId)}`,
+  terminalRestoreHint: (paneId: string) => `/api/terminals/hints/${encodeURIComponent(paneId)}`,
   workerArchiveCheck: (id: string) => `/api/workers/${encodeURIComponent(id)}/archive-check`,
   workerCanvases: (id: string) => `/api/workers/${encodeURIComponent(id)}/canvases`,
   workerPlan: (id: string) => `/api/workers/${encodeURIComponent(id)}/plan`,
@@ -333,5 +384,10 @@ export const API_PATHS = {
     `/api/settings/providers/${encodeURIComponent(providerName)}/models`,
   settingsProviderCheck: (providerName: string) =>
     `/api/settings/providers/${encodeURIComponent(providerName)}/check`,
+  settingsMcp: () => "/api/settings/mcp",
+  settingsMcpServer: (id: string) => `/api/settings/mcp/${encodeURIComponent(id)}`,
+  settingsMcpTest: (id: string) => `/api/settings/mcp/${encodeURIComponent(id)}/test`,
+  settingsMcpOAuthStart: (id: string) => `/api/settings/mcp/${encodeURIComponent(id)}/oauth/start`,
+  settingsMcpOAuthLogout: (id: string) => `/api/settings/mcp/${encodeURIComponent(id)}/oauth/logout`,
   workItemAcknowledge: (id: string) => `/api/work-items/${encodeURIComponent(id)}/acknowledge`,
 } as const;

@@ -5,7 +5,6 @@ import type {
   PriceCatalogResponse,
   PriceMatchDto,
   PriceMatchResponse,
-  PricingStatusResponse,
   ProviderPricingResponse
 } from "@shared/api/pricing";
 
@@ -36,10 +35,6 @@ export function usePriceMatch(providerName: string, modelId: string): PriceMatch
 export function useProviderPricing(providerName: string | null, version: string): ProviderPricingResponse | null {
   const url = providerName ? `${api.pricingProvider(providerName)}#${encodeURIComponent(version)}` : null;
   return usePricingJson<ProviderPricingResponse>(url);
-}
-
-export function usePricingStatus(): PricingStatusResponse | null {
-  return usePricingJson<PricingStatusResponse>(api.pricingStatus);
 }
 
 export async function searchPriceCatalog(query: string, signal?: AbortSignal): Promise<PriceMatchDto[]> {

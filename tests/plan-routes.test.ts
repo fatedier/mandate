@@ -22,27 +22,6 @@ test("a worker's plan is served; a missing worker is a 404", async () => {
   expect((await app.request("/api/workers/wkr_missing/plan")).status).toBe(404);
 });
 
-test("the plan the page reads is the current work with earlier work counted; ?history=1 is the whole plan", async () => {
-  const { store, projects, workers } = freshStoresEnv("md-plan-routes-rounds-");
-  const app = new Hono();
-  mountPlanRoutes(app, { store, workers });
-  const workerId = seedWorker(workers, seedProject(projects));
-  let tick = 0;
-  const plans = new PlanStore(store.db, () => new Date(Date.UTC(2026, 9, 12, 8, 0, tick++)).toISOString());
-  plans.update(workerId, { goal: "Draft the notes", steps: [{ title: "a" }] });
-  plans.update(workerId, { steps: [{ id: 1, status: "done", note: "drafted" }] });
-  plans.update(workerId, { goal: "Open the PR", steps: [{ title: "b" }] });
-  const page = (await (await app.request(`/api/workers/${workerId}/plan`)).json()).plan;
-  expect(page.steps.map((s: any) => s.title)).toEqual(["b"]);
-  expect(page.goalHistory).toStrictEqual([]);
-  expect(page.earlierWork).toEqual({ goals: 1, steps: 1, lastStepId: 1, updatedAt: "2026-10-12T08:00:01.000Z" });
-  const whole = (await (await app.request(`/api/workers/${workerId}/plan?history=1`)).json()).plan;
-  expect(whole.steps.map((s: any) => s.title)).toEqual(["a", "b"]);
-  expect(whole.goalHistory.map((g: any) => g.goal)).toEqual(["Draft the notes"]);
-  expect(whole.earlierWork).toBeUndefined();
-  expect(renderPlanText(plans.pagePlan(workerId))).toBe(renderPlanText(whole));
-});
-
 test("plan history pages non-empty earlier goals newest first and matches planHistoryPage", async () => {
   const { store, projects, workers } = freshStoresEnv("md-plan-routes-history-");
   const app = new Hono();

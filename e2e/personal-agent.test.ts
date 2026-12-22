@@ -17,18 +17,19 @@ import { waitFor } from "./helpers/wait.js";
 
 /**
  * The personal agent through real turns, the model a stub that answers by
- * whose conversation it is reading: the guide names it; a named worker gets
- * the agent's message straight away, and when it stops the agent is woken by
- * a one-line notice; work that names no worker goes to a thread at once, with
- * no question; what the agent says after a notice, while the user is
- * elsewhere, lights the sidebar row; the agent is told when a thread has
- * stopped, not when its manager's turn ends; what it sent is folded on its
- * card until opened; stopped for a call it kept failing, it is still told
- * when what it follows stops; a question it can answer by looking is answered
- * with a command.
+ * whose conversation it is reading: the guide names it; a request about a
+ * worker goes to its owning thread via `threads` (`send`), and when that
+ * thread stops the agent is woken by a one-line notice; work that names no
+ * worker goes to a thread at once, with no question; what the agent says after
+ * a notice, while the user is elsewhere, lights the sidebar row; the agent is
+ * told when a thread has stopped, not when its manager's turn ends; what it
+ * sent is folded on its card until opened; stopped for a call it kept failing,
+ * it is still told when what it follows stops; a question it can answer by
+ * looking is answered with a command.
  */
 
 const PERSONAL_MARK = "You are the user's personal agent above all of Mandate's threads";
+const MANAGER_MARK = "You are the **Manager** for Mandate";
 let server: RunningServer;
 let stub: ReturnType<typeof Bun.serve>;
 const browser = browserForFile();
@@ -52,17 +53,17 @@ const LONG_BRIEF = Array.from({ length: 60 }, (_, i) => `Part ${i + 1}: write up
 
 /** What the user types, and what the stub's personal agent does about it. */
 const ASKS = [
-  { text: "Tell release to keep the old install script for now and drop it next version.", done: "Sent it to release.",
-    call: () => ({ name: "message_worker", args: { workerId: seeded.workerId, text: "Keep the old install script for now and drop it next version." } }) },
+  { text: "Tell release to keep the old install script for now and drop it next version.", done: "Sent it to Docs overhaul for release.",
+    call: () => ({ name: "threads", args: { action: "send", threadId: seeded.managerId, text: "Keep the old install script for now and drop it next version." } }) },
   { text: "Open a worker and find out if that 15 PR is safe.", done: ASKED,
     call: () => ({ name: "threads", args: { action: "send", threadId: seeded.managerId, text: "Check whether PR 15 is safe to merge." } }) },
-  { text: "Check the install script one more time.", done: "Asked release again.",
-    call: () => ({ name: "message_worker", args: { workerId: seeded.workerId, text: "Keep the old install script; check it one more time." } }) },
+  { text: "Check the install script one more time.", done: "Asked Docs overhaul to check again.",
+    call: () => ({ name: "threads", args: { action: "send", threadId: seeded.managerId, text: "Keep the old install script; check it one more time." } }) },
   // Sent while a worker of that thread is still running (the gate holds it).
   { text: "Have the thread sum up what it found on 15.", done: "Sent that to Docs overhaul too.",
     call: () => ({ name: "threads", args: { action: "send", threadId: seeded.managerId, text: "Sum up PR 15 in three sentences." } }) },
-  { text: "Have release write up the story of the install script.", done: "Asked release to write it up.",
-    call: () => ({ name: "message_worker", args: { workerId: seeded.workerId, text: LONG_BRIEF } }) },
+  { text: "Have release write up the story of the install script.", done: "Asked Docs overhaul to write it up.",
+    call: () => ({ name: "threads", args: { action: "send", threadId: seeded.managerId, text: LONG_BRIEF } }) },
   // A call that fails the same way each time (it names no thread), made again
   // and again: the turn is stopped at the fifth.
   { text: "Read the thread that cannot be read.", done: "", again: true,
@@ -98,10 +99,29 @@ beforeAll(async () => {
         const answered = input.lastIndexOf("function_call_output") > latest.at && !("again" in latest.ask);
         return answered ? respond(`g${calls}`, { text: latest.ask.done }) : respond(`g${calls}`, { call: latest.ask.call() });
       }
-      // The manager's thread first: it also reads what the user told its
-      // worker (a note), so the worker's words are in its input too.
-      if (input.includes("in three sentences")) return respond(`m${calls}`, { text: "Done: the three sentences are above." });
-      if (input.includes("Check whether PR 15")) return respond(`m${calls}`, { text: "On it." });
+      if (all.includes(MANAGER_MARK)) {
+        const lastAsk = (needle: string) => input.lastIndexOf(needle);
+        const sumAt = lastAsk("in three sentences");
+        const prAt = lastAsk("Check whether PR 15");
+        const checkAt = lastAsk("check it one more time");
+        const storyAt = lastAsk("Part 1: write up the story");
+        const firstAt = lastAsk("drop it next version.");
+        const newest = Math.max(sumAt, prAt, checkAt, storyAt, firstAt);
+        if (newest >= 0 && newest === sumAt) return respond(`m${calls}`, { text: "Done: the three sentences are above." });
+        if (newest >= 0 && newest === prAt) return respond(`m${calls}`, { text: "On it." });
+        if (newest >= 0 && newest === storyAt) return respond(`m${calls}`, { text: "Noted." });
+        if (newest >= 0 && newest === checkAt) {
+          const sentWorker = input.lastIndexOf("function_call_output") > checkAt;
+          const workerReplied = input.lastIndexOf("Confirmed: the install script stays.") > checkAt;
+          if (workerReplied) return respond(`m${calls}`, { text: "Confirmed: the install script stays." });
+          if (sentWorker) return respond(`m${calls}`, { text: "Asked release to check it." });
+          return respond(`m${calls}`, {
+            call: { name: "message_worker", args: { workerId: seeded.workerId, message: "Keep the old install script; check it one more time." } }
+          });
+        }
+        if (newest >= 0 && newest === firstAt) return respond(`m${calls}`, { text: "OK, the install script **stays**." });
+        return respond(`m${calls}`, { text: "Noted." });
+      }
       if (input.includes("Keep the old install script")) {
         if (workerGate) await workerGate;
         const said = input.includes("one more time") ? "Confirmed: the install script stays." : "OK, the install script **stays**.";
@@ -239,23 +259,23 @@ function drawnAfter(page: Page, said: string, selector: string, text = ""): Prom
   }, [said, selector, text] as const);
 }
 
-test("a named worker gets the agent's message now; when it stops the agent is woken by a one-line notice, and the worker's chat says via Jarvis", async () => {
+test("a worker request goes to its owning thread via threads (send); when it stops the agent is woken by a one-line notice, and the thread says via Jarvis", async () => {
   const page = await open("/agent");
   try {
     await send(page, "Tell release to keep the old install script for now and drop it next version.");
-    const card = page.locator('[data-slot="handoff-card"]').filter({ hasText: "Sent to release" });
+    const card = page.locator('[data-slot="handoff-card"]').filter({ hasText: "Docs overhaul" }).first();
     await waitFor(card, { timeout: 20_000 });
-    // What the agent told the worker is on its line.
+    // What the agent told the thread is on its line.
     expect((await card.locator('[data-slot="handoff-first"]').innerText()).trim()).toBe("Keep the old install script for now and drop it next version.");
-    await waitFor(page.getByText("Sent it to release.").last(), { timeout: 20_000 });
-    // The worker answered and stopped: that woke the agent, which
+    await waitFor(page.getByText("Sent it to Docs overhaul for release.").last(), { timeout: 20_000 });
+    // The thread answered and stopped: that woke the agent, which
     // has a turn of its own after it.
     await waitFor(page.getByText(HEARD).first(), { timeout: 30_000 });
     // Wait for the streaming reply to settle into the committed assistant row
     // (which absorbs the standalone trigger notice into AssistantReplyGroup).
     await page.waitForFunction(() => document.querySelector('[data-slot="streaming-reply"]') === null, null, { timeout: 15_000 });
     // The notice that woke it is one line over its words: who stopped, and how.
-    const noticeLine = page.locator('[data-slot="provenance-label"]').filter({ hasText: /^release · / }).first();
+    const noticeLine = page.locator('[data-slot="provenance-label"]').filter({ hasText: /^Docs overhaul · / }).first();
     await waitFor(noticeLine, { timeout: 15_000 });
     await settle(page);
     expect(await page.locator('[data-slot="user-bubble"]').filter({ hasText: "[Thread notice]" }).count()).toBe(0);
@@ -263,20 +283,19 @@ test("a named worker gets the agent's message now; when it stops the agent is wo
     const heard = page.getByText(HEARD).first();
     expect(await above(noticeLine, heard)).toBe(true);
     expect(await above(card, noticeLine)).toBe(true);
-    expect(await above(page.getByText("Sent it to release.").last(), noticeLine)).toBe(true);
-    // What the worker said is not drawn in the conversation: the agent has read it.
+    expect(await above(page.getByText("Sent it to Docs overhaul for release.").last(), noticeLine)).toBe(true);
+    // What the thread said is not drawn in the conversation: the agent has read it.
     expect(await page.locator('[data-slot="handoff-outcome"]').count()).toBe(0);
     expect(await page.getByText("the install script stays.").count()).toBe(0);
-    // The line's name opens what was sent, with the way to the worker's chat,
-    // in the panel of the thread that owns it.
-    const workerChat = `/threads/${seeded.managerId}?worker=${seeded.workerId}&tab=chat`;
+    // The line's name opens what was sent, with the way to the owning thread.
+    const threadPath = `/threads/${seeded.managerId}`;
     await card.locator('[data-slot="handoff-target"]').click();
     const sentBox = page.locator('[data-slot="handoff-peek"]');
     expect((await sentBox.locator('[data-slot="handoff-peek-body"]').innerText()).trim()).toBe("Keep the old install script for now and drop it next version.");
-    expect(await sentBox.locator('[data-slot="handoff-open"]').getAttribute("data-nav-to")).toBe(workerChat);
+    expect(await sentBox.locator('[data-slot="handoff-open"]').getAttribute("data-nav-to")).toBe(threadPath);
     await page.keyboard.press("Escape");
     await waitFor(sentBox, { state: "detached" });
-    // The worker's name on the notice opens it in place, as the worker wrote it, and the page stays.
+    // The thread's name on the notice opens its reply in place, and the page stays.
     await noticeLine.locator('[data-slot="notice-name"]').click();
     const said = page.locator('[data-slot="thread-reply"]');
     await waitFor(said);
@@ -285,20 +304,14 @@ test("a named worker gets the agent's message now; when it stops the agent is wo
     expect(new URL(page.url()).pathname).toBe("/agent");
     // Its button leads there too.
     const go = said.locator('[data-slot="thread-reply-go"]');
-    expect([(await go.innerText()).trim(), await go.getAttribute("data-nav-to")]).toEqual(["Open worker", workerChat]);
-    // The worker's own chat (a planning worker opens on Plan without the tab):
-    // the message, labelled as passed on, and the worker's answer.
+    expect([(await go.innerText()).trim(), await go.getAttribute("data-nav-to")]).toEqual(["Open thread", threadPath]);
     await go.click();
-    await page.waitForURL((url) => url.pathname === `/threads/${seeded.managerId}`);
-    // The owner thread's own chat sits beside it: the worker's is the panel's.
-    const panel = page.locator('[data-slot="worker-panel"]');
-    await waitFor(panel.locator(`[data-worker-tab="${seeded.workerId}"][aria-selected="true"]`), { timeout: 15_000 });
-    await waitFor(panel.getByPlaceholder("Message the worker…"), { timeout: 15_000 });
-    const relayed = panel.locator('[data-slot="user-bubble"]').filter({ hasText: "Keep the old install script for now and drop it next version." });
+    await page.waitForURL((url) => url.pathname === threadPath);
+    const relayed = page.locator('[data-slot="user-bubble"]').filter({ hasText: /^Keep the old install script for now and drop it next version\.$/ });
     await waitFor(relayed.first(), { timeout: 15_000 });
     expect((await relayed.first().innerText()).trim()).toBe("Keep the old install script for now and drop it next version.");
-    await waitFor(panel.locator('[data-slot="relay-label"]').filter({ hasText: "via Jarvis" }).first(), { timeout: 15_000 });
-    await waitFor(panel.getByText("stays").first(), { timeout: 15_000 });
+    await waitFor(page.locator('[data-slot="relay-label"]').filter({ hasText: "via Jarvis" }).first(), { timeout: 15_000 });
+    await waitFor(page.getByText("stays").first(), { timeout: 15_000 });
   } finally {
     await page.close();
   }
@@ -345,21 +358,21 @@ test("what the agent says after a notice, while the user is elsewhere, lights th
   const page = await open("/agent");
   const dot = page.locator('[data-slot="personal-agent-unread"]');
   try {
-    const sentCards = page.locator('[data-slot="handoff-card"]').filter({ hasText: "Sent to release" });
+    const sentCards = page.locator('[data-slot="handoff-card"]').filter({ hasText: "Docs overhaul" });
     await waitFor(sentCards.first(), { timeout: 20_000 });
     const before = await sentCards.count();
     await send(page, "Check the install script one more time.");
     await page.waitForFunction(
-      (n) => [...document.querySelectorAll('[data-slot="handoff-card"]')].filter((el) => el.textContent?.includes("Sent to release")).length > n,
+      (n) => [...document.querySelectorAll('[data-slot="handoff-card"]')].filter((el) => el.textContent?.includes("Docs overhaul")).length > n,
       before, { timeout: 20_000 }
     );
     // The agent's own answer, stored and marked seen here before leaving: the
-    // dot later can only be what follows the worker's reply.
-    await waitFor(page.getByText("Asked release again."), { timeout: 20_000 });
+    // dot later can only be what follows the thread's reply.
+    await waitFor(page.getByText("Asked Docs overhaul to check again."), { timeout: 20_000 });
     await waitUntil(async () => {
       const agent = await serverAgent();
       const thread = await (await fetch(`${server.baseUrl}/api/agents/threads/${agent.threadId}`)).json() as { messages: Array<{ seq: number; content: { text?: string } }> };
-      const answer = thread.messages.find((m) => m.content.text === "Asked release again.");
+      const answer = thread.messages.find((m) => m.content.text === "Asked Docs overhaul to check again.");
       return answer !== undefined && agent.lastVisibleSeq >= answer.seq && !agent.unread;
     }, { timeout: 15_000, interval: 200, label: "the agent's answer was stored and marked seen" });
     await page.goto(`${server.baseUrl}/projects`);
@@ -374,7 +387,7 @@ test("what the agent says after a notice, while the user is elsewhere, lights th
     await waitFor(heard, { timeout: 15_000 });
     await page.waitForFunction(() => document.querySelector('[data-slot="streaming-reply"]') === null, null, { timeout: 15_000 });
     await settle(page);
-    expect(await above(page.getByText("Asked release again.").last(), heard)).toBe(true);
+    expect(await above(page.getByText("Asked Docs overhaul to check again.").last(), heard)).toBe(true);
     // Recorded, not only hidden here: the server says so, and a reload keeps it clear.
     await waitUntil(async () => !(await serverUnread()), { timeout: 15_000, interval: 200, label: "the server recorded the seen mark" });
     await page.reload();
@@ -408,10 +421,21 @@ test("the agent is not told when the manager's turn ends while a worker still ru
     // below is for a message after this point.
     const { threadId: personalThreadId } = await serverAgent();
     const startSeq = Math.max(0, ...(await agentMessages()).map((m) => m.seq));
-    // A worker of the thread starts and is held.
+    const managerBefore = await (await fetch(`${server.baseUrl}/api/agents/threads/${seeded.managerId}`)).json() as { messages: StoredMessage[] };
+    const managerStartSeq = Math.max(0, ...managerBefore.messages.map((m) => m.seq));
+    // A worker of the thread starts (via its manager) and is held.
     await send(page, "Check the install script one more time.");
-    await waitUntil(async () => (await agentMessages()).some((m) => m.seq > startSeq && m.content.text === "Asked release again."),
-      { timeout: 20_000, label: "the agent asked the worker again" });
+    await waitUntil(async () => (await agentMessages()).some((m) => m.seq > startSeq && m.content.text === "Asked Docs overhaul to check again."),
+      { timeout: 20_000, label: "the agent asked the thread again" });
+    // Wait until the manager has dispatched the worker and finished its own turn
+    // (leaving the worker running behind workerGate).
+    await waitUntil(async () => {
+      const thread = await (await fetch(`${server.baseUrl}/api/agents/threads/${seeded.managerId}`)).json() as {
+        activeWake: { wakeId: string } | null;
+        messages: StoredMessage[];
+      };
+      return thread.activeWake === null && thread.messages.some((m) => m.seq > managerStartSeq && m.content.text === "Asked release to check it.");
+    }, { timeout: 30_000, label: "the manager dispatched the worker and ended its turn" });
     // Work goes to the thread; its manager answers and its turn ends.
     await send(page, "Have the thread sum up what it found on 15.");
     await waitFor(page.getByText("Sent that to Docs overhaul too."), { timeout: 20_000 });
@@ -459,13 +483,13 @@ test("what it sent is one line; its name opens all of it in a box, and the conve
     await send(page, "Have release write up the story of the install script.");
     const card = page.locator('[data-slot="handoff-card"]').filter({ hasText: "Part 1:" });
     await waitFor(card, { timeout: 30_000 });
-    // The worker has answered and the agent has spoken after its notice:
+    // The thread has answered and the agent has spoken after its notice:
     // nothing more is on its way to move the page.
     await waitUntil(async () => {
       const messages = await agentMessages();
-      const notice = messages.find((m) => m.seq > startSeq && noticeFor(m) === "worker:release");
+      const notice = messages.find((m) => m.seq > startSeq && noticeFor(m) === "thread:Docs overhaul");
       return notice !== undefined && messages.some((m) => m.seq > notice.seq && m.role === "assistant" && m.content.text === HEARD);
-    }, { timeout: 30_000, interval: 200, label: "the agent spoke after the worker's notice" });
+    }, { timeout: 30_000, interval: 200, label: "the agent spoke after the thread's notice" });
     // And the page has drawn it, last, and stopped moving.
     await page.waitForFunction((heard) => {
       const rows = document.querySelectorAll('[data-slot="transcript-row"]');
@@ -516,10 +540,10 @@ test("stopped for a call it kept failing, the agent is still told when what it f
   try {
     await waitFor(page.getByPlaceholder("Ask about any thread or worker, or tell one what to do"));
     const startSeq = Math.max(0, ...(await agentMessages()).map((m) => m.seq));
-    // It follows a worker, which is held at work.
+    // It follows a thread whose worker is held at work.
     await send(page, "Check the install script one more time.");
-    await waitUntil(async () => (await agentMessages()).some((m) => m.seq > startSeq && m.content.text === "Asked release again."),
-      { timeout: 20_000, label: "the agent asked the worker again" });
+    await waitUntil(async () => (await agentMessages()).some((m) => m.seq > startSeq && m.content.text === "Asked Docs overhaul to check again."),
+      { timeout: 20_000, label: "the agent asked the thread again" });
     // Then a turn in which it makes one failing call until it is stopped.
     const stops = page.locator('[data-slot="wake-failure"][data-status="stuck"]');
     const stopsBefore = await stops.count();
@@ -527,15 +551,15 @@ test("stopped for a call it kept failing, the agent is still told when what it f
     await waitUntil(async () => (await stops.count()) > stopsBefore, { timeout: 30_000, label: "the turn was stopped" });
     expect(await stops.last().innerText()).toContain("threads failed 5 times in a row");
     const stoppedSeq = Math.max(0, ...(await agentMessages()).map((m) => m.seq));
-    const notices = page.locator('[data-slot="provenance-label"]').filter({ hasText: "release · " });
+    const notices = page.locator('[data-slot="provenance-label"]').filter({ hasText: "Docs overhaul · " });
     const noticesBefore = await notices.count();
-    // The worker stops. The agent is told, and speaks.
+    // The worker stops, so the thread stops. The agent is told, and speaks.
     release();
     await waitUntil(async () => {
       const messages = await agentMessages();
-      const notice = messages.find((m) => m.seq > stoppedSeq && noticeFor(m) === "worker:release");
+      const notice = messages.find((m) => m.seq > stoppedSeq && noticeFor(m) === "thread:Docs overhaul");
       return notice !== undefined && messages.some((m) => m.seq > notice.seq && m.role === "assistant" && m.content.text === HEARD);
-    }, { timeout: 30_000, label: "the agent, stopped before, spoke after the worker's notice" });
+    }, { timeout: 30_000, label: "the agent, stopped before, spoke after the thread's notice" });
     await waitUntil(async () => (await notices.count()) > noticesBefore, { timeout: 15_000, interval: 200, label: "the notice's line is on the page" });
   } finally {
     release();
@@ -563,8 +587,8 @@ test("a question it can answer by looking is answered with a command, and no han
     await waitFor(page.locator('[data-slot="tool-run-line"]').filter({ hasText: "Print a marker" }), { timeout: 10_000 });
     // What the provider was offered: the shell, read, and
     // write and edit for its own directory; none of the tools that run workers.
-    for (const offered of ["bash", "read", "write", "edit", "alarms"]) expect([offered, personalTools.includes(offered)]).toEqual([offered, true]);
-    for (const kept of ["create_worker", "archive_worker"]) expect([kept, personalTools.includes(kept)]).toEqual([kept, false]);
+    for (const offered of ["bash", "read", "write", "edit", "alarms", "threads", "workers"]) expect([offered, personalTools.includes(offered)]).toEqual([offered, true]);
+    for (const kept of ["message_worker", "waiting_on_you", "await_stop", "read_plan", "create_worker", "archive_worker"]) expect([kept, personalTools.includes(kept)]).toEqual([kept, false]);
   } finally {
     await page.close();
   }

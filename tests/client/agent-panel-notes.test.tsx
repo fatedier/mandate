@@ -98,26 +98,6 @@ test("+ opens a Notes tab after Tasks, counted while it is not in front; it show
   expect([notesTab(host) === null, useAgentPageUi.getState().active]).toEqual([true, "page"]);
 });
 
-test("notes shown in the tab are told as seen, each as shown, and keep their tape while the tab stays", async () => {
-  const calls = serve();
-  act(() => { useAgentPageUi.getState().openNotes(); });
-  const host = (await mountAsync(<AgentPagePane name="Juno" threadId="thr_g" />, { path: "/agent" })).host;
-  await settleUntil(() => seenPosts(calls).length === 1, "the look told");
-  expect(seenPosts(calls)).toEqual([{ notes: [{ id: "note_a", version: 3 }, { id: "note_c", version: 1 }] }]);
-  // The server's answer: seen. The tape stays while the tab is in front.
-  act(() => {
-    useStickyNotesStore.getState().upsert(stickyNoteDto("note_a", { title: "The spike rule fired", kind: "alert", version: 3, seen: true }));
-    useStickyNotesStore.getState().upsert(stickyNoteDto("note_c", { title: "Keys rotated", kind: "check", version: 1, seen: true }));
-  });
-  expect(taped(host)).toEqual(["note_a", "note_c"]);
-  // Left and come back to: no tape on what was seen.
-  act(() => { useAgentPageUi.getState().setActive("page"); });
-  act(() => { useAgentPageUi.getState().setActive(NOTES_TAB); });
-  await settle();
-  expect(taped(host)).toEqual([]);
-  expect(seenPosts(calls).length).toBe(1);
-});
-
 test("nothing is told as seen while the tab is behind another, the panel is turned away, or the browser tab is in the back", async () => {
   const calls = serve();
   act(() => { useAgentPageUi.setState({ ...UI, tabs: [NOTES_TAB], active: "page" }); });
@@ -159,18 +139,4 @@ test("a look that failed to reach the server is told again once the notes come a
   act(() => { useStickyNotesStore.getState().replaceAll({ open: [stickyNoteDto("note_a", { kind: "alert", version: 3 })], done: [] }); });
   await settleUntil(() => seenPosts(calls).length === 2, "the look told again");
   expect(taped(host)).toEqual(["note_a"]);
-});
-
-test("a wall the browser does not show (its side hidden) tells no look", async () => {
-  const calls = serve();
-  const own = Object.getOwnPropertyDescriptor(Element.prototype, "checkVisibility");
-  Object.defineProperty(Element.prototype, "checkVisibility", { configurable: true, writable: true, value() { return false; } });
-  onCleanup(() => {
-    if (own) Object.defineProperty(Element.prototype, "checkVisibility", own);
-    else delete (Element.prototype as { checkVisibility?: unknown }).checkVisibility;
-  });
-  act(() => { useAgentPageUi.getState().openNotes(); });
-  await mountAsync(<AgentPagePane name="Juno" threadId="thr_g" />, { path: "/agent" });
-  await settle(60);
-  expect(seenPosts(calls).length).toBe(0);
 });

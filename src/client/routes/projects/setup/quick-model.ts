@@ -12,10 +12,12 @@ import {
   parseAcpArgs,
   parseAcpEnv,
   providerProxyModeOf,
+  providerSupportsOrganizationId,
   reconcileAgyAppDataDirArgs,
   type AcpPreset,
   type AcpProviderConfig,
   type ModelCapabilitySettings,
+  type ModelProtocol,
   type ProviderSettings,
   type ProviderSettingsUpdate,
   type ProviderType,
@@ -38,18 +40,22 @@ export function categoryForProviderType(providerType: ProviderType): SetupProvid
 
 export function defaultDisplayName(providerType: ProviderType, acpPreset: AcpPreset = "codex"): string {
   switch (providerType) {
-    case "anthropic":
-      return "Anthropic";
     case "openai":
       return "OpenAI";
     case "google":
       return "Gemini";
     case "kilo":
       return "Kilo";
-    case "openai-compatible":
-      return "OpenAI compatible";
+    case "opencode-go":
+      return "OpenCode Go";
+    case "opencode":
+      return "OpenCode Console";
+    case "custom":
+      return "Custom API";
     case "codex":
       return "ChatGPT";
+    case "cindy":
+      return "Cindy";
     case "acp":
       switch (acpPreset) {
         case "codex":
@@ -76,8 +82,10 @@ export function blankQuickModelForm(
     displayName: defaultDisplayName(providerType, acpPreset),
     providerType,
     model: "",
+    protocol: providerType === "custom" ? "chat" : "responses",
+    protocolTouched: false,
     baseURL:
-      providerType === "codex" || providerType === "acp"
+      providerType === "codex" || providerType === "cindy" || providerType === "acp"
         ? ""
         : PROVIDER_BASE_URL_DEFAULTS[providerType].baseURL,
     organizationId: "",
@@ -100,13 +108,15 @@ export function quickModelFormFromConfig(
   config: SettingsConfigPayload,
   preferredProviderId?: string
 ): QuickModelForm {
-  const providerIds = Object.keys(config.models.providers);
+  const isOnboardingSupported = (id: string) =>
+    Object.hasOwn(config.models.providers, id) && config.models.providers[id]?.type !== "cindy";
+  const providerIds = Object.keys(config.models.providers).filter(isOnboardingSupported);
   if (!preferredProviderId && providerIds.length === 0) {
-    return blankQuickModelForm("anthropic");
+    return blankQuickModelForm("openai");
   }
   const defaultRef = splitModelRef(config.models.default.model);
   const defaultProviderId =
-    defaultRef.providerId && Object.hasOwn(config.models.providers, defaultRef.providerId)
+    defaultRef.providerId && isOnboardingSupported(defaultRef.providerId)
       ? defaultRef.providerId
       : "";
   const chosenId =
@@ -116,21 +126,29 @@ export function quickModelFormFromConfig(
     "";
   const provider = chosenId ? config.models.providers[chosenId] : undefined;
   if (!provider) {
-    return blankQuickModelForm("anthropic");
+    return blankQuickModelForm("openai");
   }
   const providerType = provider.type;
   const acpPreset: AcpPreset = provider.acp?.preset ?? "custom";
   const acpDefaults = providerType === "acp" ? defaultAcpConfigForPreset(acpPreset) : null;
+  const selectedModel = defaultRef.providerId === chosenId ? defaultRef.model : (provider.models[0]?.id ?? "");
+  // Existing custom providers implicitly speak Responses when a
+  // model omits `protocol` (including uncatalogued default routes with models: []).
+  const savedProtocol: ModelProtocol = providerType === "custom"
+    ? (existingProtocol(provider, providerType, selectedModel) ?? "responses")
+    : "responses";
   return {
     providerId: chosenId,
     displayName: provider.name?.trim() || chosenId,
     providerType,
-    model: defaultRef.providerId === chosenId ? defaultRef.model : (provider.models[0]?.id ?? ""),
+    model: selectedModel,
+    protocol: savedProtocol,
+    protocolTouched: false,
     baseURL:
-      providerType === "codex" || providerType === "acp"
+      providerType === "codex" || providerType === "cindy" || providerType === "acp"
         ? ""
         : (provider.baseURL || PROVIDER_BASE_URL_DEFAULTS[providerType].baseURL),
-    organizationId: providerType === "kilo" ? (provider.organizationId ?? "") : "",
+    organizationId: providerSupportsOrganizationId(providerType) ? (provider.organizationId ?? "") : "",
     apiKey: "",
     proxyMode: providerType === "acp" ? "system" : providerProxyModeOf(provider.proxy),
     proxy: providerType === "acp" || provider.proxy === PROVIDER_PROXY_DIRECT ? "" : (provider.proxy ?? ""),
@@ -196,9 +214,13 @@ export function buildCreateQuickProviderRequest(
 ): CreateProviderRequest {
   const model = form.model.trim();
   const displayName = form.displayName.trim() || defaultDisplayName(form.providerType, form.acpPreset);
-  const models = form.providerType === "codex"
+  const models = form.providerType === "codex" || form.providerType === "cindy"
     ? planModelCapabilities(undefined, model, form.planModels ?? [])
-    : buildModelCapabilities(model, undefined, catalogModel);
+    : buildModelCapabilities(
+        model,
+        form.providerType === "custom" ? storedModelProtocol(form.protocol) : undefined,
+        catalogModel
+      );
 
   const base: CreateProviderRequest = {
     name: displayName,
@@ -208,6 +230,12 @@ export function buildCreateQuickProviderRequest(
 
   if (form.providerType === "codex") {
     base.serviceTier = "";
+    const proxy = resolveQuickProviderProxy(form);
+    if (proxy !== undefined) base.proxy = proxy;
+    return base;
+  }
+
+  if (form.providerType === "cindy") {
     const proxy = resolveQuickProviderProxy(form);
     if (proxy !== undefined) base.proxy = proxy;
     return base;
@@ -224,7 +252,7 @@ export function buildCreateQuickProviderRequest(
   base.apiKey = form.apiKey;
   base.clearApiKey = false;
   base.baseURL = form.baseURL.trim();
-  if (form.providerType === "kilo") {
+  if (providerSupportsOrganizationId(form.providerType)) {
     base.organizationId = form.organizationId.trim();
   }
   const proxy = resolveQuickProviderProxy(form);
@@ -243,9 +271,16 @@ export function buildUpdateQuickProviderRequest(
     : undefined;
   const model = form.model.trim();
   const displayName = form.displayName.trim() || defaultDisplayName(form.providerType, form.acpPreset);
-  const models = form.providerType === "codex"
+  const models = form.providerType === "codex" || form.providerType === "cindy"
     ? planModelCapabilities(currentProvider, model, form.planModels ?? [])
-    : mergeModelCapabilities(currentProvider, form.providerType, model, catalogModel);
+    : mergeModelCapabilities(
+        currentProvider,
+        form.providerType,
+        model,
+        catalogModel,
+        form.providerType === "custom" ? form.protocol : undefined,
+        Boolean(form.protocolTouched)
+      );
 
   const patch: UpdateProviderRequest = {
     name: displayName,
@@ -256,6 +291,12 @@ export function buildUpdateQuickProviderRequest(
   if (form.providerType === "codex") {
     patch.serviceTier =
       currentProvider?.type === "codex" ? codexServiceTierForUpdate(currentProvider.serviceTier) : "";
+    const proxy = resolveQuickProviderProxy(form, currentProvider);
+    if (proxy !== undefined) patch.proxy = proxy;
+    return patch;
+  }
+
+  if (form.providerType === "cindy") {
     const proxy = resolveQuickProviderProxy(form, currentProvider);
     if (proxy !== undefined) patch.proxy = proxy;
     return patch;
@@ -275,7 +316,7 @@ export function buildUpdateQuickProviderRequest(
   patch.apiKey = form.apiKey;
   patch.clearApiKey = false;
   patch.baseURL = form.baseURL.trim();
-  if (form.providerType === "kilo") {
+  if (providerSupportsOrganizationId(form.providerType)) {
     patch.organizationId = form.organizationId.trim();
   }
   const proxy = resolveQuickProviderProxy(form, currentProvider);
@@ -284,7 +325,7 @@ export function buildUpdateQuickProviderRequest(
 }
 
 /** Sets `models.default.model` without adding per-role agent overrides so
- *  personal, manager, worker, dream, skillReview, and extraction inherit it. */
+ *  personal, manager, worker, dream, and extraction inherit it. */
 export function buildDefaultModelPatch(
   config: SettingsConfigPayload,
   providerId: string,
@@ -327,10 +368,10 @@ export function validateQuickModelForm(
     return "";
   }
 
-  if (form.providerType === "openai-compatible" && !form.baseURL.trim()) {
+  if (form.providerType === "custom" && !form.baseURL.trim()) {
     return "Base URL is required.";
   }
-  if (form.providerType !== "codex" && !opts.apiKeyConfigured && !form.apiKey.trim()) {
+  if (form.providerType !== "codex" && form.providerType !== "cindy" && !opts.apiKeyConfigured && !form.apiKey.trim()) {
     return "API key is required.";
   }
   const proxyError = validateProviderProxyInput(form.proxyMode, form.proxy);
@@ -367,15 +408,29 @@ function buildModelCapabilities(
   ];
 }
 
+function storedModelProtocol(protocol: ModelProtocol): ModelCapabilitySettings["protocol"] {
+  return protocol === "responses" ? undefined : protocol;
+}
+
 function mergeModelCapabilities(
   current: ProviderSettings | undefined,
   providerType: ProviderType,
   model: string,
-  catalogModel?: ProviderModelCatalogItem
+  catalogModel?: ProviderModelCatalogItem,
+  explicitProtocol?: ModelProtocol,
+  protocolTouched = false
 ): ModelCapabilitySettings[] {
   const id = model.trim();
+  const existingEntry = current?.type === providerType
+    ? current.models.find((entry) => entry.id === id)
+    : undefined;
   const kept = current?.type === providerType ? current.models.filter((entry) => entry.id !== id) : [];
-  const next = buildModelCapabilities(id, existingProtocol(current, providerType, id), catalogModel);
+  const resolvedProtocol = existingEntry && !protocolTouched
+    ? existingEntry.protocol
+    : explicitProtocol !== undefined
+      ? storedModelProtocol(explicitProtocol)
+      : existingEntry?.protocol;
+  const next = buildModelCapabilities(id, resolvedProtocol, catalogModel);
   // Put the selected default model first so any auto-selection stays consistent.
   return [...next, ...kept];
 }
@@ -387,7 +442,7 @@ function planModelCapabilities(
   model: string,
   listed: readonly string[]
 ): ModelCapabilitySettings[] {
-  const kept = current?.type === "codex" ? current.models : [];
+  const kept = current?.type === "codex" || current?.type === "cindy" ? current.models : [];
   const have = new Set(kept.map((entry) => entry.id));
   const added: ModelCapabilitySettings[] = [];
   for (const raw of [model, ...listed]) {

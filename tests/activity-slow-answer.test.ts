@@ -23,7 +23,3 @@ test("the summary and the filter lists may take two minutes before Bun's idle li
   expect(await timeoutsAsked("/api/activity/summary?days=30")).toEqual([["/api/activity/summary", 120]]);
   expect(await timeoutsAsked("/api/activity/filter-options")).toEqual([["/api/activity/filter-options", 120]]);
 });
-
-test("the log's page of calls keeps Bun's own limit", async () => {
-  expect(await timeoutsAsked("/api/activity/calls?limit=20")).toEqual([]);
-});

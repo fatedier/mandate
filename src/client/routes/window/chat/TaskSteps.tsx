@@ -1,5 +1,6 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode, type Ref } from "react";
+import { lazy, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode, type Ref } from "react";
 import { Fold } from "@/components/Fold";
+import { LazyBoundary } from "@/components/LazyBoundary";
 import { CheckCircle2, ChevronLeft, ChevronRight, CircleAlert, CircleDashed, Square, X } from "lucide-react";
 import { toast } from "sonner";
 import type { BackgroundTaskDto } from "@shared/api-contracts";
@@ -18,7 +19,9 @@ import { formatByteSize, formatElapsedClock } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useBackgroundTasksStore, useTaskDetail } from "@/store/background-tasks";
 import { markdownToText } from "@/lib/markdown-text";
-import { ToolCallDetails } from "./ToolCallDetails";
+const ToolCallDetails = lazy(() =>
+  import("./ToolCallDetails").then((m) => ({ default: m.ToolCallDetails }))
+);
 import { ToolCallRows, ToolCallSheetRows } from "./ToolRun";
 import { WorkingGlyph } from "./WorkingIndicator";
 import { useTaskStep } from "./useTaskStep";
@@ -82,7 +85,7 @@ export function StopTaskButton({ task, variant }: { task: BackgroundTaskDto; var
   };
   if (variant === "text") {
     return (
-      <Button variant="ghost" size="sm" data-slot="task-stop" aria-label={label} disabled={stopping} onClick={() => void onClick()} className="h-7 shrink-0 gap-1.5 px-2 text-xs text-chrome hover:text-foreground pointer-coarse:h-11">
+      <Button variant="ghost" size="sm" data-slot="task-stop" aria-label={label} disabled={stopping} onClick={() => void onClick()} className="h-7 shrink-0 gap-1.5 px-2 text-xs text-chrome hover:text-foreground">
         <Square className="size-3 fill-current" />
         Stop
       </Button>
@@ -97,7 +100,7 @@ export function StopTaskButton({ task, variant }: { task: BackgroundTaskDto; var
       title="Stop"
       disabled={stopping}
       onClick={() => void onClick()}
-      className={cn("shrink-0 text-chrome hover:text-foreground", variant === "sheet" ? "size-11" : "size-6 pointer-coarse:size-11")}
+      className={cn("shrink-0 text-chrome hover:text-foreground", variant === "sheet" ? "size-9" : "size-6 pointer-coarse:size-8")}
     >
       <Square className={cn("fill-current", variant === "sheet" ? "size-4" : "size-3")} />
     </Button>
@@ -202,7 +205,7 @@ export function TaskSteps({ task, onBack, close }: TaskStepsProps) {
       {back ? (
         sheet
           ? <button type="button" aria-label={back.label} onClick={back.go} className={SHEET_BUTTON}><ChevronLeft className="size-5" /></button>
-          : <Button variant="ghost" size="icon" aria-label={back.label} onClick={back.go} className="size-7 shrink-0 pointer-coarse:size-11"><ChevronLeft className="size-4" /></Button>
+          : <Button variant="ghost" size="icon" aria-label={back.label} onClick={back.go} className="size-7 shrink-0"><ChevronLeft className="size-4" /></Button>
       ) : sheet && <span aria-hidden className="size-11 shrink-0" />}
       {sheet && close && <span aria-hidden className="size-11 shrink-0" />}
       <div className={cn("flex min-w-0 flex-1 flex-col", sheet && "items-center")}>
@@ -231,7 +234,9 @@ export function TaskSteps({ task, onBack, close }: TaskStepsProps) {
     );
   }
   const body = shownStep ? (
-    <ToolCallDetails row={shownStep} className="px-2 pb-2" layout="sheet" />
+    <LazyBoundary resetKey={shownStep.call.toolCallId}>
+      <ToolCallDetails row={shownStep} className="px-2 pb-2" layout="sheet" />
+    </LazyBoundary>
   ) : (
     <>
       <section data-slot="task-brief" className={cn("flex flex-col gap-1", inset)}>
@@ -346,7 +351,7 @@ function CommandBody({ task, detail, error, refreshError, retry, className }: {
         <section data-slot="task-output" className={cn("flex flex-col gap-1", className)}>
           <span className={SECTION_HEAD}>Output</span>
           {output
-            ? <pre data-slot="task-output-text" className="max-h-[320px] overflow-auto whitespace-pre rounded-md border border-border-soft bg-panel px-2.5 py-2 font-mono text-xs leading-[1.5] text-muted-foreground">{output}</pre>
+            ? <pre data-slot="task-output-text" className="scrollbar-drag max-h-[320px] overflow-auto whitespace-pre rounded-md border border-border-soft bg-panel px-2.5 py-2 font-mono text-xs leading-[1.5] text-muted-foreground">{output}</pre>
             : <p data-slot="task-output-empty" className="text-xs text-faint">No output yet.</p>}
           {note && <p data-slot="task-output-note" className="text-2xs text-faint [overflow-wrap:anywhere]">{note}</p>}
           {refreshError && <p data-slot="task-output-error" className="text-2xs text-destructive [overflow-wrap:anywhere]">{`Couldn't load its output. ${refreshError}`}</p>}

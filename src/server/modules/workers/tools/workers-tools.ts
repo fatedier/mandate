@@ -21,24 +21,24 @@ import type { TmuxSnapshot } from "../../../platform/tmux/tmux-types.js";
 import type { TmuxClient } from "../../../platform/tmux/tmux.js";
 import type { GitClient } from "../../../platform/git/git.js";
 import type { TaskListItem } from "../../../runtime/task-list.js";
+import { renderPlanText } from "../../../../shared/plan-text.js";
+import type { PlanStore } from "../../plans/plan-store.js";
 import { readerCut, serializeMessageForAgent } from "./worker-thread-format.js";
 import { readOnlyWorkersParams, workersParams } from "./workers-tools-schema.js";
 
 const FULL_DESCRIPTION = [
   "Inspect and manage workers across projects. Actions:",
-  "- list: list active workers across all threads (optional `projectId`). Each shows the thread that owns it; you direct only your own (`yours: true`).",
-  "- status: get the current analyzer status, active panes, and running background tasks for a worker (`workerId`).",
-  "- read: read compact summaries of the last N active messages in a worker's thread (`workerId`, optional `limit`: default 10, max 50).",
-  "- create: create a new worker inside a project (`projectId`, `name`, `mode`, optional `branch`, `baseRef`, `worktreePath`). For `new-branch-new-worktree`, pass `baseRef` when the user specifies which branch/tag/commit to branch from; otherwise the backend resolves a default base.",
-  "- archive: archive a finished worker (`workerId`, optional cleanup flags & `confirmedByUser`) — hide it from active work and release its tmux window, worktree, and branch. The record, chat, plan, and reports are kept; `restore` brings the workspace back. Archive only after the user confirmed the work is done (merged, or they said so). Refuses when the worktree has uncommitted files or the branch has work not in its base and returns what it found: ask the user, and pass `confirmedByUser: true` only after they said to archive anyway.",
-  "- restore: restore an archived worker (`workerId`, optional `mode`, `branch`, `baseRef`, `worktreePath`, `tmuxWindowName`) by recreating its tmux window and, when needed, its worktree/branch."
+  "- list: active workers across all threads (optional `projectId`); direct only `yours: true`.",
+  "- status / read / plan: inspect a worker's analyzer/panes/tasks (`status`), last `limit` messages (`read`, default 10, max 50), or plan (`plan`, optional `includeHistory`).",
+  "- create: start a worker (`projectId`, `name`, `mode`). `branch` is required for all 3 git modes (`new-branch-new-worktree`, `existing-branch-new-worktree`, `existing-branch-existing-worktree`); `worktreePath` is only for `existing-branch-existing-worktree` (ignored for new worktrees); optional `baseRef` for `new-branch-new-worktree`.",
+  "- archive: archive a finished worker (`workerId`) after the user confirms its work is done; releases tmux window and (for app-created worktrees/branches, defaulting to `true`) worktree/branch while keeping record, chat, plan, and reports (`restore` recreates workspace). Refuses dirty worktrees or unmerged branches: ask the user before `confirmedByUser: true` if dirty/genuinely unmerged; if clean and verified as a squash/rebase/stale-base false positive for already-merged work, pass `confirmedByUser: true` (+ `forceDeleteBranch: true` to drop the local branch).",
+  "- restore: recreate an archived worker's tmux window and workspace (`workerId`, optional mode/git overrides)."
 ].join("\n");
 
 export const READONLY_WORKERS_DESCRIPTION = [
   "Inspect active workers across projects (read-only). Actions:",
-  "- list: list active workers across all threads (optional `projectId`). Each shows the thread that owns it.",
-  "- status: get the current analyzer status, active panes, and running background tasks for a worker (`workerId`).",
-  "- read: read compact summaries of the last N active messages in a worker's thread (`workerId`, optional `limit`: default 10, max 50)."
+  "- list: active workers across all threads (optional `projectId`) with owning thread.",
+  "- status / read / plan: inspect a worker's analyzer/panes/tasks (`status`), last `limit` messages (`read`, default 10, max 50), or plan (`plan`, optional `includeHistory`)."
 ].join("\n");
 
 /** A value the model gave, or undefined for a blank or null one. */
@@ -75,6 +75,7 @@ export interface WorkerPaneInfo {
 }
 
 export type WorkersToolResult =
+  | string
   | { workers: WorkerSummary[] }
   | {
     worker?: {
@@ -111,6 +112,7 @@ export interface WorkersToolDeps {
   workersStore: WorkersStore;
   projectsStore: ProjectsStore;
   agentStore?: AgentStore;
+  planStore?: PlanStore;
   getSnapshot?: () => TmuxSnapshot | null;
   /** A conversation's queued and running tasks: `status` names its worker's. */
   tasksOfThread?: (threadId: string) => TaskListItem[];
@@ -122,11 +124,11 @@ export interface WorkersToolDeps {
   beforeWorkerArchive?: (workerId: string) => void;
   /** A line pointing at the project's brief, or null when it has none. */
   projectMemoryHint?: (projectId: string) => string | null;
-  /** Expose only `list`, `status`, and `read` in schema and runtime handler. */
+  /** Expose only `list`, `status`, `read`, and `plan` in schema and runtime handler. */
   readOnly?: boolean;
 }
 
-const READONLY_ACTIONS: ReadonlySet<unknown> = new Set(["list", "status", "read"]);
+const READONLY_ACTIONS: ReadonlySet<unknown> = new Set(["list", "status", "read", "plan"]);
 
 export function buildWorkersTool(deps: WorkersToolDeps): ToolDefinition<z.infer<typeof workersParams>, WorkersToolResult> {
   const full: ToolDefinition<z.infer<typeof workersParams>, WorkersToolResult> = {
@@ -141,6 +143,8 @@ export function buildWorkersTool(deps: WorkersToolDeps): ToolDefinition<z.infer<
           return handleStatus(args, deps);
         case "read":
           return handleRead(args, ctx, deps);
+        case "plan":
+          return handlePlan(args, deps);
         case "create":
           return handleCreate(args, ctx, deps);
         case "archive":
@@ -154,7 +158,7 @@ export function buildWorkersTool(deps: WorkersToolDeps): ToolDefinition<z.infer<
 }
 
 /** Wraps a `workers` tool with a narrowed read-only schema and runtime guard so
- *  the personal agent and read-only scopes can only run `list`, `status`, and `read`. */
+ *  the personal agent and read-only scopes can only run `list`, `status`, `read`, and `plan`. */
 export function wrapReadOnlyWorkersTool(tool: ToolDefinition): ToolDefinition {
   return {
     name: "workers",
@@ -210,11 +214,24 @@ function handleList(
   };
 }
 
+function handlePlan(args: z.infer<typeof workersParams>, deps: WorkersToolDeps): WorkersToolResult {
+  const workerId = given(args.workerId);
+  if (!workerId) return { error: "workerId is required" };
+  if (!deps.planStore) return { error: "worker plans are not configured in this scope" };
+  const worker = deps.workersStore.getById(workerId);
+  if (!worker) return { error: `worker not found: ${workerId}` };
+  if (worker.archivedAt) return { error: `worker is archived: ${workerId}` };
+  const includeHistory = args.includeHistory === true;
+  const plan = includeHistory ? deps.planStore.get(workerId) : deps.planStore.pagePlan(workerId);
+  return renderPlanText(plan, { includeHistory, readTool: 'workers (action: "plan")' });
+}
+
 function handleStatus(args: z.infer<typeof workersParams>, deps: WorkersToolDeps): WorkersToolResult {
   const workerId = given(args.workerId);
   if (!workerId) return { error: "workerId is required" };
   const worker = deps.workersStore.getById(workerId);
-  if (!worker || worker.archivedAt) return { error: `worker not found: ${workerId}` };
+  if (!worker) return { error: `worker not found: ${workerId}` };
+  if (worker.archivedAt) return { error: `worker is archived: ${workerId}` };
   const project = deps.projectsStore.getById(worker.projectId);
   if (!project) return { error: `project not found for worker: ${workerId}` };
 
@@ -268,7 +285,8 @@ function handleRead(
   if (!workerId) return { error: "workerId is required" };
   if (!deps.agentStore) return { error: "agentStore is required to read worker thread" };
   const worker = deps.workersStore.getById(workerId);
-  if (!worker || worker.archivedAt) return { error: `worker not found: ${workerId}` };
+  if (!worker) return { error: `worker not found: ${workerId}` };
+  if (worker.archivedAt) return { error: `worker is archived: ${workerId}` };
   const thread = deps.agentStore.getThreadByScope("worker", workerId);
   if (!thread) return { messages: [] };
   // What only the worker's model reads is not its conversation.

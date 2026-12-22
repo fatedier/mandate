@@ -29,10 +29,8 @@ export function createAgentRuntimeLlmRecorders(input: {
     personalWakeRecorder: recorderFor(config.agent.personal, "streamText"),
     voiceAssistantRecorder: recorderFor(config.agent.voiceAssistant, "streamText"),
     compressionPersonalRecorder: recorderFor(config.agent.personal, "streamText"),
-    memoryExtractionRecorder: recorderFor(config.agent.extraction, "streamText"),
-    subagentWakeRecorder: recorderFor(config.agent.subagent, "streamText"),
-    compressionSubagentRecorder: recorderFor(config.agent.subagent, "streamText"),
-    pageWakeRecorder: recorderFor(config.agent.page, "streamText"),
-    compressionPageRecorder: recorderFor(config.agent.page, "streamText")
+    memoryExtractionRecorder: recorderFor(config.agent.fast, "streamText"),
+    fastWakeRecorder: recorderFor(config.agent.fast, "streamText"),
+    compressionFastRecorder: recorderFor(config.agent.fast, "streamText")
   };
 }

@@ -18,9 +18,17 @@ export function shareImageScale(width: number, height: number): number {
   return Math.min(2, byArea * 0.999, bySide * 0.999);
 }
 
-/** The card as modern-screenshot draws it, on its own background. Buttons
- *  inside (a code block's Copy, shown on a touch screen) are left out. The
- *  library loads on the first image. */
+/** Chrome buttons (code block Copy, fold toggles) are omitted from the
+ *  screenshot, while inline reference chips (`TaskChip`, `ThreadChip`,
+ *  `ScheduleRefChip` via `NavButton`) are conversation content and stay. */
+export function includeInShareImage(el: Node): boolean {
+  if (!(el instanceof HTMLButtonElement)) return true;
+  return el.hasAttribute("data-nav-to");
+}
+
+/** The card as modern-screenshot draws it, on its own background. Chrome
+ *  buttons inside (a code block's Copy, shown on a touch screen) are left out,
+ *  while inline reference chips stay. The library loads on the first image. */
 export const renderShareImage: ShareImageRenderer = async (node) => {
   const { domToBlob } = await import("modern-screenshot");
   const box = node.getBoundingClientRect();
@@ -28,7 +36,7 @@ export const renderShareImage: ShareImageRenderer = async (node) => {
     scale: shareImageScale(box.width, box.height),
     type: "image/png",
     backgroundColor: getComputedStyle(node).backgroundColor,
-    filter: (el) => !(el instanceof HTMLButtonElement)
+    filter: includeInShareImage
   });
 };
 

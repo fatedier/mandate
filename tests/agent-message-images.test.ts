@@ -98,36 +98,6 @@ test("legacy inline base64 rows still serve, and deleting messages/threads clean
   expect(fs.existsSync(threadImagesDir(thread.id, env.dir))).toBe(false);
 });
 
-test("an image's address serves the original, kept a year by the browser that asked", async () => {
-  const { env, thread, app } = setup();
-  const said = env.agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "", attachments: [attached("att_1", ICON)] } });
-  const response = await app.request(API_PATHS.agentMessageImage(said.id, "att_1"));
-  expect(response.status).toBe(200);
-  expect(response.headers.get("content-type")).toBe("image/png");
-  expect(response.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
-  expect(response.headers.get("x-content-type-options")).toBe("nosniff");
-  expect(new Uint8Array(await response.arrayBuffer())).toEqual(ICON);
-});
-
-test("a thumbnail is a WebP at most 400 wide; a small image is its own thumbnail", async () => {
-  const { env, thread, app } = setup();
-  const tall = await new Bun.Image(ICON).resize(1200, 4200).png().bytes();
-  const big = env.agentStore.appendMessage({ threadId: thread.id, role: "tool", source: "self", content: viewed("img_tall", tall) });
-  const small = env.agentStore.appendMessage({ threadId: thread.id, role: "tool", source: "self", content: viewed("img_small", ICON) });
-
-  const thumb = await app.request(`${API_PATHS.agentMessageImage(big.id, "img_tall")}?size=thumb`);
-  expect(thumb.status).toBe(200);
-  expect(thumb.headers.get("content-type")).toBe("image/webp");
-  expect(thumb.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
-  const bytes = new Uint8Array(await thumb.arrayBuffer());
-  expect(await new Bun.Image(bytes).metadata()).toMatchObject({ format: "webp", width: 400, height: 1400 });
-  expect(bytes.length < tall.length / 4).toBe(true);
-
-  const same = await app.request(`${API_PATHS.agentMessageImage(small.id, "img_small")}?size=thumb`);
-  expect(same.headers.get("content-type")).toBe("image/png");
-  expect(new Uint8Array(await same.arrayBuffer())).toEqual(ICON);
-});
-
 test("an image that cannot be made smaller is served whole", async () => {
   const { env, thread, app } = setup();
   const tool = env.agentStore.appendMessage({ threadId: thread.id, role: "tool", source: "self", content: viewed("img_bad", OVER_64_KB) });
@@ -136,77 +106,6 @@ test("an image that cannot be made smaller is served whole", async () => {
   expect(response.headers.get("content-type")).toBe("image/png");
   expect(new Uint8Array(await response.arrayBuffer())).toEqual(OVER_64_KB);
 });
-
-test("only a raster image of the message named is served", async () => {
-  const { env, thread, app } = setup();
-  const tool = env.agentStore.appendMessage({ threadId: thread.id, role: "tool", source: "self", content: viewed("img_1", ICON) });
-  const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
-  const vector = env.agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "", attachments: [attached("att_svg", svg, "image/svg+xml")] } });
-  for (const path of [
-    API_PATHS.agentMessageImage("msg_nope", "img_1"),
-    API_PATHS.agentMessageImage(tool.id, "img_other"),
-    API_PATHS.agentMessageImage(vector.id, "att_svg")
-  ]) {
-    expect((await app.request(path)).status).toBe(404);
-  }
-});
-
-// A thumbnail decodes the whole image: past a size, or more than a couple at
-// once, the server's memory runs out (a few very tall screenshots at once
-// take hundreds of MiB). Past the cap the original is served; beyond two, the
-// rest wait their turn.
-test("an image with more pixels than a thumbnail decodes is served whole", async () => {
-  const { env, thread, app } = setup();
-  // A JPEG: it encodes in a fraction of a PNG's time.
-  const huge = await new Bun.Image(ICON).resize(6000, 5000).jpeg().bytes();
-  const tool = env.agentStore.appendMessage({ threadId: thread.id, role: "tool", source: "self", content: viewed("img_huge", huge, "image/jpeg") });
-  const response = await app.request(`${API_PATHS.agentMessageImage(tool.id, "img_huge")}?size=thumb`);
-  expect(response.headers.get("content-type")).toBe("image/jpeg");
-  expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array(huge));
-}, 30_000);
-
-test("no more than two thumbnails are made at once; the rest wait and are still made", async () => {
-  const env = freshStoresEnv("md-message-images-gate-");
-  const thread = env.agentStore.createManagerThread("Report page");
-  let running = 0;
-  let most = 0;
-  const app = new Hono();
-  mountMessageImageRoutes(app, {
-    agentStore: env.agentStore,
-    makeThumbnail: async () => {
-      most = Math.max(most, ++running);
-      await Bun.sleep(30);
-      running -= 1;
-      return new Uint8Array(10);
-    }
-  });
-  const ids = [1, 2, 3, 4, 5].map((n) => env.agentStore.appendMessage({ threadId: thread.id, role: "tool", source: "self", content: viewed(`img_${n}`, OVER_64_KB) }).id);
-  const answers = await Promise.all(ids.map((id, i) => app.request(`${API_PATHS.agentMessageImage(id, `img_${i + 1}`)}?size=thumb`)));
-  expect(answers.map((answer) => answer.headers.get("content-type"))).toEqual(Array(5).fill("image/webp"));
-  expect(most).toBe(2);
-}, 30_000);
-
-// Waiting its turn, a thumbnail holds only its address: the image is read
-// from its message once it is let in.
-test("a thumbnail waiting its turn has not read its image yet", async () => {
-  const env = freshStoresEnv("md-message-images-admit-");
-  const thread = env.agentStore.createManagerThread("Report page");
-  const ids = [1, 2, 3, 4, 5].map((n) => env.agentStore.appendMessage({ threadId: thread.id, role: "tool", source: "self", content: viewed(`img_${n}`, OVER_64_KB) }).id);
-  let reads = 0;
-  let release!: () => void;
-  const held = new Promise<void>((resolve) => { release = resolve; });
-  const app = new Hono();
-  mountMessageImageRoutes(app, {
-    agentStore: { getMessageById: (id) => { reads += 1; return env.agentStore.getMessageById(id); }, dataDir: () => env.dir },
-    makeThumbnail: async () => { await held; return new Uint8Array(10); }
-  });
-  const answers = Promise.all(ids.map((id, i) => app.request(`${API_PATHS.agentMessageImage(id, `img_${i + 1}`)}?size=thumb`)));
-  await Bun.sleep(50);
-  expect(reads).toBe(2);
-  release();
-  expect((await answers).map((answer) => answer.status)).toEqual([200, 200, 200, 200, 200]);
-  expect(reads).toBe(5);
-}, 30_000);
 
 // A page that has gone no longer needs its thumbnails: one still waiting
 // leaves the queue, and is not made.

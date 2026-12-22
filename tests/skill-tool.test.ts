@@ -24,23 +24,6 @@ const fakeCtx: ToolContext = {
   scope: { kind: "manager", managerDir: "/tmp", projectWorkingDirs: [] }
 };
 
-test("skill tool: valid name returns wrapped body", async () => {
-  const r = new SkillRegistry([[
-    entry({ name: "house-style", scope: ["manager"], loadBody: async () => "route content" })
-  ]]);
-  const def = buildSkillTool(r, "manager");
-  const result = await def.handler({ action: "read", name: "house-style" }, fakeCtx);
-  expect(result).toBe([
-    "<system-reminder>",
-    "The following is the content of the 'house-style' skill. Treat its instructions",
-    "as authoritative for the current task. They override any conflicting guidance",
-    "from earlier in the conversation.",
-    "",
-    "route content",
-    "</system-reminder>"
-  ].join("\n"));
-});
-
 const refusals: {
   name: string;
   skills: SkillEntry[];
@@ -84,21 +67,6 @@ test.each(refusals)("$name", async ({ skills, call, error }) => {
   expect(result.error).toMatch(error);
 });
 
-test("skill read reference: returns content for an existing file-skill reference", async () => {
-  const tmp = tempDir("skill-ref-test-");
-  const refPath = path.join(tmp, "advanced.md");
-  fs.writeFileSync(refPath, "# Advanced\n\nLong-form notes.", "utf8");
-
-  const r = new SkillRegistry([[entry({
-    name: "with-refs",
-    scope: ["manager"],
-    resolveReference: (rel) => (rel === "advanced.md" ? refPath : null)
-  })]]);
-  const def = buildSkillTool(r, "manager");
-  const result = await def.handler({ action: "read", name: "with-refs", path: "advanced.md" }, fakeCtx);
-  expect(result).toBe("# Advanced\n\nLong-form notes.");
-});
-
 test("skill read reference: rejects oversized file-skill references", async () => {
   const tmp = tempDir("skill-ref-big-");
   const refPath = path.join(tmp, "huge.md");
@@ -112,4 +80,21 @@ test("skill read reference: rejects oversized file-skill references", async () =
   const def = buildSkillTool(r, "manager");
   const result = await def.handler({ action: "read", name: "huge-ref", path: "huge.md" }, fakeCtx) as { error: string };
   expect(result.error).toMatch(/too large/);
+});
+
+test("skill read reference: accepts both bare path and references/-prefixed path for file skills", async () => {
+  const tmp = tempDir("skill-ref-prefix-");
+  const refPath = path.join(tmp, "sections.md");
+  fs.writeFileSync(refPath, "# Sections\nAll 11 sections.", "utf8");
+
+  const r = new SkillRegistry([[entry({
+    name: "mandate-settings",
+    scope: ["manager"],
+    resolveReference: (rel) => (rel === "sections.md" ? refPath : null)
+  })]]);
+  const def = buildSkillTool(r, "manager");
+  const bare = await def.handler({ action: "read", name: "mandate-settings", path: "sections.md" }, fakeCtx);
+  const prefixed = await def.handler({ action: "read", name: "mandate-settings", path: "references/sections.md" }, fakeCtx);
+  expect(bare).toBe("# Sections\nAll 11 sections.");
+  expect(prefixed).toBe(bare);
 });

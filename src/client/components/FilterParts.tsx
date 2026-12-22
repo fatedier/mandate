@@ -168,12 +168,12 @@ function FilterSheetOption({ checked, onToggle, children }: { checked: boolean |
       role="menuitemcheckbox"
       aria-checked={checked === "indeterminate" ? "mixed" : checked}
       onClick={onToggle}
-      className="flex h-11 items-center gap-3 rounded-md px-3 text-left text-sm text-foreground hover:bg-sel"
+      className="flex min-h-11 items-center gap-3 rounded-md px-3 py-2 text-left text-sm text-foreground hover:bg-sel"
     >
-      <span aria-hidden className={cn("flex size-4 items-center justify-center rounded-xs border", on ? "border-status-review bg-status-review text-white" : "border-border")}>
+      <span aria-hidden className={cn("flex size-4 shrink-0 items-center justify-center rounded-xs border", on ? "border-status-review bg-status-review text-white" : "border-border")}>
         {checked === "indeterminate" ? <Minus className="size-3" /> : checked && <Check className="size-3" />}
       </span>
-      {children}
+      <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{children}</span>
     </button>
   );
 }

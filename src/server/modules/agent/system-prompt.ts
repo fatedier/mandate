@@ -1,23 +1,20 @@
 import { renderPromptFile } from "../../platform/prompts/prompt-template.js";
 import workerTemplatePath from "./prompts/worker.md" with { type: "file" };
 import workerInitialContextTemplatePath from "./prompts/worker-initial-context.md" with { type: "file" };
-import workerRuntimeContextTemplatePath from "./prompts/worker-runtime-context.md" with { type: "file" };
 import managerTemplatePath from "./prompts/manager.md" with { type: "file" };
 import managerInitialContextTemplatePath from "./prompts/manager-initial-context.md" with { type: "file" };
-import managerRuntimeContextTemplatePath from "./prompts/manager-runtime-context.md" with { type: "file" };
 import messageTimesTemplatePath from "./prompts/message-times.md" with { type: "file" };
 import type { Config } from "../../config.js";
 import { toolReviewAvailable } from "../../config/model-resolution.js";
 import type { WorkerPlanDto } from "../../../shared/api/plans.js";
 import { WORKER_STATE_LABEL, workerStateFor, planProgress, type FailureKind } from "../../../shared/worker-state.js";
 import { oneLine, planFocusTail } from "../../../shared/plan-text.js";
+import { renderRuntimeContextSections, type RuntimeContextSection } from "./wake-runtime-context.js";
 
 const WORKER_TEMPLATE_PATH = workerTemplatePath;
 const WORKER_INITIAL_CONTEXT_TEMPLATE_PATH = workerInitialContextTemplatePath;
-const WORKER_RUNTIME_CONTEXT_TEMPLATE_PATH = workerRuntimeContextTemplatePath;
 const MANAGER_TEMPLATE_PATH = managerTemplatePath;
 const MANAGER_INITIAL_CONTEXT_TEMPLATE_PATH = managerInitialContextTemplatePath;
-const MANAGER_RUNTIME_CONTEXT_TEMPLATE_PATH = managerRuntimeContextTemplatePath;
 const WORKER_PANE_DIGEST_LIMIT = 4;
 const WORKER_PANE_SUMMARY_MAX_CHARS = 180;
 const MANAGER_PROJECT_INDEX_LIMIT = 8;
@@ -82,33 +79,21 @@ type WorkerRuntimeContextInput = Pick<
 
 function renderPanes(panes: PaneCtx[] | null): string {
   if (panes === null) {
-    return [
-      "- Active panes: unknown (tmux did not answer)",
-      "- Exact state: use panes (`list`) before relying on pane state."
-    ].join("\n");
+    return "- unknown (tmux did not answer; call panes list before relying on pane state)";
   }
-  if (panes.length === 0) {
-    return [
-      "- Active panes: 0",
-      "- Exact state: use panes (`list`) before relying on pane state."
-    ].join("\n");
-  }
+  if (panes.length === 0) return "";
   const visible = panes.slice(0, WORKER_PANE_DIGEST_LIMIT);
-  const lines = [
-    `- Active panes: ${panes.length}${statusSummary(panes.map((pane) => pane.status))}`,
-    "- Exact state: use panes (`list`) for the full pane list; use panes (`status` / `read`) before relying on pane output.",
-    "- Pane index (limited):"
-  ];
+  const lines: string[] = [];
   for (const pane of visible) {
     const label = pane.name ? `${pane.name} (${pane.paneId})` : pane.paneId;
     const summary = pane.summary
       ? ` - ${limitPromptText(pane.summary, WORKER_PANE_SUMMARY_MAX_CHARS)}`
       : "";
-    lines.push(`  - ${label} [${pane.status}]${summary}`);
+    lines.push(`- ${label} [${pane.status}]${summary}`);
   }
   const omitted = panes.length - visible.length;
   if (omitted > 0) {
-    lines.push(`  - ${omitted} additional pane(s) omitted from this compact digest.`);
+    lines.push(`- (+${omitted} more; call panes list for all)`);
   }
   return lines.join("\n");
 }
@@ -188,11 +173,13 @@ export function buildWorkerInitialContext(input: WorkerInitialContextInput): str
   return renderPromptFile(WORKER_INITIAL_CONTEXT_TEMPLATE_PATH, tokens);
 }
 
+export function buildWorkerRuntimeSections(input: WorkerRuntimeContextInput): RuntimeContextSection[] {
+  const body = renderPanes(input.panes);
+  return body ? [{ key: "panes", heading: "## Current panes", body }] : [];
+}
+
 export function buildWorkerRuntimeContext(input: WorkerRuntimeContextInput): string {
-  const tokens: Record<string, string> = {
-    panesSection: renderPanes(input.panes)
-  };
-  return renderPromptFile(WORKER_RUNTIME_CONTEXT_TEMPLATE_PATH, tokens);
+  return renderRuntimeContextSections(buildWorkerRuntimeSections(input));
 }
 
 interface ManagerProjectCtx {
@@ -218,13 +205,16 @@ interface ManagerWorkerCtx {
 }
 
 export interface ManagerPromptInput {
-  projects: ManagerProjectCtx[];
+  /** Optional legacy field; active projects live in `initial_context`, not dynamic updates. */
+  projects?: ManagerProjectCtx[];
   /** This thread's workers. */
   workers: ManagerWorkerCtx[];
 }
 
 interface ManagerInitialContextInput {
   managerDir: string;
+  /** Compact index of active projects, injected once at window start. */
+  projects?: ManagerProjectCtx[];
   agentPreferences?: string;
   /** The user's rules for the tool-call review while it is on, or empty. */
   toolReviewRules?: string;
@@ -233,66 +223,39 @@ interface ManagerInitialContextInput {
   memorySection?: string;
 }
 
-function renderProjects(projects: ManagerProjectCtx[]): string {
+function renderProjectsSection(projects: ManagerProjectCtx[] | undefined): string {
+  if (!projects) return "";
   if (projects.length === 0) {
-    return [
-      "- Active projects: 0",
-      "- No active projects."
-    ].join("\n");
+    return "## Active projects\n\nNo active projects.";
   }
   const visible = projects.slice(0, MANAGER_PROJECT_INDEX_LIMIT);
   const lines = [
-    `- Active projects: ${projects.length}`,
-    "- Exact project roots and git metadata: call projects (`list`) before reading or writing project files.",
-    "- Project index (limited):"
+    "## Active projects",
+    "",
+    ...visible.map((project) => `- ${project.name} (id ${project.id})`)
   ];
-  for (const project of visible) {
-    lines.push(`  - ${project.name} (id ${project.id})`);
-  }
   const omitted = projects.length - visible.length;
   if (omitted > 0) {
-    lines.push(`  - ${omitted} additional project(s) omitted from this compact digest.`);
+    lines.push(`- (+${omitted} more; call projects list for all)`);
   }
   return lines.join("\n");
 }
 
 function renderWorkers(workers: ManagerWorkerCtx[]): string {
-  if (workers.length === 0) {
-    return [
-      "- Active workers: 0",
-      "- No active workers."
-    ].join("\n");
-  }
+  if (workers.length === 0) return "";
   const visible = selectManagerWorkers(workers);
-  const lines = [
-    `- Active workers: ${workers.length}`,
-    "- Exact worker state: call workers (`list` / `status`); use workers (`read`) for deeper recent history.",
-    "- Worker index (limited):"
-  ];
+  const lines: string[] = [];
   for (const worker of visible) {
     const branch = worker.branch ?? "(no branch)";
     const baseRef = worker.baseRef ? `, base ${worker.baseRef}` : "";
     const plan = renderWorkerPlan(worker.plan, worker.failure ?? null, worker.running ?? false);
-    lines.push(`  - ${worker.name} (id ${worker.id}) in ${worker.projectName} - mode ${worker.mode}, branch ${branch}${baseRef}${plan}`);
+    lines.push(`- ${worker.name} (id ${worker.id}) in ${worker.projectName} - mode ${worker.mode}, branch ${branch}${baseRef}${plan}`);
   }
   const omitted = workers.length - visible.length;
   if (omitted > 0) {
-    lines.push(`  - ${omitted} additional worker(s) omitted from this compact digest.`);
+    lines.push(`- (+${omitted} more; call workers list for all)`);
   }
   return lines.join("\n");
-}
-
-function renderManagerSummary(input: ManagerPromptInput): string {
-  const shownWorkerCount = selectManagerWorkers(input.workers).length;
-  return [
-    `- Active projects: ${input.projects.length}`,
-    `- This thread's active workers: ${input.workers.length}`,
-    input.workers.length > shownWorkerCount
-      ? `- Worker index shown below: ${shownWorkerCount} of ${input.workers.length}, prioritized by worker context freshness and recency.`
-      : `- Worker index shown below: ${shownWorkerCount}`,
-    "- Workers in other threads are not listed here and not yours to direct; read them with workers (`list` / `status`) or read_plan.",
-    "- Runtime context is a compact routing digest. Use tools for authoritative current state."
-  ].join("\n");
 }
 
 export function selectManagerWorkers(workers: ManagerWorkerCtx[]): ManagerWorkerCtx[] {
@@ -334,27 +297,42 @@ function limitPromptText(text: string, maxLength: number): string {
   return `${text.slice(0, Math.max(0, maxLength - 1)).trimEnd()}…`;
 }
 
-function statusSummary(statuses: string[]): string {
-  if (statuses.length === 0) return "";
-  const counts = new Map<string, number>();
-  for (const status of statuses) counts.set(status, (counts.get(status) ?? 0) + 1);
-  const rendered = [...counts.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([status, count]) => `${status} ${count}`)
-    .join(", ");
-  return rendered ? ` (${rendered})` : "";
-}
-
 const MANAGER_THREAD_NAMING_SECTION =
   "\nIn your first reply in a new thread, name it with `name_thread` (2-6 words). When the user moves the thread on to a different task, call it again to rename the thread after the current task. A name the user set stays; do not try to change it.\n";
 
 const ORDINARY_MANAGER_TOKENS = {
   threadNamingSection: MANAGER_THREAD_NAMING_SECTION,
+  roleSection: [
+    "## Your role: the user's secretary",
+    "",
+    "You are the user's shadow — their personal secretary. You learn their habits",
+    "(consult memory), simulate how they would prioritize and triage work, and only",
+    "surface things for their attention when truly necessary."
+  ].join("\n"),
+  openQuestionRouting: "pass the rest to the user.",
+  escalateToTarget: "tell\nthe user",
+  escalateStoppedTarget: "tell the user",
+  bringStepTarget: "bring such a step to them",
+  threadsSection: [
+    "The user talks to you in several threads, each a separate conversation about",
+    "one line of work; this is one of them. A thread owns the workers it started:",
+    "you direct only this thread's workers (`workers` with `action: \"list\"` marks them",
+    "`yours: true`). Other threads' workers are not yours — read them with",
+    "`workers` (`list`, `status`, `read`, `plan`) when the user asks, and",
+    "if they need direction, tell the user which thread owns them. Memory is shared",
+    "by every thread.",
+    "",
+    "When the user asks for work, infer the project from their words (use",
+    "`projects` with `action: \"list\"`); ask only when you cannot tell. What a few commands finish,",
+    "do yourself with `bash`. For the rest, start a worker",
+    "with `workers` (`create`) and give it the work with `message_worker`."
+  ].join("\n"),
   wakeContextOverview: [
-    "Your runtime context lists `OPEN WORK ITEMS NEEDING ATTENTION` (every",
-    "worker whose last wake failed or was stopped, or whose plan has open questions),",
-    "`YOUR QUESTIONS TO THE USER` (what you asked and have no answer to yet) and",
-    "`RECENT PASSIVE UPDATES (FYI)`. On a sweep wake it also lists workers that",
+    "Your `<runtime_state>` lists `## Attention` (every worker whose last wake failed",
+    "or was stopped, or whose plan has open questions), `## Your open questions`",
+    "(what you asked and have no answer to yet), and `## Passive updates (FYI)`",
+    "(recent idle workers not already listed in `## Active workers`). Empty sections",
+    "are omitted. On a sweep wake it also lists `## Sweep (stalled)` for workers that",
     "stopped with steps left and nothing to wake them."
   ].join("\n"),
   workerQuestionRule:
@@ -373,15 +351,44 @@ const ORDINARY_MANAGER_TOKENS = {
     "- Secrets: `secrets` — the keys and tokens the user keeps for agents: `list` them, `ask` the user for one, or `withdraw` an open request you no longer need."
   ].join("\n"),
   secretsRule:
-    "- When work needs a key, token or password, look for it with `secrets` (`list`); when it is not there, ask the user for it with `secrets` (`ask`). Never ask them to paste one into the conversation. If they paste one anyway, keep no copy of it yourself and ask for it with `secrets` instead. If an open secret request is no longer needed, withdraw it with `secrets` (`withdraw`)."
+    "- When work needs a key, token or password, look for it with `secrets` (`list`); when it is not there, ask the user for it with `secrets` (`ask`). Never ask them to paste one into the conversation. If they paste one anyway, keep no copy of it yourself and ask for it with `secrets` instead. If an open secret request is no longer needed, withdraw it with `secrets` (`withdraw`).",
+  workerCreatedNoticeRule:
+    "- When you create a new worker, tell the user the worker's name + project\n  (so they can find it in the UI).",
+  afterAssignRule:
+    "- After assigning work, don't wait in the same turn. Briefly tell the user\n  the work has been assigned (name the worker, not the IDs). When its reply\n  or report arrives, decide the next step as above."
 };
 
 const DUTY_MANAGER_TOKENS = {
   threadNamingSection: "",
+  roleSection: [
+    "## Your role: duty manager",
+    "",
+    "You run a scheduled duty check and report to the personal agent — you do not",
+    "write to or question the user directly. Consult memory for the user's habits",
+    "and priorities, handle routine checks and worker coordination yourself, and",
+    "surface anything that needs attention or a user decision in your report."
+  ].join("\n"),
+  openQuestionRouting: "put the rest in your report with what you recommend.",
+  escalateToTarget: "include it in your report",
+  escalateStoppedTarget: "report",
+  bringStepTarget: "put such a step in your report with what you recommend",
+  threadsSection: [
+    "This duty thread owns the workers it started: you direct only this thread's",
+    "workers (`workers` with `action: \"list\"` marks them `yours: true`). Other",
+    "threads' workers are not yours — read them with `workers` (`list`, `status`,",
+    "`read`, `plan`) when relevant, and note which thread owns them in your report",
+    "if they need direction. Memory is shared by every thread.",
+    "",
+    "When a check needs work done, infer the project from the brief (use",
+    "`projects` with `action: \"list\"`). What a few commands finish, do yourself",
+    "with `bash`. For the rest, start a worker with `workers` (`create`) and give",
+    "it the work with `message_worker`."
+  ].join("\n"),
   wakeContextOverview: [
-    "Your runtime context lists `OPEN WORK ITEMS NEEDING ATTENTION` (every",
-    "worker whose last wake failed or was stopped, or whose plan has open questions)",
-    "and `RECENT PASSIVE UPDATES (FYI)`. On a sweep wake it also lists workers that",
+    "Your `<runtime_state>` lists `## Attention` (every worker whose last wake failed",
+    "or was stopped, or whose plan has open questions) and `## Passive updates (FYI)`",
+    "(recent idle workers not already listed in `## Active workers`). Empty sections",
+    "are omitted. On a sweep wake it also lists `## Sweep (stalled)` for workers that",
     "stopped with steps left and nothing to wake them."
   ].join("\n"),
   workerQuestionRule:
@@ -389,15 +396,20 @@ const DUTY_MANAGER_TOKENS = {
   replyRule: [
     "Report only when there is something to pass on: what you found, what you did,",
     "what is waiting, or a decision that needs the user, with what you recommend.",
-    "When a turn changed nothing worth reporting, end your reply with `NO_REPORT`",
-    "as its last line rather than leaving an empty reply."
+    "When a turn changed nothing worth reporting, end your reply with NO_REPORT",
+    "(plain text, no backticks or punctuation) as its last line rather than leaving",
+    "an empty reply."
   ].join("\n"),
   highRiskDecisionRule:
     "A high-risk step needs the user's word: when their saved preferences already decide it, act on them; otherwise put it in your report with what you recommend, and pass their answer to the worker in their exact words, in quotation marks once it comes back.",
   questionsAndSecretsTools:
     "- Secrets: `secrets` — the keys and tokens the user keeps for agents: `list` them.",
   secretsRule:
-    "- When work needs a key, token or password, look for it with `secrets` (`list`); when it is not there, name it and what it is for in your report. Never ask for the value itself or keep a copy of one."
+    "- When work needs a key, token or password, look for it with `secrets` (`list`); when it is not there, name it and what it is for in your report. Never ask for the value itself or keep a copy of one.",
+  workerCreatedNoticeRule:
+    "- When you create a new worker in a duty round, include its name + project once there is something to report.",
+  afterAssignRule:
+    "- After assigning work, don't wait in the same turn; when its reply or report arrives, decide the next step as above."
 };
 
 export function buildManagerSystemPrompt(opts?: { duty?: boolean }): string {
@@ -407,19 +419,20 @@ export function buildManagerSystemPrompt(opts?: { duty?: boolean }): string {
 export function buildManagerInitialContext(input: ManagerInitialContextInput): string {
   return renderPromptFile(MANAGER_INITIAL_CONTEXT_TEMPLATE_PATH, {
     managerDir: input.managerDir,
+    projectsSection: renderProjectsSection(input.projects),
     agentPreferencesSection: renderUserGuidance(input.agentPreferences, input.toolReviewRules),
     availableSkillsSection: renderAvailableSkillsSection(input.availableSkillsSection),
     memorySection: input.memorySection ?? ""
   });
 }
 
+export function buildManagerRuntimeSections(input: Pick<ManagerPromptInput, "workers">): RuntimeContextSection[] {
+  const body = renderWorkers(input.workers);
+  return body ? [{ key: "workers", heading: "## Active workers", body }] : [];
+}
+
 export function buildManagerRuntimeContext(input: ManagerPromptInput): string {
-  const tokens: Record<string, string> = {
-    summarySection: renderManagerSummary(input),
-    projectsSection: renderProjects(input.projects),
-    workersSection: renderWorkers(input.workers)
-  };
-  return renderPromptFile(MANAGER_RUNTIME_CONTEXT_TEMPLATE_PATH, tokens);
+  return renderRuntimeContextSections(buildManagerRuntimeSections(input));
 }
 
 function renderAvailableSkillsSection(availableSkillsSection?: string): string {

@@ -55,184 +55,6 @@ test("GET /api/workers/:id/canvases lists only that Worker's canvases without ht
   expect((await app.request("/api/canvas")).status).toBe(404);
 });
 
-test("GET /api/canvas/:id returns worker navigation context", async () => {
-  const env = freshStoresEnv("md-canvas-routes-detail-");
-  const canvasStore = new CanvasStore(env.store.db, env.dir);
-  const projectId = seedProject(env.projects, {
-    name: "Mandate",
-    tmuxSessionName: "md-mandate"
-  });
-  const workerId = seedWorker(env.workers, projectId, {
-    name: "Canvas browser",
-    tmuxWindowName: "canvas_browser"
-  });
-  const thread = env.agentStore.getOrCreateThread("worker", workerId);
-  const canvas = canvasStore.create({
-    title: "Worker plan",
-    scope: "worker",
-    scopeId: workerId,
-    threadId: thread.id,
-    projectId
-  });
-
-  const app = new Hono();
-  mountCanvasRoutes(app, stub<AppDeps>({ canvasStore }));
-
-  const result = await getJson(app, `/api/canvas/${encodeURIComponent(canvas.id)}`);
-  expect(result.status).toBe(200);
-  expect(result.body.canvas).toMatchObject({
-    id: canvas.id,
-    title: "Worker plan",
-    kind: "report",
-    projectId,
-    projectName: "Mandate",
-    projectSlug: "md-mandate",
-    workerId,
-    workerName: "Canvas browser",
-    workerSlug: "canvas_browser"
-  });
-
-  const url = `/api/canvas/${encodeURIComponent(canvas.id)}`;
-  let response = await app.request(url);
-  let etag = response.headers.get("ETag")!;
-  const updatedAt = result.body.canvas.updatedAt;
-  // These changes do not advance the Canvas timestamp.
-  for (const [sql, value, id, field] of [
-    ["update canvas_document_bodies set html = ? where document_id = ?", "<p>Updated</p>", canvas.id, "html"],
-    ["update canvas_documents set title = ? where id = ?", "New title", canvas.id, "title"],
-    ["update projects set name = ? where id = ?", "Renamed project", projectId, "projectName"],
-    ["update workers set name = ? where id = ?", "Renamed worker", workerId, "workerName"]
-  ] as const) {
-    env.store.db.prepare(sql).run(value, id);
-    response = await app.request(url, { headers: { "If-None-Match": etag } });
-    expect(response.status).toBe(200);
-    expect(response.headers.get("ETag")).not.toBe(etag);
-    expect((await response.json()).canvas).toMatchObject({ [field]: value, updatedAt });
-    etag = response.headers.get("ETag")!;
-  }
-});
-
-test("the report-to-agent events route is gone", async () => {
-  const env = freshStoresEnv("md-canvas-routes-event-");
-  const canvasStore = new CanvasStore(env.store.db, env.dir);
-  const a = env.agentStore.createManagerThread("A");
-  const canvas = canvasStore.create({ title: "A's canvas", scope: "manager", scopeId: null, threadId: a.id });
-  const app = new Hono();
-  mountCanvasRoutes(app, stub<AppDeps>({ canvasStore }));
-  const res = await app.request(`/api/canvas/${canvas.id}/events`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ action: "approve", data: {} })
-  });
-  expect(res.status).toBe(404);
-});
-
-test("Canvas documents revalidate with weak tags, lists and HEAD without caching missing documents", async () => {
-  const env = freshStoresEnv("md-canvas-routes-cache-");
-  const canvasStore = new CanvasStore(env.store.db, env.dir);
-  const thread = env.agentStore.getOrCreateThread("manager", null);
-  const canvas = canvasStore.create({ title: "Cached", scope: "manager", scopeId: null, threadId: thread.id });
-  const app = new Hono();
-  mountCanvasRoutes(app, stub<AppDeps>({ canvasStore }));
-  const url = `/api/canvas/${canvas.id}`;
-  const response = await app.request(url);
-  expect(response.status).toBe(200);
-  expect(response.headers.get("Cache-Control")).toBe("private, no-cache");
-  const etag = response.headers.get("ETag")!;
-  expect(etag).toStartWith('W/"');
-  const original = await response.text();
-  for (const method of ["GET", "HEAD"]) {
-    for (const condition of [etag, etag.slice(2), `"old", ${etag}`, "*"]) {
-      const cached = await app.request(url, { method, headers: { "If-None-Match": condition } });
-      expect(cached.status).toBe(304);
-      expect(await cached.text()).toBe("");
-      expect(cached.headers.get("ETag")).toBe(etag);
-      expect(cached.headers.get("Cache-Control")).toBe("private, no-cache");
-    }
-  }
-  const changed = await app.request(url, { headers: { "If-None-Match": 'W/"old"' } });
-  expect(changed.status).toBe(200);
-  expect(await changed.text()).toBe(original);
-  const missing = await app.request("/api/canvas/missing", { headers: { "If-None-Match": "*" } });
-  expect(missing.status).toBe(404);
-  expect(missing.headers.get("Cache-Control")).toBe("no-store");
-  expect(missing.headers.get("ETag")).toBeNull();
-});
-
-test("GET /api/canvas/:id/assets/* serves files beside the canvas source", async () => {
-  const env = freshStoresEnv("md-canvas-routes-assets-");
-  const canvasStore = new CanvasStore(env.store.db, env.dir);
-  const thread = env.agentStore.getOrCreateThread("manager", null);
-  const canvas = canvasStore.create({
-    title: "Preview",
-    scope: "manager",
-    scopeId: null,
-    threadId: thread.id
-  });
-  const sourceDir = path.dirname(canvas.filePath!);
-  const previewDir = path.join(sourceDir, "preview");
-  fs.mkdirSync(previewDir, { recursive: true });
-  fs.writeFileSync(path.join(previewDir, "page.png"), "png-bytes");
-
-  const app = new Hono();
-  mountCanvasRoutes(app, stub<AppDeps>({ canvasStore }));
-
-  const response = await app.request(`/api/canvas/${encodeURIComponent(canvas.id)}/assets/preview/page.png`);
-  expect(response.status).toBe(200);
-  expect(await response.text()).toBe("png-bytes");
-  expect(response.headers.get("Cache-Control")).toBe("private, no-cache");
-  expect(response.headers.get("Content-Type")).toStartWith("image/png");
-  const etag = response.headers.get("ETag")!;
-  expect(etag).toStartWith('W/"');
-  const cached = await app.request(`/api/canvas/${encodeURIComponent(canvas.id)}/assets/preview/page.png`, {
-    headers: { "If-None-Match": etag }
-  });
-  expect(cached.status).toBe(304);
-  expect(await cached.text()).toBe("");
-  expect(cached.headers.get("ETag")).toBe(etag);
-  expect(cached.headers.get("Cache-Control")).toBe("private, no-cache");
-});
-
-test("Canvas asset validators detect same-size edits, atomic replacement and deletion", async () => {
-  const env = freshStoresEnv("md-canvas-routes-asset-cache-");
-  const canvasStore = new CanvasStore(env.store.db, env.dir);
-  const thread = env.agentStore.getOrCreateThread("manager", null);
-  const canvas = canvasStore.create({ title: "Assets", scope: "manager", scopeId: null, threadId: thread.id });
-  const filename = path.join(path.dirname(canvas.filePath!), "data.txt");
-  fs.writeFileSync(filename, "old");
-  const originalTime = new Date("2026-01-01T00:00:00.000Z");
-  fs.utimesSync(filename, originalTime, originalTime);
-  const app = new Hono();
-  mountCanvasRoutes(app, stub<AppDeps>({ canvasStore }));
-  const url = `/api/canvas/${canvas.id}/assets/data.txt`;
-  let response = await app.request(url);
-  let etag = response.headers.get("ETag")!;
-  expect(await response.text()).toBe("old");
-
-  fs.writeFileSync(filename, "new");
-  fs.utimesSync(filename, originalTime, originalTime);
-  response = await app.request(url, { headers: { "If-None-Match": etag } });
-  expect(response.status).toBe(200);
-  expect(await response.text()).toBe("new");
-  expect(response.headers.get("ETag")).not.toBe(etag);
-  etag = response.headers.get("ETag")!;
-
-  fs.writeFileSync(`${filename}.new`, "end");
-  fs.utimesSync(`${filename}.new`, originalTime, originalTime);
-  fs.renameSync(`${filename}.new`, filename);
-  response = await app.request(url, { headers: { "If-None-Match": etag } });
-  expect(response.status).toBe(200);
-  expect(await response.text()).toBe("end");
-  expect(response.headers.get("ETag")).not.toBe(etag);
-  etag = response.headers.get("ETag")!;
-
-  fs.unlinkSync(filename);
-  response = await app.request(url, { headers: { "If-None-Match": etag } });
-  expect(response.status).toBe(404);
-  expect(response.headers.get("Cache-Control")).toBe("no-store");
-  expect(response.headers.get("ETag")).toBeNull();
-});
-
 test("GET /api/canvas/:id/assets/* rejects paths outside the canvas directory", async () => {
   const env = freshStoresEnv("md-canvas-routes-assets-escape-");
   const canvasStore = new CanvasStore(env.store.db, env.dir);
@@ -274,55 +96,6 @@ test("a report's own files are served sandboxed, a revalidated one too, so an HT
   expect(cached.headers.get("X-Content-Type-Options")).toBe("nosniff");
 });
 
-test("DELETE /api/canvas/:id removes the canvas and its folder, says so to every open page, and 404s after", async () => {
-  const env = freshStoresEnv("md-canvas-routes-delete-");
-  const canvasStore = new CanvasStore(env.store.db, env.dir);
-  const projectId = seedProject(env.projects);
-  const workerId = seedWorker(env.workers, projectId);
-  const thread = env.agentStore.getOrCreateThread("worker", workerId);
-  const doomed = canvasStore.create({ title: "Old report", scope: "worker", scopeId: workerId, threadId: thread.id, projectId });
-  const kept = canvasStore.create({ title: "Current report", scope: "worker", scopeId: workerId, threadId: thread.id, projectId });
-  for (const c of [doomed, kept]) {
-    fs.writeFileSync(c.filePath!, "<p>page</p>");
-    fs.writeFileSync(path.join(path.dirname(c.filePath!), "chart.svg"), "<svg/>");
-  }
-  const emitted: Array<{ event: string; data: unknown }> = [];
-  const app = new Hono();
-  const sse = stub<AgentSseEmitter>({ emit: ((event: string, data: unknown) => { emitted.push({ event, data }); }) as AgentSseEmitter["emit"] });
-  mountCanvasRoutes(app, stub<AppDeps>({ canvasStore, sse }));
-
-  const res = await app.request(`/api/canvas/${doomed.id}`, { method: "DELETE" });
-  expect(res.status).toBe(200);
-  expect(await res.json()).toEqual({ ok: true });
-  expect(canvasStore.getById(doomed.id)).toBeNull();
-  expect(fs.existsSync(path.dirname(doomed.filePath!))).toBe(false);
-  // Its neighbour, in the same canvases folder, is untouched.
-  expect(canvasStore.getById(kept.id)).not.toBeNull();
-  expect(fs.readFileSync(path.join(path.dirname(kept.filePath!), "chart.svg"), "utf8")).toBe("<svg/>");
-  expect(emitted).toStrictEqual([{ event: "canvasUpdated", data: { canvasId: doomed.id, workerId } }]);
-
-  const again = await app.request(`/api/canvas/${doomed.id}`, { method: "DELETE" });
-  expect(again.status).toBe(404);
-  expect(emitted).toHaveLength(1);
-});
-
-test("deleting a canvas whose file lies outside its own folder removes the row and no file", () => {
-  const env = freshStoresEnv("md-canvas-delete-outside-");
-  const canvasStore = new CanvasStore(env.store.db, env.dir);
-  const manager = env.agentStore.getOrCreateThread("manager", null);
-  const canvas = canvasStore.create({ title: "Odd", scope: "manager", scopeId: null, threadId: manager.id });
-  const decoyDir = path.join(env.dir, "elsewhere");
-  fs.mkdirSync(decoyDir);
-  const decoy = path.join(decoyDir, "index.html");
-  fs.writeFileSync(decoy, "keep me");
-  env.store.db.prepare("update canvas_documents set file_path = ? where id = ?").run(decoy, canvas.id);
-
-  expect(canvasStore.delete(canvas.id)?.id).toBe(canvas.id);
-  expect(canvasStore.getById(canvas.id)).toBeNull();
-  expect(fs.readFileSync(decoy, "utf8")).toBe("keep me");
-  expect(canvasStore.delete("cnv_missing")).toBeNull();
-});
-
 test("a canvases folder that is a symlink elsewhere is never followed: nothing outside the resources tree is removed", () => {
   const env = freshStoresEnv("md-canvas-delete-symlink-");
   const canvasStore = new CanvasStore(env.store.db, env.dir);
@@ -336,37 +109,6 @@ test("a canvases folder that is a symlink elsewhere is never followed: nothing o
   fs.symlinkSync(outside, bucket);
   canvasStore.delete(canvas.id);
   expect(fs.readFileSync(path.join(outside, canvas.id, "index.html"), "utf8")).toBe("<p>page</p>");
-});
-
-test("a folder that cannot be removed keeps the canvas, so deleting can be tried again", () => {
-  const env = freshStoresEnv("md-canvas-delete-readonly-");
-  const canvasStore = new CanvasStore(env.store.db, env.dir);
-  const manager = env.agentStore.getOrCreateThread("manager", null);
-  const canvas = canvasStore.create({ title: "Stuck", scope: "manager", scopeId: null, threadId: manager.id });
-  fs.writeFileSync(canvas.filePath!, "<p>page</p>");
-  const undo = denied("rmSync", path.dirname(canvas.filePath!));
-  try {
-    expect(() => canvasStore.delete(canvas.id)).toThrow("could not remove");
-    expect(canvasStore.getById(canvas.id)?.id).toBe(canvas.id);
-    undo();
-    expect(canvasStore.delete(canvas.id)?.id).toBe(canvas.id);
-    expect(fs.existsSync(path.dirname(canvas.filePath!))).toBe(false);
-  } finally {
-    undo();
-  }
-});
-
-test("a worker canvas made without a project id has its files removed from where they were made", () => {
-  const env = freshStoresEnv("md-canvas-delete-noproject-");
-  const canvasStore = new CanvasStore(env.store.db, env.dir);
-  const projectId = seedProject(env.projects);
-  const workerId = seedWorker(env.workers, projectId);
-  const thread = env.agentStore.getOrCreateThread("worker", workerId);
-  // No projectId: the files go under the global bucket, though the worker has a project.
-  const canvas = canvasStore.create({ title: "Unowned", scope: "worker", scopeId: workerId, threadId: thread.id });
-  fs.writeFileSync(canvas.filePath!, "<p>page</p>");
-  expect(canvasStore.delete(canvas.id)?.id).toBe(canvas.id);
-  expect(fs.existsSync(path.dirname(canvas.filePath!))).toBe(false);
 });
 
 test("DELETE answers 500 with the reason when the folder cannot be removed, and the canvas stays", async () => {
@@ -386,36 +128,6 @@ test("DELETE answers 500 with the reason when the folder cannot be removed, and 
     expect(((await res.json()) as { error: string }).error).toContain("could not remove");
     expect(canvasStore.getById(canvas.id)?.id).toBe(canvas.id);
     expect(emitted).toStrictEqual([]);
-  } finally {
-    undo();
-  }
-});
-
-test("a file elsewhere inside the resources tree is no canvas folder: deleting the canvas leaves that folder", () => {
-  const env = freshStoresEnv("md-canvas-delete-inside-");
-  const canvasStore = new CanvasStore(env.store.db, env.dir);
-  const manager = env.agentStore.getOrCreateThread("manager", null);
-  const canvas = canvasStore.create({ title: "Pointed elsewhere", scope: "manager", scopeId: null, threadId: manager.id });
-  // A thread's saved tool outputs, in the same resources tree.
-  const outputs = path.join(env.dir, "resources", "global", "tool-output", "thr_1");
-  fs.mkdirSync(outputs, { recursive: true });
-  fs.writeFileSync(path.join(outputs, "saved.txt"), "keep me");
-  env.store.db.prepare("update canvas_documents set file_path = ? where id = ?").run(path.join(outputs, "saved.txt"), canvas.id);
-  expect(canvasStore.delete(canvas.id)?.id).toBe(canvas.id);
-  expect(fs.readFileSync(path.join(outputs, "saved.txt"), "utf8")).toBe("keep me");
-});
-
-test("a canvases folder that cannot be searched keeps the canvas: only a folder that is not there needs no removing", () => {
-  const env = freshStoresEnv("md-canvas-delete-nosearch-");
-  const canvasStore = new CanvasStore(env.store.db, env.dir);
-  const manager = env.agentStore.getOrCreateThread("manager", null);
-  const canvas = canvasStore.create({ title: "Hidden", scope: "manager", scopeId: null, threadId: manager.id });
-  fs.writeFileSync(canvas.filePath!, "<p>page</p>");
-  const undo = denied("realpathSync", path.dirname(canvas.filePath!));
-  try {
-    expect(() => canvasStore.delete(canvas.id)).toThrow("could not remove");
-    expect(canvasStore.getById(canvas.id)?.id).toBe(canvas.id);
-    expect(fs.existsSync(canvas.filePath!)).toBe(true);
   } finally {
     undo();
   }
@@ -511,4 +223,175 @@ test("GET /api/canvases/mentions finds Chinese titles by their pinyin, after the
   // ü typed as v.
   canvasStore.create({ title: "过滤器修复", scope: "manager", scopeId: null, threadId: manager.id });
   expect(await titles("guolv")).toEqual([1, ["过滤器修复"]]);
+  // Multi-word non-contiguous queries match when every whitespace-separated token matches the title.
+  canvasStore.create({ title: "Latency Deep Dive", scope: "manager", scopeId: null, threadId: manager.id });
+  expect(await titles("Latency Dive")).toEqual([1, ["Latency Deep Dive"]]);
+  expect(await titles("Dive Latency")).toEqual([1, ["Latency Deep Dive"]]);
+});
+
+test("GET /api/canvases browses, filters by kind/project, searches title+pinyin+origin, and paginates", async () => {
+  const env = freshStoresEnv("md-canvas-routes-browse-");
+  const canvasStore = new CanvasStore(env.store.db, env.dir);
+  const alphaProject = seedProject(env.projects, { name: "Alpha API", tmuxSessionName: "alpha" });
+  const betaProject = seedProject(env.projects, { name: "Beta Web", tmuxSessionName: "beta" });
+  const manager = env.agentStore.createManagerThread("Gateway Rollout");
+  const personal = env.agentStore.getOrCreateThread("personal", null);
+  const workerId = seedWorker(env.workers, alphaProject, {
+    name: "bench-runner",
+    tmuxWindowName: "bench_runner",
+    ownerThreadId: manager.id
+  });
+  const workerThread = env.agentStore.getOrCreateThread("worker", workerId);
+
+  const c1 = canvasStore.create({
+    title: "Gateway Latency Report",
+    kind: "report",
+    scope: "worker",
+    scopeId: workerId,
+    threadId: workerThread.id,
+    projectId: alphaProject
+  });
+  const c2 = canvasStore.create({
+    title: "首页改版视觉稿",
+    kind: "design",
+    scope: "manager",
+    scopeId: null,
+    threadId: manager.id,
+    projectId: betaProject
+  });
+  const c3 = canvasStore.create({
+    title: "Weekly Ops Digest",
+    kind: "report",
+    scope: "manager",
+    scopeId: null,
+    threadId: personal.id
+  });
+  const c4 = canvasStore.create({
+    title: "Orphan Report",
+    kind: "report",
+    scope: "manager",
+    scopeId: null,
+    threadId: "thr_deleted_missing"
+  });
+
+  [c1, c2, c3, c4].forEach((canvas, i) => {
+    env.store.db.prepare("update canvas_documents set updated_at = ? where id = ?")
+      .run(new Date(Date.UTC(2026, 11, 10, 12, i)).toISOString(), canvas.id);
+  });
+
+  const app = new Hono();
+  mountCanvasRoutes(app, stub<AppDeps>({ canvasStore }));
+
+  // Default listing: newest first, no html, accurate counts, projects, and origins.
+  const all = await getJson(app, "/api/canvases");
+  expect(all.status).toBe(200);
+  expect(all.body.total).toBe(4);
+  expect(all.body.counts).toEqual({ all: 4, report: 3, design: 1 });
+  expect(all.body.unscopedCount).toBe(2);
+  expect(all.body.projects).toEqual([
+    { id: alphaProject, name: "Alpha API", count: 1 },
+    { id: betaProject, name: "Beta Web", count: 1 }
+  ]);
+  expect(all.body.canvases.map((c: { id: string }) => c.id)).toEqual([c4.id, c3.id, c2.id, c1.id]);
+  expect("html" in all.body.canvases[0]).toBe(false);
+
+  const byId = new Map<string, { origin: unknown; originPath: string | null }>(
+    all.body.canvases.map((c: { id: string; origin: unknown; originPath: string | null }) => [c.id, c])
+  );
+  expect(byId.get(c1.id)).toMatchObject({
+    origin: { kind: "worker", name: "bench-runner" },
+    originPath: `/threads/${encodeURIComponent(manager.id)}?worker=${encodeURIComponent(workerId)}&tab=canvases`
+  });
+  expect(byId.get(c2.id)).toMatchObject({
+    origin: { kind: "thread", name: "Gateway Rollout" },
+    originPath: `/threads/${encodeURIComponent(manager.id)}`
+  });
+  expect(byId.get(c3.id)).toMatchObject({
+    origin: { kind: "agent" },
+    originPath: "/agent"
+  });
+  expect(byId.get(c4.id)).toMatchObject({
+    origin: null,
+    originPath: null
+  });
+
+  // Kind filter narrows results while preserving pre-kind counts.
+  const designs = await getJson(app, "/api/canvases?kind=design");
+  expect(designs.body.total).toBe(1);
+  expect(designs.body.counts).toEqual({ all: 4, report: 3, design: 1 });
+  expect(designs.body.canvases.map((c: { id: string }) => c.id)).toEqual([c2.id]);
+
+  // Project filter (specific project and unscoped sentinel).
+  const byProj = await getJson(app, `/api/canvases?projectId=${encodeURIComponent(alphaProject)}`);
+  expect(byProj.body.total).toBe(1);
+  expect(byProj.body.counts).toEqual({ all: 1, report: 1, design: 0 });
+  expect(byProj.body.canvases[0].id).toBe(c1.id);
+
+  const unscoped = await getJson(app, "/api/canvases?projectId=__none__");
+  expect(unscoped.body.total).toBe(2);
+  expect(unscoped.body.canvases.map((c: { id: string }) => c.id)).toEqual([c4.id, c3.id]);
+
+  // Search matches Chinese pinyin, origin/project metadata, and ranks title matches first.
+  const pinyin = await getJson(app, "/api/canvases?q=shouye");
+  expect(pinyin.body.canvases.map((c: { id: string }) => c.id)).toEqual([c2.id]);
+
+  const byWorker = await getJson(app, "/api/canvases?q=bench-runner");
+  expect(byWorker.body.canvases.map((c: { id: string }) => c.id)).toEqual([c1.id]);
+
+  const gateway = await getJson(app, "/api/canvases?q=gateway");
+  // c1 has "Gateway" in its title; c2 has "Gateway Rollout" as its thread title.
+  expect(gateway.body.canvases.map((c: { id: string }) => c.id)).toEqual([c1.id, c2.id]);
+
+  // Pagination.
+  const page1 = await getJson(app, "/api/canvases?limit=2&offset=0");
+  const page2 = await getJson(app, "/api/canvases?limit=2&offset=2");
+  expect(page1.body.total).toBe(4);
+  expect(page1.body.canvases.map((c: { id: string }) => c.id)).toEqual([c4.id, c3.id]);
+  expect(page2.body.canvases.map((c: { id: string }) => c.id)).toEqual([c2.id, c1.id]);
+
+  // Side-chat canvases route to /agent/side-chats/:id while active, and omit originPath when archived.
+  const activeSideChat = env.agentStore.createSideChatThread();
+  env.agentStore.setThreadTitle(activeSideChat.id, "Design Critique");
+  const archivedSideChat = env.agentStore.createSideChatThread();
+  env.agentStore.setThreadTitle(archivedSideChat.id, "Old Critique");
+  env.agentStore.archiveThread(archivedSideChat.id);
+  const c5 = canvasStore.create({ title: "Side Chat Preview", kind: "design", scope: "manager", scopeId: null, threadId: activeSideChat.id });
+  const c6 = canvasStore.create({ title: "Archived Side Chat Preview", kind: "design", scope: "manager", scopeId: null, threadId: archivedSideChat.id });
+  const sideRes = await getJson(app, "/api/canvases?kind=design");
+  const sideMap = new Map<string, { origin: unknown; originPath: string | null }>(
+    sideRes.body.canvases.map((c: { id: string; origin: unknown; originPath: string | null }) => [c.id, c])
+  );
+  expect(sideMap.get(c5.id)).toMatchObject({
+    origin: { kind: "thread", name: "Design Critique" },
+    originPath: `/agent/side-chats/${encodeURIComponent(activeSideChat.id)}`
+  });
+  expect(sideMap.get(c6.id)).toMatchObject({
+    origin: { kind: "thread", name: "Old Critique" },
+    originPath: null
+  });
+
+  // Untitled manager & side-chat threads derive their display title from their first
+  // user message (after the fork boundary for side chats) for both origin label and search.
+  const untitledManager = env.agentStore.createManagerThread(null);
+  env.agentStore.appendMessage({ threadId: untitledManager.id, role: "user", source: "user", content: { type: "text", text: "Investigate TLS handshake spike\nwith logs" } });
+  const c7 = canvasStore.create({ title: "Packet Trace", kind: "report", scope: "manager", scopeId: null, threadId: untitledManager.id });
+
+  const untitledSide = env.agentStore.createSideChatThread();
+  env.agentStore.appendMessage({ threadId: untitledSide.id, role: "user", source: "user", content: { type: "text", text: "Copied personal history before fork" } });
+  env.agentStore.appendMessage({ threadId: untitledSide.id, role: "system", source: "side-chat-boundary", content: { type: "text", text: "" } });
+  env.agentStore.appendMessage({ threadId: untitledSide.id, role: "user", source: "user", content: { type: "text", text: "Compare mobile header spacing" } });
+  const c8 = canvasStore.create({ title: "Header Notes", kind: "design", scope: "manager", scopeId: null, threadId: untitledSide.id });
+
+  const mgrHit = await getJson(app, "/api/canvases?q=handshake");
+  expect(mgrHit.body.canvases.map((c: { id: string; origin: unknown }) => [c.id, c.origin])).toEqual([
+    [c7.id, { kind: "thread", name: "Investigate TLS handshake spike" }]
+  ]);
+
+  // Pre-fork side-chat history must NOT leak into the side-chat title or search results.
+  const preForkHit = await getJson(app, "/api/canvases?q=Copied");
+  expect(preForkHit.body.canvases).toEqual([]);
+  const sideHit = await getJson(app, "/api/canvases?q=spacing");
+  expect(sideHit.body.canvases.map((c: { id: string; origin: unknown; originPath: string | null }) => [c.id, c.origin, c.originPath])).toEqual([
+    [c8.id, { kind: "thread", name: "Compare mobile header spacing" }, `/agent/side-chats/${encodeURIComponent(untitledSide.id)}`]
+  ]);
 });

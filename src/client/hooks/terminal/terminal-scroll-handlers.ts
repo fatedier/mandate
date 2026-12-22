@@ -1,6 +1,13 @@
 import type { Terminal } from "@xterm/xterm";
 import { TERMINAL_LINE_HEIGHT } from "@/lib/terminal-helpers";
 import { createWheelStepper, reportsWheel, scrollRoute, sgrWheelReport } from "./terminal-scroll-routing";
+import {
+  applySemanticLevel,
+  clearSelectionEvictionGuard,
+  computeTerminalSemanticTargets,
+  selectTerminalRange,
+  type SemanticSelectionLevel
+} from "./terminal-smart-selection";
 
 interface TerminalTouchCell {
   col: number;
@@ -28,6 +35,20 @@ export function attachTerminalScrollHandlers(
     sendInput: (data: string) => void;
     /** Whether the pane's program reads wheel reports without asking. */
     readsWheel: () => boolean;
+    /** Applies a semantic selection level while keeping progressive expansion state. */
+    onSelectSemantic?: (
+      levels: SemanticSelectionLevel[],
+      index: number,
+      anchor: { col: number; row: number },
+      syncPrimarySelection: boolean
+    ) => void;
+    /** Whether a stationary touch long-press on blank space should open a
+     *  paste-only popover instead of selecting a single whitespace cell. */
+    shouldPasteOnBlankLongPress?: () => boolean;
+    /** Called on touchend after a stationary long-press on blank space. */
+    onBlankLongPress?: (cell: { col: number; row: number }) => void;
+    /** Called when new pointer/touch activity should dismiss any blank paste bar. */
+    onDismissBlankPaste?: () => void;
   }
 ) {
   const route = () => scrollRoute({
@@ -123,8 +144,8 @@ export function attachTerminalScrollHandlers(
   let touchDestination: string | null = null;
   /** The finger carrying the drag: another one taking over starts afresh. */
   let activeTouch: number | null = null;
-  // A program switching screens ends whatever travel was pending for the
-  // last one, with or without a scroll in between.
+  // A program switching screens ends whatever travel was pending for the last
+  // one, with or without a scroll in between.
   const bufferChange = terminal.buffer.onBufferChange(() => {
     wheelSteps.reset();
     touchLineRemainder = 0;
@@ -139,8 +160,38 @@ export function attachTerminalScrollHandlers(
   let longPressAnchor: TerminalTouchCell | null = null;
   let longPressTimer: number | null = null;
   let selecting = false;
-  const LONG_PRESS_MS = 500;
+  let longPressSmartActive = false;
+  let longPressBlank = false;
+  let longPressSpan: { startIndex: number; endIndex: number; cols: number } | null = null;
+  let lastTouchAt = 0;
+  // Slightly shorter than mobile browsers' ~450-500ms native long-press threshold
+  // so custom terminal selection activates before the OS text callout.
+  const LONG_PRESS_MS = 400;
   const LONG_PRESS_TOLERANCE_PX = 10;
+  const TOUCH_CONTEXTMENU_GUARD_MS = 800;
+
+  const MULTI_CLICK_MS = 450;
+  let lastClickAt = 0;
+  let lastClickCell: TerminalTouchCell | null = null;
+  let clickCount = 0;
+  let mouseDownX = 0;
+  let mouseDownY = 0;
+  let mouseDownValid = false;
+
+  const selectSemantic = (
+    levels: SemanticSelectionLevel[],
+    index: number,
+    anchor: TerminalTouchCell,
+    syncPrimarySelection: boolean
+  ) => {
+    const level = levels[index];
+    if (!level) return;
+    if (options.onSelectSemantic) {
+      options.onSelectSemantic(levels, index, anchor, syncPrimarySelection);
+    } else {
+      applySemanticLevel(terminal, level, { syncPrimarySelection });
+    }
+  };
 
   const cancelLongPress = () => {
     if (longPressTimer !== null) {
@@ -204,9 +255,27 @@ export function attachTerminalScrollHandlers(
     const targetIndex = target.row * cols + target.col;
     const start = anchorIndex <= targetIndex ? anchor : target;
     const length = Math.abs(targetIndex - anchorIndex) + 1;
-    terminal.select(start.col, start.row, length);
+    selectTerminalRange(terminal, start.col, start.row, length);
+  };
+  const selectFromLongPress = (target: TerminalTouchCell) => {
+    if (!longPressAnchor) return;
+    if (longPressSpan && terminal.cols === longPressSpan.cols) {
+      const cols = terminal.cols;
+      const targetStart = target.row * cols + target.col;
+      const targetEnd = targetStart + 1;
+      const startIndex = Math.min(longPressSpan.startIndex, targetStart);
+      const endIndex = Math.max(longPressSpan.endIndex, targetEnd);
+      const length = endIndex - startIndex;
+      if (length > 0) {
+        selectTerminalRange(terminal, startIndex % cols, Math.floor(startIndex / cols), length);
+      }
+      return;
+    }
+    selectFromAnchor(longPressAnchor, target);
   };
   const onTouchStart = (event: TouchEvent) => {
+    lastTouchAt = Date.now();
+    options.onDismissBlankPaste?.();
     if (event.touches.length !== 1) return;
     const touch = event.touches.item(0);
     if (!touch) return;
@@ -219,6 +288,9 @@ export function attachTerminalScrollHandlers(
     touchDestination = touchTarget().destination;
     wheelSteps.reset();
     selecting = false;
+    longPressSmartActive = false;
+    longPressBlank = false;
+    longPressSpan = null;
     longPressStartX = touch.clientX;
     longPressStartY = touch.clientY;
     longPressAnchor = clientToBufferCell(touch.clientX, touch.clientY, false, getTouchMetrics());
@@ -232,7 +304,31 @@ export function attachTerminalScrollHandlers(
       // terminal's position without changing cols/rows.
       touchMetrics = null;
       terminal.blur();
-      terminal.select(longPressAnchor.col, longPressAnchor.row, 1);
+      // Drop any stray browser DOM selection so mobile browsers don't open
+      // their native Copy/Select callout alongside xterm's selection bar.
+      const domSelection = window.getSelection?.();
+      if (domSelection && !domSelection.isCollapsed) domSelection.removeAllRanges();
+      const targets = computeTerminalSemanticTargets(terminal, longPressAnchor.col, longPressAnchor.row);
+      if (targets.wordIndex >= 0) {
+        const wordLevel = targets.levels[targets.wordIndex]!;
+        const cols = terminal.cols;
+        const startIndex = wordLevel.row * cols + wordLevel.col;
+        longPressSpan = { startIndex, endIndex: startIndex + wordLevel.length, cols };
+        longPressSmartActive = true;
+        longPressBlank = false;
+        // Touch selections must never sync Linux PRIMARY (focuses helper textarea on Android).
+        selectSemantic(targets.levels, targets.wordIndex, longPressAnchor, false);
+      } else if (options.shouldPasteOnBlankLongPress?.()) {
+        longPressSpan = null;
+        longPressSmartActive = false;
+        longPressBlank = true;
+        if (terminal.hasSelection()) terminal.clearSelection();
+      } else {
+        longPressSpan = null;
+        longPressSmartActive = false;
+        longPressBlank = false;
+        selectTerminalRange(terminal, longPressAnchor.col, longPressAnchor.row, 1);
+      }
     }, LONG_PRESS_MS);
   };
   const onTouchMove = (event: TouchEvent) => {
@@ -277,7 +373,14 @@ export function attachTerminalScrollHandlers(
       // Remeasure during selection drags: blurring the terminal on long press
       // can animate the mobile keyboard away and move the grid without resizing it.
       const target = clientToBufferCell(touch.clientX, touch.clientY, true);
-      if (target) selectFromAnchor(longPressAnchor, target);
+      if (target) {
+        if ((longPressSmartActive || longPressBlank) && target.col === longPressAnchor.col && target.row === longPressAnchor.row) {
+          return;
+        }
+        longPressSmartActive = false;
+        longPressBlank = false;
+        selectFromLongPress(target);
+      }
       return;
     }
     if (terminal.hasSelection()) return;
@@ -305,27 +408,144 @@ export function attachTerminalScrollHandlers(
     }
   };
   const onTouchEnd = (event: TouchEvent) => {
+    lastTouchAt = Date.now();
     if (selecting && longPressAnchor) {
-      const touch = event.changedTouches.item(0);
-      if (touch) {
-        const target = clientToBufferCell(touch.clientX, touch.clientY, true);
-        if (target) selectFromAnchor(longPressAnchor, target);
+      // Prevent the browser from synthesizing a trailing click after a
+      // stationary long-press release, which would clear the selected word
+      // or dismiss the blank-space Paste bar.
+      if (event.cancelable) event.preventDefault();
+      if (longPressBlank) {
+        if (event.type === "touchend") {
+          options.onBlankLongPress?.({ col: longPressAnchor.col, row: longPressAnchor.row });
+        }
+      } else if (!longPressSmartActive) {
+        const touch = event.changedTouches.item(0);
+        if (touch) {
+          const target = clientToBufferCell(touch.clientX, touch.clientY, true);
+          if (target) selectFromLongPress(target);
+        }
       }
     }
+    activeTouch = null;
     touchMetrics = null;
     touchLineRemainder = 0;
     // Travel a drag left short of a step ends with it, not in a later wheel.
     wheelSteps.reset();
     selecting = false;
+    longPressSmartActive = false;
+    longPressBlank = false;
+    longPressSpan = null;
     longPressAnchor = null;
     cancelLongPress();
   };
 
+  // Prevent mobile browsers' native long-press menu and DOM text selection
+  // when our custom touch Paste action is available, while keeping desktop
+  // mouse right-click, xterm's helper textarea, and plain-HTTP fallback intact.
+  const onContextMenu = (event: MouseEvent) => {
+    const pointerType = (event as MouseEvent & { pointerType?: string }).pointerType;
+    if (pointerType === "mouse") return;
+    if (event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLInputElement) {
+      return;
+    }
+    if (!options.shouldPasteOnBlankLongPress?.()) return;
+    if (
+      pointerType === "touch" ||
+      activeTouch !== null ||
+      selecting ||
+      longPressTimer !== null ||
+      (lastTouchAt > 0 && Date.now() - lastTouchAt < TOUCH_CONTEXTMENU_GUARD_MS)
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+  const onSelectStart = (event: Event) => {
+    if (event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLInputElement) {
+      return;
+    }
+    event.preventDefault();
+  };
+
+  // Desktop smart multi-click: leave mousedown, drag selection, Shift-click, and
+  // edge auto-scroll to xterm natively, and apply semantic Word / Line / Paragraph
+  // selection on stationary multi-clicks (2 / 3 / 4+).
+  const onMouseDown = (event: MouseEvent) => {
+    options.onDismissBlankPaste?.();
+    if (event.button !== 0) {
+      mouseDownValid = false;
+      return;
+    }
+    clearSelectionEvictionGuard(terminal);
+    mouseDownX = event.clientX;
+    mouseDownY = event.clientY;
+    mouseDownValid = true;
+  };
+  const onClick = (event: MouseEvent) => {
+    if (event.button !== 0 || event.altKey) {
+      clickCount = 0;
+      return;
+    }
+    if (terminal.modes.mouseTrackingMode !== "none" && !event.shiftKey) {
+      clickCount = 0;
+      return;
+    }
+    const screen = getScreenElement();
+    if (!screen || !(event.target instanceof Node) || !screen.contains(event.target)) {
+      clickCount = 0;
+      return;
+    }
+    // If the pointer moved significantly between mousedown and click, the user
+    // performed a drag selection — keep xterm's native drag selection intact.
+    if (mouseDownValid && Math.hypot(event.clientX - mouseDownX, event.clientY - mouseDownY) > 6) {
+      clickCount = 0;
+      mouseDownValid = false;
+      return;
+    }
+    mouseDownValid = false;
+    const cell = clientToBufferCell(event.clientX, event.clientY, false);
+    if (!cell) {
+      clickCount = 0;
+      return;
+    }
+    const now = event.timeStamp || Date.now();
+    const sameSpot =
+      lastClickCell !== null &&
+      lastClickCell.row === cell.row &&
+      Math.abs(lastClickCell.col - cell.col) <= 1;
+    clickCount = now - lastClickAt <= MULTI_CLICK_MS && sameSpot ? clickCount + 1 : 1;
+    lastClickAt = now;
+    lastClickCell = cell;
+
+    if (clickCount < 2) return;
+    const targets = computeTerminalSemanticTargets(terminal, cell.col, cell.row);
+    if (targets.levels.length === 0) return;
+
+    // On double-click over whitespace (no Word target), leave xterm's native
+    // whitespace selection alone rather than substituting the entire line.
+    if (clickCount === 2 && targets.wordIndex < 0) return;
+    const idx =
+      clickCount === 2
+        ? targets.wordIndex
+        : clickCount === 3
+          ? targets.lineIndex
+          : targets.paragraphIndex;
+    selectSemantic(targets.levels, idx, cell, true);
+  };
+
   container.addEventListener("wheel", onWheel, { passive: false });
+  // Capture phase records drag origins even when xterm stops propagation of
+  // Shift-mousedown under mouse-tracking mode.
+  container.addEventListener("mousedown", onMouseDown, { capture: true, passive: true });
+  container.addEventListener("click", onClick);
   container.addEventListener("touchstart", onTouchStart, { passive: true });
   container.addEventListener("touchmove", onTouchMove, { passive: false });
-  container.addEventListener("touchend", onTouchEnd);
+  container.addEventListener("touchend", onTouchEnd, { passive: false });
   container.addEventListener("touchcancel", onTouchEnd);
+  // Capture phase intercepts touch contextmenu before xterm's own
+  // rightClickHandler moves and focuses .xterm-helper-textarea.
+  container.addEventListener("contextmenu", onContextMenu, { capture: true });
+  container.addEventListener("selectstart", onSelectStart);
 
   return () => {
     bufferChange.dispose();
@@ -333,10 +553,14 @@ export function attachTerminalScrollHandlers(
     touchMetrics = null;
     cachedScreen = null;
     container.removeEventListener("wheel", onWheel);
+    container.removeEventListener("mousedown", onMouseDown, { capture: true });
+    container.removeEventListener("click", onClick);
     container.removeEventListener("touchstart", onTouchStart);
     container.removeEventListener("touchmove", onTouchMove);
     container.removeEventListener("touchend", onTouchEnd);
     container.removeEventListener("touchcancel", onTouchEnd);
+    container.removeEventListener("contextmenu", onContextMenu, { capture: true });
+    container.removeEventListener("selectstart", onSelectStart);
   };
 }
 

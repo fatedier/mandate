@@ -9,7 +9,13 @@ import { isModelOnlySource, isPageNoteSource } from "@shared/agent-message-types
  *  agent's page (the model's to read), and a reply that said
  *  nothing and called nothing — a wake with nothing to report, whatever woke it. */
 export function isHiddenMessage(message: AgentMessage, runTail?: AgentMessage[]): boolean {
-  if (message.role === "system") return message.content.type !== "wake_failure";
+  if (message.role === "system") {
+    return (
+      message.content.type !== "wake_failure" &&
+      message.source !== "model-switch" &&
+      message.source !== "acp-compaction"
+    );
+  }
   if (message.role === "user" && (isModelOnlySource(message.source) || isPageNoteSource(message.source))) return true;
   return isEmptyReply(message) && !(runTail?.length);
 }

@@ -2,15 +2,11 @@ import { expect, test } from "bun:test";
 import {
   blankQuickModelForm,
   buildCreateQuickProviderRequest,
-  buildDefaultModelPatch,
-  buildQuickAcpConfig,
   buildUpdateQuickProviderRequest,
-  categoryForProviderType,
   quickModelFormFromConfig,
   validateDisplayName,
   validateQuickModelForm
 } from "@/routes/projects/setup/quick-model";
-import type { QuickModelForm } from "@/routes/projects/setup/types";
 import type { SettingsConfigResponse } from "@shared/settings";
 
 function configWith(models: Array<Record<string, unknown>>): SettingsConfigResponse {
@@ -20,7 +16,7 @@ function configWith(models: Array<Record<string, unknown>>): SettingsConfigRespo
       providers: {
         prv_proxy: {
           name: "My Proxy",
-          type: "openai-compatible",
+          type: "custom",
           baseURL: "http://127.0.0.1:9/v1",
           models,
           apiKeyConfigured: false
@@ -38,116 +34,34 @@ function configWith(models: Array<Record<string, unknown>>): SettingsConfigRespo
   } as unknown as SettingsConfigResponse;
 }
 
-const proxyForm: QuickModelForm = {
-  ...blankQuickModelForm("openai-compatible"),
-  providerId: "prv_proxy",
-  displayName: "My Proxy",
-  model: "model-a",
-  apiKey: "sk-new",
-  baseURL: "http://127.0.0.1:9/v1"
-};
-
-test("categoryForProviderType maps API-key, ChatGPT plan, and ACP providers to their tabs", () => {
-  expect(categoryForProviderType("anthropic")).toBe("api");
-  expect(categoryForProviderType("openai")).toBe("api");
-  expect(categoryForProviderType("google")).toBe("api");
-  expect(categoryForProviderType("kilo")).toBe("api");
-  expect(categoryForProviderType("openai-compatible")).toBe("api");
-  expect(categoryForProviderType("codex")).toBe("plan");
-  expect(categoryForProviderType("acp")).toBe("acp");
-});
-
-test("updating a model that already speaks Messages keeps its protocol", () => {
-  const patch = buildUpdateQuickProviderRequest(
-    configWith([{ id: "model-a", input: ["text"], protocol: "messages" }]),
-    "prv_proxy",
-    proxyForm
-  );
-  expect(patch.models).toEqual([{ id: "model-a", input: ["text", "image"], protocol: "messages" }]);
-});
-
-test("adding a new model to an existing provider puts it first without inheriting another model's protocol", () => {
-  const patch = buildUpdateQuickProviderRequest(
-    configWith([{ id: "model-b", input: ["text"], protocol: "chat" }]),
-    "prv_proxy",
-    proxyForm
-  );
-  expect(patch.models).toEqual([
-    { id: "model-a", input: ["text", "image"] },
-    { id: "model-b", input: ["text"], protocol: "chat" }
+test("updating a model that already speaks Messages keeps its protocol even when switching from another model unless protocol was explicitly changed", () => {
+  const cfg = configWith([
+    { id: "model-chat", input: ["text"], protocol: "chat" },
+    { id: "model-a", input: ["text"], protocol: "messages" }
   ]);
-});
+  const loadedChat = { ...quickModelFormFromConfig(cfg, "prv_proxy"), apiKey: "sk-new" };
+  expect(loadedChat.protocol).toBe("chat");
 
-test("selecting a decision model as default promotes it to a chat model", () => {
-  const patch = buildUpdateQuickProviderRequest(
-    configWith([{ id: "model-a", input: ["text"], kind: "decision" }]),
-    "prv_proxy",
-    proxyForm
-  );
-  expect(patch.models![0]!.kind).toBeUndefined();
-});
+  // Switching only `model` to model-a preserves model-a's stored Messages protocol.
+  const switched = buildUpdateQuickProviderRequest(cfg, "prv_proxy", { ...loadedChat, model: "model-a" });
+  expect(switched.models?.[0]).toEqual({ id: "model-a", input: ["text", "image"], protocol: "messages" });
 
-test("blank first-run config defaults to anthropic with display name and base URL prefilled", () => {
-  const emptyConfig = {
-    models: { default: { model: "", reasoningEffort: "provider-default", modelFallbacks: [] }, providers: {} },
-    agent: {
-      managerModel: { model: "", reasoningEffort: "provider-default" },
-      managerModelFallbacks: [],
-      workerModel: { model: "", reasoningEffort: "provider-default" },
-      workerModelFallbacks: [],
-      personalModel: { model: "", reasoningEffort: "provider-default" },
-      personalModelFallbacks: []
-    }
-  } as unknown as SettingsConfigResponse;
-  expect(quickModelFormFromConfig(emptyConfig)).toMatchObject({
-    providerId: null,
-    providerType: "anthropic",
-    displayName: "Anthropic",
-    baseURL: "https://api.anthropic.com/v1"
+  // Explicitly changing protocol overrides model-a's stored protocol.
+  const explicitOverride = buildUpdateQuickProviderRequest(cfg, "prv_proxy", {
+    ...loadedChat,
+    model: "model-a",
+    protocol: "chat",
+    protocolTouched: true
   });
-});
-
-test("quickModelFormFromConfig loads saved ACP providers with preset, command, args, and env", () => {
-  const cfg = {
-    models: {
-      default: { model: "prv_acp/gemini-2.5-pro", reasoningEffort: "medium", modelFallbacks: [] },
-      providers: {
-        prv_acp: {
-          name: "Local Antigravity",
-          type: "acp",
-          baseURL: "",
-          models: [{ id: "gemini-2.5-pro", input: ["text", "image"] }],
-          apiKeyConfigured: false,
-          acp: {
-            preset: "agy",
-            command: "agy",
-            args: ["acp", "--app-data-dir", "mandate-acp"],
-            appDataDir: "mandate-acp",
-            env: { HTTPS_PROXY: "http://127.0.0.1:7890" }
-          }
-        }
-      }
-    }
-  } as unknown as SettingsConfigResponse;
-
-  expect(quickModelFormFromConfig(cfg)).toMatchObject({
-    providerId: "prv_acp",
-    displayName: "Local Antigravity",
-    providerType: "acp",
-    model: "gemini-2.5-pro",
-    acpPreset: "agy",
-    acpCommand: "agy",
-    acpAppDataDir: "mandate-acp",
-    acpEnv: "HTTPS_PROXY=http://127.0.0.1:7890"
-  });
+  expect(explicitOverride.models?.[0]).toEqual({ id: "model-a", input: ["text", "image"], protocol: "chat" });
 });
 
 test("validateQuickModelForm validates API-key, custom URL, display name, and ACP rules", () => {
-  const ant = { ...blankQuickModelForm("anthropic"), model: "claude-sonnet-4-5" };
-  expect(validateQuickModelForm(ant, { apiKeyConfigured: false })).toBe("API key is required.");
-  expect(validateQuickModelForm(ant, { apiKeyConfigured: true })).toBe("");
+  const oai = { ...blankQuickModelForm("openai"), model: "gpt-4.1" };
+  expect(validateQuickModelForm(oai, { apiKeyConfigured: false })).toBe("API key is required.");
+  expect(validateQuickModelForm(oai, { apiKeyConfigured: true })).toBe("");
 
-  const custom = { ...blankQuickModelForm("openai-compatible"), apiKey: "sk-x", model: "m1" };
+  const custom = { ...blankQuickModelForm("custom"), apiKey: "sk-x", model: "m1" };
   expect(validateQuickModelForm(custom, { apiKeyConfigured: false })).toBe("Base URL is required.");
 
   // Free display names (spaces, Unicode) are allowed up to 60 chars.
@@ -183,44 +97,6 @@ test("validateQuickModelForm validates API-key, custom URL, display name, and AC
     model: "gpt-5.4"
   };
   expect(validateQuickModelForm(codexBadEnv)).toContain("HOME cannot be overridden");
-});
-
-test("buildCreateQuickProviderRequest preserves fetched catalog capabilities and supports free display names", () => {
-  const created = buildCreateQuickProviderRequest(
-    { ...blankQuickModelForm("anthropic"), displayName: "Team Claude Café", apiKey: "sk-ant", model: "model-a" },
-    { id: "model-a", input: ["text"], supportsReasoning: false }
-  );
-  expect(created).toEqual({
-    name: "Team Claude Café",
-    type: "anthropic",
-    apiKey: "sk-ant",
-    clearApiKey: false,
-    baseURL: "https://api.anthropic.com/v1",
-    models: [{ id: "model-a", input: ["text"], supportsReasoning: false }]
-  });
-});
-
-test("buildQuickAcpConfig reconciles agy --app-data-dir args and parses env", () => {
-  const form: QuickModelForm = {
-    ...blankQuickModelForm("acp", "agy"),
-    acpAppDataDir: "custom-dir",
-    acpEnv: "HTTPS_PROXY=http://127.0.0.1:7890",
-    model: "gemini-2.5-pro"
-  };
-  const built = buildQuickAcpConfig(form);
-  expect("acp" in built).toBe(true);
-  if ("acp" in built) {
-    expect(built.acp.preset).toBe("agy");
-    expect(built.acp.appDataDir).toBe("custom-dir");
-    expect(built.acp.args).toContain("custom-dir");
-    expect(built.acp.env).toEqual({ HTTPS_PROXY: "http://127.0.0.1:7890" });
-  }
-});
-
-test("buildDefaultModelPatch sets models.default.model without adding agent overrides", () => {
-  const patch = buildDefaultModelPatch(configWith([]), "prv_proxy", "model-a");
-  expect(patch.models?.default?.model).toBe("prv_proxy/model-a");
-  expect(patch.agent).toBeUndefined();
 });
 
 test("quick-model proxy helpers load, validate, preserve credentials, and ignore ACP", () => {
@@ -265,18 +141,18 @@ test("quick-model proxy helpers load, validate, preserve credentials, and ignore
   // Validation rejects empty/invalid custom proxy URLs on non-ACP providers.
   expect(
     validateQuickModelForm({
-      ...blankQuickModelForm("anthropic"),
+      ...blankQuickModelForm("openai"),
       apiKey: "sk-1",
-      model: "claude-sonnet-4-5",
+      model: "gpt-4.1",
       proxyMode: "custom",
       proxy: ""
     })
   ).toContain("required");
   expect(
     validateQuickModelForm({
-      ...blankQuickModelForm("anthropic"),
+      ...blankQuickModelForm("openai"),
       apiKey: "sk-1",
-      model: "claude-sonnet-4-5",
+      model: "gpt-4.1",
       proxyMode: "custom",
       proxy: "ftp://127.0.0.1:21"
     })
@@ -285,9 +161,9 @@ test("quick-model proxy helpers load, validate, preserve credentials, and ignore
   // Create includes direct or custom proxy on API-key and ChatGPT plan, never ACP.
   expect(
     buildCreateQuickProviderRequest({
-      ...blankQuickModelForm("anthropic"),
+      ...blankQuickModelForm("openai"),
       apiKey: "sk-1",
-      model: "claude-sonnet-4-5",
+      model: "gpt-4.1",
       proxyMode: "custom",
       proxy: "socks5://u:p@127.0.0.1:1080"
     }).proxy

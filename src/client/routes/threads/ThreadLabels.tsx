@@ -6,6 +6,7 @@ import { BottomSheet, BottomSheetTitle } from "@/components/ui/bottom-sheet";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useKnownLabels } from "@/lib/known-labels";
 import { personalAgentLabel } from "@/lib/personal-agent-label";
+import { cn } from "@/lib/utils";
 import { useManagerThreadsStore } from "@/store/manager-threads";
 import { usePersonalAgentStore } from "@/store/personal-agent";
 import type { ThreadLabelDto } from "@shared/api/agents";
@@ -60,7 +61,7 @@ export function ThreadLabels({ threadId, labels }: { threadId: string; labels: r
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverAnchor asChild>
-        <span data-slot="thread-labels" className="flex min-w-0 shrink items-center gap-1">
+        <span data-slot="thread-labels" className={cn("flex shrink-[3] items-center gap-1", labels.length > 0 ? "min-w-6" : "min-w-5")}>
           {labels.length > 0 && (
             <button ref={chipsRef} type="button" aria-expanded={open} onClick={() => setOpen((was) => !was)} className="flex min-w-0 shrink items-center gap-1 overflow-hidden rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
               <ThreadLabelChips labels={labels} max={SHOWN} />

@@ -56,14 +56,14 @@ export const APP_CONFIG_FILE_KEYS = [
   "webSearch",
   "notifications",
   "voice",
-  "logging",
   "schedules",
   "skills"
 ] as const;
 
 /** Legacy `config.json` keys no longer managed as user config; removed on migration. */
 export const DROPPED_LEGACY_CONFIG_KEYS = [
-  "panes"
+  "panes",
+  "logging"
 ] as const;
 
 const BOOTSTRAP_KEY_SET: ReadonlySet<string> = new Set(BOOTSTRAP_CONFIG_KEYS);
@@ -189,7 +189,8 @@ function toStoredProviderConfig(raw: JsonObject): StoredProviderConfig {
     ...(typeof raw.organizationId === "string" ? { organizationId: raw.organizationId } : {}),
     ...(typeof raw.serviceTier === "string" ? { serviceTier: raw.serviceTier } : {}),
     ...(typeof raw.billing === "string" ? { billing: raw.billing as StoredProviderConfig["billing"] } : {}),
-    ...(isJsonObject(raw.acp) ? { acp: raw.acp as unknown as StoredProviderConfig["acp"] } : {})
+    ...(isJsonObject(raw.acp) ? { acp: raw.acp as unknown as StoredProviderConfig["acp"] } : {}),
+    ...(typeof raw.quotaPauseBelowPercent === "number" ? { quotaPauseBelowPercent: raw.quotaPauseBelowPercent } : {})
   };
 }
 
@@ -215,7 +216,6 @@ function mergeFlatOverlay(fileFlat: JsonObject, dbOverlay: JsonObject, dbProvide
     "webSearch",
     "notifications",
     "retention",
-    "logging",
     "schedules",
     "skills"
   ] as const) {
@@ -335,7 +335,6 @@ function collectAppSections(flat: JsonObject): Array<[AppSettingsSection, JsonOb
     ["webSearch", "web_search"],
     ["notifications", "notifications"],
     ["retention", "retention"],
-    ["logging", "logging"],
     ["schedules", "schedules"],
     ["skills", "skills"]
   ];
@@ -769,6 +768,7 @@ function createBackup(dataDir: string): string {
     "mandate.db-wal",
     "mandate.db-shm",
     "auth.json",
+    "cindy-auth.json",
     "kilo-model-apis.json"
   ];
   for (const name of candidates) {
@@ -818,7 +818,7 @@ function verifyPostMigrationIntegrity(
     throw new Error(`Post-migration app_settings is missing "${PROVIDERS_MANAGED_SECTION}" authority marker.`);
   }
 
-  const dbOverlay = appSettingsStore.toFlatOverlay(providerStore.toConfigRecord());
+  const dbOverlay = appSettingsStore.toFlatOverlay(providerStore.toConfigRecord(), providerStore.orderedIds());
   loadConfig(dataDir, createConfigStore(dataDir), {
     dbOverlay,
     dbProvidersAuthoritative: true
@@ -836,6 +836,11 @@ function verifyPostMigrationIntegrity(
     const authFile = readJsonFileIfPresent(path.join(dataDir, "auth.json"));
     if (authFile.exists && rewriteAuthJson(authFile.data, idMap).updated) {
       throw new Error("Post-migration auth.json still contains legacy provider keys.");
+    }
+
+    const cindyAuthFile = readJsonFileIfPresent(path.join(dataDir, "cindy-auth.json"));
+    if (cindyAuthFile.exists && rewriteAuthJson(cindyAuthFile.data, idMap).updated) {
+      throw new Error("Post-migration cindy-auth.json still contains legacy provider keys.");
     }
 
     const kiloFile = readJsonFileIfPresent(path.join(dataDir, "kilo-model-apis.json"));
@@ -947,11 +952,11 @@ function readExistingSqliteStateReadOnly(dbPath: string): {
     const providersManaged = Boolean(
       appSettingsStore?.isProvidersManaged() || (providerStore && providerStore.count() > 0)
     );
+    const existingProviderOrder = providerStore ? providerStore.orderedIds() : [];
     const providersRecord = providersManaged && providerStore ? providerStore.toConfigRecord() : undefined;
     const dbOverlay = appSettingsStore
-      ? appSettingsStore.toFlatOverlay(providersRecord)
-      : (providersRecord ? { models: { providers: providersRecord } } : {});
-    const existingProviderOrder = providerStore ? providerStore.list().map((row) => row.id) : [];
+      ? appSettingsStore.toFlatOverlay(providersRecord, providersManaged ? existingProviderOrder : undefined)
+      : (providersRecord ? { models: { providers: providersRecord, providerOrder: existingProviderOrder } } : {});
     return { db, close, providersManaged, dbOverlay, existingProviderOrder };
   } catch (error) {
     close();
@@ -978,6 +983,7 @@ export async function migrateDataDirToSqlite(options: MigrateDataDirOptions = {}
   const cfgPath = configPath(dataDir);
   const dbPath = path.join(dataDir, "mandate.db");
   const authPath = path.join(dataDir, "auth.json");
+  const cindyAuthPath = path.join(dataDir, "cindy-auth.json");
   const kiloPath = path.join(dataDir, "kilo-model-apis.json");
   const journalPath = path.join(dataDir, MIGRATION_JOURNAL_FILE);
 
@@ -1035,10 +1041,14 @@ export async function migrateDataDirToSqlite(options: MigrateDataDirOptions = {}
         // persisted journal idMap.
         const resumeIdMap = new Map<string, string>(existingJournal.idMap);
         const resumeAuth = readJsonFileIfPresent(authPath);
+        const resumeCindyAuth = readJsonFileIfPresent(cindyAuthPath);
         const resumeKilo = readJsonFileIfPresent(kiloPath);
         const resumeConfig = readValidatedConfig();
         const authRes = resumeAuth.exists && resumeIdMap.size > 0
           ? rewriteAuthJson(resumeAuth.data, resumeIdMap)
+          : { updated: false, next: {} as JsonObject };
+        const cindyAuthRes = resumeCindyAuth.exists && resumeIdMap.size > 0
+          ? rewriteAuthJson(resumeCindyAuth.data, resumeIdMap)
           : { updated: false, next: {} as JsonObject };
         const kiloRes = resumeKilo.exists && resumeIdMap.size > 0
           ? rewriteKiloModelApisJson(resumeKilo.data, resumeIdMap)
@@ -1053,13 +1063,12 @@ export async function migrateDataDirToSqlite(options: MigrateDataDirOptions = {}
           const appSettingsStore = new AppSettingsStore(resumeStore.db);
 
           // An interrupted journal from an older version may not have imported
-          // sections newly moved out of config.json (logging, schedules, skills).
+          // sections newly moved out of config.json (schedules, skills).
           // Backfill any missing sections into SQLite BEFORE trimming config.json.
           const backfilledSections: AppSettingsSection[] = [];
           if (cfgTrim.removedAppKeys && resumeConfig.exists) {
             const resumeFlat = flatFromFile(withoutNulls(resumeConfig.data));
             const movedSections: ReadonlyArray<readonly [string, AppSettingsSection]> = [
-              ["logging", "logging"],
               ["schedules", "schedules"],
               ["skills", "skills"]
             ];
@@ -1082,6 +1091,9 @@ export async function migrateDataDirToSqlite(options: MigrateDataDirOptions = {}
 
           if (authRes.updated) {
             writeFileAtomic(authPath, `${JSON.stringify(authRes.next, null, 2)}\n`);
+          }
+          if (cindyAuthRes.updated) {
+            writeFileAtomic(cindyAuthPath, `${JSON.stringify(cindyAuthRes.next, null, 2)}\n`);
           }
           if (kiloRes.updated) {
             writeFileAtomic(kiloPath, JSON.stringify(kiloRes.next));
@@ -1157,6 +1169,7 @@ export async function migrateDataDirToSqlite(options: MigrateDataDirOptions = {}
     const { trimmed: trimmedFileConfig, removedAppKeys } = trimBootstrapConfig(rawFileConfig);
 
     const authFile = readJsonFileIfPresent(authPath);
+    const cindyAuthFile = readJsonFileIfPresent(cindyAuthPath);
     const kiloFile = readJsonFileIfPresent(kiloPath);
 
     const ro = readExistingSqliteStateReadOnly(dbPath);
@@ -1226,6 +1239,9 @@ export async function migrateDataDirToSqlite(options: MigrateDataDirOptions = {}
     const authRewrite = authFile.exists && idMap.size > 0
       ? rewriteAuthJson(authFile.data, idMap)
       : { updated: false, next: {} as JsonObject };
+    const cindyAuthRewrite = cindyAuthFile.exists && idMap.size > 0
+      ? rewriteAuthJson(cindyAuthFile.data, idMap)
+      : { updated: false, next: {} as JsonObject };
     const kiloRewrite = kiloFile.exists && idMap.size > 0
       ? rewriteKiloModelApisJson(kiloFile.data, idMap)
       : { updated: false, next: {} as JsonObject };
@@ -1235,6 +1251,7 @@ export async function migrateDataDirToSqlite(options: MigrateDataDirOptions = {}
       && idMap.size === 0
       && !removedAppKeys
       && !authRewrite.updated
+      && !cindyAuthRewrite.updated
       && !kiloRewrite.updated;
 
     if (alreadyMigrated) {
@@ -1349,6 +1366,9 @@ export async function migrateDataDirToSqlite(options: MigrateDataDirOptions = {}
       // committed txToken let the next run finish these idempotent writes cleanly.
       if (authRewrite.updated) {
         writeFileAtomic(authPath, `${JSON.stringify(authRewrite.next, null, 2)}\n`);
+      }
+      if (cindyAuthRewrite.updated) {
+        writeFileAtomic(cindyAuthPath, `${JSON.stringify(cindyAuthRewrite.next, null, 2)}\n`);
       }
       if (kiloRewrite.updated) {
         writeFileAtomic(kiloPath, JSON.stringify(kiloRewrite.next));

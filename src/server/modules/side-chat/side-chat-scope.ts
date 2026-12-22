@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentStore } from "../agent/agent-store.js";
 import type { ScopeRuntime, WrappedDispatcher } from "../../runtime/scope.js";
+import { CALL_TOOL_NAME, DESCRIBE_TOOLS_NAME, unwrapDeferredToolCall } from "../../../shared/deferred-tools.js";
 import { SIDE_CHAT_BOUNDARY, SIDE_CHAT_REFUSED, SIDE_CHAT_TOOLS } from "./side-chat-texts.js";
 
 export interface SideChatScopeDeps {
@@ -33,7 +34,8 @@ export function buildSideChatScope(deps: SideChatScopeDeps): ScopeRuntime {
   const wrappedDispatcher: WrappedDispatcher = {
     get registry() { return deps.personal().wrappedDispatcher.registry; },
     dispatch: async (call, ctx) => {
-      if (!isAllowedSideChatCall(call) || refusedDirs(ctx.threadId).some((dir) => writesInto(call, dir))) {
+      const effective = unwrapDeferredToolCall(call);
+      if (!isAllowedSideChatCall(call) || refusedDirs(ctx.threadId).some((dir) => writesInto(effective, dir))) {
         return { isError: true, error: SIDE_CHAT_REFUSED };
       }
       return deps.personal().wrappedDispatcher.dispatch(call, ctx);
@@ -62,33 +64,36 @@ export function buildSideChatScope(deps: SideChatScopeDeps): ScopeRuntime {
 const SIDE_CHAT_THREAD_ACTIONS: ReadonlySet<unknown> = new Set(["list", "read"]);
 
 function isAllowedSideChatCall(call: { toolName: string; args: unknown }): boolean {
-  if (!SIDE_CHAT_TOOLS.has(call.toolName)) return false;
-  if (call.toolName === "threads") {
-    const action = call.args && typeof call.args === "object" ? (call.args as { action?: unknown }).action : undefined;
+  if (call.toolName === DESCRIBE_TOOLS_NAME) return true;
+  const effective = unwrapDeferredToolCall(call);
+  if (call.toolName === CALL_TOOL_NAME && !effective.deferred) return false;
+  if (!SIDE_CHAT_TOOLS.has(effective.toolName)) return false;
+  if (effective.toolName === "threads") {
+    const action = effective.args && typeof effective.args === "object" ? (effective.args as { action?: unknown }).action : undefined;
     return SIDE_CHAT_THREAD_ACTIONS.has(action);
   }
-  if (call.toolName === "projects") {
-    const action = call.args && typeof call.args === "object" ? (call.args as { action?: unknown }).action : undefined;
+  if (effective.toolName === "projects") {
+    const action = effective.args && typeof effective.args === "object" ? (effective.args as { action?: unknown }).action : undefined;
     return action === "list";
   }
-  if (call.toolName === "memory") {
-    const action = call.args && typeof call.args === "object" ? (call.args as { action?: unknown }).action : undefined;
+  if (effective.toolName === "memory") {
+    const action = effective.args && typeof effective.args === "object" ? (effective.args as { action?: unknown }).action : undefined;
     return action === "search" || action === "read";
   }
-  if (call.toolName === "workers") {
-    const action = call.args && typeof call.args === "object" ? (call.args as { action?: unknown }).action : undefined;
-    return action === "list" || action === "status" || action === "read";
+  if (effective.toolName === "workers") {
+    const action = effective.args && typeof effective.args === "object" ? (effective.args as { action?: unknown }).action : undefined;
+    return action === "list" || action === "status" || action === "read" || action === "plan";
   }
-  if (call.toolName === "alarms") {
-    const action = call.args && typeof call.args === "object" ? (call.args as { action?: unknown }).action : undefined;
+  if (effective.toolName === "alarms") {
+    const action = effective.args && typeof effective.args === "object" ? (effective.args as { action?: unknown }).action : undefined;
     return action === "list";
   }
-  if (call.toolName === "schedules") {
-    const action = call.args && typeof call.args === "object" ? (call.args as { action?: unknown }).action : undefined;
+  if (effective.toolName === "schedules") {
+    const action = effective.args && typeof effective.args === "object" ? (effective.args as { action?: unknown }).action : undefined;
     return action === "list";
   }
-  if (call.toolName === "skill") {
-    const action = call.args && typeof call.args === "object" ? (call.args as { action?: unknown }).action : undefined;
+  if (effective.toolName === "skill") {
+    const action = effective.args && typeof effective.args === "object" ? (effective.args as { action?: unknown }).action : undefined;
     return action === "read";
   }
   return true;

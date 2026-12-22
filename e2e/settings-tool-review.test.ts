@@ -24,9 +24,8 @@ beforeAll(async () => {
     seed: (dataDir) => {
       const file = path.join(dataDir, "config.json");
       const config = flatFromFile(JSON.parse(fs.readFileSync(file, "utf8"))) as unknown as { agent: Record<string, unknown> };
-      config.agent.decisionsEnabled = true;
-      config.agent.decisionsModel = { model: "openai/gpt-5.5", reasoningEffort: "provider-default" };
-      config.agent.decisionsModelFallbacks = [];
+      config.agent.judgementLlmModel = { model: "openai/gpt-5.5", reasoningEffort: "provider-default" };
+      config.agent.judgementLlmModelFallbacks = [];
       fs.writeFileSync(file, JSON.stringify(fileFromFlat(config), null, 2));
     }
   });

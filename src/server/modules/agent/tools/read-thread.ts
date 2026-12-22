@@ -12,12 +12,12 @@ import { redactForReader } from "../reader-redaction.js";
 export function readThreadRows(
   agentStore: AgentStore,
   threadId: string,
-  limit: number | undefined,
+  limit: number | null | undefined,
   ctx: Pick<ToolContext, "threadId" | "project">
 ): { archivedAt?: string; messages: ReturnType<typeof visibleRow>[] } | { error: string } {
   const threads = new ManagerThreadService({ agentStore });
   const thread = threads.dto(threadId);
-  if (!thread) return { error: `not an open manager thread: ${threadId}` };
+  if (!thread) return { error: `not a manager thread: ${threadId}` };
   const visible = agentStore.getActiveMessages(threadId).filter(isVisibleRow);
   const owner = ctx.project ? { kind: "project" as const, projectId: ctx.project.id } : { kind: "global" as const };
   const messages = visible.slice(-(limit ?? 10)).map((message) => visibleRow(message, { threadId: ctx.threadId, owner }));
@@ -29,7 +29,7 @@ export function readThreadRows(
 export function buildReadThreadTool(deps: { agentStore: AgentStore }): ToolDefinition<z.infer<typeof readParams>, unknown> {
   return {
     name: "read_thread",
-    description: "Read the last N rows a person would see in a thread (the user's messages, the manager's replies, worker reports). Default 10, max 50. An archived thread can be read too; the answer then says when it was archived.",
+    description: "Read the last N rows a person would see in a manager thread (the user's messages, the manager's replies, worker reports; worker/personal/side_chat threads are rejected). Default 10, max 50. An archived manager thread can be read too; the answer then says when it was archived.",
     parameters: readParams,
     handler: async ({ threadId, limit }, ctx) => readThreadRows(deps.agentStore, threadId, limit, ctx)
   };

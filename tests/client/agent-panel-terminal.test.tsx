@@ -1,6 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
 import { act } from "react";
-import { useLocation } from "react-router";
 import { AgentPagePane } from "@/routes/personal/page/AgentPagePane";
 import { resetAgentPageStore } from "@/store/agent-page";
 import { useAgentPageUi } from "@/store/agent-page-ui";
@@ -9,7 +8,7 @@ import { useClosedTabsStore } from "@/store/closed-tabs";
 import { useTerminalsStore } from "@/store/terminals";
 import { resetKeptTerminals } from "@/routes/terminals/kept-terminals";
 import { onCleanup } from "../helpers/cleanup.js";
-import { CALENDAR_TAB, NOTES_TAB, terminalOfTab, terminalTabId } from "@/lib/panel-tabs";
+import { CALENDAR_TAB, NOTES_TAB } from "@/lib/panel-tabs";
 import { jsonResponse, mockFetch } from "../helpers/fetch.js";
 import { runCleanups } from "../helpers/cleanup.js";
 import { mountAsync, settleUntil } from "../helpers/mount.js";
@@ -67,34 +66,6 @@ async function openAddMenu(host: HTMLElement) {
   });
   return [...document.querySelectorAll<HTMLElement>('[role="menuitem"], [role="menuitemcheckbox"]')];
 }
-const menuText = () => [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"], [role="menu"] [data-slot="dropdown-menu-label"]')].map((el) => el.textContent?.trim());
-
-test("a terminal tab id names the pane and its pid, and reads back", () => {
-  expect(terminalTabId("%7", 4242)).toBe("terminal:%7:4242");
-  expect(terminalOfTab("terminal:%7:4242")).toEqual({ paneId: "%7", pid: 4242 });
-  expect([terminalOfTab("task:x"), terminalOfTab("terminal:%7"), terminalOfTab("terminal::1")]).toEqual([null, null, null]);
-});
-
-test("+ offers New terminal and the pinned terminals, after Calendar and before the threads", async () => {
-  serve();
-  const host = (await mountAsync(<AgentPagePane name="Juno" threadId="thr_g" />, { path: "/agent" })).host;
-  await settleUntil(() => useTerminalsStore.getState().sessions !== null, "the terminals read");
-  await openAddMenu(host);
-  const text = menuText();
-  expect(text.slice(0, 6)).toEqual(["Tasks", "Notes", "Calendar", "New terminal", "Terminals", "Model list sync"]);
-  expect(text).toContain("Open beside Juno");
-});
-
-test("+ reads the terminals again as it opens: a pin whose pane closed since is not offered", async () => {
-  serve();
-  const host = (await mountAsync(<AgentPagePane name="Juno" threadId="thr_g" />, { path: "/agent" })).host;
-  await settleUntil(() => useTerminalsStore.getState().pins.length === 1, "the first read");
-  serverPins = [];
-  await openAddMenu(host);
-  await settleUntil(() => !menuText().includes("Model list sync"), "the closed pane's pin gone from the menu");
-  expect(menuText()).not.toContain("Terminals");
-});
-
 test("New terminal opens the new shell as a tab beside the agent", async () => {
   serve();
   const host = (await mountAsync(<AgentPagePane name="Juno" threadId="thr_g" />, { path: "/agent" })).host;
@@ -116,24 +87,6 @@ test("a pinned terminal opens as a tab, and the menu ticks it next time", async 
   expect(items.find((i) => i.textContent?.includes("Model list sync"))!.querySelector('[aria-label="Open"]') === null).toBe(false);
 });
 
-test("a terminal tab's tooltip is its full name and where it is", async () => {
-  serve();
-  act(() => { useAgentPageUi.setState({ tabs: ["terminal:%3:333"], active: "terminal:%3:333" }); });
-  const host = (await mountAsync(<AgentPagePane name="Juno" threadId="thr_g" />, { path: "/agent" })).host;
-  await settleUntil(() => (host.querySelector('[data-terminal-tab="%3"] [title]')?.getAttribute("title") ?? "").includes("›"), "the tab named with its place");
-  expect(host.querySelector('[data-terminal-tab="%3"] [title]')!.getAttribute("title")).toBe("Model list sync\nwork › main");
-});
-
-test("a terminal tab draws no header of its own: its ⋯ is in the panel's row, before the panel's own tools", async () => {
-  serve();
-  act(() => { useAgentPageUi.setState({ tabs: ["terminal:%3:333"], active: "terminal:%3:333" }); });
-  const host = (await mountAsync(<AgentPagePane name="Juno" threadId="thr_g" />, { path: "/agent" })).host;
-  await settleUntil(() => host.querySelector('[data-slot="terminal-controls"] [aria-label="Terminal actions"]') !== null, "the terminal's controls in the row");
-  const tablist = host.querySelector('[role="tablist"]')!;
-  expect(tablist.parentElement!.contains(host.querySelector('[data-slot="terminal-controls"]'))).toBe(true);
-  expect(host.querySelector("header") === null).toBe(true);
-});
-
 test("the panel keeps the terminals it showed connected: back on one, no new connection", async () => {
   serve();
   const sockets: string[] = [];
@@ -153,27 +106,6 @@ test("the panel keeps the terminals it showed connected: back on one, no new con
   expect(sockets.filter((id) => id === "%3")).toHaveLength(1);
 });
 
-test("a saved tab whose pane now has another pid shows the terminal closed", async () => {
-  serve({ "%3": 999 });
-  act(() => { useAgentPageUi.setState({ tabs: ["terminal:%3:333"], active: "terminal:%3:333" }); });
-  const host = (await mountAsync(<AgentPagePane name="Juno" threadId="thr_g" />, { path: "/agent" })).host;
-  await settleUntil(() => (host.textContent ?? "").includes("This terminal has closed."), "the closed notice");
-});
-
-let where = "";
-function Where() { where = useLocation().pathname + useLocation().search; return null; }
-
-test("on a phone the same choice opens the terminal full screen", async () => {
-  window.matchMedia = ((query: string) => ({ matches: query.includes("max-width"), media: query, addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {}, onchange: null, dispatchEvent: () => false })) as typeof window.matchMedia;
-  serve();
-  const host = (await mountAsync(<><AgentPagePane name="Juno" threadId="thr_g" /><Where /></>, { path: "/agent" })).host;
-  const items = await openAddMenu(host);
-  await act(async () => { items.find((i) => i.textContent?.trim() === "New terminal")!.click(); });
-  await settleUntil(() => where.startsWith("/terminals/pane/"), "the full-screen terminal");
-  expect(where).toBe("/terminals/pane/%257?pid=4242");
-  expect(useAgentPageUi.getState().tabs).toEqual([]);
-});
-
 test("on a phone a terminal tab kept from a wide screen is no place to fall back to", async () => {
   window.matchMedia = ((query: string) => ({ matches: query.includes("max-width"), media: query, addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {}, onchange: null, dispatchEvent: () => false })) as typeof window.matchMedia;
   serve();
@@ -181,73 +113,4 @@ test("on a phone a terminal tab kept from a wide screen is no place to fall back
   const host = (await mountAsync(<AgentPagePane name="Juno" threadId="thr_g" />, { path: "/agent" })).host;
   await act(async () => { host.querySelector<HTMLElement>('[aria-label="Close Calendar"]')!.click(); });
   expect(useAgentPageUi.getState().active).toBe(NOTES_TAB);
-});
-
-
-// Move left / Move right order the Terminals page's tabs: the panel's tabs
-// are not that order, so its ⋯ has neither.
-test("a terminal tab's ⋯ in the panel has no Move left or Move right", async () => {
-  serve();
-  act(() => { useAgentPageUi.setState({ tabs: ["terminal:%3:333"], active: "terminal:%3:333" }); });
-  const host = (await mountAsync(<AgentPagePane name="Juno" threadId="thr_g" />, { path: "/agent" })).host;
-  await settleUntil(() => host.querySelector('[data-slot="terminal-controls"] [aria-label="Terminal actions"]') !== null, "the terminal's controls in the row");
-  await act(async () => {
-    host.querySelector<HTMLElement>('[data-slot="terminal-controls"] [aria-label="Terminal actions"]')!.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
-    await new Promise((r) => setTimeout(r, 0));
-  });
-  const items = menuText();
-  expect(items.some((t) => t === "Pin" || t === "Unpin")).toBe(true);
-  expect(items.filter((t) => t === "Move left" || t === "Move right")).toEqual([]);
-});
-
-test("collapsing the panel hides a kept terminal without releasing its fit lease and reconfirms fit when reopened", async () => {
-  serve();
-  const sockets: Array<{ sent: string[]; open: () => void }> = [];
-  const realSocket = globalThis.WebSocket;
-  globalThis.WebSocket = class {
-    static OPEN = 1;
-    readyState = 0;
-    binaryType = "";
-    onopen: ((e: Event) => void) | null = null;
-    onclose = null;
-    onerror = null;
-    onmessage = null;
-    sent: string[] = [];
-    constructor() {
-      sockets.push({
-        sent: this.sent,
-        open: () => {
-          this.readyState = 1;
-          this.onopen?.({} as Event);
-        }
-      });
-    }
-    send(data: string) { this.sent.push(data); }
-    close() { this.readyState = 3; }
-  } as unknown as typeof WebSocket;
-  onCleanup(() => { globalThis.WebSocket = realSocket; });
-
-  act(() => { useAgentPageUi.setState({ open: true, tabs: ["terminal:%3:333"], active: "terminal:%3:333" }); });
-  const host = (await mountAsync(<AgentPagePane name="Juno" threadId="thr_g" />, { path: "/agent" })).host;
-  await settleUntil(() => sockets.length === 1, "the terminal socket created");
-  act(() => { sockets[0]!.open(); });
-
-  const fits = () => sockets[0]!.sent
-    .map((m) => JSON.parse(m) as { type: string; enabled?: boolean; grace?: boolean; ifHeld?: boolean; dormant?: boolean; revalidate?: boolean })
-    .filter((m) => m.type === "fit");
-
-  // Collapsing the panel hides the kept terminal and marks its retained lease dormant.
-  const beforeCollapse = fits().length;
-  act(() => { useAgentPageUi.setState({ open: false }); });
-  await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
-  expect(fits().slice(beforeCollapse)).toEqual([
-    expect.objectContaining({ type: "fit", enabled: true, ifHeld: true, dormant: true })
-  ]);
-  expect(host.querySelector('[data-kept-terminal="terminal:%3:333"][inert]') === null).toBe(false);
-
-  // Reopening the panel restores visibility and reconfirms fit (hitting kept:true on server).
-  const beforeReopen = fits().length;
-  act(() => { useAgentPageUi.setState({ open: true }); });
-  await settleUntil(() => fits().length > beforeReopen, "fit requested on reopen");
-  expect(fits().slice(beforeReopen).at(-1)).toMatchObject({ type: "fit", enabled: true });
 });

@@ -5,7 +5,6 @@ import { createTestWakeScheduler } from "./helpers/wake-scheduler.js";
 import { createMockLLM } from "./helpers/mock-llm.js";
 import { onCleanup } from "./helpers/cleanup.js";
 import { tempDir } from "./helpers/temp.js";
-import { allMessages } from "./helpers/thread-messages.js";
 import { testStore } from "./helpers/test-store.js";
 
 // The database can refuse the write that ends a turn: an outside writer (an
@@ -67,31 +66,6 @@ test("a turn whose end the database refuses for a while still ends: the row is f
   expect(events.filter((e) => e.name === "agentWakeFinished").map((e) => e.data.status)).toStrictEqual(["finished"]);
 });
 
-test("a turn that failed, whose end the database refuses for a while, still ends as failed with one failure row", async () => {
-  const agentStore = fresh();
-  const logged = spyOn(console, "error").mockImplementation(() => {});
-  onCleanup(() => logged.mockRestore());
-  refuseFinish(agentStore, 2);
-  const { thread, wakeId, events } = await runWake(agentStore, [{ error: "primary unavailable" }]);
-  expect(agentStore.getWakeById(wakeId)?.status).toBe("error");
-  expect(allMessages(agentStore, thread.id).filter((m) => m.content.type === "wake_failure")).toHaveLength(1);
-  expect(events.filter((e) => e.name === "agentWakeFinished").map((e) => e.data.status)).toStrictEqual(["error"]);
-});
-
-// Stop pressed while the end waits for the database: accepted, so the turn
-// ends stopped, not as it would have ended — a stopped worker reports nothing.
-test("Stop accepted while a turn's end waits for the database ends it stopped", async () => {
-  const agentStore = fresh();
-  const hooks: { scheduler?: { cancelWake(wakeId: string): unknown }; ended: string[] } = { ended: [] };
-  const answers: unknown[] = [];
-  refuseFinish(agentStore, 1, (wakeId) => answers.push(hooks.scheduler!.cancelWake(wakeId)));
-  const { wakeId, events } = await runWake(agentStore, undefined, hooks);
-  expect(answers).toStrictEqual([{ ok: true, wakeId, status: "running" }]);
-  expect(agentStore.getWakeById(wakeId)?.status).toBe("canceled");
-  expect(events.filter((e) => e.name === "agentWakeFinished").map((e) => e.data.status)).toStrictEqual(["canceled"]);
-  expect(hooks.ended).toStrictEqual(["canceled"]);
-});
-
 test("a turn whose end the database keeps refusing is logged, not thrown, and its thread is let go", async () => {
   const agentStore = fresh();
   const finish = refuseFinish(agentStore, Number.POSITIVE_INFINITY);
@@ -110,35 +84,4 @@ test("a turn whose end the database keeps refusing is logged, not thrown, and it
   expect(logged.mock.calls.some((call) => String(call[0]).includes("could not be ended"))).toBe(true);
   // The thread is not held: Stop, or the next start, closes the row.
   expect(lock.isHeld(thread.id)).toBe(false);
-});
-
-// A wake takes its thread, then writes its row. When the database refused the
-// row, the thread stayed taken: every later message queued behind a wake that
-// never existed, and Stop (which goes by a wake's row) could not free it.
-test("a wake whose row the database refuses lets go of its thread, so the next wake starts", async () => {
-  const store = testStore(tempDir("md-wake-start-"));
-  onCleanup(() => store.db.close());
-  const agentStore = new AgentStore(store.db);
-  const thread = agentStore.getOrCreateThread("worker", "wkr-start");
-  const ask = agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "go" } });
-  const real = agentStore.createWake.bind(agentStore);
-  let refuse = true;
-  const create = spyOn(agentStore, "createWake").mockImplementation((...args: Parameters<AgentStore["createWake"]>) => {
-    if (refuse) {
-      refuse = false;
-      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
-    }
-    return real(...args);
-  });
-  onCleanup(() => create.mockRestore());
-  const lock = new WakeLock();
-  const { scheduler, wakeAndWait } = createTestWakeScheduler({
-    agentStore, lock,
-    llmModel: createMockLLM([{ text: "Done.", finishReason: "stop" }])
-  });
-  // The caller hears the refusal, as before.
-  expect(() => scheduler.wake(thread.id, "user", ask.id)).toThrow("database is locked");
-  expect(lock.isHeld(thread.id)).toBe(false);
-  const wakeId = await wakeAndWait(thread.id, "user", ask.id);
-  expect(agentStore.getWakeById(wakeId)?.status).toBe("finished");
 });

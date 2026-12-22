@@ -7,7 +7,11 @@ import remarkParse from "remark-parse";
 import { unified } from "unified";
 import { anthropic } from "@ai-sdk/anthropic";
 import { openai } from "@ai-sdk/openai";
-import { REASONING_EFFORT_OPTIONS, REASONING_EFFORT_VALUES, type ReasoningEffort } from "../../../../shared/settings.js";
+import {
+  REASONING_EFFORT_OPTIONS,
+  REASONING_EFFORT_VALUES,
+  type ReasoningEffort
+} from "../../../../shared/settings.js";
 import type { ResolvedProviderConfig } from "../../../config.js";
 import { providerDisplayName, resolveModelSelection } from "../../../config/model-resolution.js";
 import { agentProviderConfigFromResolved } from "../../../runtime/agent-provider-config.js";
@@ -18,6 +22,7 @@ import { llmAttemptMetadata, runLlmCandidates } from "../../llm/run-candidates.j
 import { providerOptionsWithReasoningForAiSdk, reasoningForAiSdk } from "../../llm/reasoning.js";
 import type { Config } from "../../../config.js";
 import { errorText } from "../../../../shared/error-text.js";
+import { isModelEnabled } from "../../../../shared/settings.js";
 import { MAX_SEARCH_RESULTS, NO_ANSWER_IN_TIME, SearchFailure, type SearchFindings, type SearchItem, type SearchKind } from "../search-kind.js";
 import { withCompleteCitations } from "./messages-citations.js";
 
@@ -28,27 +33,24 @@ export const MODEL_SEARCH_INSTRUCTIONS =
  *  included), as refs: what the Settings page offers, and all a search may use. */
 export function listedModelRefs(config: Config): string[] {
   return Object.entries(config.models.providers).flatMap(([name, provider]) =>
-    provider.models.map((model) => `${name}/${model.id}`));
+    provider.models.filter((model) => isModelEnabled(model)).map((model) => `${name}/${model.id}`));
 }
 
 /** The API a model is served on, for the two that carry a hosted search:
- *  OpenAI's Responses (openai, codex, a custom provider's default) and
- *  Anthropic's Messages (anthropic, a custom provider's Messages model at its
- *  own address). Keys are not checked: codex signs in instead of holding one. */
+ *  OpenAI's Responses and Anthropic's Messages (excluding chat-completions,
+ *  Gemini, ACP, non-chat kinds, and custom Messages models without a baseURL).
+ *  Keys are not checked: signed-in providers (codex, cindy) do not hold one. */
 export function searchApiOf(model: ResolvedProviderConfig): "responses" | "messages" | null {
-  // A decision model only answers typed questions: it has no search.
-  if (!model.modelRef || !model.model || model.kind === "decision") return null;
-  // A Kilo model runs as the family of the API Kilo tags it with; whether
-  // Kilo passes the hosted search tools through is untested: none.
-  if (model.providerType === "kilo") return null;
+  // Non-chat models (decision or embedding) do not support hosted web search.
+  if (!model.modelRef || !model.model || model.kind) return null;
   switch (model.provider) {
     case "openai":
     case "codex":
       return "responses";
     case "openai-compatible":
-      return model.protocol === "chat" ? null : "responses";
+      return model.protocol === "chat" || model.api === "chat" ? null : "responses";
     case "anthropic":
-      return model.providerType === "openai-compatible" && !model.baseURL ? null : "messages";
+      return model.providerType === "custom" && !model.baseURL ? null : "messages";
     default:
       return null;
   }
@@ -81,7 +83,7 @@ export const modelSearchKind: SearchKind = {
       key: "api",
       type: "choice",
       label: "API",
-      description: "For a custom provider's model, which of the two it searches on. How agents call the model does not change.",
+      description: "For a custom or Cindy provider's model, which of the two it searches on. How agents call the model does not change.",
       required: false,
       options: [
         { value: "model", label: "As the model is set" },

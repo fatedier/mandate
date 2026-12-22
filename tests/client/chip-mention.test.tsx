@@ -1,11 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
 import { act } from "react";
+import { toast } from "sonner";
 import { MemoryRouter, useLocation } from "react-router";
 import { ChatConversation } from "@/routes/window/chat/ChatConversation";
-import { CanvasReferenceLink } from "@/routes/window/chat/CanvasReferenceLink";
-import { ComposerMention, type ComposerMentionTarget } from "@/routes/window/chat/composer-mention-target";
 import { TaskComments } from "@/routes/task-board/TaskComments";
 import { useAgentChatStore, type AgentChatScope } from "@/store/agent-chat";
+import { useBookmarksStore } from "@/store/bookmarks";
 import { useManagerThreadsStore } from "@/store/manager-threads";
 import { useTaskBoardStore } from "@/store/task-board";
 import { useCanvasTitles } from "@/store/canvas-titles";
@@ -30,6 +30,7 @@ afterEach(() => {
   resetTaskBoardStore();
   act(() => {
     useAgentChatStore.setState({ threadsByScope: new Map(), messageStreams: new Map() });
+    useBookmarksStore.setState({ items: null, byKey: new Map(), details: new Map() });
     useManagerThreadsStore.setState({ threads: new Map(), archived: [] });
     useCanvasTitles.setState({ titles: new Map() });
   });
@@ -64,7 +65,7 @@ const typed = (threadId: string, text: string, mentions: Mention[]): AgentMessag
   content: { type: "text", text, metadata: mentionsMetadata(mentions) }
 });
 
-async function conversation(scope: AgentChatScope, messages: AgentMessageDto[], opts: { readOnlyNote?: string } = {}) {
+async function conversation(scope: AgentChatScope, messages: AgentMessageDto[], opts: { readOnlyNote?: string; failPatch?: string } = {}) {
   withDomRect();
   act(() => {
     useManagerThreadsStore.setState({
@@ -81,9 +82,39 @@ async function conversation(scope: AgentChatScope, messages: AgentMessageDto[], 
   onCleanup(() => { globalThis.getComputedStyle = original; });
   globalThis.getComputedStyle = (() => ({ lineHeight: "20px" })) as unknown as typeof globalThis.getComputedStyle;
   const threadId = scope.type === "worker" ? "t_worker" : scope.threadId;
-  const calls = mockFetch((call) => call.method === "POST"
-    ? jsonResponse({ threadId, messageId: "m1", wakeId: null, queued: false }, 202)
-    : jsonResponse({ thread: { id: threadId }, messages, hasMore: false, contextUsage: null, activeWake: null, readAt: null }));
+  const calls = mockFetch((call) => {
+    if (call.method === "PATCH") {
+      if (opts.failPatch) return jsonResponse({ error: opts.failPatch }, 500);
+      const body = JSON.parse(String(call.init!.body)) as { status?: "backlog" | "todo" | "progress" | "review" | "done" | "cancelled" };
+      const id = call.url.split("/").at(-1)!;
+      const existing = useTaskBoardStore.getState().tasks?.get(id);
+      return jsonResponse({ task: taskDto(id, { ...(existing ? { title: existing.title, status: existing.status } : {}), ...(body.status ? { status: body.status } : {}) }) });
+    }
+    if (call.url.endsWith("/api/bookmarks") && call.method === "POST") {
+      const body = JSON.parse(String(call.init!.body)) as { kind: "task" | "thread" | "canvas" | "reply"; targetId: string };
+      return jsonResponse({
+        bookmark: {
+          id: `bmk_${body.targetId}`,
+          kind: body.kind,
+          targetId: body.targetId,
+          threadId: null,
+          title: body.targetId,
+          customTitle: null,
+          note: "",
+          excerpt: "",
+          sourceLabel: "",
+          meta: null,
+          repliedAt: null,
+          createdAt: at,
+          updatedAt: at,
+          body: null
+        }
+      }, 201);
+    }
+    return call.method === "POST"
+      ? jsonResponse({ threadId, messageId: "m1", wakeId: null, queued: false }, 202)
+      : jsonResponse({ thread: { id: threadId }, messages, hasMore: false, contextUsage: null, activeWake: null, readAt: null });
+  });
   const start = scope.type === "manager" ? `/threads/${scope.threadId}` : "/agent";
   const { host } = await mountAsync(
     <MemoryRouter initialEntries={[start]}>
@@ -98,8 +129,9 @@ async function conversation(scope: AgentChatScope, messages: AgentMessageDto[], 
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   const posts = () => calls.filter((call) => call.method === "POST").map((call) => JSON.parse(String(call.init!.body)) as Record<string, unknown>);
+  const patches = () => calls.filter((call) => call.method === "PATCH").map((call) => ({ url: call.url, body: JSON.parse(String(call.init!.body)) as Record<string, unknown> }));
   const where = () => host.querySelector('[data-slot="where"]')?.textContent;
-  return { host, textarea, enter, posts, where };
+  return { host, textarea, enter, posts, patches, where };
 }
 
 async function rightClick(el: Element) {
@@ -109,10 +141,17 @@ async function rightClick(el: Element) {
   return event;
 }
 
-const menuItems = () => [...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map((n) => n.textContent);
+const menuItems = () => [...document.querySelectorAll('[data-slot="chip-menu"] [role="menuitem"]')].map((n) => n.textContent);
+const statusMenuItems = () => [...document.querySelectorAll('[data-slot="task-status-submenu"] [role="menuitemradio"]')].map((n) => n.textContent);
 const menuOpen = () => document.querySelector('[role="menu"]') !== null;
+async function openStatusSubmenu() {
+  const trigger = document.querySelector<HTMLElement>('[data-slot="task-status-trigger"]');
+  expect(trigger === null).toBe(false);
+  await act(async () => { trigger!.click(); });
+  await settleUntil(() => document.querySelector('[data-slot="task-status-submenu"]') !== null, "status submenu opened");
+}
 async function choose(label: string) {
-  const item = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')].find((n) => n.textContent === label);
+  const item = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"]')].find((n) => n.textContent === label);
   expect(item === undefined).toBe(false);
   await act(async () => { item!.click(); });
   await settle();
@@ -129,7 +168,9 @@ test("in a manager thread a task in a reply offers Mention and Open; Mention wri
   chip.focus();
   const event = await rightClick(chip);
   expect(event.defaultPrevented).toBe(true);
-  expect(menuItems()).toEqual(["Mention", "Open"]);
+  expect(document.querySelector<HTMLElement>('[data-slot="chip-menu"]')!.className).toContain("max-w-[calc(100vw-2rem)]");
+  expect(menuItems()).toEqual(["Mention", "Open", "Bookmark", "Status"]);
+  expect(statusMenuItems()).toEqual([]);
   await choose("Mention");
   expect(menuOpen()).toBe(false);
   // At the caret, a space on each side; the words after it are untouched,
@@ -143,147 +184,14 @@ test("in a manager thread a task in a reply offers Mention and Open; Mention wri
   expect(c.posts().at(-1)).toMatchObject({ content: "first @Order flour second", mentions: [{ kind: "task", id: "tsk_flour000001", label: "Order flour" }] });
 });
 
-test("a mention already in the draft keeps its place when one is written before it", async () => {
-  const c = await conversation({ type: "manager", threadId: "t_here" }, [reply("t_here", "Start with [Order flour](/tasks/tsk_flour000001).")]);
-  await typeInto(c.textarea()!, "@Parser", 7);
-  await act(async () => {
-    c.textarea()!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
-  expect(c.textarea()!.value).toBe("@Parser errors ");
-  c.textarea()!.setSelectionRange(0, 0);
-  await rightClick(c.host.querySelector('[data-slot="task-chip"]')!);
-  await choose("Mention");
-  expect(c.textarea()!.value).toBe("@Order flour @Parser errors ");
-  await c.enter();
-  await settle();
-  expect(c.posts().at(-1)).toMatchObject({ mentions: [
-    { kind: "task", id: "tsk_flour000001", label: "Order flour" },
-    { kind: "thread", id: "t_parser", label: "Parser errors" }
-  ] });
-});
-
-test("a thread's tag is mentioned in another thread's composer; its own thread's tag keeps the browser's menu", async () => {
-  const c = await conversation({ type: "manager", threadId: "t_here" }, [
-    typed("t_here", "See @Eviction order and @Parser errors", [
-      { kind: "thread", id: "t_here", label: "Eviction order" },
-      { kind: "thread", id: "t_parser", label: "Parser errors" }
-    ])
-  ]);
-  const own = await rightClick(tagNamed(c.host, "@Eviction order"));
-  expect(own.defaultPrevented).toBe(false);
-  expect(menuOpen()).toBe(false);
-  const other = await rightClick(tagNamed(c.host, "@Parser errors"));
-  expect(other.defaultPrevented).toBe(true);
-  await choose("Mention");
-  expect(c.textarea()!.value).toBe("@Parser errors ");
-  await c.enter();
-  await settle();
-  expect(c.posts().at(-1)).toMatchObject({ mentions: [{ kind: "thread", id: "t_parser", label: "Parser errors" }] });
-});
-
-test("Open does what a click on the chip does", async () => {
-  const c = await conversation({ type: "manager", threadId: "t_here" }, [
-    typed("t_here", "Continue from @Parser errors", [{ kind: "thread", id: "t_parser", label: "Parser errors" }])
-  ]);
-  expect(c.where()).toBe("/threads/t_here");
-  await rightClick(tagNamed(c.host, "@Parser errors"));
-  await choose("Open");
-  expect(c.where()).toBe("/threads/t_parser");
-  expect(c.textarea()?.value ?? "").toBe("");
-});
-
-test("with a mouse, a click on a chip whose menu is open closes the menu and opens the chip", async () => {
-  const c = await conversation({ type: "manager", threadId: "t_here" }, [
-    typed("t_here", "Continue from @Parser errors", [{ kind: "thread", id: "t_parser", label: "Parser errors" }])
-  ]);
-  const tag = tagNamed(c.host, "@Parser errors");
-  await rightClick(tag);
-  expect(menuOpen()).toBe(true);
-  const mouse = (type: string) => new window.PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerType: "mouse", clientX: 10, clientY: 10 });
-  act(() => { tag.dispatchEvent(mouse("pointerdown")); });
-  await settle();
-  act(() => {
-    tag.dispatchEvent(mouse("pointerup"));
-    tag.dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-  });
-  await settle();
-  expect(menuOpen()).toBe(false);
-  expect(c.where()).toBe("/threads/t_parser");
-});
-
-test("in the personal agent's conversation a canvas link is mentioned by its title; a canvas gone keeps the browser's menu", async () => {
-  const c = await conversation({ type: "personal", threadId: "t_global" }, [
-    reply("t_global", `The plan is in [the report](/canvas/${PLAN}); the old one was [here](/canvas/${GONE}).`)
-  ]);
-  const gone = await rightClick(c.host.querySelector(`a[href="/canvas/${GONE}"]`)!);
-  expect(gone.defaultPrevented).toBe(false);
-  expect(menuOpen()).toBe(false);
-  await rightClick(c.host.querySelector(`a[href="/canvas/${PLAN}"]`)!);
-  expect(menuItems()).toEqual(["Mention", "Open"]);
-  await choose("Mention");
-  expect(c.textarea()!.value).toBe("@Spring menu plan ");
-  await c.enter();
-  await settle();
-  expect(c.posts().at(-1)).toMatchObject({ mentions: [{ kind: "canvas", id: PLAN, label: "Spring menu plan" }] });
-});
-
-test("a task the board no longer has keeps the browser's menu", async () => {
-  const c = await conversation({ type: "manager", threadId: "t_here" }, [reply("t_here", "Old: [Bake rye](/tasks/tsk_gone0000001).")]);
-  const event = await rightClick(c.host.querySelector('[data-slot="task-chip"]')!);
-  expect(event.defaultPrevented).toBe(false);
-  expect(menuOpen()).toBe(false);
-});
-
-test("a worker's conversation keeps the browser's menu on its chips: its composer takes no mentions", async () => {
-  const c = await conversation({ type: "worker", workerId: "wkr_1" }, [reply("t_worker", "Start with [Order flour](/tasks/tsk_flour000001).")]);
-  expect(c.textarea() === null).toBe(false);
-  const event = await rightClick(c.host.querySelector('[data-slot="task-chip"]')!);
-  expect(event.defaultPrevented).toBe(false);
-  expect(menuOpen()).toBe(false);
-});
-
-test("an archived thread, with no composer, keeps the browser's menu on its chips", async () => {
-  const c = await conversation({ type: "manager", threadId: "t_here" }, [reply("t_here", "Start with [Order flour](/tasks/tsk_flour000001).")], { readOnlyNote: "Archived on 20 Nov." });
+test("an archived thread, with no composer, omits Mention on its chips while offering Open and Bookmark", async () => {
+  const c = await conversation({ type: "manager", threadId: "t_here" }, [reply("t_here", `Start with [Order flour](/tasks/tsk_flour000001) and [the report](/canvas/${PLAN}).`)], { readOnlyNote: "Archived on 20 Nov." });
   expect(c.textarea() === null).toBe(true);
   const event = await rightClick(c.host.querySelector('[data-slot="task-chip"]')!);
-  expect(event.defaultPrevented).toBe(false);
-  expect(menuOpen()).toBe(false);
-});
-
-test("a long press on a phone opens the same menu, and lifting the finger does not open the task", async () => {
-  onCleanup(fakePhoneWidth());
-  const c = await conversation({ type: "manager", threadId: "t_here" }, [reply("t_here", "Start with [Order flour](/tasks/tsk_flour000001).")]);
-  const chip = c.host.querySelector('[data-slot="task-chip"]')!;
-  const touch = (type: string) => new window.PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerType: "touch", clientX: 40, clientY: 60 });
-  act(() => { chip.dispatchEvent(touch("pointerdown")); });
-  // Radix opens it after 700 ms held.
-  await settleUntil(menuOpen, "the long press opened the menu", 50, 2000);
-  expect(menuItems()).toEqual(["Mention", "Open"]);
-  // The finger comes up: a browser may take the press for a tap and click
-  // the chip, which on a phone opens the task full screen.
-  // A tap also gives the chip focus, which leaves the menu.
-  act(() => {
-    chip.dispatchEvent(touch("pointerup"));
-    (chip as HTMLElement).focus();
-    chip.dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-  });
-  await settle();
-  expect(c.where()).toBe("/threads/t_here");
-  expect(menuOpen()).toBe(true);
-  await choose("Mention");
-  expect(c.textarea()!.value).toBe("@Order flour ");
-});
-
-test("a canvas a step published offers Mention for the composer it is drawn by", async () => {
-  withDomRect();
-  act(() => { useCanvasTitles.setState({ titles: new Map([[PLAN, { id: PLAN, title: "Spring menu plan", kind: "report" }]]) }); });
-  const inserted: Mention[] = [];
-  const target: ComposerMentionTarget = { insert: (mention) => { inserted.push(mention); }, excludeId: null };
-  const { host } = mount(<ComposerMention.Provider value={target}><CanvasReferenceLink title="Spring menu plan" path={`/canvas/${PLAN}`} /></ComposerMention.Provider>, { path: "/agent" });
-  await rightClick(host.querySelector('[data-slot="published-canvas"]')!);
-  await choose("Mention");
-  expect(inserted).toEqual([{ kind: "canvas", id: PLAN, label: "Spring menu plan" }]);
+  expect(event.defaultPrevented).toBe(true);
+  expect(menuItems()).toEqual(["Open", "Bookmark", "Status"]);
+  await choose("Bookmark");
+  await settleUntil(() => useBookmarksStore.getState().byKey.has("task:tsk_flour000001"), "task bookmarked in archived thread");
 });
 
 test("in a task's comments a task named in a comment is mentioned in the comment box", async () => {
@@ -300,56 +208,34 @@ test("in a task's comments a task named in a comment is mentioned in the comment
   expect(host.querySelector("textarea")!.value).toBe("@Order flour ");
 });
 
-test("in a manager thread a thread chip in a reply offers Mention and Open for another open thread, never for its own thread", async () => {
-  const here = "thr_here0000001";
-  const other = "thr_other000001";
-  withDomRect();
-  act(() => {
-    useManagerThreadsStore.setState({
-      threads: new Map([
-        [here, managerThreadDto(here, { title: "Eviction order", lastActivityAt: at })],
-        [other, managerThreadDto(other, { title: "Parser errors", lastActivityAt: at })]
-      ]),
-      archived: []
-    });
-  });
-  const original = globalThis.getComputedStyle;
-  onCleanup(() => { globalThis.getComputedStyle = original; });
-  globalThis.getComputedStyle = (() => ({ lineHeight: "20px" })) as unknown as typeof globalThis.getComputedStyle;
-  const calls = mockFetch((call) => call.method === "POST"
-    ? jsonResponse({ threadId: here, messageId: "m1", wakeId: null, queued: false }, 202)
-    : jsonResponse({
-      thread: { id: here },
-      messages: [reply(here, `See [Parser](/threads/${other}) and this thread ${here}.`)],
-      hasMore: false,
-      contextUsage: null,
-      activeWake: null,
-      readAt: null
-    }));
-  const { host } = await mountAsync(
-    <MemoryRouter initialEntries={[`/threads/${here}`]}>
-      <ChatConversation scope={{ type: "manager", threadId: here }} />
-      <Where />
-    </MemoryRouter>
-  );
-  await settleUntil(() => host.querySelectorAll('[data-slot="thread-chip"]').length === 2, "both thread chips drawn");
-  const [otherChip, selfChip] = [...host.querySelectorAll<HTMLElement>('[data-slot="thread-chip"]')];
+test("a long-pressed task chip on a phone and a @task mention tag both support quick status change", async () => {
+  onCleanup(fakePhoneWidth());
+  const c = await conversation({ type: "manager", threadId: "t_here" }, [
+    typed("t_here", "Follow up on @Order flour", [{ kind: "task", id: "tsk_flour000001", label: "Order flour" }])
+  ]);
+  // A live task mention tag draws the status icon in place of "@", so its text is the task title.
+  const tag = tagNamed(c.host, "Order flour");
+  const touch = (type: string) => new window.PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerType: "touch", clientX: 40, clientY: 60 });
+  act(() => { tag.dispatchEvent(touch("pointerdown")); });
+  await settleUntil(menuOpen, "the long press opened the menu", 50, 2000);
+  await openStatusSubmenu();
+  await choose("In review");
+  await settleUntil(() => useTaskBoardStore.getState().tasks?.get("tsk_flour000001")?.status === "review", "task updated to review");
+  expect(c.patches()).toEqual([{ url: "/api/task-board/tasks/tsk_flour000001", body: { status: "review" } }]);
+  expect(c.where()).toBe("/threads/t_here");
+});
 
-  const selfEvent = await rightClick(selfChip!);
-  expect(selfEvent.defaultPrevented).toBe(false);
-  expect(menuOpen()).toBe(false);
-
-  const otherEvent = await rightClick(otherChip!);
-  expect(otherEvent.defaultPrevented).toBe(true);
-  expect(menuItems()).toEqual(["Mention", "Open"]);
-  await choose("Mention");
-  const textarea = host.querySelector("textarea")!;
-  expect(textarea.value).toBe("@Parser errors ");
-  await act(async () => {
-    textarea.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
-  await settle();
-  const posts = calls.filter((call) => call.method === "POST").map((call) => JSON.parse(String(call.init!.body)) as Record<string, unknown>);
-  expect(posts.at(-1)).toMatchObject({ mentions: [{ kind: "thread", id: other, label: "Parser errors" }] });
+test("a failed status change from a task chip shows an error toast and leaves the existing status intact", async () => {
+  const errors: string[] = [];
+  const originalError = toast.error;
+  toast.error = ((message: unknown) => { errors.push(String(message)); return ""; }) as typeof toast.error;
+  onCleanup(() => { toast.error = originalError; });
+  const c = await conversation({ type: "manager", threadId: "t_here" }, [reply("t_here", "Start with [Order flour](/tasks/tsk_flour000001).")], { failPatch: "Server busy" });
+  const chip = c.host.querySelector<HTMLElement>('[data-slot="task-chip"]')!;
+  await rightClick(chip);
+  await openStatusSubmenu();
+  await choose("Done");
+  await settleUntil(() => errors.includes("Server busy"), "error toast shown for failed status patch");
+  expect(c.patches()).toEqual([{ url: "/api/task-board/tasks/tsk_flour000001", body: { status: "done" } }]);
+  expect(chip.querySelector('[data-slot="task-status-icon"]')?.getAttribute("data-status")).toBe("progress");
 });

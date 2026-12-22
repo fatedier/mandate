@@ -19,14 +19,13 @@ export function buildScheduleTools(deps: ScheduleToolsDeps): ToolDefinition[] {
   const schedules: ToolDefinition<z.infer<typeof schedulesParams>, unknown> = {
     name: "schedules",
     description: [
-      "List, create, change, pause, resume, run or delete schedules. At each time its cron names, Mandate runs the check script without a model; only when the check says so does it wake the schedule's duty thread with what the check found. Only you create and change schedules; duty threads cannot.",
-      "- list: list the schedules — each one's status, when it is next due, its last outcome, failures in a row, and its duty thread.",
-      "- create: give name, cron, check, brief and thread. It is saved at once and its check runs once right away in the background: what that first run finds is the starting point and wakes nothing, and its result reaches you as a note. If the first run fails, the schedule stays saved and runs at its times; fix the check with update. Give paused: true and a reason to save it without running anything until you resume it.",
-      "- update: give id and only what changes. A new check takes over at once and runs at its next due time, or now with run_now; that run is an ordinary check, and if it fails you are told at once. The check's saved state is kept unless resetState is true; then its next run is a first run: what it finds is the starting point and wakes nothing.",
-      "- pause: give id, or all: true for every schedule, and a reason. A paused schedule runs nothing; a check already running finishes.",
-      "- resume: give id, or all: true for every paused schedule. Due times missed while it was paused are not run; the next one counts from now. A check that has not had its first run gets it now.",
-      "- run_now: give id. Its check runs now, as if it were due; it wakes the duty thread only if the check says so.",
-      "- delete: give id. The schedule goes with its check history. When it was the duty thread's last schedule, that thread becomes an ordinary thread again; its notes stay."
+      "Manage cron check schedules (personal agent only). Each cron tick runs `check` without a model and wakes its duty thread only when `check` outputs `wake: true`. Actions:",
+      "- `list`: status, next due time, last outcome, consecutive failures, and duty thread.",
+      "- `create`: requires `name`, `cron`, `check`, `brief`, `thread`. Saves and runs a baseline first check in the background (wakes nothing; result arrives as a note; fix failures with `update`). Pass `paused: true` + `reason` to save without running.",
+      "- `update`: `id` + changed fields. Keeps saved state unless `resetState: true` (next run becomes a baseline first run).",
+      "- `pause` / `resume`: `id` or `all: true` (`pause` requires `reason`). Missed ticks while paused are skipped.",
+      "- `run_now`: run `id`'s check immediately.",
+      "- `delete`: delete `id` and its check history (reverts the thread to ordinary if it was its last schedule)."
     ].join("\n"),
     parameters: schedulesParams,
     handler: async (input) => {
@@ -84,7 +83,9 @@ export function buildScheduleTools(deps: ScheduleToolsDeps): ToolDefinition[] {
           const target = targetOf(input);
           if ("error" in target) return target;
           const reason = given(input.reason);
-          return reason ? { schedules: deps.schedules.pause(target, reason) } : { error: "pause needs a reason" };
+          if (!reason) return { error: "pause needs a reason" };
+          const paused = deps.schedules.pause(target, reason);
+          return Array.isArray(paused) ? { schedules: paused } : paused;
         }
         case "resume": {
           const target = targetOf(input);
@@ -137,7 +138,8 @@ function timeoutOf(raw: string | null | undefined): number | undefined | Refused
 }
 
 function targetOf(input: { id?: string | null | undefined; all?: boolean | null | undefined }): { id: string } | { all: true } | Refused {
-  if (input.all) return { all: true };
   const id = given(input.id);
+  if (input.all && id) return { error: "give either id or all: true, not both" };
+  if (input.all) return { all: true };
   return id ? { id } : { error: "give the schedule's id, or all: true" };
 }

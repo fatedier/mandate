@@ -1,4 +1,6 @@
 import { ModelPauses } from "../modules/llm/model-pauses.js";
+import { FailoverEventStore } from "../modules/activity/failover-store.js";
+import { formatFailoverModelLabel } from "../modules/activity/failover-status.js";
 import path from "node:path";
 import { PageStore } from "../modules/page/page-store.js";
 import { prepareSite } from "../modules/page/page-site.js";
@@ -14,7 +16,7 @@ import { personalAgentDir } from "../platform/fs/resources.js";
 import fs from "node:fs";
 import { Analyzer } from "../modules/analysis/analyzer.js";
 import { AgentSseEmitter } from "../modules/sse/sse-events.js";
-import { loadConfig, modelSupportsInput, providerDisplayName, type Config, type ResolvedProviderConfig } from "../config.js";
+import { loadConfig, modelSupportsInput, providerDisplayName, type Config, type ProviderConfig, type ResolvedProviderConfig } from "../config.js";
 import { configPath, secureConfigFile } from "../config/config-store.js";
 import { resolveDataDir } from "../platform/fs/data-dir.js";
 import {
@@ -25,6 +27,14 @@ import {
 } from "../platform/fs/data-dir-lock.js";
 import { SecretStore } from "../modules/secrets/secret-store.js";
 import { SecretRequests } from "../modules/secrets/secret-requests.js";
+import { McpStore } from "../modules/mcp/mcp-store.js";
+import { McpOAuthManager, McpOAuthStore } from "../modules/mcp/mcp-oauth.js";
+import { McpClientManager } from "../modules/mcp/mcp-client-manager.js";
+import { McpService } from "../modules/mcp/mcp-service.js";
+import { SettingsService } from "../modules/settings/settings-service.js";
+import { DecisionScreenCalibrationStore } from "../modules/manager-checks/screen-calibration.js";
+import type { KiloApi } from "../config/kilo-model-apis.js";
+import type { OpenCodeWireApi } from "../config/opencode-model-apis.js";
 import { SECRETS_DIR } from "../../shared/secrets.js";
 import type { AppDeps } from "./deps.js";
 import { buildAgentRuntime } from "../runtime/agent-runtime.js";
@@ -37,7 +47,6 @@ import { TmuxPoller } from "../runtime/tmux-poller.js";
 import { DEFAULT_TMUX } from "../platform/tmux/tmux.js";
 import { DEFAULT_GIT } from "../platform/git/git.js";
 import { logError } from "../platform/logger.js";
-import { applyLoggingConfig } from "./logging-config.js";
 import { reloadOrKeep } from "./config-reload.js";
 import { createBackgroundJobsStarter } from "./background-jobs.js";
 import { createAppStores } from "./stores.js";
@@ -68,6 +77,7 @@ import { createStatusHolder, startThreadStatusBroadcast } from "../modules/perso
 import { threadStatusSnapshot } from "../modules/personal/thread-status.js";
 import { TaskBoardService } from "../modules/task-board/task-board-service.js";
 import { StickyNotesService } from "../modules/sticky-notes/sticky-notes-service.js";
+import { BookmarksService } from "../modules/bookmarks/bookmarks-service.js";
 import { projectIdsOfThread, workRanIn } from "../modules/task-board/work-ran-in.js";
 import { LearnedSkillStore } from "../modules/skills/learned-skill-store.js";
 import { resolveReviewTarget } from "../modules/skills/review-target.js";
@@ -75,6 +85,7 @@ import { createSkillReviewJob, type SkillReviewJob } from "../modules/skills/ski
 import { createSkillTidy } from "../modules/skills/skill-tidy.js";
 import { reviewLookupTools } from "../modules/skills/skill-review-tools.js";
 import { createUnusedSkillsRule } from "../modules/skills/learned-skill-rule.js";
+import { createSkillScopeActivityCounter } from "../modules/skills/skill-activity.js";
 import { buildChatHistoryTools } from "../modules/agent/tools/chat-history.js";
 import type { ReviewCandidate } from "../modules/skills/skill-review-run.js";
 import { buildMemoryTools } from "../modules/memory/tools/memory.js";
@@ -85,6 +96,10 @@ import { localTimeZone } from "../platform/time/agent-time.js";
 import { displayPersonalAgentName } from "../../shared/personal-agent-name.js";
 import type { ThreadDot } from "../../shared/thread-dot.js";
 import { createKiloModelApisRefresher } from "../modules/llm/kilo-model-apis-refresh.js";
+import { createOpenCodeModelApisRefresher } from "../modules/llm/opencode-model-apis-refresh.js";
+import { createQuotaPauseUnlocker } from "../modules/llm/quota-pause-unlock.js";
+import { createQuotaGuard, type QuotaGuard } from "../modules/llm/quota-guard.js";
+import { warmCindyModelApis } from "../modules/cindy/cindy-auth-store.js";
 import { PriceData } from "../modules/pricing/price-data.js";
 import { ActivityFill } from "../modules/activity/slice-fill.js";
 import { PricingPass } from "../modules/pricing/pricing-pass.js";
@@ -162,10 +177,12 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
   const loadRuntimeConfig = (): Config => {
     const dbProvidersAuthoritative = appSettingsStore.isProvidersManaged() || providerStore.count() > 0;
     const dbOverlay = appSettingsStore.toFlatOverlay(
-      dbProvidersAuthoritative ? providerStore.toConfigRecord() : undefined
+      dbProvidersAuthoritative ? providerStore.toConfigRecord() : undefined,
+      dbProvidersAuthoritative ? providerStore.orderedIds() : undefined
     );
     return loadConfig(undefined, undefined, { dbOverlay, dbProvidersAuthoritative });
   };
+  warmCindyModelApis(resolveDataDir());
   let config: Config;
   try {
     config = loadRuntimeConfig();
@@ -173,9 +190,16 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
     store.db.close();
     throw error;
   }
-  applyLoggingConfig(config.logging);
   // The user's secrets, one file each: agents' commands read them.
   const secretStore = new SecretStore({ db: store.db, dir: path.join(resolveDataDir(), SECRETS_DIR) });
+  // User-configured external MCP servers (`stdio` and Streamable HTTP + OAuth 2.1).
+  const mcpStore = new McpStore(store.db);
+  const mcpOAuth = new McpOAuthManager(mcpStore, new McpOAuthStore(store.db), { secretStore });
+  const mcpService = new McpService(
+    mcpStore,
+    new McpClientManager({ secretStore, oauthManager: mcpOAuth }),
+    mcpOAuth
+  );
   // Dream runs the last process left in flight: nothing resumes them.
   closeInterruptedDreamRuns(store.db);
 
@@ -328,10 +352,18 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
       return status === "queued" || status === "running";
     },
     changeDigest: () => pageChangeDigest({
-      data: async () => ({
-        builtins: await Promise.all(PAGE_CHANGE_BUILTINS.map(async (name) => [name, await readBuiltin(name, pageBuiltins)])),
-        sources: pageSources.list().map((source) => [source.name, pageSources.data(source.name)?.value ?? null])
-      }),
+      data: async () => {
+        const builtins: Array<[typeof PAGE_CHANGE_BUILTINS[number], unknown]> = [];
+        for (const name of PAGE_CHANGE_BUILTINS) {
+          // Yield between synchronous built-in reads so the hourly digest does
+          // not coalesce into a single long event-loop stall.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          builtins.push([name, await readBuiltin(name, pageBuiltins)]);
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const sources = pageSources.list().map((source) => [source.name, pageSources.data(source.name)?.value ?? null]);
+        return { builtins, sources };
+      },
       notesDir: path.join(personalAgentDir(), "notes")
     })
   });
@@ -382,6 +414,15 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
       return taskBoard.detail(ref.id)?.title ?? null;
     }
   });
+  const bookmarks = new BookmarksService({
+    db: store.db,
+    sse,
+    agentStore,
+    canvasStore,
+    taskBoard,
+    workersStore,
+    personalAgentName: () => displayPersonalAgentName(config.agent.personalAgentName)
+  });
   // Threads and tasks share their labels' names: each asks the other for the
   // spelling already in use.
   const threadLabels = new ThreadLabels({
@@ -396,6 +437,72 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
   // One for the server: a model that keeps failing is skipped by every call
   // that has another model left, until it answers again.
   const modelPauses = new ModelPauses({ log: (line) => console.log(`[mandate] ${line}`) });
+  const failoverEvents = new FailoverEventStore(store.db);
+  const labelForModelRef = (ref: string) =>
+    formatFailoverModelLabel(ref, (providerId, fallback) =>
+      providerId ? providerDisplayName(config, providerId) : (fallback ?? "")
+    );
+  modelPauses.onEvent((event) => {
+    try {
+      failoverEvents.recordPauseEvent(event, labelForModelRef);
+    } catch (err) {
+      logError("failover-event", err);
+    }
+  });
+  let pauseExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearPauseExpiryTimer = () => {
+    if (pauseExpiryTimer !== null) {
+      clearTimeout(pauseExpiryTimer);
+      pauseExpiryTimer = null;
+    }
+  };
+  const schedulePauseExpiryBroadcast = () => {
+    clearPauseExpiryTimer();
+    const now = Date.now();
+    let earliest: { ref: string; until: number } | null = null;
+    for (const entry of modelPauses.pausedEntries()) {
+      // Quota-guarded models recover only when a fresh quota reading clears
+      // the guard (not on timer expiry).
+      if (entry.quotaGuarded || entry.until <= now) continue;
+      if (!earliest || entry.until < earliest.until) {
+        earliest = { ref: entry.ref, until: entry.until };
+      }
+    }
+    if (!earliest) return;
+    const delayMs = Math.min(Math.max(1, earliest.until - now + 50), 2_147_000_000);
+    const targetRef = earliest.ref;
+    pauseExpiryTimer = setTimeout(() => {
+      pauseExpiryTimer = null;
+      sse.emit(SSE_EVENTS.modelPausesChanged, { ref: targetRef });
+      schedulePauseExpiryBroadcast();
+    }, delayMs);
+    pauseExpiryTimer.unref?.();
+  };
+  modelPauses.onAvailabilityChanged((ref) => {
+    sse.emit(SSE_EVENTS.modelPausesChanged, { ref });
+    schedulePauseExpiryBroadcast();
+  });
+  modelPauses.onFallback((event) => {
+    try {
+      failoverEvents.record({
+        kind: "switch",
+        group: "switch",
+        modelRef: event.toRef,
+        modelLabel: labelForModelRef(event.toRef),
+        fromRef: event.fromRef,
+        fromLabel: labelForModelRef(event.fromRef),
+        reason: event.reason,
+        detail: "API chain",
+        sticky: false,
+        scopeType: event.scopeType ?? null,
+        scopeId: event.scopeId ?? null,
+        scopeLabel: event.scopeLabel ?? null,
+        dedupeWindowMs: 5 * 60_000
+      });
+    } catch (err) {
+      logError("failover-event", err);
+    }
+  });
   // An answer wakes its conversation, and a cross-thread withdrawal checks
   // whether the target thread runs a turn; both are bound once the runtime exists.
   let wakeForSecret: (threadId: string) => void = () => {};
@@ -412,16 +519,51 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
   const mandateMcpServer = new MandateMcpServer();
   const acpTaskRunner = new AcpTaskRunner({
     clientManager: acpClientManager,
-    mcpServer: mandateMcpServer
+    mcpServer: mandateMcpServer,
+    compressionThresholdTokens: () => config.agent.compressionThresholdTokens
   });
+  let reloadSettingsConfig: () => Config = () => config;
+  let renameSettingsProvider: (providerId: string, nextName: string) => Config = () => config;
+  let reorderSettingsProviders: (ids: readonly string[], pinnedEmbeddingModel?: string | null) => Config = () => config;
+  let acceptKiloModelApis: ((connection: string, apis: ReadonlyMap<string, KiloApi>) => void) | undefined;
+  let acceptOpenCodeModelApis:
+    | ((connection: string, apis: ReadonlyMap<string, OpenCodeWireApi>, provider?: ProviderConfig) => void)
+    | undefined;
+  let quotaGuard: QuotaGuard | undefined;
+  const settingsService = new SettingsService({
+    db: store.db,
+    providerStore,
+    appSettingsStore,
+    reloadConfig: () => reloadSettingsConfig(),
+    onProviderRenamed: (providerId, nextName) => renameSettingsProvider(providerId, nextName),
+    onProvidersReordered: (ids, pinnedEmbeddingModel) => reorderSettingsProviders(ids, pinnedEmbeddingModel),
+    onSettingsChanged: (event) => sse.emit(SSE_EVENTS.settingsChanged, event),
+    onQuotaUpdated: (entry) => {
+      if (entry.providerId) quotaGuard?.reconcileProvider(entry.providerId, entry);
+      sse.emit(SSE_EVENTS.acpQuotaUpdated, { entry });
+    },
+    onPinnedModelsChanged: (pinned) => sse.emit(SSE_EVENTS.pinnedModelsChanged, { pinned }),
+    httpClient: globalHttpClient,
+    onKiloModelApis: (connection, apis) => acceptKiloModelApis?.(connection, apis),
+    onOpenCodeModelApis: (connection, apis, provider) => acceptOpenCodeModelApis?.(connection, apis, provider)
+  });
+  store.onLlmCallFinished(({ providerId }) => {
+    void settingsService.noteProviderActivity(providerId).catch(() => {});
+  });
+  const decisionCalibration = new DecisionScreenCalibrationStore(store.db);
   const runtime = buildAgentRuntime({
+    decisionCalibration,
     acpClientManager,
     mandateMcpServer,
     acpTaskRunner,
     secrets: { store: secretStore, requests: secretRequests },
+    mcp: mcpService,
+    settings: { service: settingsService, appSettingsStore },
     modelPauses,
+    failoverEvents,
     taskBoard,
     stickyNotes,
+    bookmarks,
     threadProjects,
     threadLabels,
     // Read once at start: an agent that rewrites config.json cannot undo it
@@ -485,14 +627,17 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
   const stopPersonalAgentBroadcast = startPersonalAgentBroadcast({ sse, service: personalAgent, agentStore });
   const statusBroadcast = startThreadStatusBroadcast({
     sse,
-    scopeOf: (threadId) => agentStore.getThreadById(threadId)?.scope ?? null,
+    scopeOf: (threadId) => agentStore.getThreadScope(threadId),
     compute: () => threadStatusSnapshot({
       agentStore, workersStore, projectsStore, workStore, planStore, managerThreads,
       isBusy: runtime.threadActivity.isBusy,
       waitKind: runtime.threadActivity.waitKind,
+      waitKinds: runtime.threadActivity.waitKinds,
       heldBack: runtime.threadActivity.heldBack,
+      heldBackByThread: runtime.threadActivity.heldBackByThread,
       verdictOf: (threadId) => runtime.managerStopCheck.current(threadId),
       secretAsks: (threadId) => secretRequests.openLines(threadId),
+      secretAsksByThread: () => secretRequests.openLinesByThread(),
       agentQuestions: () => {
         const personal = agentStore.openPersonalThread();
         return personal ? [...agentStore.openQuestions(personal.id).map((q) => q.question), ...secretRequests.openLines(personal.id)] : [];
@@ -541,7 +686,8 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
     readOnly: true
   });
   const skillReviewCandidates = () =>
-    backgroundRouteCandidates(config, store, acpTaskRunner, runnableRouteSteps(config, "skillReview"));
+    backgroundRouteCandidates(config, store, acpTaskRunner, runnableRouteSteps(config, "dream"));
+  const skillScopeActivity = createSkillScopeActivityCounter(store.db);
   const skillTidy = createSkillTidy({
     store: learnedSkills,
     modelPauses,
@@ -550,6 +696,7 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
     lookupTools: () => reviewLookupTools({ memoryTools: reviewMemoryTools(), historyTools: [] }),
     projects: () => projectsStore.listActive().map((p) => ({ id: p.id, name: p.name })),
     projectName: (id) => projectsStore.getById(id)?.name ?? null,
+    activeDaysSince: skillScopeActivity.activeDaysSince,
     notify: (request) => { void notifications.notify(request); }
   });
   skillReviewJob = createSkillReviewJob({
@@ -568,7 +715,10 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
     }),
     candidates: skillReviewCandidates,
     notify: (request) => { void notifications.notify(request); },
-    tidy: { due: () => learnedSkills.tidyDue(), run: () => skillTidy.run() }
+    tidy: {
+      due: () => learnedSkills.tidyDue({ activeDaysSince: skillScopeActivity.activeDaysSince }),
+      run: () => skillTidy.run()
+    }
   });
 
   // Prices: the copies saved by earlier downloads; none ship with Mandate.
@@ -585,6 +735,33 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
     onChange: () => reloadRuntimeConfig()
   });
 
+  const opencodeModelApis = createOpenCodeModelApisRefresher({
+    dataDir: resolveDataDir(),
+    http: globalHttpClient,
+    providers: () => config.models.providers,
+    onChange: () => reloadRuntimeConfig()
+  });
+
+  const quotaPauseUnlocker = createQuotaPauseUnlocker({
+    modelPauses,
+    config: () => config,
+    fetchQuotaEntry: async (providerId) => {
+      const res = await settingsService.listAcpQuotas({ providerName: providerId, refresh: true });
+      return res.providers[0] ?? null;
+    },
+    log: (line) => console.log(`[mandate] ${line}`)
+  });
+
+  quotaGuard = createQuotaGuard({
+    modelPauses,
+    config: () => config,
+    getCachedQuotas: async () => (await settingsService.listAcpQuotas({ cachedOnly: true })).providers,
+    refreshProviderIfStale: (providerId) => {
+      void settingsService.listAcpQuotas({ providerName: providerId, refreshStale: true }).catch(() => {});
+    }
+  });
+  void quotaGuard.reconcileAll({ source: "quota_guard", fetchMissing: false }).catch(() => {});
+
   const pricingPass = new PricingPass({ db: store.db, data: priceData, providers: () => config.models.providers });
   const backgroundJobs = createBackgroundJobsStarter({
     config,
@@ -592,7 +769,11 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
     onInitialPollComplete: resolveRuntimeReady,
     memoryDreamJob: () => memoryDreamJob,
     skillReviewJob,
-    unusedSkillsRule: createUnusedSkillsRule({ store: learnedSkills, notify: (request) => notifications.notify(request) }),
+    unusedSkillsRule: createUnusedSkillsRule({
+      store: learnedSkills,
+      activeDaysSince: skillScopeActivity.activeDaysSince,
+      notify: (request) => notifications.notify(request)
+    }),
     directChats: runtime.directChats,
     busyScratchThreadIds: () => runtime.busyScratchThreadIds(),
     db: store.db,
@@ -620,6 +801,7 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
     sse,
     waiting: () => statusBroadcast.current().waiting,
     modelPauses,
+    llmCallStore: store,
     onCallCreated: (call) => {
       activeVoiceCalls.add(call);
       call.onEnded(() => { activeVoiceCalls.delete(call); });
@@ -633,7 +815,6 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
     });
     if (!next) return config;
     replaceConfigInPlace(config, next);
-    applyLoggingConfig(config.logging);
     const nextExtraSkillsDirs = resolveSkillsDirs({
       builtinSkillsDir,
       dataDir: resolveDataDir(),
@@ -650,6 +831,7 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
     }
     poller.updateConfig({ captureLines: config.captureLines });
     runtime.reloadConfig(config);
+    void quotaGuard?.reconcileAll({ source: "settings_saved", fetchMissing: true }).catch(() => {});
     memoryDreamJob = buildMemoryDreamJob(config, {
       store,
       agentStore,
@@ -677,6 +859,36 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
     }
     return config;
   };
+  /** Order-only fast path: updates the providers' key order (and any bare
+   *  embedding model pinned to its current provider) in place without evicting
+   *  ACP sessions, resetting cache seals, or clearing model pauses. */
+  const onProvidersReordered = (ids: readonly string[], pinnedEmbeddingModel?: string | null) => {
+    const nextProviders: typeof config.models.providers = {};
+    const nextOrder: string[] = [];
+    for (const id of ids) {
+      if (Object.hasOwn(config.models.providers, id)) {
+        nextProviders[id] = config.models.providers[id]!;
+        nextOrder.push(id);
+      }
+    }
+    for (const [id, provider] of Object.entries(config.models.providers)) {
+      if (!Object.hasOwn(nextProviders, id)) {
+        nextProviders[id] = provider;
+        nextOrder.push(id);
+      }
+    }
+    config.models.providers = nextProviders;
+    config.models.providerOrder = nextOrder;
+    if (pinnedEmbeddingModel) {
+      config.memory.embedding.model = pinnedEmbeddingModel;
+    }
+    return config;
+  };
+  reloadSettingsConfig = reloadRuntimeConfig;
+  renameSettingsProvider = onProviderRenamed;
+  reorderSettingsProviders = onProvidersReordered;
+  acceptKiloModelApis = (connection, apis) => kiloModelApis.accept(connection, apis);
+  acceptOpenCodeModelApis = (connection, apis, provider) => opencodeModelApis.accept(connection, apis, provider);
 
   // What the page's built-in sources read: its routes, and what a
   // scheduled update compares to tell whether anything changed.
@@ -705,6 +917,7 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
       return {
         sse,
         modelPauses,
+        failoverEvents,
         getSnapshot: () => poller.getSnapshot(),
         getSnapshotError: () => poller.getLastError(),
         getProjectsState: () => broadcaster.getProjectsStateSnapshot(),
@@ -731,7 +944,10 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
         getTaskBoard: () => taskBoard.list(),
         stickyNotes,
         getStickyNotes: () => stickyNotes.list(),
+        bookmarks,
+        getBookmarks: () => bookmarks.list(),
         secrets: { store: secretStore, requests: secretRequests },
+        mcp: mcpService,
         calendar: runtime.calendar,
         dutyReportsFor: (ids) => runtime.scheduleStore.reportsFor(ids),
         heartbeatMs: config.runtime.sseHeartbeatMs,
@@ -779,18 +995,29 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
         store,
         providerStore,
         appSettingsStore,
+        settingsService,
+        decisionCalibration,
         config,
         // Onboarding is complete once either config.json or SQLite settings/providers exist.
         configFileExists: () => fs.existsSync(configPath()) || appSettingsStore.hasAny() || providerStore.count() > 0,
         reloadConfig: reloadRuntimeConfig,
         onProviderRenamed,
+        onProvidersReordered,
         onSettingsChanged: (event) => sse.emit(SSE_EVENTS.settingsChanged, event),
         kiloModelApis,
+        opencodeModelApis,
         pollTmux: (opts) => poller.poll(opts),
         tmuxRuntime,
         paneMetadata: paneMetadataStore,
         skills: { list: skills.list, refresh: skills.refresh },
-        learnedSkills: learnedSkillRouteDeps({ store: learnedSkills, projectsStore, agentStore, workersStore }),
+        skillRegistry: skills.registry,
+        learnedSkills: learnedSkillRouteDeps({
+          store: learnedSkills,
+          projectsStore,
+          agentStore,
+          workersStore,
+          activeDaysSince: skillScopeActivity.activeDaysSince
+        }),
         buildVoiceCall,
         voiceCallStore,
         memoryDreamJob: () => memoryDreamJob
@@ -801,11 +1028,15 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
       pageUpdates.start();
       stopNotifications ??= notifications.start();
       taskNotify?.start();
+      quotaPauseUnlocker.start();
       void kiloModelApis.load().then(() => kiloModelApis.start());
+      void opencodeModelApis.load().then(() => opencodeModelApis.start());
     },
     async dispose() {
       try {
+        clearPauseExpiryTimer();
         backgroundJobs.stop();
+        quotaPauseUnlocker.stop();
         stopNotifications?.();
         taskNotify?.stop();
         stopNotificationWatch();
@@ -818,6 +1049,7 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
           ]);
         }
         kiloModelApis.dispose();
+        opencodeModelApis.dispose();
         pageSources.dispose();
         pageUpdates.dispose();
         stopManagerThreadBroadcast();
@@ -825,9 +1057,14 @@ async function buildAppContainer(ownedLock: DataDirLock | null): Promise<AppCont
         stopTaskThreadWatch();
         statusBroadcast.stop();
         stopQueueBroadcast();
+        decisionCalibration.shutdown();
         runtime.dispose();
         void acpClientManager.dispose();
         void mandateMcpServer.dispose();
+        await Promise.race([
+          mcpService.dispose(),
+          new Promise((resolve) => setTimeout(resolve, 1_500))
+        ]);
         await Promise.race([
           tmuxRuntime.dispose(),
           new Promise((resolve) => setTimeout(resolve, 500))

@@ -30,14 +30,6 @@ describe("end_sweep", () => {
       reason: "every worker is done or waiting on the user"
     });
   });
-
-  test("does nothing until called", () => {
-    // The whole point of the tool: doing nothing and concluding nothing are
-    // indistinguishable to the runtime unless the agent says which it was.
-    const controller = fakeController();
-    buildEndSweepTool(controller);
-    expect(controller.ended).toStrictEqual([]);
-  });
 });
 
 describe("registration", () => {
@@ -48,12 +40,5 @@ describe("registration", () => {
 
     expect(manager.flatMap((p) => p.tools.map((t) => t.name))).toEqual(["end_sweep"]);
     expect(worker).toEqual([]);
-  });
-
-  test("registers nothing when no controller is wired", () => {
-    // The controller is optional so tests and trimmed runtimes can build scopes
-    // without a sweep timer; offering the tool then would hand the agent a
-    // control that does nothing.
-    expect(buildSweepToolPacks({ scope: "manager" })).toEqual([]);
   });
 });

@@ -1,7 +1,7 @@
 import { formatSubagentDuration } from "./subagent-messages.js";
 
 /** How a background command ended, as its result says it. */
-export type CommandOutcome = "exited" | "user" | "output" | "signal" | "interrupted";
+export type CommandOutcome = "exited" | "user" | "output" | "timeout" | "signal" | "interrupted";
 
 /** On a command-result message (flat in its metadata): which command, how it
  *  ended and how long it took — what the result line draws. The text is what
@@ -21,10 +21,20 @@ export const COMMAND_LIMITS = {
   perThread: 20,
   /** Output past this kills the command. */
   outputMaxBytes: 1024 ** 3,
-  /** The end of the output the model reads: at most this many lines… */
+  /** Total runtime past this kills a foreground command auto-moved to the background. */
+  adoptedMaxMs: 30 * 60_000,
+  /** The end of the output for UI inspection (and ceiling for mail): at most this many lines… */
   tailMaxLines: 2000,
   /** …and at most this many bytes. */
   tailMaxBytes: 51_200,
+  /** The end of a succeeded command's output sent in command-result mail: lines… */
+  mailSuccessTailMaxLines: 80,
+  /** …and bytes (the full output is always on disk at outputPath). */
+  mailSuccessTailMaxBytes: 4_096,
+  /** The end of a failed, stopped, or interrupted command's output sent in command-result mail: lines… */
+  mailFailureTailMaxLines: 150,
+  /** …and bytes (wider than success so error stacks stay visible without an extra read). */
+  mailFailureTailMaxBytes: 8_192,
   /** A running command's last line reaches the client at most this often. */
   liveLineMs: 2000
 } as const;
@@ -78,6 +88,7 @@ export function formatCommandResultText(input: {
     exited: `exited ${input.exitCode} after ${after}.`,
     user: `stopped by the user after ${after}.`,
     output: `stopped after ${after}: its output passed 1 GB.`,
+    timeout: `stopped after ${after}: timed out. Re-run with run_in_background: true if it genuinely needs longer.`,
     signal: `ended on ${input.signal} after ${after}.`,
     interrupted: `was stopped when Mandate restarted, after ${after}. Run it again if you still need it.`
   }[input.outcome];
@@ -105,5 +116,5 @@ export function commandMoveRefusedMessage(movedAfterMs: number, limit: number): 
 
 /** What bash returns for a foreground command it moved to the background at its timeout. */
 export function commandMovedMessage(taskId: string, outputPath: string, movedAfterMs: number): string {
-  return `Still running after ${Math.round(movedAfterMs / 1000)} s, so it moved to the background as ${taskId}; its output goes to ${outputPath} (outputSoFar holds its end so far). ${UNTIL_IT_ENDS}`;
+  return `Still running after ${Math.round(movedAfterMs / 1000)} s, so it moved to the background as ${taskId} (stops after ${Math.round(COMMAND_LIMITS.adoptedMaxMs / 60_000)} min if still running); its output goes to ${outputPath} (outputSoFar holds its end so far). ${UNTIL_IT_ENDS}`;
 }

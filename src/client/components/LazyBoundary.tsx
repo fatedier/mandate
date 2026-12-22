@@ -9,6 +9,7 @@ interface BoundaryProps {
   overlay?: boolean;
   onReload?: () => void;
   onDismiss?: () => void;
+  dismissLabel?: string;
   children: ReactNode;
 }
 
@@ -59,7 +60,7 @@ class ChunkErrorBoundary extends Component<BoundaryProps, BoundaryState> {
           action={(
             <div className="flex items-center gap-4">
               <StateAction onClick={reload}>Reload</StateAction>
-              {dismissOnce ? <StateAction onClick={dismissOnce}>Close</StateAction> : null}
+              {dismissOnce ? <StateAction onClick={dismissOnce}>{this.props.dismissLabel ?? "Close"}</StateAction> : null}
             </div>
           )}
         >
@@ -109,6 +110,7 @@ export function LazyBoundary({
   fallback = null,
   onReload,
   onDismiss,
+  dismissLabel,
   children
 }: {
   resetKey?: string;
@@ -116,10 +118,11 @@ export function LazyBoundary({
   fallback?: ReactNode;
   onReload?: () => void;
   onDismiss?: () => void;
+  dismissLabel?: string;
   children: ReactNode;
 }) {
   return (
-    <ChunkErrorBoundary resetKey={resetKey} overlay={overlay} onReload={onReload} onDismiss={onDismiss}>
+    <ChunkErrorBoundary resetKey={resetKey} overlay={overlay} onReload={onReload} onDismiss={onDismiss} dismissLabel={dismissLabel}>
       <Suspense fallback={fallback}>{children}</Suspense>
     </ChunkErrorBoundary>
   );

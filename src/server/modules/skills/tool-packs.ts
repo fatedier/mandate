@@ -5,7 +5,7 @@ import { buildSkillTool } from "./skill-tool.js";
 import { toolPack, type ToolPack } from "../../runtime/tool-packs.js";
 import type { ToolDefinition } from "../agent/tool-registry.js";
 
-/** The unified `skill` tool for one scope (worker read-only, manager/personal full). */
+/** The unified `skill` tool for one scope (worker/manager read-only, personal full). */
 export function buildSkillTools(registry: SkillRegistry, scope: SkillScope): ToolDefinition[] {
   return [buildSkillTool(registry, scope) as ToolDefinition];
 }

@@ -178,7 +178,7 @@ test("Terminal metadata and geometry follow patches without reconnecting its Web
   });
   try {
     await navigate(env.page, WORKER_PANE_PATH);
-    await waitFor(env.page.locator('[aria-label="connected"]'));
+    await waitFor(env.page.locator('[data-terminal-status="connected"]'));
     await waitFor(env.page.getByRole("heading", { name: "zsh", exact: true }));
     await env.page.waitForFunction(() => document.querySelector(".xterm-rows")?.children.length === 24);
     const next = env.snapshot();
@@ -210,7 +210,7 @@ test("Terminal metadata and geometry follow patches without reconnecting its Web
     next.snapshotVersion = { epoch: "browser-fixture", revision: 4 };
     env.publish(next);
     await waitFor(env.page.getByRole("heading", { name: "Editor", exact: true }));
-    await waitFor(env.page.locator('[aria-label="connected"]'));
+    await waitFor(env.page.locator('[data-terminal-status="connected"]'));
     expect(connections).toBe(2);
   } finally { await env.close(); }
 }, 15000);

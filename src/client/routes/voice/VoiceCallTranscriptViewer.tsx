@@ -1,10 +1,17 @@
 import { useEffect, useState } from "react";
 import { ArrowUpRight, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle
+} from "@/components/ui/dialog";
 import { LoadingLine } from "@/components/ViewState";
 import { api } from "@/lib/api-paths";
 import { readJson } from "@/lib/api-json";
+import { formatDateTime, formatDateTimeTitle } from "@/lib/format";
 import { formatCallDuration } from "./voice-state-label";
 import type { VoiceCallDetailResponse } from "@shared/api/voice";
 
@@ -45,19 +52,28 @@ export function VoiceCallTranscriptViewer({
   const loading = open && !current;
   const detail = current?.detail ?? null;
   const failed = current?.failed ?? false;
+  const startedAtTitle = detail ? formatDateTimeTitle(detail.call.startedAt) : "";
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-md" aria-describedby={undefined}>
-        <div className="border-b border-border-soft py-3 pl-4 pr-12">
-          <SheetTitle className="text-sm font-semibold">Voice call transcript</SheetTitle>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        className="flex max-h-[min(85vh,calc(100dvh-2rem))] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
+        {...(!detail ? { "aria-describedby": undefined } : {})}
+      >
+        <DialogHeader className="border-b border-border-soft py-4 pl-5 pr-12 text-left">
+          <DialogTitle className="text-base">Voice call transcript</DialogTitle>
           {detail && (
-            <p className="mt-0.5 truncate text-xs text-muted-foreground">
+            <DialogDescription className="truncate text-xs">
               {formatCallDuration(detail.call.durationMs)} · {detail.call.model}
-            </p>
+              {startedAtTitle && (
+                <time className="ml-2 tabular-nums" dateTime={detail.call.startedAt} title={startedAtTitle}>
+                  {formatDateTime(detail.call.startedAt)}
+                </time>
+              )}
+            </DialogDescription>
           )}
-        </div>
-        <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto overflow-x-hidden px-4 py-3">
+        </DialogHeader>
+        <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto overflow-x-hidden px-5 py-4">
           {loading && <LoadingLine />}
           {!loading && failed && (
             <div className="flex flex-col items-center gap-2 py-6 text-center">
@@ -129,7 +145,7 @@ export function VoiceCallTranscriptViewer({
             );
           })}
         </div>
-      </SheetContent>
-    </Sheet>
+      </DialogContent>
+    </Dialog>
   );
 }

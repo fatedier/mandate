@@ -12,22 +12,20 @@ import { taskBoardParams } from "./task-board-tools-schema.js";
 const STATUS_OF_WORD = new Map(TASK_STATUSES.map((status) => [TASK_STATUS_WORD[status], status]));
 
 const DESCRIPTION = [
-  "The user's task board. Actions:",
-  "- list: the open tasks (includeClosed adds backlog, done and cancelled).",
-  "- read: one task: its description, Result, linked threads and comments, the unanswered ones marked.",
-  "- create: a task, only when the user asks you to note one down (title, description, optional due date and time).",
-  "- edit: a task's title, description, or due date and time, only when the user asks you to change them for that task. clearDue: true takes the due date off.",
-  "- set_status: backlog, todo, in progress, in review, done or cancelled, with a one-line note that becomes your comment. backlog, done and cancelled, and moving a task out of them, only when the user tells you to for that task.",
-  "- write_result: the task's Result in Markdown — what came out, where to see it, what is left — replacing the one before.",
-  "- comment: a comment on the task.",
-  "- delete_comment: take back one of your own comments (`commentId`, which `comment` gives back).",
-  "- add_label / remove_label: a label on the task (`label`), a word or two. Reuse the board's labels; add one only when you create the task for the user or they ask.",
-  "- link_thread / unlink_thread: connect a manager thread to the task or take it off. `threads` (`send`) with taskId links the thread it sends to."
+  "User's task board. Actions:",
+  "- `list` / `read`: list open tasks (or `includeClosed: true`), or read full `taskId`.",
+  "- `create` / `edit`: create (`title`, optional `description`/`dueDate`/`dueTime`/`status`) or edit `taskId` (only when user asks).",
+  "- `set_status`: move `taskId` with `status` + one-line `note` (terminal/parked moves follow prompt ownership rules).",
+  "- `write_result`: replace `taskId`'s Markdown `result`.",
+  "- `comment` / `delete_comment`: add comment or remove your own plain comment (`set_status` comments cannot be deleted).",
+  "- `add_label` / `remove_label`: manage `label` on `taskId` (reuse existing board labels).",
+  "- `link_thread` / `unlink_thread`: attach/detach a manager `threadId` on `taskId`."
 ].join("\n");
 
 const NOTE_REQUIRED = "Say in one line why it moves: the note is your comment on the task.";
 const NOTHING_TO_EDIT = "Give what to change: title, description, dueDate, dueTime or clearDue.";
-const MANAGER_ONLY = "Only a manager thread can be linked to a task.";
+const MANAGER_ONLY_LINK = "Only a manager thread can be linked to a task.";
+const MANAGER_ONLY_UNLINK = "Only a manager thread can be unlinked from a task.";
 const noSuchTask = (id: string) => `No such task: ${id}.`;
 
 /** A value the model gave, or undefined for a blank or null one. */
@@ -63,12 +61,28 @@ export function buildTaskBoardTools(deps: TaskBoardToolDeps): ToolDefinition[] {
         switch (args.action) {
           case "list":
             return args.includeClosed
-              ? board.list().map((t) => renderTaskLine(t, clock())).join("\n") || "No open tasks."
+              ? board.list().map((t) => renderTaskLine(t, clock())).join("\n") || "No tasks."
               : renderTasksSection(board.list(), clock());
           case "read":
             return renderTaskBlock(live(taskId), "personal", { ...clock(), agentName: deps.agentName() });
           case "create": {
-            const task = board.create({ title: given(args.title) ?? "", description: args.description ?? "", dueDate: given(args.dueDate) ?? null, dueTime: given(args.dueTime) ?? null }, "agent");
+            const rawStatus = given(args.status);
+            let initialStatus: "todo" | "progress" = "todo";
+            if (rawStatus !== undefined) {
+              if (rawStatus === "todo") initialStatus = "todo";
+              else if (rawStatus === "in progress") initialStatus = "progress";
+              else throw new TaskBoardRefusal("create status must be todo or in progress");
+            }
+            const task = board.create(
+              {
+                title: given(args.title) ?? "",
+                description: args.description ?? "",
+                dueDate: given(args.dueDate) ?? null,
+                dueTime: given(args.dueTime) ?? null,
+                status: initialStatus
+              },
+              "agent"
+            );
             return renderTaskLine(task, clock());
           }
           case "edit": {
@@ -115,8 +129,11 @@ export function buildTaskBoardTools(deps: TaskBoardToolDeps): ToolDefinition[] {
           case "unlink_thread": {
             const task = live(taskId);
             const threadId = given(args.threadId);
-            const thread = threadId ? deps.agentStore.getThreadById(threadId) : null;
-            if (!thread || thread.scope !== "manager") return { error: MANAGER_ONLY };
+            if (!threadId) return { error: "threadId is required." };
+            const thread = deps.agentStore.getThreadById(threadId);
+            if (!thread || thread.scope !== "manager") {
+              return { error: args.action === "link_thread" ? MANAGER_ONLY_LINK : MANAGER_ONLY_UNLINK };
+            }
             if (args.action === "link_thread") board.link(task.id, thread.id);
             else board.unlink(task.id, thread.id);
             return line(task.id);

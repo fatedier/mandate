@@ -10,7 +10,7 @@ import { formatDueLabel, isOpen } from "./task-format";
 import { useOpenTask } from "./task-open";
 import { ChipMenu } from "@/routes/window/chat/composer-mention";
 
-const CHIP = "inline-flex min-w-0 max-w-full overflow-hidden items-center gap-1 rounded-md border border-border-soft bg-panel px-1.5 align-middle text-xs leading-5 text-foreground no-underline transition-colors hover:border-border hover:bg-sel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60";
+const CHIP = "inline-flex min-w-0 max-w-full overflow-hidden items-center gap-1 rounded-md border border-transparent bg-chip-bg px-1.5 align-middle text-xs leading-5 font-medium text-foreground no-underline transition-colors hover:bg-chip-hover dark:border-border-soft dark:font-normal dark:hover:border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60";
 
 /**
  * A task where it is named (a reply, a thread's header, a tool's line): its

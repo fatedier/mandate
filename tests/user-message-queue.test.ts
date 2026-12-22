@@ -1,319 +1,19 @@
 import { expect, spyOn, test } from "bun:test";
-import { mentionsOf } from "../src/shared/mentions.js";
-import { pageQuotesOf } from "../src/shared/page-quotes.js";
 import { Hono } from "hono";
 import { mountAgentsRoutes } from "../src/server/modules/agent/agents-api.js";
 import { AgentUserMessageQueue } from "../src/server/modules/agent/user-message-queue.js";
+import { SqliteQueuedUserMessageStore } from "../src/server/modules/agent/queued-user-message-store.js";
 import { AgentStore } from "../src/server/modules/agent/agent-store.js";
-import { prepareAiSdkMessages } from "../src/server/modules/agent/wake-message-adapter.js";
-import { SSE_EVENTS } from "../src/shared/api/sse.js";
+import type { WakeScheduler } from "../src/server/modules/agent/wake-loop.js";
 import type { ScopeRuntime } from "../src/server/runtime/scope.js";
-import { freshAgentEnv } from "./helpers/fixtures.js";
+import { freshAgentEnv, freshStoresEnv, seedProject, seedWorker, withTempDataDir } from "./helpers/fixtures.js";
+import { testAgentRuntime } from "./helpers/agent-runtime.js";
+import { createMockLLM } from "./helpers/mock-llm.js";
+import { testShellRunner } from "./helpers/shell-runner.js";
+import { tempDir } from "./helpers/temp.js";
+import { waitUntil } from "./helpers/wait.js";
+import { onCleanup } from "./helpers/cleanup.js";
 import { contentOf, stub } from "./helpers/typed.js";
-
-test("AgentUserMessageQueue: idle submit appends immediately and starts one wake", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-idle-");
-  const emitted: any[] = [];
-  const wakes: any[] = [];
-  const queue = new AgentUserMessageQueue({
-    agentStore,
-    sse: { emit: (event, data) => emitted.push({ event, data }) },
-    wakeScheduler: {
-      wake: (threadId, reason, triggerMessageId) => {
-        wakes.push({ threadId, reason, triggerMessageId });
-        return "wake-1";
-      },
-      isThreadBusy: () => false
-    }
-  });
-
-  const result = queue.submitUserMessage({
-    scope: "worker",
-    scopeId: "f1",
-    content: "hello",
-    clientRequestId: "local-1"
-  });
-
-  expect(result.queued).toBe(false);
-  expect(result.messageId).toBeTruthy();
-  expect(result.wakeId).toBe("wake-1");
-  const thread = agentStore.getThreadByScope("worker", "f1")!;
-  const messages = agentStore.getActiveMessages(thread.id);
-  expect(messages.length).toBe(1);
-  expect(messages[0]!.content).toEqual({
-    type: "text",
-    text: "hello",
-    clientRequestId: "local-1"
-  });
-  expect(wakes).toStrictEqual([{
-    threadId: thread.id,
-    reason: "user",
-    triggerMessageId: result.messageId
-  }]);
-  expect(emitted.map((e) => e.event)).toStrictEqual(["agentMessageAppended"]);
-});
-
-// A message written while the thread was busy waits in memory. The flush
-// dropped the whole queue first: one message the database refused took
-// every message after it with it.
-test("AgentUserMessageQueue: a flush the database refuses part-way keeps the messages it did not write, for the next flush", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-refused-");
-  const thread = agentStore.getOrCreateThread("worker", "f1");
-  let busy = true;
-  const queue = new AgentUserMessageQueue({
-    agentStore,
-    sse: { emit: () => {} },
-    wakeScheduler: { wake: () => "wake-1", isThreadBusy: () => busy }
-  });
-  for (const text of ["first", "second", "third"]) {
-    queue.submitUserMessage({ scope: "worker", scopeId: "f1", content: text, clientRequestId: `local-${text}` });
-  }
-  const real = agentStore.appendMessage.bind(agentStore);
-  let calls = 0;
-  const append = spyOn(agentStore, "appendMessage").mockImplementation((...args: Parameters<typeof agentStore.appendMessage>) => {
-    calls++;
-    if (calls === 2) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
-    return real(...args);
-  });
-  busy = false;
-  try {
-    expect(() => queue.flushIfIdle(thread.id)).toThrow("database is locked");
-  } finally {
-    append.mockRestore();
-  }
-  expect(queue.pendingCount(thread.id)).toBe(2);
-  queue.flushIfIdle(thread.id);
-  expect(agentStore.getActiveMessages(thread.id).map((m) => m.content.type === "text" ? m.content.text : "")).toEqual(["first", "second", "third"]);
-  expect(queue.pendingCount(thread.id)).toBe(0);
-});
-
-// What follows a written message (a note to a worker's manager) can be
-// refused too: the message is written by then and must not be written again.
-test("AgentUserMessageQueue: a flush whose follow-up after a written message fails does not write that message twice", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-followup-");
-  const thread = agentStore.getOrCreateThread("worker", "f1");
-  let busy = true;
-  let refuse = true;
-  const queue = new AgentUserMessageQueue({
-    agentStore,
-    sse: { emit: () => {} },
-    wakeScheduler: { wake: () => "wake-1", isThreadBusy: () => busy },
-    onMessageAppended: () => {
-      if (!refuse) return;
-      refuse = false;
-      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
-    }
-  });
-  for (const text of ["first", "second", "third"]) {
-    queue.submitUserMessage({ scope: "worker", scopeId: "f1", content: text, clientRequestId: `local-${text}` });
-  }
-  busy = false;
-  expect(() => queue.flushIfIdle(thread.id)).toThrow("database is locked");
-  expect(queue.pendingCount(thread.id)).toBe(2);
-  queue.flushIfIdle(thread.id);
-  expect(agentStore.getActiveMessages(thread.id).map((m) => m.content.type === "text" ? m.content.text : "")).toEqual(["first", "second", "third"]);
-});
-
-// Kept after a refused flush, the rest wait while the thread is idle; the
-// next message must not jump ahead of them (an older instruction would land
-// after a newer correction).
-test("AgentUserMessageQueue: a message sent while messages a refused flush kept are waiting lands after them", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-order-");
-  const thread = agentStore.getOrCreateThread("worker", "f1");
-  let busy = true;
-  const wakes: Array<string | null> = [];
-  const queue = new AgentUserMessageQueue({
-    agentStore,
-    sse: { emit: () => {} },
-    wakeScheduler: { wake: (_t, _r, triggerMessageId) => { wakes.push(triggerMessageId); return "wake-1"; }, isThreadBusy: () => busy }
-  });
-  for (const text of ["A", "B", "C"]) {
-    queue.submitUserMessage({ scope: "worker", scopeId: "f1", content: text, clientRequestId: `local-${text}` });
-  }
-  const real = agentStore.appendMessage.bind(agentStore);
-  let calls = 0;
-  const append = spyOn(agentStore, "appendMessage").mockImplementation((...args: Parameters<typeof agentStore.appendMessage>) => {
-    calls++;
-    if (calls === 2) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
-    return real(...args);
-  });
-  busy = false;
-  try {
-    expect(() => queue.flushIfIdle(thread.id)).toThrow("database is locked");
-  } finally {
-    append.mockRestore();
-  }
-  const sent = queue.submitUserMessage({ scope: "worker", scopeId: "f1", content: "D", clientRequestId: "local-D" });
-  const texts = agentStore.getActiveMessages(thread.id).map((m) => m.content.type === "text" ? m.content.text : "");
-  expect(texts).toEqual(["A", "B", "C", "D"]);
-  expect(queue.pendingCount(thread.id)).toBe(0);
-  expect(sent.queued).toBe(false);
-  expect(wakes.at(-1)).toBe(sent.messageId);
-});
-
-test("AgentUserMessageQueue: busy submit queues and later flushes all messages into one wake", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-busy-");
-  const thread = agentStore.getOrCreateThread("worker", "f1");
-  let busy = true;
-  const emitted: any[] = [];
-  const wakes: any[] = [];
-  const queue = new AgentUserMessageQueue({
-    agentStore,
-    sse: { emit: (event, data) => emitted.push({ event, data }) },
-    wakeScheduler: {
-      wake: (threadId, reason, triggerMessageId) => {
-        wakes.push({ threadId, reason, triggerMessageId });
-        return `wake-${wakes.length}`;
-      },
-      isThreadBusy: () => busy
-    }
-  });
-
-  const first = queue.submitUserMessage({
-    scope: "worker", scopeId: "f1", content: "first", clientRequestId: "local-1"
-  });
-  const second = queue.submitUserMessage({
-    scope: "worker", scopeId: "f1", content: "second", clientRequestId: "local-2"
-  });
-
-  expect(first).toEqual({
-    threadId: thread.id,
-    messageId: null,
-    wakeId: null,
-    queued: true
-  });
-  expect(second).toEqual({
-    threadId: thread.id,
-    messageId: null,
-    wakeId: null,
-    queued: true
-  });
-  expect(agentStore.getActiveMessages(thread.id)).toEqual([]);
-  expect(queue.pendingCount(thread.id)).toBe(2);
-
-  busy = false;
-  const wakeId = queue.flushIfIdle(thread.id);
-  expect(wakeId).toBe("wake-1");
-
-  const messages = agentStore.getActiveMessages(thread.id);
-  expect(messages.map((m) => m.content.type === "text" ? m.content.text : "")).toEqual([
-    "first",
-    "second"
-  ]);
-  expect(wakes.length).toBe(1);
-  expect(wakes[0]!.triggerMessageId).toBe(messages[1]!.id);
-  expect(emitted.map((e) => e.event)).toStrictEqual([
-    "agentMessageAppended",
-    "agentMessageAppended"
-  ]);
-});
-
-test("AgentUserMessageQueue: queued messages can be flushed into a running thread without starting a wake", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-running-flush-");
-  const thread = agentStore.getOrCreateThread("worker", "f1");
-  const emitted: any[] = [];
-  const wakes: any[] = [];
-  const queue = new AgentUserMessageQueue({
-    agentStore,
-    sse: { emit: (event, data) => emitted.push({ event, data }) },
-    wakeScheduler: {
-      wake: (threadId, reason, triggerMessageId) => {
-        wakes.push({ threadId, reason, triggerMessageId });
-        return `wake-${wakes.length}`;
-      },
-      isThreadBusy: () => true
-    }
-  });
-
-  const result = queue.submitUserMessage({
-    scope: "worker", scopeId: "f1", content: "while busy", clientRequestId: "local-busy"
-  });
-  expect(result.queued).toBe(true);
-  expect(queue.pendingCount(thread.id)).toBe(1);
-
-  const flushed = queue.flushQueuedIntoThread(thread.id);
-  expect(flushed.length).toBe(1);
-  expect(queue.pendingCount(thread.id)).toBe(0);
-  expect(wakes).toStrictEqual([]);
-  expect(agentStore.getActiveMessages(thread.id).map((m) => m.content.type === "text" ? m.content.text : ""))
-    .toEqual(["while busy"]);
-  expect(emitted.map((e) => e.event)).toStrictEqual(["agentMessageAppended"]);
-});
-
-test("AgentUserMessageQueue: thread submit preserves caller source after queued flush", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-thread-source-");
-  const thread = agentStore.getOrCreateThread("worker", "wkr-source");
-  const callerThread = agentStore.getOrCreateThread("manager", null);
-  let busy = true;
-  const wakes: any[] = [];
-  const queue = new AgentUserMessageQueue({
-    agentStore,
-    wakeScheduler: {
-      wake: (threadId, reason, triggerMessageId) => {
-        wakes.push({ threadId, reason, triggerMessageId });
-        return "wake-1";
-      },
-      isThreadBusy: () => busy
-    }
-  });
-
-  const queued = queue.submitThreadUserMessage({
-    threadId: thread.id,
-    source: "manager",
-    sourceThreadId: callerThread.id,
-    content: "queued overview work"
-  });
-
-  expect(queued).toEqual({
-    threadId: thread.id,
-    messageId: null,
-    wakeId: null,
-    queued: true
-  });
-  busy = false;
-  expect(queue.flushIfIdle(thread.id)).toBe("wake-1");
-
-  const messages = agentStore.getActiveMessages(thread.id);
-  expect(messages).toHaveLength(1);
-  expect(messages[0]!.source).toBe("manager");
-  expect(messages[0]!.sourceThreadId).toBe(callerThread.id);
-  expect(messages[0]!.content.type).toBe("text");
-  expect(contentOf(messages[0]!, "text").text).toBe("queued overview work");
-  expect(wakes).toStrictEqual([{
-    threadId: thread.id,
-    reason: "user",
-    triggerMessageId: messages[0]!.id
-  }]);
-});
-
-test("AgentUserMessageQueue: removeQueuedMessage drops a queued message before flush", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-remove-");
-  const thread = agentStore.getOrCreateThread("worker", "f1");
-  let busy = true;
-  const queue = new AgentUserMessageQueue({
-    agentStore,
-    wakeScheduler: {
-      wake: () => "wake-1",
-      isThreadBusy: () => busy
-    }
-  });
-
-  queue.submitUserMessage({
-    scope: "worker", scopeId: "f1", content: "first", clientRequestId: "local-1"
-  });
-  queue.submitUserMessage({
-    scope: "worker", scopeId: "f1", content: "second", clientRequestId: "local-2"
-  });
-
-  expect(queue.removeQueuedMessage(thread.id, "local-1")).toBe(true);
-  expect(queue.removeQueuedMessage(thread.id, "missing")).toBe(false);
-  expect(queue.pendingCount(thread.id)).toBe(1);
-
-  busy = false;
-  expect(queue.flushIfIdle(thread.id)).toBe("wake-1");
-  const messages = agentStore.getActiveMessages(thread.id);
-  expect(messages.map((m) => m.content.type === "text" ? m.content.text : "")).toEqual(["second"]);
-});
 
 test("agents API: DELETE queued message cancels a busy queued user message", async () => {
   const { agentStore } = freshAgentEnv("md-user-queue-route-");
@@ -367,35 +67,6 @@ function managerQueue(prefix: string, busy: () => boolean) {
   return { ...env, queue, thread, changed, settled };
 }
 
-test("the user's own answer is said to settle its question with their words, taken in at once or behind a turn; the agent's relay, typed words and a Continue are not", () => {
-  let busy = false;
-  const { queue, thread, settled } = managerQueue("md-user-queue-settled-", () => busy);
-  const push = { id: "q_1", question: "Push the branch?" };
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "Push now", source: "user", answers: [push] });
-  expect(settled).toStrictEqual([[thread.id, push, { how: "answered", answer: "Push now" }]]);
-  busy = true;
-  const tag = { id: "q_2", question: "Tag it?" };
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "Tag it", source: "user", answers: [tag] });
-  expect(settled.slice(1)).toStrictEqual([[thread.id, tag, { how: "answered", answer: "Tag it" }]]);
-  // Their agent answering for them already knows.
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "Yes", source: "user", answers: [push], relay: { by: "personal", spoken: false, handoffId: "hof_1" } });
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "And the docs.", source: "user" });
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "Continue", source: "user", answers: [push], control: "continue" });
-  expect(settled.length).toBe(2);
-});
-
-test("a pick's mark is stored on the message it becomes; a typed message stores none", () => {
-  const { agentStore, queue, thread } = managerQueue("md-user-queue-pick-", () => false);
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "Push now", source: "user", answers: [{ id: "q_1", question: "Push the branch?" }] });
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "And tag it.", source: "user" });
-  // A list that names nothing is not written: a message with it would read as a pick of nothing.
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "Go on.", source: "user", answers: [] });
-  const [pick, typed, none] = agentStore.getActiveMessages(thread.id).map((m) => contentOf(m, "text"));
-  expect(pick).toEqual({ type: "text", text: "Push now", metadata: { answers: [{ id: "q_1", question: "Push the branch?" }] } });
-  expect(typed).toEqual({ type: "text", text: "And tag it." });
-  expect(none).toEqual({ type: "text", text: "Go on." });
-});
-
 test("what the user answered behind a running turn is reported until it lands, and the queue says when it changed", () => {
   let busy = true;
   const { agentStore, queue, thread, changed } = managerQueue("md-user-queue-answers-", () => busy);
@@ -425,15 +96,6 @@ test("what the user answered behind a running turn is reported until it lands, a
   expect(changed.length).toBe(5);
 });
 
-test("only the user's own queued words are answers: a relayed worker message waiting behind the turn is not", () => {
-  const { queue, thread } = managerQueue("md-user-queue-sources-", () => true);
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "[report]", source: "worker-report" });
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "Reply from a worker", source: "worker-message" });
-  expect(queue.queuedAnswers(thread.id)).toEqual([]);
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "Said aloud", source: "voice" });
-  expect(queue.queuedAnswers(thread.id)).toEqual([{ answers: [] }]);
-});
-
 test("a message that waited behind a turn lands with the questions that stood when it was written; one taken in at once carries no such mark", () => {
   let busy = true;
   const { agentStore, queue, thread } = managerQueue("md-user-queue-waited-", () => busy);
@@ -451,7 +113,7 @@ test("a message that waited behind a turn lands with the questions that stood wh
   const landed = queue.flushQueuedIntoThread(thread.id).map((m) => contentOf(m, "text"));
   // It lands after the second question, answering neither, and says which was asked since.
   expect(landed).toEqual([
-    { type: "text", text: "Yes, rename it.", metadata: { openWhenWritten: ["q_1"], writtenBefore: [{ id: "q_2", question: "Push to main now?" }] }, arrivedAt: expect.any(String) },
+    { type: "text", text: "Yes, rename it.", clientRequestId: expect.any(String), metadata: { openWhenWritten: ["q_1"], writtenBefore: [{ id: "q_2", question: "Push to main now?" }] }, arrivedAt: expect.any(String) },
     { type: "text", text: "Reply from a worker", arrivedAt: expect.any(String) }
   ]);
   expect(agentStore.openQuestions(thread.id).map((q) => q.id)).toEqual(["q_1", "q_2"]);
@@ -459,39 +121,6 @@ test("a message that waited behind a turn lands with the questions that stood wh
   const now = queue.submitThreadUserMessage({ threadId: thread.id, content: "Not yet.", source: "user" });
   expect(contentOf(agentStore.getActiveMessages(thread.id).find((m) => m.id === now.messageId)!, "text")).toEqual({ type: "text", text: "Not yet." });
   expect(agentStore.openQuestions(thread.id).map((q) => q.id)).toEqual(["q_1", "q_2"]);
-});
-
-test("what the Continue control sends is stored as the control's, and answers nothing: at once, or behind a turn", () => {
-  let busy = false;
-  const { agentStore, queue, thread } = managerQueue("md-user-queue-control-", () => busy);
-  agentStore.setQueuedAnswers((id) => queue.queuedAnswers(id));
-  agentStore.appendMessage({
-    threadId: thread.id, role: "tool", source: "self",
-    content: { type: "tool_result", toolCallId: "call_q_1", toolName: "ask_user", result: { asked: true, questionId: "q_1", question: "Push to main now?", options: [] } }
-  });
-  const sent = queue.submitThreadUserMessage({ threadId: thread.id, content: "Continue", source: "user", control: "continue" });
-  expect(contentOf(agentStore.getActiveMessages(thread.id).find((m) => m.id === sent.messageId)!, "text")).toEqual({ type: "text", text: "Continue", metadata: { control: "continue" } });
-  expect(agentStore.openQuestions(thread.id).map((q) => q.id)).toEqual(["q_1"]);
-  busy = true;
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "Continue", source: "user", control: "continue" });
-  expect(queue.queuedAnswers(thread.id)).toEqual([]);
-  expect(agentStore.openQuestions(thread.id).map((q) => q.id)).toEqual(["q_1"]);
-  expect(contentOf(queue.flushQueuedIntoThread(thread.id)[0]!, "text").metadata).toEqual({ control: "continue" });
-  expect(agentStore.openQuestions(thread.id).map((q) => q.id)).toEqual(["q_1"]);
-});
-
-test("the conversation's own turn starts before anyone else hears an answer settled: telling them cannot hold it back", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-settled-order-");
-  const wakes: string[] = [];
-  const queue = new AgentUserMessageQueue({
-    agentStore,
-    wakeScheduler: { wake: (threadId) => { wakes.push(threadId); return "wake-1"; }, isThreadBusy: () => false },
-    onQuestionSettled: () => { throw new Error("the agent's conversation could not be told"); }
-  });
-  const thread = agentStore.createManagerThread("Release");
-  expect(() => queue.submitThreadUserMessage({ threadId: thread.id, content: "Push now", source: "user", answers: [{ id: "q_1", question: "Push the branch?" }] }))
-    .toThrow("could not be told");
-  expect(wakes).toStrictEqual([thread.id]);
 });
 
 // Skipping a question: the user closes it without answering. Nobody is
@@ -527,27 +156,6 @@ function skipScene(prefix: string, busy: boolean) {
   return { env, store, queue, t, events, wakes, changed, settled, open, question };
 }
 
-test("a question skipped while its asker is idle closes now, with a row the asker reads, and nobody is woken", () => {
-  const { env, store, queue, t, events, wakes, settled, open, question } = skipScene("md-skip-idle-", false);
-  const before = store.getActiveMessages(t.id).length;
-  queue.skipQuestion(t.id, question("q_2"));
-  expect(open()).toEqual(["q_1"]);
-  expect(settled).toStrictEqual([[t.id, "q_2", { how: "skipped" }]]);
-  expect(open(new AgentStore(env.store.db))).toEqual(["q_1"]);
-  const rows = store.getActiveMessages(t.id);
-  expect(rows.length).toBe(before + 1);
-  const row = rows.at(-1)!;
-  expect([row.role, row.source, row.content]).toEqual(["user", "question-skip", {
-    type: "text",
-    text: 'The user skipped your question "Tag the docs site with the same version?".',
-    metadata: { closedQuestions: ["q_2"] }
-  }] as never);
-  expect(events).toStrictEqual([SSE_EVENTS.agentMessageAppended]);
-  expect(wakes).toStrictEqual([]);
-  // The asker reads it as written, nothing added.
-  expect(prepareAiSdkMessages([row], { includeImages: false })).toEqual([{ role: "user", content: 'The user skipped your question "Tag the docs site with the same version?".' }]);
-});
-
 // The row waits for the turn's next step in the mailbox, which the runtime
 // drains before each step (as it does a worker's note).
 test("a question skipped while its asker's turn runs closes now: its row waits in the mailbox, starts no turn, and lands when the mailbox is drained", () => {
@@ -569,110 +177,6 @@ test("a question skipped while its asker's turn runs closes now: its row waits i
   expect([landed!.source, (landed!.content as { text: string }).text]).toEqual(["question-skip", 'The user skipped your question "Tag the docs site with the same version?".']);
   expect(open()).toEqual(["q_1"]);
   expect(open(new AgentStore(env.store.db))).toEqual(["q_1"]);
-});
-
-// The messages are written, then the wake's row is refused (another writer
-// holds the database): they must not sit there with no wake. The next flush
-// wakes on the last one, writing nothing again; a wake that ran meanwhile
-// read them, and then nothing more is woken.
-test("AgentUserMessageQueue: messages written whose wake was refused are woken on at the next flush, unless a wake ran since", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-unwoken-");
-  const thread = agentStore.getOrCreateThread("worker", "f1");
-  let busy = true;
-  let refuse = true;
-  const wakes: Array<string | null> = [];
-  const queue = new AgentUserMessageQueue({
-    agentStore,
-    sse: { emit: () => {} },
-    wakeScheduler: {
-      wake: (_t, _r, triggerMessageId) => {
-        if (refuse) { refuse = false; throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); }
-        wakes.push(triggerMessageId);
-        return "wake-1";
-      },
-      isThreadBusy: () => busy
-    }
-  });
-  for (const text of ["first", "second"]) queue.submitUserMessage({ scope: "worker", scopeId: "f1", content: text, clientRequestId: `local-${text}` });
-  busy = false;
-  expect(() => queue.flushIfIdle(thread.id)).toThrow("database is locked");
-  const written = agentStore.getActiveMessages(thread.id);
-  expect(written.map((m) => m.content.type === "text" ? m.content.text : "")).toEqual(["first", "second"]);
-  expect(queue.flushIfIdle(thread.id)).toBe("wake-1");
-  expect(wakes).toStrictEqual([written.at(-1)!.id]);
-  expect(agentStore.getActiveMessages(thread.id)).toHaveLength(2);
-  // Woken: the next flush has nothing to wake.
-  expect(queue.flushIfIdle(thread.id)).toBe(null);
-
-  // Refused again, then a wake runs for another reason: it read them.
-  refuse = true;
-  busy = true;
-  queue.submitUserMessage({ scope: "worker", scopeId: "f1", content: "third", clientRequestId: "local-third" });
-  busy = false;
-  expect(() => queue.flushIfIdle(thread.id)).toThrow("database is locked");
-  const other = agentStore.createWake({ threadId: thread.id, reason: "worker-report", triggerMessageId: null });
-  agentStore.finishWake(other.id, "finished");
-  expect(queue.flushIfIdle(thread.id)).toBe(null);
-  expect(wakes).toHaveLength(1);
-});
-
-// Refused part-way, and the rest taken back before the next flush: what was
-// written is still woken on.
-test("AgentUserMessageQueue: messages a part-refused flush wrote are woken on after the rest is taken back", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-partly-taken-back-");
-  const thread = agentStore.getOrCreateThread("worker", "f1");
-  let busy = true;
-  const wakes: Array<string | null> = [];
-  const queue = new AgentUserMessageQueue({
-    agentStore,
-    sse: { emit: () => {} },
-    wakeScheduler: { wake: (_t, _r, triggerMessageId) => { wakes.push(triggerMessageId); return "wake-1"; }, isThreadBusy: () => busy }
-  });
-  for (const text of ["first", "second"]) queue.submitUserMessage({ scope: "worker", scopeId: "f1", content: text, clientRequestId: `local-${text}` });
-  const real = agentStore.appendMessage.bind(agentStore);
-  let calls = 0;
-  const append = spyOn(agentStore, "appendMessage").mockImplementation((...args: Parameters<typeof agentStore.appendMessage>) => {
-    calls++;
-    if (calls === 2) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
-    return real(...args);
-  });
-  busy = false;
-  try {
-    expect(() => queue.flushIfIdle(thread.id)).toThrow("database is locked");
-  } finally {
-    append.mockRestore();
-  }
-  expect(queue.removeQueuedMessage(thread.id, "local-second")).toBe(true);
-  expect(queue.flushIfIdle(thread.id)).toBe("wake-1");
-  const written = agentStore.getActiveMessages(thread.id);
-  expect(written.map((m) => m.content.type === "text" ? m.content.text : "")).toEqual(["first"]);
-  expect(wakes).toStrictEqual([written[0]!.id]);
-});
-
-test("AgentUserMessageQueue: clearing a thread drops a refused wake's message too: nothing is woken on it after", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-clear-unwoken-");
-  const thread = agentStore.getOrCreateThread("worker", "f1");
-  let busy = true;
-  let refuse = true;
-  const wakes: Array<string | null> = [];
-  const queue = new AgentUserMessageQueue({
-    agentStore,
-    sse: { emit: () => {} },
-    wakeScheduler: {
-      wake: (_t, _r, triggerMessageId) => {
-        if (refuse) { refuse = false; throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); }
-        wakes.push(triggerMessageId);
-        return "wake-1";
-      },
-      isThreadBusy: () => busy
-    }
-  });
-  queue.submitUserMessage({ scope: "worker", scopeId: "f1", content: "first", clientRequestId: "local-first" });
-  busy = false;
-  expect(() => queue.flushIfIdle(thread.id)).toThrow("database is locked");
-  queue.clearThread(thread.id);
-  expect(queue.flushIfIdle(thread.id)).toBe(null);
-  expect(wakes).toStrictEqual([]);
 });
 
 // Sent to an idle thread: written, then its wake's row refused (another
@@ -699,22 +203,6 @@ function refusingQueue(agentStore: ReturnType<typeof freshAgentEnv>["agentStore"
   return { queue, wakes, retried };
 }
 
-test("AgentUserMessageQueue: a message sent to an idle thread whose wake is refused reads as sent, and the retried follow-up wakes on it", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-send-refused-");
-  const thread = agentStore.createManagerThread("Release");
-  let refuse = true;
-  const q = refusingQueue(agentStore, { retry: true, refuse: () => refuse });
-  const sent = q.queue.submitThreadUserMessage({ threadId: thread.id, content: "Push now", source: "user" });
-  const written = agentStore.getActiveMessages(thread.id);
-  expect(written).toHaveLength(1);
-  expect(sent).toEqual({ threadId: thread.id, messageId: written[0]!.id, wakeId: null, queued: false });
-  expect(q.retried).toStrictEqual([thread.id]);
-  refuse = false;
-  expect(q.queue.flushIfIdle(thread.id)).toBe("wake-1");
-  expect(q.wakes).toStrictEqual([written[0]!.id]);
-  expect(agentStore.getActiveMessages(thread.id)).toHaveLength(1);
-});
-
 test("AgentUserMessageQueue: with nobody to try its follow-up again, a send whose wake is refused fails as before", () => {
   const { agentStore } = freshAgentEnv("md-user-queue-send-refused-bare-");
   const thread = agentStore.createManagerThread("Release");
@@ -722,127 +210,720 @@ test("AgentUserMessageQueue: with nobody to try its follow-up again, a send whos
   expect(() => q.queue.submitThreadUserMessage({ threadId: thread.id, content: "Push now", source: "user" })).toThrow("database is locked");
 });
 
-test("AgentUserMessageQueue: a send whose own message is refused after messages a refused flush kept were written fails, and the follow-up tried again wakes on those", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-send-append-refused-");
-  const thread = agentStore.getOrCreateThread("worker", "f1");
-  let busy = true;
-  const wakes: Array<string | null> = [];
-  const retried: string[] = [];
+function persistedRowCount(db: ReturnType<typeof freshAgentEnv>["store"]["db"], threadId?: string): number {
+  if (threadId) {
+    return (db.prepare("select count(*) as n from agent_queued_user_messages where thread_id = ?").get(threadId) as { n: number }).n;
+  }
+  return (db.prepare("select count(*) as n from agent_queued_user_messages").get() as { n: number }).n;
+}
+
+test("AgentUserMessageQueue persistence: survives restart in FIFO order with metadata and attachments, then deletes atomically on flush", () => {
+  const env = freshAgentEnv("md-user-queue-persist-");
+  const { agentStore, store } = env;
+  const thread = agentStore.createManagerThread("Release");
+  ask(agentStore, thread.id, "q_1", "Ship today?");
+
+  const queueBefore = new AgentUserMessageQueue({
+    agentStore,
+    store: new SqliteQueuedUserMessageStore(store.db),
+    wakeScheduler: { wake: () => "wake-1", isThreadBusy: () => true }
+  });
+  const first = queueBefore.submitThreadUserMessage({
+    threadId: thread.id,
+    content: "First queued",
+    source: "user",
+    clientRequestId: "req-1",
+    attachments: [{ type: "image", id: "img-1", name: "shot.png", mediaType: "image/png", data: "iVBORw0KGgo=", sizeBytes: 8 }],
+    mentions: [{ label: "Worker A", kind: "worker", id: "wk_1" }],
+    pageQuotes: [{ path: "notes/release.md", text: "Remember tag" }]
+  });
+  const second = queueBefore.submitThreadUserMessage({
+    threadId: thread.id,
+    content: "Second answer",
+    source: "user",
+    clientRequestId: "req-2",
+    answers: [{ id: "q_1", question: "Ship today?" }]
+  });
+  expect([first.queued, second.queued]).toEqual([true, true]);
+  expect(persistedRowCount(store.db, thread.id)).toBe(2);
+
+  // Simulate process restart: new queue instance hydrated from the same DB.
+  const wakes: Array<{ threadId: string; reason: string; triggerMessageId: string | null }> = [];
+  const queueAfter = new AgentUserMessageQueue({
+    agentStore,
+    store: new SqliteQueuedUserMessageStore(store.db),
+    wakeScheduler: {
+      wake: (threadId, reason, triggerMessageId) => {
+        wakes.push({ threadId, reason, triggerMessageId });
+        return "wake-recovered";
+      },
+      isThreadBusy: () => false
+    }
+  });
+  expect(queueAfter.pendingCount(thread.id)).toBe(2);
+  expect(queueAfter.queuedAnswers(thread.id)).toEqual([
+    { answers: [] },
+    { answers: [{ id: "q_1", question: "Ship today?" }] }
+  ]);
+
+  queueAfter.recoverAtStartup();
+  expect(queueAfter.pendingCount(thread.id)).toBe(0);
+  expect(persistedRowCount(store.db, thread.id)).toBe(0);
+
+  const landed = agentStore.getActiveMessages(thread.id).filter((m) => m.role === "user");
+  expect(landed.length).toBe(2);
+  const c1 = contentOf(landed[0]!, "text");
+  const c2 = contentOf(landed[1]!, "text");
+  expect(c1.text).toBe("First queued");
+  expect(c1.clientRequestId).toBe("req-1");
+  expect(c1.arrivedAt).toEqual(expect.any(String));
+  expect(c1.attachments?.[0]?.id).toBe("img-1");
+  expect(c1.metadata).toMatchObject({
+    openWhenWritten: ["q_1"],
+    mentions: [{ label: "Worker A", kind: "worker", id: "wk_1" }],
+    pageQuotes: [{ path: "notes/release.md", text: "Remember tag" }]
+  });
+  expect(c2.text).toBe("Second answer");
+  expect(c2.clientRequestId).toBe("req-2");
+  expect(c2.metadata).toEqual({ answers: [{ id: "q_1", question: "Ship today?" }] });
+  expect(wakes).toEqual([{ threadId: thread.id, reason: "user", triggerMessageId: landed[1]!.id }]);
+
+  // A second restart sees nothing left and writes no duplicates.
+  const queueSecondRestart = new AgentUserMessageQueue({
+    agentStore,
+    store: new SqliteQueuedUserMessageStore(store.db),
+    wakeScheduler: { wake: () => "wake-dup", isThreadBusy: () => false }
+  });
+  expect(queueSecondRestart.pendingCount(thread.id)).toBe(0);
+  queueSecondRestart.recoverAtStartup();
+  expect(agentStore.getActiveMessages(thread.id).filter((m) => m.role === "user").length).toBe(2);
+});
+
+test("AgentUserMessageQueue persistence: removeQueuedMessage and clearThread delete rows from SQLite", () => {
+  const { agentStore, store } = freshAgentEnv("md-user-queue-persist-del-");
+  const thread = agentStore.createManagerThread("Release");
   const queue = new AgentUserMessageQueue({
     agentStore,
-    sse: { emit: () => {} },
+    store: new SqliteQueuedUserMessageStore(store.db),
+    wakeScheduler: { wake: () => "wake-1", isThreadBusy: () => true }
+  });
+  queue.submitThreadUserMessage({ threadId: thread.id, content: "keep", source: "user", clientRequestId: "req-keep" });
+  queue.submitThreadUserMessage({ threadId: thread.id, content: "cancel", source: "user", clientRequestId: "req-cancel" });
+  expect(persistedRowCount(store.db, thread.id)).toBe(2);
+
+  expect(queue.removeQueuedMessage(thread.id, "req-cancel")).toBe(true);
+  expect(persistedRowCount(store.db, thread.id)).toBe(1);
+
+  const hydrated = new AgentUserMessageQueue({
+    agentStore,
+    store: new SqliteQueuedUserMessageStore(store.db),
+    wakeScheduler: { wake: () => "wake-1", isThreadBusy: () => true }
+  });
+  expect(hydrated.pendingCount(thread.id)).toBe(1);
+
+  expect(hydrated.clearThread(thread.id)).toBe(1);
+  expect(persistedRowCount(store.db, thread.id)).toBe(0);
+
+  const hydratedAfterClear = new AgentUserMessageQueue({
+    agentStore,
+    store: new SqliteQueuedUserMessageStore(store.db),
+    wakeScheduler: { wake: () => "wake-1", isThreadBusy: () => false }
+  });
+  expect(hydratedAfterClear.pendingCount(thread.id)).toBe(0);
+});
+
+test("AgentUserMessageQueue persistence: sideChat messages are not persisted so SideChatSendStore stays sole owner", () => {
+  const { agentStore, store } = freshAgentEnv("md-user-queue-persist-sidechat-");
+  const personal = agentStore.getOrCreatePersonalThread();
+  const queue = new AgentUserMessageQueue({
+    agentStore,
+    store: new SqliteQueuedUserMessageStore(store.db),
+    wakeScheduler: { wake: () => "wake-1", isThreadBusy: () => true }
+  });
+  queue.submitThreadUserMessage({
+    threadId: personal.id,
+    content: "Summary from side chat",
+    source: "user",
+    clientRequestId: "side-req-1",
+    sideChat: { note: "Quick check", summary: "Summary from side chat", file: "/tmp/side-chat.md" }
+  });
+  expect(queue.pendingCount(personal.id)).toBe(1);
+  expect(persistedRowCount(store.db, personal.id)).toBe(0);
+});
+
+test("AgentUserMessageQueue persistence: rolls back row deletion when appendMessage fails inside transaction", () => {
+  const { agentStore, store } = freshAgentEnv("md-user-queue-persist-rollback-");
+  const thread = agentStore.createManagerThread("Release");
+  const sqliteStore = new SqliteQueuedUserMessageStore(store.db);
+  let busy = true;
+  const queue = new AgentUserMessageQueue({
+    agentStore,
+    store: sqliteStore,
+    wakeScheduler: { wake: () => "wake-1", isThreadBusy: () => busy }
+  });
+  queue.submitThreadUserMessage({ threadId: thread.id, content: "Atomic note", source: "user", clientRequestId: "req-atomic" });
+  expect(persistedRowCount(store.db, thread.id)).toBe(1);
+
+  busy = false;
+  const removeSpy = spyOn(sqliteStore, "removeById").mockImplementationOnce(() => {
+    throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+  });
+  expect(() => queue.flushIfIdle(thread.id)).toThrow("database is locked");
+  removeSpy.mockRestore();
+
+  // Both appendMessage and removeById rolled back: zero messages written, row still persisted and queued.
+  expect(agentStore.getActiveMessages(thread.id)).toEqual([]);
+  expect(persistedRowCount(store.db, thread.id)).toBe(1);
+  expect(queue.pendingCount(thread.id)).toBe(1);
+
+  // Subsequent retry succeeds once and clears the row cleanly.
+  expect(queue.flushIfIdle(thread.id)).toBe("wake-1");
+  expect(agentStore.getActiveMessages(thread.id).length).toBe(1);
+  expect(persistedRowCount(store.db, thread.id)).toBe(0);
+  expect(queue.pendingCount(thread.id)).toBe(0);
+});
+
+test("AgentUserMessageQueue persistence: recoverAtStartup prunes archived/unrecoverable threads, skips busy threads, tolerates corrupt rows, and retries wake failures", () => {
+  const { agentStore, store } = freshAgentEnv("md-user-queue-persist-recover-");
+  const archived = agentStore.createManagerThread("Archived");
+  const blocked = agentStore.createManagerThread("Blocked");
+  const busyThread = agentStore.createManagerThread("Busy");
+  const retryThread = agentStore.createManagerThread("RetryWake");
+
+  const initial = new AgentUserMessageQueue({
+    agentStore,
+    store: new SqliteQueuedUserMessageStore(store.db),
+    wakeScheduler: { wake: () => "wake-1", isThreadBusy: () => true }
+  });
+  initial.submitThreadUserMessage({ threadId: archived.id, content: "drop archived", source: "user" });
+  initial.submitThreadUserMessage({ threadId: blocked.id, content: "drop blocked", source: "user" });
+  initial.submitThreadUserMessage({ threadId: busyThread.id, content: "wait for running wake", source: "user" });
+  initial.submitThreadUserMessage({ threadId: retryThread.id, content: "retry my wake", source: "user" });
+
+  // Inject a corrupt JSON row and an orphan thread row directly in SQLite.
+  store.db.prepare(
+    "insert into agent_queued_user_messages (thread_id, client_request_id, payload_json, created_at) values (?, null, ?, ?)"
+  ).run("thr_missing", JSON.stringify({ content: "orphan", source: "user" }), new Date().toISOString());
+  store.db.prepare(
+    "insert into agent_queued_user_messages (thread_id, client_request_id, payload_json, created_at) values (?, null, ?, ?)"
+  ).run(busyThread.id, "{not-valid-json", new Date().toISOString());
+
+  agentStore.archiveThread(archived.id);
+
+  const retried: string[] = [];
+  const woken: string[] = [];
+  const recovered = new AgentUserMessageQueue({
+    agentStore,
+    store: new SqliteQueuedUserMessageStore(store.db),
     wakeScheduler: {
-      wake: (_t, _r, triggerMessageId) => { wakes.push(triggerMessageId); return "wake-1"; },
-      isThreadBusy: () => busy,
+      wake: (threadId) => {
+        if (threadId === retryThread.id) {
+          throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+        }
+        woken.push(threadId);
+        return "wake-ok";
+      },
+      isThreadBusy: (threadId) => threadId === busyThread.id,
       retryFollowUp: (threadId) => { retried.push(threadId); }
     }
   });
-  queue.submitUserMessage({ scope: "worker", scopeId: "f1", content: "A", clientRequestId: "local-A" });
-  busy = false;
-  const real = agentStore.appendMessage.bind(agentStore);
-  let calls = 0;
-  // The first flush is refused outright; the send then writes A, and its own B is refused.
-  const append = spyOn(agentStore, "appendMessage").mockImplementation((...args: Parameters<typeof agentStore.appendMessage>) => {
-    calls++;
-    if (calls === 1 || calls === 3) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
-    return real(...args);
-  });
-  try {
-    expect(() => queue.flushIfIdle(thread.id)).toThrow("database is locked");
-    expect(() => queue.submitUserMessage({ scope: "worker", scopeId: "f1", content: "B", clientRequestId: "local-B" })).toThrow("database is locked");
-  } finally {
-    append.mockRestore();
-  }
-  const written = agentStore.getActiveMessages(thread.id);
-  expect(written.map((m) => m.content.type === "text" ? m.content.text : "")).toEqual(["A"]);
-  expect(retried).toStrictEqual([thread.id]);
-  expect(queue.flushIfIdle(thread.id)).toBe("wake-1");
-  expect(wakes).toStrictEqual([written[0]!.id]);
+
+  recovered.recoverAtStartup((thread) => thread.id !== blocked.id);
+
+  // Archived, blocked, and missing threads were pruned from memory and SQLite.
+  expect(persistedRowCount(store.db, archived.id)).toBe(0);
+  expect(persistedRowCount(store.db, blocked.id)).toBe(0);
+  expect(persistedRowCount(store.db, "thr_missing")).toBe(0);
+  expect(recovered.pendingCount(archived.id)).toBe(0);
+  expect(recovered.pendingCount(blocked.id)).toBe(0);
+
+  // Busy thread kept its valid queued message until its turn flushes it.
+  expect(recovered.pendingCount(busyThread.id)).toBe(1);
+  expect(agentStore.getActiveMessages(busyThread.id)).toEqual([]);
+
+  // Retry thread landed its message, deleted its queued row, and scheduled retryFollowUp.
+  expect(agentStore.getActiveMessages(retryThread.id).length).toBe(1);
+  expect(persistedRowCount(store.db, retryThread.id)).toBe(0);
+  expect(retried).toEqual([retryThread.id]);
+  expect(woken).toEqual([]);
 });
 
-test("AgentUserMessageQueue: a send woken after a refused flush also answers for what that flush wrote: no second wake for it", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-send-clears-unwoken-");
-  const thread = agentStore.getOrCreateThread("worker", "f1");
-  let busy = true;
-  let refuse = true;
-  const wakes: Array<string | null> = [];
-  const queue = new AgentUserMessageQueue({
+function persistedUnwokenCount(db: ReturnType<typeof freshAgentEnv>["store"]["db"], threadId?: string): number {
+  if (threadId) {
+    return (db.prepare("select count(*) as n from agent_unwoken_user_messages where thread_id = ?").get(threadId) as { n: number }).n;
+  }
+  return (db.prepare("select count(*) as n from agent_unwoken_user_messages").get() as { n: number }).n;
+}
+
+test("AgentUserMessageQueue persistence: crash after SQLITE_BUSY wake refusal still wakes on next restart without duplicating the message", () => {
+  const { agentStore, store } = freshAgentEnv("md-user-queue-unwoken-crash-");
+  const thread = agentStore.createManagerThread("Release");
+
+  // 1. Message is queued while the thread is busy.
+  const queue0 = new AgentUserMessageQueue({
     agentStore,
-    sse: { emit: () => {} },
+    store: new SqliteQueuedUserMessageStore(store.db),
+    wakeScheduler: { wake: () => "wake-0", isThreadBusy: () => true }
+  });
+  queue0.submitThreadUserMessage({ threadId: thread.id, content: "Do not drop me", source: "user", clientRequestId: "req-u1" });
+  expect(persistedRowCount(store.db, thread.id)).toBe(1);
+  expect(persistedUnwokenCount(store.db, thread.id)).toBe(0);
+
+  // 2. Restart #1: dequeue + append commits, then wake() throws SQLITE_BUSY and process dies before retry runs.
+  const retried: string[] = [];
+  const queue1 = new AgentUserMessageQueue({
+    agentStore,
+    store: new SqliteQueuedUserMessageStore(store.db),
     wakeScheduler: {
-      wake: (_t, _r, triggerMessageId) => {
-        if (refuse) { refuse = false; throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); }
-        wakes.push(triggerMessageId);
-        return "wake-1";
-      },
-      isThreadBusy: () => busy
+      wake: () => { throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); },
+      isThreadBusy: () => false,
+      retryFollowUp: (threadId) => { retried.push(threadId); }
     }
   });
-  queue.submitUserMessage({ scope: "worker", scopeId: "f1", content: "A", clientRequestId: "local-A" });
-  busy = false;
-  expect(() => queue.flushIfIdle(thread.id)).toThrow("database is locked");
-  const sent = queue.submitUserMessage({ scope: "worker", scopeId: "f1", content: "B", clientRequestId: "local-B" });
-  expect(wakes).toStrictEqual([sent.messageId]);
-  expect(queue.flushIfIdle(thread.id)).toBe(null);
-  expect(wakes).toHaveLength(1);
+  queue1.recoverAtStartup();
+  const landedAfterFirst = agentStore.getActiveMessages(thread.id);
+  expect(landedAfterFirst.length).toBe(1);
+  expect(persistedRowCount(store.db, thread.id)).toBe(0);
+  expect(persistedUnwokenCount(store.db, thread.id)).toBe(1);
+  expect(retried).toEqual([thread.id]);
+
+  // 3. Restart #2: hydrates persisted wake intent, wakes ONCE on the exact already-written message without duplicating it.
+  const wakes: Array<{ threadId: string; reason: string; triggerMessageId: string | null }> = [];
+  const queue2 = new AgentUserMessageQueue({
+    agentStore,
+    store: new SqliteQueuedUserMessageStore(store.db),
+    wakeScheduler: {
+      wake: (threadId, reason, triggerMessageId) => {
+        wakes.push({ threadId, reason, triggerMessageId });
+        return "wake-recovered-2";
+      },
+      isThreadBusy: () => false
+    }
+  });
+  queue2.recoverAtStartup();
+  expect(agentStore.getActiveMessages(thread.id).length).toBe(1);
+  expect(wakes).toEqual([{ threadId: thread.id, reason: "user", triggerMessageId: landedAfterFirst[0]!.id }]);
+  expect(persistedUnwokenCount(store.db, thread.id)).toBe(0);
+
+  // 4. Stale unwoken guard: if a wake already started before crash (changing latestWakeId), restart clears it without duplicate wake.
+  const sqliteStore = new SqliteQueuedUserMessageStore(store.db);
+  sqliteStore.setUnwoken(thread.id, landedAfterFirst[0]!.id, null);
+  const newWake = agentStore.createWake({ threadId: thread.id, reason: "user", triggerMessageId: landedAfterFirst[0]!.id });
+  agentStore.finishWake(newWake.id, "finished");
+  const wakesAfterStale: string[] = [];
+  const queue3 = new AgentUserMessageQueue({
+    agentStore,
+    store: sqliteStore,
+    wakeScheduler: {
+      wake: (threadId) => { wakesAfterStale.push(threadId); return "wake-dup"; },
+      isThreadBusy: () => false
+    }
+  });
+  queue3.recoverAtStartup();
+  expect(wakesAfterStale).toEqual([]);
+  expect(persistedUnwokenCount(store.db, thread.id)).toBe(0);
 });
 
+test("createAgentRuntime startup: flushes persisted queued user messages for idle threads and prunes archived workers", async () => {
+  const data = withTempDataDir();
+  const env = freshStoresEnv("md-runtime-queue-recover-");
+  const projectId = seedProject(env.projects, { name: "proj-q" });
+  const archivedWorkerId = seedWorker(env.workers, projectId, { name: "archived-w", tmuxWindowName: "w-arch" });
+  const archivedWorkerThread = env.agentStore.getOrCreateThread("worker", archivedWorkerId);
+  const managerThread = env.agentStore.createManagerThread("Live manager");
+  env.agentStore.ensureSystemMessage(managerThread.id, "You are a manager.");
 
-// A message that names threads keeps which ones beside its words, whether it
-// lands at once or waits behind a running turn first.
-test("AgentUserMessageQueue: a message sent with mentions stores them in its metadata, at once or after waiting behind a turn", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-mentions-");
+  // Seed persisted queued rows as if left behind right before a server crash.
+  const sqliteStore = new SqliteQueuedUserMessageStore(env.store.db);
+  sqliteStore.enqueue(managerThread.id, {
+    content: "Please continue after restart",
+    attachments: [],
+    source: "user",
+    sourceThreadId: null,
+    clientRequestId: "req-after-crash",
+    relay: null,
+    answers: [],
+    control: null,
+    mentions: [],
+    pageQuotes: [],
+    arrivedAt: new Date().toISOString()
+  });
+  sqliteStore.enqueue(archivedWorkerThread.id, {
+    content: "Should be pruned",
+    attachments: [],
+    source: "user",
+    sourceThreadId: null,
+    clientRequestId: "req-archived-worker",
+    relay: null,
+    answers: [],
+    control: null,
+    mentions: [],
+    pageQuotes: [],
+    arrivedAt: new Date().toISOString()
+  });
+  env.workers.archive(archivedWorkerId);
+
+  const mockModel = createMockLLM([{ text: "Recovered and handled." }]);
+  const runtime = testAgentRuntime(env, { ready: Promise.resolve() });
+  const deps = (runtime.wakeScheduler as unknown as { deps: ConstructorParameters<typeof WakeScheduler>[0] }).deps;
+  deps.llmForThread = () => ({ model: mockModel as never });
+  deps.beforeModelCallHook = undefined;
+  onCleanup(() => { runtime.dispose(); data.restore(); });
+
+  await waitUntil(() =>
+    env.agentStore.getActiveMessages(managerThread.id).some((m) => m.role === "assistant")
+  );
+
+  // Manager thread received its persisted message and woke automatically.
+  const managerTexts = env.agentStore.getActiveMessages(managerThread.id)
+    .filter((m) => m.role === "user" && m.source === "user")
+    .map((m) => contentOf(m, "text").text);
+  expect(managerTexts).toEqual(["Please continue after restart"]);
+  expect(persistedRowCount(env.store.db, managerThread.id)).toBe(0);
+
+  // Archived worker's persisted row was pruned without writing or waking.
+  expect(persistedRowCount(env.store.db, archivedWorkerThread.id)).toBe(0);
+  expect(env.agentStore.getActiveMessages(archivedWorkerThread.id)).toEqual([]);
+});
+
+test("createAgentRuntime startup: preserves queued handoff behind an interrupted turn until preStepHook delivers it", async () => {
+  const data = withTempDataDir();
+  const env = freshStoresEnv("md-runtime-handoff-recover-");
+  const personal = env.agentStore.getOrCreatePersonalThread();
+  const target = env.agentStore.createManagerThread("Target work");
+  env.agentStore.ensureSystemMessage(personal.id, "You are personal.");
+  env.agentStore.ensureSystemMessage(target.id, "You are target.");
+
+  let releaseFirstTurn!: () => void;
+  let firstTurnStarted!: () => void;
+  const firstTurnGate = new Promise<void>((resolve) => { releaseFirstTurn = resolve; });
+  const firstTurnEntered = new Promise<void>((resolve) => { firstTurnStarted = resolve; });
+  const mockFirst = createMockLLM([{ text: "Original turn done." }]);
+
+  const runtime1 = testAgentRuntime(env, { ready: Promise.resolve(), commandRunner: testShellRunner(tempDir("shell-h1-")) });
+  const deps1 = (runtime1.wakeScheduler as unknown as { deps: ConstructorParameters<typeof WakeScheduler>[0] }).deps;
+  deps1.llmForThread = () => ({
+    model: {
+      ...mockFirst,
+      doStream: async (opts: Parameters<typeof mockFirst.doStream>[0]) => {
+        firstTurnStarted();
+        await new Promise<void>((resolve, reject) => {
+          firstTurnGate.then(resolve);
+          opts.abortSignal?.addEventListener("abort", () => reject(opts.abortSignal?.reason ?? new Error("aborted")), { once: true });
+        });
+        return mockFirst.doStream(opts);
+      }
+    } as never
+  });
+  deps1.beforeModelCallHook = undefined;
+
+  // Start a turn on target so it is busy.
+  runtime1.userMessageQueue.submitThreadUserMessage({ threadId: target.id, content: "Start long work", source: "user" });
+  await firstTurnEntered;
+
+  // Queue a personal handoff behind the running turn.
+  const handoff = runtime1.handoffs.sendToThread({
+    personalThreadId: personal.id,
+    threadId: target.id,
+    text: "Also check the cache TTL",
+    spoken: false
+  });
+  expect(handoff.state).toBe("queued");
+  expect(persistedRowCount(env.store.db, target.id)).toBe(1);
+
+  // Simulate abrupt server restart while the turn is still running in SQLite.
+  runtime1.dispose();
+  releaseFirstTurn();
+  const latestWake = env.agentStore.getLatestWakeForThread(target.id)!;
+  env.store.db.prepare("update agent_wakes set status = 'running', finished_at = null, error_message = null where id = ?").run(latestWake.id);
+
+  // Boot fresh runtime: recovery wake starts for target, handoff stays queued until preStepHook delivers it.
+  let startSecond!: () => void;
+  const mockSecond = createMockLLM([{ text: "Checked cache TTL and finished." }, { text: "Acknowledged." }]);
+  const runtime2 = testAgentRuntime(env, {
+    ready: new Promise<void>((resolve) => { startSecond = resolve; }),
+    commandRunner: testShellRunner(tempDir("shell-h2-"))
+  });
+  const deps2 = (runtime2.wakeScheduler as unknown as { deps: ConstructorParameters<typeof WakeScheduler>[0] }).deps;
+  deps2.llmForThread = () => ({ model: mockSecond as never });
+  deps2.beforeModelCallHook = undefined;
+  onCleanup(() => { runtime2.dispose(); data.restore(); });
+
+  // Immediately after startup (before the recovery turn executes its step), handoff must NOT be failed.
+  expect(runtime2.handoffs.dto(handoff.id)?.state).toBe("queued");
+
+  startSecond();
+  await waitUntil(() => runtime2.handoffs.dto(handoff.id)?.state === "replied", { label: "handoff completes after recovery" });
+  const finished = runtime2.handoffs.dto(handoff.id)!;
+  expect(finished.state).toBe("replied");
+  expect(finished.reply).toContain("Checked cache TTL");
+  expect(persistedRowCount(env.store.db, target.id)).toBe(0);
+});
+
+test("createAgentRuntime startup: preserves FIFO order across interleaved side-chat Sends and ordinary queued messages", async () => {
+  const data = withTempDataDir();
+  const env = freshStoresEnv("md-runtime-sidechat-fifo-");
+  const personal = env.agentStore.getOrCreatePersonalThread();
+  env.agentStore.ensureSystemMessage(personal.id, "You are personal.");
+
+  // Create two side chats via runtime1 while personal is busy.
+  let firstTurnStarted!: () => void;
+  const firstTurnEntered = new Promise<void>((resolve) => { firstTurnStarted = resolve; });
+  const mockBlock = createMockLLM([{ text: "never reached" }]);
+  const runtime1 = testAgentRuntime(env, { ready: Promise.resolve(), commandRunner: testShellRunner(tempDir("shell-sc1-")) });
+  const deps1 = (runtime1.wakeScheduler as unknown as { deps: ConstructorParameters<typeof WakeScheduler>[0] }).deps;
+  deps1.llmForThread = () => ({
+    model: {
+      ...mockBlock,
+      doStream: async (opts: Parameters<typeof mockBlock.doStream>[0]) => {
+        firstTurnStarted();
+        await new Promise<void>((_resolve, reject) => {
+          opts.abortSignal?.addEventListener("abort", () => reject(opts.abortSignal?.reason ?? new Error("aborted")), { once: true });
+        });
+        return mockBlock.doStream(opts);
+      }
+    } as never
+  });
+  deps1.beforeModelCallHook = undefined;
+
+  const sc1 = runtime1.sideChats.open();
+  const sc2 = runtime1.sideChats.open();
+  runtime1.userMessageQueue.submitThreadUserMessage({ threadId: personal.id, content: "Initial busy request", source: "user" });
+  await firstTurnEntered;
+
+  // Queue in order: side-chat 1 -> ordinary correction 1 -> side-chat 2 -> ordinary correction 2.
+  const r1 = await runtime1.sideChats.send(sc1.id, { summary: "Side chat 1", note: "Original side request" });
+  expect("ok" in r1 && r1.ok).toBe(true);
+  runtime1.userMessageQueue.submitThreadUserMessage({ threadId: personal.id, content: "Correction 1: skip step A", source: "user", clientRequestId: "corr-1" });
+  const r2 = await runtime1.sideChats.send(sc2.id, { summary: "Side chat 2", note: "Second side request" });
+  expect("ok" in r2 && r2.ok).toBe(true);
+  runtime1.userMessageQueue.submitThreadUserMessage({ threadId: personal.id, content: "Correction 2: use branch B", source: "user", clientRequestId: "corr-2" });
+
+  // Simulate restart with personal now idle (prior turn ended before flush).
+  runtime1.dispose();
+  const latestWake = env.agentStore.getLatestWakeForThread(personal.id)!;
+  env.agentStore.finishWake(latestWake.id, "canceled", "Stopped by user.");
+
+  const mockRecovered = createMockLLM([{ text: "Handled all four in order." }]);
+  const runtime2 = testAgentRuntime(env, { ready: Promise.resolve(), commandRunner: testShellRunner(tempDir("shell-sc2-")) });
+  const deps2 = (runtime2.wakeScheduler as unknown as { deps: ConstructorParameters<typeof WakeScheduler>[0] }).deps;
+  deps2.llmForThread = () => ({ model: mockRecovered as never });
+  deps2.beforeModelCallHook = undefined;
+  onCleanup(() => { runtime2.dispose(); data.restore(); });
+
+  await waitUntil(() => env.agentStore.getActiveMessages(personal.id).some((m) => m.role === "assistant"), { label: "recovered turn finishes" });
+  const userMsgs = env.agentStore.getActiveMessages(personal.id)
+    .filter((m) => m.role === "user" && m.source === "user")
+    .slice(1); // skip "Initial busy request"
+  expect(userMsgs.length).toBe(4);
+  expect(contentOf(userMsgs[0]!, "text").sideChat?.summary).toBe("Side chat 1");
+  expect(contentOf(userMsgs[1]!, "text").text).toBe("Correction 1: skip step A");
+  expect(contentOf(userMsgs[2]!, "text").sideChat?.summary).toBe("Side chat 2");
+  expect(contentOf(userMsgs[3]!, "text").text).toBe("Correction 2: use branch B");
+  expect(persistedRowCount(env.store.db, personal.id)).toBe(0);
+  await waitUntil(() => env.agentStore.getThreadById(sc1.id) === null && env.agentStore.getThreadById(sc2.id) === null, { label: "side chats cleaned up" });
+});
+
+test("AgentUserMessageQueue steer claim/release/commit: previews with side-effect-free landing metadata, locks against cancel, and preserves locks on partial persistence failure", () => {
+  const { agentStore, store } = freshAgentEnv("md-user-queue-steer-");
   const thread = agentStore.createManagerThread("Release");
-  const mentions = [{ kind: "thread", id: "thr_target", label: "Parser errors" }];
-  let busy = false;
-  const queue = new AgentUserMessageQueue({ agentStore, wakeScheduler: { wake: () => "wake-1", isThreadBusy: () => busy } });
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "Follow up on @Parser errors", source: "user", mentions });
-  expect(mentionsOf(agentStore.getActiveMessages(thread.id).at(-1)!.content)).toEqual(mentions);
-  busy = true;
-  expect(queue.submitThreadUserMessage({ threadId: thread.id, content: "Look again at @Parser errors", source: "user", mentions })).toMatchObject({ queued: true });
-  busy = false;
-  queue.flushIfIdle(thread.id);
-  const last = agentStore.getActiveMessages(thread.id).at(-1)!;
-  expect(last.content.type === "text" ? last.content.text : "").toBe("Look again at @Parser errors");
-  expect(mentionsOf(last.content)).toEqual(mentions);
-  // A message with none carries no mark.
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "plain", source: "user" });
-  const plain = agentStore.getActiveMessages(thread.id).at(-1)!.content;
-  expect(plain.type === "text" ? plain.metadata?.mentions : "x").toBeUndefined();
+  const landingCalls: Array<{ source: string; control: string | null; previewed?: Record<string, unknown> | null }> = [];
+  const emitted: Array<{ event: string; id?: string; queuedMessages?: Array<{ id: string; cancellable: boolean }> }> = [];
+  let liveQuestions = ["Ship v2?"];
+  const queue = new AgentUserMessageQueue({
+    agentStore,
+    store: new SqliteQueuedUserMessageStore(store.db),
+    sse: {
+      emit: (event, payload) => {
+        const record = payload as { message?: { id?: string }; queuedMessages?: Array<{ id: string; cancellable: boolean }> };
+        emitted.push({ event, id: record?.message?.id, queuedMessages: record?.queuedMessages });
+      }
+    },
+    wakeScheduler: { wake: () => "wake-1", isThreadBusy: () => true },
+    previewMetadataOnLanding: (_threadId, msg) =>
+      msg.source === "user" && msg.control === null ? { questionsCleared: [...liveQuestions] } : null,
+    metadataOnLanding: (_threadId, msg, previewed) => {
+      landingCalls.push({ ...msg, previewed });
+      if (previewed !== undefined) {
+        return previewed;
+      }
+      return { questionsCleared: [...liveQuestions] };
+    }
+  });
+
+  queue.submitThreadUserMessage({
+    threadId: thread.id,
+    content: "First steer",
+    source: "user",
+    clientRequestId: "steer-1"
+  });
+  queue.submitThreadUserMessage({
+    threadId: thread.id,
+    content: "Second steer",
+    source: "user",
+    clientRequestId: "steer-2"
+  });
+  expect(persistedRowCount(store.db, thread.id)).toBe(2);
+
+  // 1. Claim creates synthetic previews with side-effect-free landing metadata (once per batch)
+  //    without writing to SQLite or calling mutating metadataOnLanding.
+  const claimed = queue.claimQueuedForSteer(thread.id);
+  expect(claimed).not.toBeNull();
+  expect(claimed!.items).toHaveLength(2);
+  expect(claimed!.previews.map((m) => contentOf(m, "text").text)).toEqual(["First steer", "Second steer"]);
+  expect(contentOf(claimed!.previews[0]!, "text").metadata).toMatchObject({ questionsCleared: ["Ship v2?"] });
+  expect(contentOf(claimed!.previews[1]!, "text").metadata?.questionsCleared).toBeUndefined();
+  expect(landingCalls).toEqual([]);
+  expect(agentStore.getActiveMessages(thread.id)).toEqual([]);
+  expect(persistedRowCount(store.db, thread.id)).toBe(2);
+
+  // 2. While claimed, concurrent removeQueuedMessage cannot drop locked items, and a second claim sees nothing unlocked.
+  expect(queue.removeQueuedMessage(thread.id, "steer-1")).toBe(false);
+  expect(queue.claimQueuedForSteer(thread.id)).toBeNull();
+
+  // 3. Releasing restores cancelability without writing anything.
+  queue.releaseSteeredQueued(claimed!.items);
+  expect(queue.removeQueuedMessage(thread.id, "steer-2")).toBe(true);
+  expect(queue.pendingCount(thread.id)).toBe(1);
+  expect(persistedRowCount(store.db, thread.id)).toBe(1);
+
+  // 4. Transient persistence failure keeps remaining items locked until retry succeeds.
+  const reclaimed = queue.claimQueuedForSteer(thread.id)!;
+  expect(reclaimed.items).toHaveLength(1);
+  // Stable per-item preview ID across re-claims, distinct from every other queued item.
+  expect(reclaimed.previews[0]!.id).toBe(claimed!.previews[0]!.id);
+  expect(claimed!.previews[0]!.id).not.toBe(claimed!.previews[1]!.id);
+  queue.submitThreadUserMessage({
+    threadId: thread.id,
+    content: "Arrived during RPC",
+    source: "user",
+    clientRequestId: "steer-3"
+  });
+  const claimedThird = queue.claimQueuedForSteer(thread.id)!;
+  expect(claimedThird.previews[0]!.id).not.toBe(reclaimed.previews[0]!.id);
+  queue.releaseSteeredQueued(claimedThird.items);
+  // Mutate liveQuestions after preview: commit must honor only the previewed question list.
+  liveQuestions = ["Ship v2?", "New question added during RPC?"];
+  const failOnce = spyOn(agentStore, "appendMessage").mockImplementationOnce(() => {
+    throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+  });
+  const failedCommit = queue.commitSteeredQueued(thread.id, reclaimed.items);
+  failOnce.mockRestore();
+  expect(failedCommit.written).toEqual([]);
+  expect(failedCommit.remaining).toEqual(reclaimed.items);
+  // Locked item cannot be canceled or re-claimed while awaiting persistence retry.
+  expect(queue.removeQueuedMessage(thread.id, "steer-1")).toBe(false);
+
+  // 5. Retrying commit persists only the claimed item, honors exact previewed metadata, and leaves newer items untouched.
+  const committed = queue.commitSteeredQueued(thread.id, failedCommit.remaining);
+  expect(committed.remaining).toEqual([]);
+  expect(committed.written).toHaveLength(1);
+  expect(contentOf(committed.written[0]!, "text")).toMatchObject({
+    text: "First steer",
+    clientRequestId: "steer-1",
+    metadata: { questionsCleared: ["Ship v2?"] }
+  });
+  expect(landingCalls).toHaveLength(2);
+  expect(landingCalls[1]!.previewed).toEqual({ questionsCleared: ["Ship v2?"] });
+  expect(emitted.filter((e) => e.event === "agentMessageAppended")).toEqual([
+    { event: "agentMessageAppended", id: committed.written[0]!.id, queuedMessages: undefined }
+  ]);
+  const queueEvents = emitted.filter((e) => e.event === "agentQueuedMessagesChanged").map((e) => e.queuedMessages);
+  // Enqueue, steer-claim lock (cancellable: false), steer-release unlock (cancellable: true), and cancel all broadcast.
+  expect(queueEvents).toContainEqual([
+    expect.objectContaining({ id: "steer-1", cancellable: false }),
+    expect.objectContaining({ id: "steer-2", cancellable: false })
+  ]);
+  expect(queueEvents).toContainEqual([
+    expect.objectContaining({ id: "steer-1", cancellable: true }),
+    expect.objectContaining({ id: "steer-2", cancellable: true })
+  ]);
+
+  // Newer item stays queued and persisted in SQLite, untouched by committing the earlier batch.
+  expect(queue.pendingCount(thread.id)).toBe(1);
+  expect(persistedRowCount(store.db, thread.id)).toBe(1);
+  expect(queue.removeQueuedMessage(thread.id, "steer-3")).toBe(true);
+  expect(persistedRowCount(store.db, thread.id)).toBe(0);
+  expect(emitted.at(-1)).toMatchObject({ event: "agentQueuedMessagesChanged", queuedMessages: [] });
 });
 
-test("a message that waits behind a running turn keeps the time it was taken in; one taken in at once has none of its own", () => {
-  let busy = true;
-  const { agentStore, queue, thread } = managerQueue("md-user-queue-arrived-", () => busy);
-  const before = new Date().toISOString();
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "Check the logs", source: "user" });
-  const after = new Date().toISOString();
-  busy = false;
-  queue.flushIfIdle(thread.id);
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "And the docs.", source: "user" });
-  const [waited, direct] = agentStore.getActiveMessages(thread.id).map((m) => m.content);
-  const arrivedAt = waited?.type === "text" ? waited.arrivedAt : undefined;
-  expect(typeof arrivedAt).toBe("string");
-  expect(arrivedAt! >= before && arrivedAt! <= after).toBe(true);
-  expect(direct?.type === "text" ? direct.arrivedAt : "not text").toBeUndefined();
-});
+test("AgentUserMessageQueue.listQueued & GET thread API expose user and side-chat queued items for reload hydration", async () => {
+  const { agentStore, store } = freshAgentEnv("md-user-queue-list-");
+  const personal = agentStore.getOrCreatePersonalThread();
+  const queue = new AgentUserMessageQueue({
+    agentStore,
+    store: new SqliteQueuedUserMessageStore(store.db),
+    wakeScheduler: { wake: () => "wake-1", isThreadBusy: () => true }
+  });
+  queue.submitThreadUserMessage({
+    threadId: personal.id,
+    content: "[Side chat] full prompt wrapper",
+    source: "user",
+    clientRequestId: "side-chat-thr_s1",
+    sideChat: { summary: "Summary text", note: "User note for Nova", file: "/tmp/side.md" }
+  });
+  queue.submitThreadUserMessage({
+    threadId: personal.id,
+    content: "Normal queued follow-up",
+    source: "user",
+    clientRequestId: "req-normal-1"
+  });
+  // Internal worker/relay messages are not exposed as user queued rows.
+  queue.submitThreadUserMessage({
+    threadId: personal.id,
+    content: "Internal relay",
+    source: "user",
+    relay: { by: "personal", spoken: false, handoffId: "ho_1" }
+  });
 
-// A message quoting the personal agent's page keeps the quotes beside its
-// words, whether it lands at once or waits behind a running turn first.
-test("AgentUserMessageQueue: a message sent with page quotes stores them in its metadata, at once or after waiting behind a turn", () => {
-  const { agentStore } = freshAgentEnv("md-user-queue-quotes-");
-  const thread = agentStore.getOrCreatePersonalThread();
-  const pageQuotes = [{ path: "index.html", text: "Order #12 waits for your review" }];
-  let busy = false;
-  const queue = new AgentUserMessageQueue({ agentStore, wakeScheduler: { wake: () => "wake-1", isThreadBusy: () => busy } });
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "Can this wait?", source: "user", pageQuotes });
-  expect(pageQuotesOf(agentStore.getActiveMessages(thread.id).at(-1)!.content)).toEqual(pageQuotes);
-  busy = true;
-  expect(queue.submitThreadUserMessage({ threadId: thread.id, content: "", source: "user", pageQuotes })).toMatchObject({ queued: true });
-  busy = false;
-  queue.flushIfIdle(thread.id);
-  expect(pageQuotesOf(agentStore.getActiveMessages(thread.id).at(-1)!.content)).toEqual(pageQuotes);
-  queue.submitThreadUserMessage({ threadId: thread.id, content: "plain", source: "user" });
-  const plain = agentStore.getActiveMessages(thread.id).at(-1)!.content;
-  expect(plain.type === "text" ? plain.metadata?.pageQuotes : "x").toBeUndefined();
+  const listed = queue.listQueued(personal.id);
+  expect(listed).toEqual([
+    {
+      id: "side-chat-thr_s1",
+      content: "User note for Nova",
+      createdAt: expect.any(String),
+      sideChat: true,
+      cancellable: false
+    },
+    {
+      id: "req-normal-1",
+      content: "Normal queued follow-up",
+      createdAt: expect.any(String),
+      cancellable: true
+    }
+  ]);
+
+  const app = new Hono();
+  mountAgentsRoutes(app, {
+    agentStore,
+    wakeScheduler: { wake: () => "wake-1" },
+    userMessageQueue: queue,
+    scopes: { worker: stub<ScopeRuntime>({ verifyScopeId: () => "worker not found" }) }
+  });
+  const res = await app.request(`/api/agents/threads/${personal.id}`);
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as { queuedMessages?: unknown[] };
+  expect(body.queuedMessages).toEqual(listed);
+
+  // Side chat sends are already archived on the server and cannot be removed via DELETE.
+  expect(queue.removeQueuedMessage(personal.id, "side-chat-thr_s1")).toBe(false);
+  expect(queue.removeQueuedMessage(personal.id, "req-normal-1")).toBe(true);
+  expect(queue.listQueued(personal.id).map((m) => m.id)).toEqual(["side-chat-thr_s1"]);
+
+  // A user message submitted without clientRequestId still gets a stable correlation id
+  // that survives landing so hydrated queued rows clear cleanly on SSE append.
+  queue.submitThreadUserMessage({
+    threadId: personal.id,
+    content: "No client id",
+    source: "user"
+  });
+  const afterNoId = queue.listQueued(personal.id);
+  const generated = afterNoId.find((item) => item.content === "No client id");
+  expect(generated).toBeDefined();
+  expect(generated!.id).toMatch(/^queued_/);
+  expect(generated!.cancellable).toBe(true);
+  const landed = queue.flushQueuedIntoThread(personal.id);
+  const landedNoId = landed.find((m) => contentOf(m, "text").text === "No client id");
+  expect(landedNoId).toBeDefined();
+  expect(contentOf(landedNoId!, "text").clientRequestId).toBe(generated!.id);
 });

@@ -14,10 +14,20 @@ export function modelDisplayName(model: Pick<ModelRefDto, "model" | "ref">): str
   return model.model || model.ref;
 }
 
+/** Human-facing tooltip for a model reference (`providerName/model`),
+ *  avoiding raw internal provider IDs such as `prv_...` in the UI. */
+export function modelTooltip(model: Pick<ModelRefDto, "providerName" | "model" | "ref">): string {
+  const provider = model.providerName?.trim();
+  const name = model.model?.trim();
+  if (provider && name) return `${provider}/${name}`;
+  return name || provider || model.ref;
+}
+
 /** The model the composer names: the one the running turn calls now, else
- *  the thread's pick, else its Default. */
+ *  the active fallback for a paused leading model, else an active sticky
+ *  automatic fallback, else the thread's pick, else its Default. */
 export function shownModel(state: ThreadModelDto, live: ModelRefDto | null): ModelRefDto {
-  return live ?? state.override ?? state.default;
+  return live ?? state.pausedFallback ?? state.stickyFallback ?? state.override ?? state.default;
 }
 
 /** Short model names offered by two or more providers in this thread's choices
@@ -38,7 +48,9 @@ export function sharedModelShortNames(state: ThreadModelDto, live: ModelRefDto |
     providers.add(entry.providerName);
   };
   add(state.default);
+  add(state.pausedFallback);
   add(state.override);
+  add(state.stickyFallback);
   add(live);
   for (const group of state.choices) {
     for (const model of group.models) add(model);
@@ -74,11 +86,22 @@ export function modelLabel(state: ThreadModelDto, live: ModelRefDto | null): str
 }
 
 /** The Default row's secondary note split so long model ids truncate before
- *  the provider or pause time. */
+ *  the provider or pause time. When Default itself is currently routing to a
+ *  fallback because its primary is paused, show the fallback model that will
+ *  actually run. */
 export function defaultChoiceParts(
   state: ThreadModelDto,
   shared: ReadonlySet<string> = sharedModelShortNames(state)
 ): { name: string; provider: string | null; paused: string | null } {
+  if (!state.override && !state.stickyFallback && state.pausedFallback) {
+    const name = modelDisplayName(state.pausedFallback);
+    const provider =
+      state.pausedFallback.providerName &&
+      (state.pausedFallback.providerName !== state.default.providerName || shared.has(shortModelName(name)))
+        ? state.pausedFallback.providerName
+        : null;
+    return { name, provider, paused: "fallback" };
+  }
   const name = modelDisplayName(state.default);
   const provider = state.default.providerName && shared.has(shortModelName(name)) ? state.default.providerName : null;
   const paused = pausedNote(state.default);

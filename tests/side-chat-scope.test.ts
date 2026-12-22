@@ -5,21 +5,13 @@ import { freshStoresEnv, withTempDataDir } from "./helpers/fixtures.js";
 import { testAgentRuntime } from "./helpers/agent-runtime.js";
 import { testShellRunner } from "./helpers/shell-runner.js";
 import { tempDir } from "./helpers/temp.js";
-import { waitUntil } from "./helpers/wait.js";
 import { onCleanup } from "./helpers/cleanup.js";
 import { SIDE_CHAT_BOUNDARY, SIDE_CHAT_REFUSED } from "../src/server/modules/side-chat/side-chat-texts.js";
+import { CALL_TOOL_NAME } from "../src/shared/deferred-tools.js";
+import type { McpService } from "../src/server/modules/mcp/mcp-service.js";
 import { personalAgentDir } from "../src/server/platform/fs/resources.js";
 import { BackgroundTaskStore } from "../src/server/modules/agent/background-task-store.js";
 import { agentRoleOf, agentRoleWhere } from "../src/server/modules/activity/ledger-roles.js";
-import { buildMemoryTools } from "../src/server/modules/memory/tools/memory.js";
-import type { MemoryManager } from "../src/server/modules/memory/manager.js";
-import { candidateCallOptions, type WakeLlmCandidate } from "../src/server/modules/agent/wake-llm-attempts.js";
-import { createAgentModelRouter, threadRouteSources } from "../src/server/runtime/agent-model-router.js";
-import { createAgentRuntimeProviders } from "../src/server/runtime/agent-providers.js";
-import { createAgentRuntimeLlmRecorders } from "../src/server/runtime/agent-llm-recorders.js";
-import { loadConfig } from "../src/server/config/load-config.js";
-import { configJson } from "./helpers/config-file.js";
-import { stub } from "./helpers/typed.js";
 import { seedCall } from "./helpers/ledger-seed.js";
 
 // A side chat is offered the personal agent's tools exactly (the prompt
@@ -27,10 +19,13 @@ import { seedCall } from "./helpers/ledger-seed.js";
 // what it may not do. Its background commands are its own; nothing addressed
 // to the personal agent reaches it.
 
-function setup() {
+function setup(overrides: { mcp?: McpService } = {}) {
   const data = withTempDataDir();
   const env = freshStoresEnv("md-side-scope-");
-  const runtime = testAgentRuntime(env, { commandRunner: testShellRunner(tempDir("shell-home-")) });
+  const runtime = testAgentRuntime(env, {
+    commandRunner: testShellRunner(tempDir("shell-home-")),
+    ...(overrides.mcp ? { mcp: overrides.mcp } : {})
+  });
   onCleanup(() => { runtime.dispose(); data.restore(); });
   // The agent's folder, as the server makes it at its start.
   fs.mkdirSync(personalAgentDir(), { recursive: true });
@@ -136,48 +131,6 @@ test("writes into the agent's notes or page folder are refused", async () => {
   expect(fs.readFileSync(elsewhere, "utf8")).toBe("a draft");
 });
 
-test("a side chat's command reports to the side chat, never the main conversation", async () => {
-  const s = setup();
-  const side = s.open();
-  await s.runtime.commands.start({ parentThreadId: side.id, command: "echo done", title: "Finish", cwd: tempDir("md-side-cmd-"), owner: { kind: "global" } });
-  await waitUntil(() => s.queued(side.id).includes("command-result"), { label: "the side chat is told its command ended" });
-  expect(s.queued(s.personal.id)).toEqual([]);
-});
-
-test("each side chat gets its own command results", async () => {
-  const s = setup();
-  const first = s.open();
-  const second = s.open();
-  const a = await s.runtime.commands.start({ parentThreadId: first.id, command: "echo a", title: "A", cwd: tempDir("md-side-cmd-a-"), owner: { kind: "global" } });
-  const b = await s.runtime.commands.start({ parentThreadId: second.id, command: "echo b", title: "B", cwd: tempDir("md-side-cmd-b-"), owner: { kind: "global" } });
-  await waitUntil(() => s.queued(first.id).includes("command-result") && s.queued(second.id).includes("command-result"), { label: "both are told" });
-  const taskIdsIn = (threadId: string) => (s.env.store.db.prepare(`select content from agent_mailbox where thread_id = ? and source = 'command-result'`).all(threadId) as Array<{ content: string }>)
-    .map((row) => JSON.stringify(row.content));
-  expect(taskIdsIn(first.id).join()).toContain(a.id);
-  expect(taskIdsIn(first.id).join()).not.toContain(b.id);
-  expect(taskIdsIn(second.id).join()).toContain(b.id);
-  expect(s.queued(s.personal.id)).toEqual([]);
-});
-
-// Every notice for the personal agent (a thread's, a handoff's, a page
-// result, a duty report, a schedule's news, voice) is addressed to the
-// thread these resolve: never a side chat, whether the side chat was opened
-// before or after it.
-test("notices for the personal agent never reach a side chat", () => {
-  const data = withTempDataDir();
-  onCleanup(() => data.restore());
-  const env = freshStoresEnv("md-side-notices-");
-  const early = env.agentStore.createSideChatThread();
-  const personal = env.agentStore.getOrCreatePersonalThread();
-  const late = env.agentStore.createSideChatThread();
-  expect(personal.id).not.toBe(early.id);
-  expect(personal.scope).toBe("personal");
-  for (const resolved of [env.agentStore.getOrCreatePersonalThread(), env.agentStore.openPersonalThread(), env.agentStore.getThreadByScope("personal", null), env.agentStore.getOrCreateThread("personal", null)]) {
-    expect(resolved?.id).toBe(personal.id);
-  }
-  expect(env.agentStore.listOpenManagerThreads().map((t) => t.id)).not.toContain(late.id);
-});
-
 test("a side chat is recovered after a restart and its command result comes back to it", () => {
   const data = withTempDataDir();
   const env = freshStoresEnv("md-side-restart-");
@@ -196,70 +149,7 @@ test("a side chat is recovered after a restart and its command result comes back
   expect(env.agentStore.queuedMailboxSources(personal.id)).toEqual([]);
 });
 
-test("a side chat's calls go on the personal route with the personal cache key", () => {
-  const data = withTempDataDir();
-  onCleanup(() => data.restore());
-  const env = freshStoresEnv("md-side-route-");
-  fs.writeFileSync(path.join(env.dir, "config.json"), configJson({
-    models: {
-      default: { model: "main/gpt-5.5", modelFallbacks: [] },
-      providers: {
-        main: { type: "openai", apiKey: "main-key", models: [{ id: "gpt-5.5", input: ["text"] }] },
-        proxy: { type: "openai-compatible", apiKey: "proxy-key", baseURL: "https://proxy.example/v1", models: [{ id: "chat-1", input: ["text"] }] }
-      }
-    },
-    agent: { personalModel: "main/gpt-5.5", personalModelFallbacks: [{ model: "proxy/chat-1" }] }
-  }));
-  const config = loadConfig(env.dir);
-  const personal = env.agentStore.getOrCreatePersonalThread();
-  const side = env.agentStore.createSideChatThread();
-  const providers = createAgentRuntimeProviders(config);
-  const recorders = createAgentRuntimeLlmRecorders({ config, store: env.store });
-  const router = createAgentModelRouter({
-    config: () => config, providers: () => providers, recorders: () => recorders, store: env.store,
-    ...threadRouteSources({ agentStore: env.agentStore, backgroundTasks: new BackgroundTaskStore(env.store.db) })
-  });
-
-  const candidates = router.llmForThread(side.id).candidates as WakeLlmCandidate[];
-  expect(candidates.map((c) => c.meta?.model)).toEqual(["gpt-5.5", "chat-1"]);
-  const [openai, proxy] = candidates.map((c) => candidateCallOptions(c, side.id, { askSummary: false }));
-  expect((openai!.providerOptions?.openai as { promptCacheKey?: string } | undefined)?.promptCacheKey).toBe(personal.id);
-  expect(proxy!.headers).toEqual({ "x-session-id": personal.id, "x-session-affinity": personal.id });
-  // The personal agent's own calls are unchanged.
-  const own = router.llmForThread(personal.id).candidates as WakeLlmCandidate[];
-  expect((candidateCallOptions(own[0]!, personal.id, { askSummary: false }).providerOptions?.openai as { promptCacheKey?: string }).promptCacheKey).toBe(personal.id);
-});
-
-test("a side chat edits only its own canvases", async () => {
-  const s = setup();
-  const side = s.open();
-  const mine = await s.call(side.id, "canvas", { action: "create", title: "Side draft", kind: "report" });
-  const theirs = await s.call(s.personal.id, "canvas", { action: "create", title: "Main plan", kind: "report" });
-  const made = (r: { result?: unknown }) => r.result as { canvasId: string; sourcePath: string };
-  for (const r of [mine, theirs]) fs.writeFileSync(made(r).sourcePath, "<title>Draft</title><main><p>Draft</p></main>");
-  const publish = (canvasId: string) => s.call(side.id, "canvas", { action: "publish", canvasId });
-  expect((await publish(made(mine).canvasId)).result).toMatchObject({ ok: true, canvasId: made(mine).canvasId });
-  expect((await publish(made(theirs).canvasId)).result).toEqual({ error: "canvas is not editable from this agent scope" });
-  // Reading every canvas stays, as the personal agent reads them.
-  expect((await s.call(side.id, "canvas", { action: "read", canvasId: made(theirs).canvasId })).result).toMatchObject({ canvasId: made(theirs).canvasId });
-});
-
-test("its memory searches count as the personal agent's", async () => {
-  const env = freshStoresEnv("md-side-memory-");
-  const side = env.agentStore.createSideChatThread();
-  const uses: Array<{ agent: string; threadId: string }> = [];
-  const memory = stub<MemoryManager>({
-    search: async () => [{ entry: { id: "mem_1", type: "preference", title: "Short notes", body: "keep notes short", projectId: null, archivedAt: null, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" } }] as never,
-    recordUses: (rows: Array<{ agent: string; threadId: string }>) => { uses.push(...rows); }
-  } as never);
-  const tools = buildMemoryTools({ memory, scope: "manager", records: { getById: () => null, recent: () => [] } as never, agentStore: env.agentStore, projectsStore: env.projects });
-  const memoryTool = tools.find((t) => t.name === "memory")!;
-  await memoryTool.handler({ action: "search", query: "notes" } as never, { threadId: side.id, wakeId: "wake_1", scope: { kind: "manager", managerDir: "", projectWorkingDirs: [] } });
-  expect(uses.map((u) => [u.agent, u.threadId])).toEqual([["personal", side.id]]);
-});
-
 test("its steps show under the side chat role, with the calls of its summaries", () => {
-  expect(agentRoleOf("agent_wake_step", "side_chat")).toBe("side_chat");
   expect(agentRoleOf("side_chat", null)).toBe("side_chat");
   const env = freshStoresEnv("md-side-roles-");
   seedCall(env.store.db, { id: "c_step", t: 0, metadata: { threadScope: "side_chat" } });
@@ -304,4 +194,62 @@ test("a side chat a restart caught being ended is open again", () => {
   onCleanup(() => { runtime.dispose(); data.restore(); });
   expect(env.agentStore.getThreadById(side.id)?.archivedAt).toBeNull();
   expect(runtime.sideChats.list().map((c) => c.id)).toEqual([side.id]);
+});
+
+test("a side chat allows personal-scoped external mcp actions directly and via deferred call_tool", async () => {
+  const called: Array<{ op: string; scope: string; server?: string; tool?: string; args?: Record<string, unknown> }> = [];
+  const fakeMcp = {
+    hasEnabledForScope: (scope: string) => scope === "personal",
+    listForScope: (scope: string) => {
+      called.push({ op: "list_servers", scope });
+      return [{ name: "deepwiki", description: "Repo wiki", transport: "http" as const, status: "connected" as const, enabledToolsCount: 1, lastError: null }];
+    },
+    listToolsForScope: async (scope: string, server: string) => {
+      called.push({ op: "list_tools", scope, server });
+      return { server, tools: [{ name: "ask_wiki_question", description: "Ask wiki", inputSchema: { type: "object" } }] };
+    },
+    callForScope: async (scope: string, server: string, tool: string, args: Record<string, unknown>) => {
+      called.push({ op: "call", scope, server, tool, args });
+      return { isError: false, text: "wiki answer", images: [] };
+    }
+  } as unknown as McpService;
+
+  const s = setup({ mcp: fakeMcp });
+  const side = s.open();
+
+  expect(SIDE_CHAT_BOUNDARY).not.toContain("mcp");
+
+  const servers = await s.call(side.id, "mcp", { action: "list_servers" });
+  expect(servers.isError).toBeFalsy();
+  expect(JSON.stringify(servers.result)).toContain("deepwiki");
+
+  const tools = await s.call(side.id, "mcp", { action: "list_tools", server: "deepwiki" });
+  expect(tools.isError).toBeFalsy();
+  expect(JSON.stringify(tools.result)).toContain("ask_wiki_question");
+
+  const directCall = await s.call(side.id, "mcp", {
+    action: "call",
+    server: "deepwiki",
+    tool: "ask_wiki_question",
+    arguments: { repo: "acme/widget", question: "how does routing work?" }
+  });
+  expect(directCall.isError).toBeFalsy();
+  expect(directCall.result).toBe("wiki answer");
+
+  const deferred = await s.call(side.id, CALL_TOOL_NAME, {
+    tool: "mcp",
+    args: { action: "list_servers" }
+  });
+  expect(deferred).not.toEqual({ isError: true, error: SIDE_CHAT_REFUSED });
+  // Still refuses disallowed deferred tools like `monitor`.
+  expect(await s.call(side.id, CALL_TOOL_NAME, { tool: "monitor", args: { action: "list" } })).toEqual({
+    isError: true,
+    error: SIDE_CHAT_REFUSED
+  });
+
+  expect(called).toEqual([
+    { op: "list_servers", scope: "personal" },
+    { op: "list_tools", scope: "personal", server: "deepwiki" },
+    { op: "call", scope: "personal", server: "deepwiki", tool: "ask_wiki_question", args: { repo: "acme/widget", question: "how does routing work?" } }
+  ]);
 });

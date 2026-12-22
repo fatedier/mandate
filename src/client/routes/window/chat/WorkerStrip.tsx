@@ -47,8 +47,7 @@ export function WorkerStrip({ rows, tasks = NO_TASKS, threadId = null, compact, 
    *  anew (the strip changing its shape as they close). */
   focusFallback?: FocusFallback;
 }) {
-  const now = useSecondClock();
-  const workers = onOpen && rows.length > 0 ? <WorkerRows rows={rows} compact={compact} now={now} onOpen={onOpen} /> : null;
+  const workers = onOpen && rows.length > 0 ? <WorkerRows rows={rows} compact={compact} onOpen={onOpen} /> : null;
   const pinnedTask = pinned === null ? undefined : tasks.find((t) => t.id === pinned);
   const lone = pinnedTask ?? (tasks.length === 1 ? tasks[0]! : undefined);
   const task = lone
@@ -66,10 +65,9 @@ export function WorkerStrip({ rows, tasks = NO_TASKS, threadId = null, compact, 
   );
 }
 
-function WorkerRows({ rows, compact, now, onOpen }: {
+function WorkerRows({ rows, compact, onOpen }: {
   rows: readonly WorkerStripRow[];
   compact: boolean;
-  now: number;
   onOpen: (workerId: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -111,7 +109,7 @@ function WorkerRows({ rows, compact, now, onOpen }: {
       <div data-slot="worker-strip-lead" onFocus={noteFocus} className="flex w-full min-w-0 items-center gap-1.5">
         {/* Folded, as wide as it says, so the count follows its clock; on a
             phone the name and the clock, the count needing the rest. */}
-        <StripRow buttonRef={toRow} row={rows[0]!} now={now} onOpen={onOpen} saysWhat={!folds || !compact} className={folds ? "w-auto" : undefined} />
+        <StripRow buttonRef={toRow} row={rows[0]!} onOpen={onOpen} saysWhat={!folds || !compact} className={folds ? "w-auto" : undefined} />
         {folds && (
           <button
             ref={toMore}
@@ -148,7 +146,7 @@ function WorkerRows({ rows, compact, now, onOpen }: {
           whole row, and it scrolls in that: the header stays and the
           composer covers none of it. */}
       <div id={listId} data-slot="worker-strip-list" onFocus={noteFocus} className={cn("-mx-1 flex max-h-[40dvh] min-h-6 flex-col gap-0.5 overflow-y-auto px-1 pointer-coarse:min-h-11", turned && "animate-in fade-in-0 slide-in-from-bottom-1 duration-200")}>
-        {rows.map((row) => <StripRow key={row.workerId} row={row} now={now} onOpen={onOpen} />)}
+        {rows.map((row) => <StripRow key={row.workerId} row={row} onOpen={onOpen} />)}
       </div>
     </>
   );
@@ -172,9 +170,8 @@ function moreLabel(rest: readonly WorkerStripRow[]): string {
   ].filter(Boolean).join(", ");
 }
 
-function StripRow({ row, now, onOpen, saysWhat = true, className, buttonRef }: {
+function StripRow({ row, onOpen, saysWhat = true, className, buttonRef }: {
   row: WorkerStripRow;
-  now: number;
   onOpen: (workerId: string) => void;
   buttonRef?: Ref<HTMLButtonElement>;
   /** The step it is on, or what it waits on, after its name. */
@@ -192,7 +189,7 @@ function StripRow({ row, now, onOpen, saysWhat = true, className, buttonRef }: {
         <span className="font-medium text-foreground">{row.name}</span>
         {says}
       </span>
-      <Clock since={row.since} now={now} />
+      <Clock since={row.since} />
     </button>
   );
 }
@@ -277,8 +274,13 @@ function Mark({ row }: { row: WorkerStripRow }) {
   return <Icon aria-hidden className="size-3.5 shrink-0 text-chrome" />;
 }
 
-function Clock({ since, now }: { since: string | null; now: number }) {
+function Clock({ since }: { since: string | null }) {
   const at = since ? Date.parse(since) : Number.NaN;
   if (!Number.isFinite(at)) return null;
+  return <TickingClock at={at} />;
+}
+
+function TickingClock({ at }: { at: number }) {
+  const now = useSecondClock();
   return <span data-slot="worker-strip-clock" aria-hidden="true" className="shrink-0 tabular-nums text-faint">{formatElapsedClock(Math.max(0, now - at))}</span>;
 }

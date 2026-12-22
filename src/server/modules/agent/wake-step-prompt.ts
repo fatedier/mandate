@@ -6,8 +6,10 @@ import type {
 } from "ai";
 import {
   endsItsTurn as messageEndsItsTurn,
+  findCurrentTurnStartIndex,
   type AgentMessage,
-  type AgentStore
+  type AgentStore,
+  type CurrentTurnBoundaryOptions
 } from "./agent-store.js";
 import {
   messagesHaveToolResultImages,
@@ -99,7 +101,15 @@ export function buildStepPrompt(
   llm: ThreadLlm,
   active: AgentMessage[],
   fitted: FittedImages,
-  opts: { stepMarks: boolean; claimProbe?: boolean; includeImages?: boolean; includeToolResultImages?: boolean }
+  opts: {
+    stepMarks: boolean;
+    claimProbe?: boolean;
+    includeImages?: boolean;
+    includeToolResultImages?: boolean;
+    continuationNote?: string;
+    omitContinuationNoteForRef?: string;
+    toolResultNotes?: ReadonlyMap<string, string>;
+  }
 ): StepPrompt {
   const promptMaxSeq = active.reduce((max, message) => Math.max(max, message.seq), 0);
   // System-role messages are persisted separately as the immutable first
@@ -116,23 +126,40 @@ export function buildStepPrompt(
   const imageDataDir = deps.agentStore.dataDir();
   const imageForModel = (image: { id: string; data: string; blobId?: string; mediaType: string }, messageId: string) => fitted.forModel(image, messageId);
   const inputNote = deps.inputNoteForThread?.(threadId) ?? null;
-  const noted = inputNote ? { inputNote } : {};
+  const noted = {
+    ...(inputNote ? { inputNote } : {}),
+    ...(opts.toolResultNotes && opts.toolResultNotes.size > 0 ? { toolResultNotes: opts.toolResultNotes } : {})
+  };
   // Each candidate model gets the history it can take: a step's stored
   // provider state goes back only to the model id that wrote it. Built once
   // per model id; a candidate that names none gets the history as stored.
+  const continuationNote = opts.continuationNote?.trim() ?? "";
+  const omitContinuationNoteForRef = opts.omitContinuationNoteForRef ?? null;
+  const appendContinuationNote = (list: ModelMessage[], includeNote: boolean): ModelMessage[] =>
+    includeNote && continuationNote ? [...list, { role: "user", content: continuationNote }] : list;
   const byModel = new Map<string, ModelMessage[]>();
   const builtFor = (candidate: WakeLlmCandidate): ModelMessage[] => {
     const { target, key } = replayTargetFor(candidate);
-    let built = byModel.get(key);
+    const includeNote = !omitContinuationNoteForRef || wakeCandidateRef(candidate) !== omitContinuationNoteForRef;
+    const cacheKey = `${key}::${includeNote ? "1" : "0"}`;
+    let built = byModel.get(cacheKey);
     if (!built) {
-      built = prepareAiSdkMessages(active, { includeImages, includeToolResultImages, timeZone, imageForModel, imageDataDir, ...noted, ...target });
-      byModel.set(key, built);
+      built = appendContinuationNote(
+        prepareAiSdkMessages(active, { includeImages, includeToolResultImages, timeZone, imageForModel, imageDataDir, ...noted, ...target }),
+        includeNote
+      );
+      byModel.set(cacheKey, built);
     }
     return built;
   };
   // Who can take the history's images, judged on it before any cache mark
   // (a mark changes no image).
-  const unmarked = allCandidates[0] ? builtFor(allCandidates[0]) : prepareAiSdkMessages(active, { includeImages, includeToolResultImages, timeZone, imageForModel, imageDataDir, ...noted });
+  const unmarked = allCandidates[0]
+    ? builtFor(allCandidates[0])
+    : appendContinuationNote(
+        prepareAiSdkMessages(active, { includeImages, includeToolResultImages, timeZone, imageForModel, imageDataDir, ...noted }),
+        true
+      );
   const candidates = filterCandidatesForPromptImages(allCandidates, unmarked);
   if (candidates.length === 0) {
     throw new Error("current agent model candidates do not support image input");
@@ -223,22 +250,38 @@ export function resolveTurnCandidates(
 export function filterEligibleTurnCandidates(
   remaining: readonly IndexedTurnCandidate[],
   active: readonly AgentMessage[],
-  opts: { includeImages: boolean; includeToolResultImages: boolean }
-): { eligible: IndexedTurnCandidate[]; promptHasImages: boolean } {
-  const promptHasUserImage = opts.includeImages && messagesHaveUserImages(active);
-  const promptHasToolImage = opts.includeImages && opts.includeToolResultImages && messagesHaveToolResultImages(active);
+  opts: {
+    includeImages: boolean;
+    includeToolResultImages: boolean;
+    acpTurnBoundary?: CurrentTurnBoundaryOptions;
+  }
+): { eligible: IndexedTurnCandidate[]; promptHasImages: boolean; acpPromptHasImages: boolean } {
+  const currentTurnMessages = active.slice(findCurrentTurnStartIndex(active, opts.acpTurnBoundary));
+  const currentTurnHasUserImage = messagesHaveUserImages(currentTurnMessages);
+  const currentTurnHasToolImage = opts.includeToolResultImages && messagesHaveToolResultImages(currentTurnMessages);
+  const anyRemainingSupportsImages = remaining.some(({ candidate }) =>
+    candidate.kind === "acp" ? candidate.supportsImageInput !== false : candidate.candidate.supportsImageInput !== false
+  );
+  // Preserve image eligibility for already-accepted current-turn user attachments
+  // even after an automatic fallback makes a text-only model sticky (`includeImages=false`),
+  // as long as the remaining chain still offers an image-capable candidate.
+  const effectiveIncludeImages = opts.includeImages || (currentTurnHasUserImage && anyRemainingSupportsImages);
+  const promptHasUserImage = effectiveIncludeImages && messagesHaveUserImages(active);
+  const promptHasToolImage =
+    effectiveIncludeImages && opts.includeToolResultImages && messagesHaveToolResultImages(active);
   const promptHasImages = promptHasUserImage || promptHasToolImage;
+  const acpPromptHasImages = effectiveIncludeImages && (currentTurnHasUserImage || currentTurnHasToolImage);
   const eligible = promptHasImages
     ? remaining.filter(({ candidate }) => {
         if (candidate.kind === "acp") {
-          return candidate.supportsImageInput !== false;
+          return !acpPromptHasImages || candidate.supportsImageInput !== false;
         }
         if (candidate.candidate.supportsImageInput === false) return false;
         if (promptHasToolImage && candidate.candidate.supportsToolResultImages === false) return false;
         return true;
       })
     : [...remaining];
-  return { eligible, promptHasImages };
+  return { eligible, promptHasImages, acpPromptHasImages };
 }
 
 export function hasUnpausedAfter(

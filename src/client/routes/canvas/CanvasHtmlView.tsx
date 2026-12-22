@@ -226,10 +226,11 @@ export function CanvasHtmlView({ canvas, view, resolved, onViewChange, assetsBas
       if (message.type !== "key") return;
       if (document.activeElement !== frame) return;
       const zoomKey = message.key === "Enter" && (message.metaKey || message.ctrlKey) && message.shiftKey;
+      const switcherKey = message.key.toLowerCase() === "k" && (message.metaKey || message.ctrlKey) && !message.shiftKey;
       // Esc means something around the report: a side pane that has the row
       // (a worker's, Personal agent's page, a panel's canvas tab), or the modal.
       const escape = message.key === "Escape" && (frame.closest('[data-slot="canvas-tab-view"]') || shownMatch('[data-pane-mode="worker"], [data-pane-mode="page"], [role="dialog"][aria-label="Canvas"]'));
-      if (zoomKey || escape) {
+      if (zoomKey || switcherKey || escape) {
         frame.dispatchEvent(new KeyboardEvent("keydown", {
           key: message.key, metaKey: message.metaKey, ctrlKey: message.ctrlKey,
           shiftKey: message.shiftKey, bubbles: true, cancelable: true
@@ -278,7 +279,7 @@ export function CanvasHtmlView({ canvas, view, resolved, onViewChange, assetsBas
     display: "block"
   };
   return (
-    <div ref={bodyRef} className="h-full w-full overflow-x-auto overflow-y-hidden" onScroll={recordCenter}>
+    <div ref={bodyRef} className="scrollbar-drag h-full w-full overflow-x-auto overflow-y-hidden" onScroll={recordCenter}>
       <div style={{ width: desktop ? `${layoutWidth * zoom}px` : "100%", height: "100%", overflow: "hidden" }}>
         <iframe
           ref={frameRef}

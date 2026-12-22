@@ -17,7 +17,7 @@ import {
 } from "@shared/personal-agent-name";
 
 const INPUT_CLASS =
-  "h-9 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground outline-none transition-colors focus:border-ring focus:ring-[3px] focus:ring-ring/20 pointer-coarse:h-11";
+  "h-9 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground outline-none transition-colors focus:border-ring focus:ring-[3px] focus:ring-ring/20";
 
 export interface NameAgentDraft {
   name: string;
@@ -103,9 +103,9 @@ export function NameAgentStep({
     }
   };
 
-  const handleNameEnter = (event: KeyboardEvent<HTMLInputElement>) => {
+  const handleFieldEnter = (event: KeyboardEvent<HTMLInputElement>) => {
     if (nameComposingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
-    if (event.key === "Enter" && !saving && (!hasPartialProject || willAddProject)) {
+    if (event.key === "Enter" && !saving) {
       event.preventDefault();
       void start();
     }
@@ -132,17 +132,17 @@ export function NameAgentStep({
           onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))}
           onCompositionStart={() => { nameComposingRef.current = true; }}
           onCompositionEnd={() => { nameComposingRef.current = false; }}
-          onKeyDown={handleNameEnter}
+          onKeyDown={handleFieldEnter}
           className={INPUT_CLASS}
         />
-        <span className="text-xs text-faint">You can change this later in Settings.</span>
+        <span className="text-xs text-muted-foreground">You can change this later in Settings.</span>
       </div>
 
       {showProjectCard ? (
         <div data-slot="onboarding-project-card" className="flex flex-col gap-3 rounded-xl border border-border-soft bg-panel p-4">
           <div className="flex items-center justify-between gap-2">
             <div className="text-sm font-medium text-foreground">
-              Add a project <span className="ml-1 text-xs font-normal text-faint">Optional</span>
+              Add a project <span className="ml-1 text-xs font-normal text-muted-foreground">Optional</span>
             </div>
             {tmuxReady ? (
               <Button
@@ -156,11 +156,11 @@ export function NameAgentStep({
             ) : null}
           </div>
           {!tmuxReady ? (
-            <p className="text-xs leading-relaxed text-faint">
-              Install tmux first to connect a project folder. You can start chatting now and add a project later from Projects.
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              Install tmux and click Re-check above to add a folder now — or start chatting and add projects later.
             </p>
           ) : !projectOpen ? (
-            <p className="text-xs leading-relaxed text-faint">
+            <p className="text-xs leading-relaxed text-muted-foreground">
               Connect a local working directory so coding workers can read files and run commands there. You can also add projects later from Projects.
             </p>
           ) : (
@@ -175,6 +175,9 @@ export function NameAgentStep({
                     value={projectName}
                     placeholder="My App"
                     onChange={(event) => setDraft((current) => ({ ...current, projectName: event.target.value }))}
+                    onCompositionStart={() => { nameComposingRef.current = true; }}
+                    onCompositionEnd={() => { nameComposingRef.current = false; }}
+                    onKeyDown={handleFieldEnter}
                     className={INPUT_CLASS}
                     {...DISABLE_TEXT_ASSIST_PROPS}
                   />
@@ -188,12 +191,15 @@ export function NameAgentStep({
                     value={workingDir}
                     placeholder="~/projects/my-app or /path/to/repo"
                     onChange={(event) => setDraft((current) => ({ ...current, workingDir: event.target.value }))}
+                    onCompositionStart={() => { nameComposingRef.current = true; }}
+                    onCompositionEnd={() => { nameComposingRef.current = false; }}
+                    onKeyDown={handleFieldEnter}
                     className={`${INPUT_CLASS} font-mono`}
                     {...DISABLE_TEXT_ASSIST_PROPS}
                   />
                 </div>
               </div>
-              <span className="text-xs text-faint">
+              <span className="text-xs text-muted-foreground">
                 {usesTildePath
                   ? "~ expands to your home directory on the server. Mandate opens a tmux workspace for workers there."
                   : "Mandate opens a tmux workspace for workers in this directory."}
@@ -226,7 +232,7 @@ export function NameAgentStep({
         </Button>
       </div>
 
-      <p data-slot="onboarding-voice-hint" className="flex items-center gap-1.5 text-xs text-faint">
+      <p data-slot="onboarding-voice-hint" className="flex items-center gap-1.5 text-xs text-muted-foreground">
         <Mic className="size-3.5 shrink-0" aria-hidden />
         {voiceConfigured ? (
           <span>Voice is ready — press the mic anytime.</span>
@@ -235,7 +241,7 @@ export function NameAgentStep({
             Want live voice calls? Set up anytime in{" "}
             <NavButton
               to="/settings?tab=voice"
-              className="inline-flex items-center text-muted-foreground underline underline-offset-2 hover:text-foreground pointer-coarse:min-h-11"
+              className="hit relative inline-flex items-center text-muted-foreground underline underline-offset-2 hover:text-foreground pointer-coarse:min-h-8"
             >
               Settings › Voice
             </NavButton>

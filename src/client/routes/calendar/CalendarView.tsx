@@ -1,8 +1,9 @@
 import { useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { CalendarEntryDto, CalendarTimeDto } from "@shared/api/calendar";
+import { Button } from "@/components/ui/button";
 import { PillTabs } from "@/components/PillTabs";
-import { InlineError } from "@/components/ViewState";
+import { InlineError, StateMessage } from "@/components/ViewState";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useNow } from "@/hooks/useNow";
 import { personalAgentLabel } from "@/lib/personal-agent-label";
@@ -82,23 +83,46 @@ function CalendarBody({ where }: { where: CalendarPlace }) {
     <div data-slot="calendar-view" data-view={view} data-place={where} className="flex min-h-0 flex-1 flex-col">
       {/* On a phone the views take a row of their own under the title, Today
           and the steps: beside the steps they would not fit a narrow one. On a
-          touch screen the controls stand far enough apart that their touch
-          areas do not overlap. */}
-      <div data-slot="calendar-toolbar" className={cn("flex shrink-0 flex-wrap items-center gap-1.5 pointer-coarse:gap-4", phone ? "px-3 py-2" : "px-3.5 py-2.5")}>
-        <span data-slot="calendar-title" className={cn("flex-1 truncate font-semibold", phone ? "min-w-0 text-[15px]" : "min-w-[120px] text-sm")}>{period.title}</span>
-        <button type="button" data-slot="calendar-today" onClick={() => go(new Date())} className="hit relative h-7 rounded-md border border-border px-2.5 text-[12.5px] hover:bg-sel">Today</button>
-        <button type="button" aria-label="Previous" onClick={() => go(stepAnchor(view, anchor, -1))} className="hit relative inline-flex size-7 items-center justify-center rounded-md border border-border hover:bg-sel">
-          <ChevronLeft className="size-3.5" />
-        </button>
-        <button type="button" aria-label="Next" onClick={() => go(stepAnchor(view, anchor, 1))} className="hit relative inline-flex size-7 items-center justify-center rounded-md border border-border hover:bg-sel">
-          <ChevronRight className="size-3.5" />
-        </button>
+          touch screen the controls expand to h-9 instead of using overlapping
+          hit-areas. */}
+      <div data-slot="calendar-toolbar" className="flex min-h-[49px] shrink-0 flex-wrap items-center gap-2 border-b border-border-soft px-4 py-2.5">
+        <span data-slot="calendar-title" className={cn("flex-1 truncate font-semibold text-foreground", phone ? "min-w-0 text-[15px]" : "min-w-[120px] text-sm")}>{period.title}</span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            data-slot="calendar-today"
+            onClick={() => go(new Date())}
+            className="pointer-coarse:h-9 pointer-coarse:min-w-9 pointer-coarse:px-3"
+          >
+            Today
+          </Button>
+          <div className="inline-flex items-center divide-x divide-border-soft overflow-hidden rounded-[6px] border border-btn-outline-border bg-btn-outline shadow-btn-outline">
+            <button
+              type="button"
+              aria-label="Previous"
+              onClick={() => go(stepAnchor(view, anchor, -1))}
+              className="inline-flex h-7 w-7 items-center justify-center text-chrome transition-colors hover:bg-btn-outline-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60 pointer-coarse:size-9"
+            >
+              <ChevronLeft className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label="Next"
+              onClick={() => go(stepAnchor(view, anchor, 1))}
+              className="inline-flex h-7 w-7 items-center justify-center text-chrome transition-colors hover:bg-btn-outline-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60 pointer-coarse:size-9"
+            >
+              <ChevronRight className="size-3.5" />
+            </button>
+          </div>
+        </div>
         <span className={cn(phone ? "basis-full" : "order-last")}>
           <PillTabs items={VIEWS} value={view} onChange={choose} aria-label="Calendar view" />
         </span>
       </div>
       {error ? (
-        <div className={cn("shrink-0 border-b border-border-soft pb-2", phone ? "px-3" : "px-3.5")}>
+        <div className="shrink-0 border-b border-border-soft px-4 py-2">
           <InlineError detail={error} onRetry={() => useCalendarStore.getState().ping()}>
             Couldn&apos;t load the calendar.
           </InlineError>
@@ -107,7 +131,13 @@ function CalendarBody({ where }: { where: CalendarPlace }) {
       {/* Day, Week and Month draw their grid with nothing on it too, as the
           common calendars do; it is there while a range loads, so it is never
           taken away when the range comes back empty. Only a list, empty, says so. */}
-      {empty && view === "list" ? <p data-slot="calendar-empty" className="px-4 py-3 text-[13px] text-muted-foreground md:px-[18px]">Nothing on the calendar.</p> : null}
+      {empty && view === "list" ? (
+        <div data-slot="calendar-empty" className="mx-auto my-auto w-full max-w-[32rem] px-4 py-10">
+          <StateMessage title="Nothing on the calendar.">
+            Scheduled checks and reminders from {agentName} will show up here.
+          </StateMessage>
+        </div>
+      ) : null}
       {view === "day" || view === "week" ? <TimeGrid days={period.days} times={drawn} entries={entries} now={now} where={where} onOpen={onOpen} onOpenMore={onOpenMore} /> : null}
       {view === "month" ? (
         <MonthGrid

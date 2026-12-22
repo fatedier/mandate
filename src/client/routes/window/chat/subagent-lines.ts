@@ -1,4 +1,5 @@
 import { isRecord } from "@shared/guards";
+import { unwrapDeferredToolCall } from "@shared/deferred-tools";
 import type { BackgroundTaskDto, BackgroundTaskKind, SubagentType } from "@shared/api-contracts";
 import type { CommandOutcome, CommandResultMetadata } from "@shared/command-messages";
 import type { SubagentOutcome, SubagentResultMetadata } from "@shared/subagent-messages";
@@ -19,12 +20,13 @@ const SUBAGENT_TOOL = "subagent";
  *  the task, running). One refused, or still on its way, started nothing and
  *  stays a call in its run. */
 export function startedTask(
-  call: ToolCallSpec,
+  rawCall: ToolCallSpec,
   result: ToolResultSpec | null | undefined
 ): { taskId: string; title: string; kind: BackgroundTaskKind; type?: SubagentType } | null {
   if (!result || result.isError) return null;
   const value = result.result;
   if (!isRecord(value) || typeof value.taskId !== "string" || !value.taskId) return null;
+  const call = unwrapDeferredToolCall(rawCall);
   const args = isRecord(call.args) ? call.args : {};
   if (call.toolName === "bash") {
     if (value.status !== "running") return null;
@@ -141,7 +143,7 @@ export function subagentResultOf(message: AgentMessage): SubagentResultMetadata 
   return { taskId, outcome: outcome as SubagentOutcome, title, durationMs, reply, error: typeof error === "string" ? error : null };
 }
 
-const COMMAND_OUTCOMES: ReadonlySet<string> = new Set<CommandOutcome>(["exited", "user", "output", "signal", "interrupted"]);
+const COMMAND_OUTCOMES: ReadonlySet<string> = new Set<CommandOutcome>(["exited", "user", "output", "timeout", "signal", "interrupted"]);
 
 /** A command's result as it landed, read from its metadata alone (what the
  *  server recorded: commandResultMetadata); null for any other message, or

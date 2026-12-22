@@ -8,10 +8,9 @@ import type { ToolDefinition } from "../tool-registry.js";
 import { questionsParams } from "./question-tools-schema.js";
 
 const QUESTIONS_DESCRIPTION = [
-  "Put a decision to the user (`ask`), or take back a question you no longer need answered (`withdraw`).",
-  "",
-  "- `ask`: ask the user a question. It is shown above their composer until they answer, and it is marked as waiting on them. The call returns at once and does not end your turn; the answer comes as an ordinary message from the user, in this turn if you are still working, otherwise it wakes you. Ask only what is theirs to decide and you cannot settle from what they have said or saved: what you can decide, decide, and say what you assumed. One question per call, in a sentence or two that can be answered without reading anything else. When the likely answers are few, give two to four as `options`, the one you recommend first; the user can always type something else. After asking, do what does not depend on the answer, then stop. Do nothing that depends on it, and never treat your own guess as their answer.",
-  "- `withdraw`: take back a question you asked and no longer need answered, because the work settled it or it stopped mattering. Give its `questionId`. The user's answer closes a question by itself; this is only for one nobody needs to answer any more."
+  "Put a decision to the user (`ask`) or withdraw one (`withdraw`).",
+  "- `ask`: shows above the user's composer and marks waiting on them (returns immediately; answer arrives as a user message). Ask only what is theirs to decide, one concise question per call, with 2-4 `options` (recommended first) when choices are bounded. Do not proceed on anything depending on the answer or treat your guess as their answer.",
+  "- `withdraw`: cancel an open `questionId` no longer needed (answering closes it automatically)."
 ].join("\n");
 
 const ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";

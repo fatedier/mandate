@@ -26,9 +26,17 @@ export function initializeAgentSchema(db: Database): void {
       -- The thread's own reasoning effort and service tier for the model it
       -- runs first, each null for its route's.
       reasoning_effort text,
-      service_tier     text
+      service_tier     text,
+      -- 1 when marked long-lived (kept open across tasks, skipped by routine cleanup).
+      long_lived       integer not null default 0
     )
   `);
+  const threadColumns = new Set(
+    (db.prepare("pragma table_info(agent_threads)").all() as Array<{ name: string }>).map((col) => col.name)
+  );
+  if (!threadColumns.has("long_lived")) {
+    db.exec("alter table agent_threads add column long_lived integer not null default 0");
+  }
   // Persisted per-(connection, model) cache-seal pause state so restarts do
   // not forget models whose backend rewrites instead of renewing 5m entries.
   db.exec(`
@@ -46,6 +54,17 @@ export function initializeAgentSchema(db: Database): void {
       primary key (connection, model)
     ) without rowid
   `);
+  // Persisted per-thread automatic fallback state for Default threads so
+  // restarts preserve sticky ACP fallback stability and temporary bridge notices.
+  db.exec(`
+    create table if not exists agent_thread_fallback_state (
+      thread_id           text primary key,
+      sticky_model_ref    text,
+      sticky_from_ref     text,
+      active_fallback_ref text,
+      updated_at          integer not null
+    ) without rowid
+  `);
   // Persisted pending idle-compaction clocks so restarts rebuild unexpired
   // warm-cache timers instead of letting active threads expire cold.
   db.exec(`
@@ -57,6 +76,43 @@ export function initializeAgentSchema(db: Database): void {
       system_fingerprint text not null,
       tools_fingerprint  text not null,
       updated_at         integer not null
+    ) without rowid
+  `);
+  // Persisted per-thread runtime-context section baselines written by the
+  // thread's own tools at the end of a wake, preventing self-write echo in
+  // subsequent `<runtime_state>` diffs while preserving external diffs.
+  db.exec(`
+    create table if not exists agent_runtime_section_baselines (
+      thread_id  text primary key,
+      after_seq  integer not null,
+      sections   text not null,
+      updated_at text not null
+    ) without rowid
+  `);
+  // Persisted user messages queued behind a running turn so unexpected restarts
+  // flush and wake them in FIFO order instead of dropping them from memory.
+  db.exec(`
+    create table if not exists agent_queued_user_messages (
+      id                integer primary key autoincrement,
+      thread_id         text not null,
+      client_request_id text,
+      payload_json      text not null,
+      created_at        text not null
+    )
+  `);
+  db.exec(`
+    create index if not exists idx_agent_queued_user_messages_thread
+      on agent_queued_user_messages(thread_id, id)
+  `);
+  // Persisted wake intent for a user message already written to agent_messages
+  // whose wake has not yet started (atomic with dequeue so a crash after
+  // SQLITE_BUSY wake refusal still wakes the thread without duplicating it).
+  db.exec(`
+    create table if not exists agent_unwoken_user_messages (
+      thread_id      text primary key,
+      message_id     text not null,
+      latest_wake_id text,
+      created_at     text not null
     ) without rowid
   `);
 
@@ -78,6 +134,17 @@ export function initializeAgentSchema(db: Database): void {
     create index if not exists idx_agent_threads_open_managers
       on agent_threads(created_at)
       where scope = 'manager' and archived_at is null
+  `);
+  // Open side chats (queried on every SSE connect) and archived manager threads.
+  db.exec(`
+    create index if not exists idx_agent_threads_open_side_chats
+      on agent_threads(created_at)
+      where scope = 'side_chat' and archived_at is null
+  `);
+  db.exec(`
+    create index if not exists idx_agent_threads_archived_managers
+      on agent_threads(archived_at)
+      where scope = 'manager' and archived_at is not null
   `);
   db.exec(`
     create table if not exists agent_messages (
@@ -104,6 +171,20 @@ export function initializeAgentSchema(db: Database): void {
     create index if not exists idx_agent_messages_compression
       on agent_messages(thread_id, seq, created_at, id)
       where source = 'compression'
+  `);
+  // Model-switch notices per thread, newest first: Activity Failover reads the
+  // sticky-lock origin and timestamp without scanning long transcripts.
+  db.exec(`
+    create index if not exists idx_agent_messages_model_switch
+      on agent_messages(thread_id, seq)
+      where source = 'model-switch'
+  `);
+  // External ACP CLI compaction notices per thread: memory extraction reads the
+  // latest extractedThroughSeq watermark without scanning long transcripts.
+  db.exec(`
+    create index if not exists idx_agent_messages_acp_compaction
+      on agent_messages(thread_id, seq)
+      where source = 'acp-compaction'
   `);
   // A turn's rows in order: its newest reply is read from the newest down
   // (latestAssistantTextOfWake), never all of a long turn sorted. It covers
@@ -216,6 +297,17 @@ export function initializeAgentSchema(db: Database): void {
     create table if not exists agent_message_versions (
       thread_id text primary key,
       version   integer not null
+    ) without rowid
+  `);
+  // Persisted checkpoint for QuestionIndex: avoids scanning every historical
+  // agent_messages blob from seq 0 on cold startup. Invalidated automatically
+  // whenever `message_version` advances (message update/delete/out-of-order insert).
+  db.exec(`
+    create table if not exists agent_question_state (
+      thread_id       text primary key,
+      folded_seq      integer not null,
+      message_version integer not null default 0,
+      open_json       text not null
     ) without rowid
   `);
   const bump = (thread: string) => `

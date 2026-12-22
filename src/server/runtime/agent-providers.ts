@@ -15,11 +15,7 @@ export function createAgentRuntimeProviders(config: Config) {
     workerProvider: createAgentRuntimeProviderSet(config, "worker"),
     personalProvider: createAgentRuntimeProviderSet(config, "personal"),
     voiceAssistantProvider: createAgentRuntimeProviderSet(config, "voiceAssistant"),
-    extractionProvider: createAgentRuntimeProviderSet(config, "extraction"),
-    // Run only while the subagent route is set; the router reads which.
-    subagentProvider: createAgentRuntimeProviderSet(config, "subagent"),
-    // Run only while the page updates' route is set.
-    pageProvider: createAgentRuntimeProviderSet(config, "page")
+    fastProvider: createAgentRuntimeProviderSet(config, "fast")
   };
 }
 

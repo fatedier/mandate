@@ -27,7 +27,7 @@ export const VoiceCallSummaryCard = memo(function VoiceCallSummaryCard({ part }:
         {handoffLabel && <span className="text-muted-foreground">· {handoffLabel}</span>}
       </div>
       <div className="mt-1">
-        <MarkdownView text={part.summary} dense />
+        <MarkdownView text={part.summary} dense chatProse />
       </div>
       <div className="mt-1.5 flex items-center gap-3 text-xs">
         <button

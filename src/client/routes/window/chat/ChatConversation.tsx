@@ -1,4 +1,5 @@
-import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { lazy, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { LazyBoundary } from "@/components/LazyBoundary";
 import type { TranscriptPlace } from "./useTranscriptViewport";
 import { X } from "lucide-react";
 import { useAgentChat } from "@/hooks/useAgentChat";
@@ -10,12 +11,15 @@ import { scopeKey, useAgentChatStore, type AgentChatScope } from "@/store/agent-
 import { useVoiceStore } from "@/store/voice";
 import { useManagerThreadsStore } from "@/store/manager-threads";
 import { usePersonalAgentStore } from "@/store/personal-agent";
+import { useProjectsStore } from "@/store/projects";
 import { useCommandsStore } from "@/store/commands";
 import { Button } from "@/components/ui/button";
 import { InlineError, LoadingLine } from "@/components/ViewState";
 import { errorText } from "@shared/error-text";
 import { cn } from "@/lib/utils";
-import { VoiceControlBar } from "@/routes/voice/VoiceControlBar";
+const VoiceControlBar = lazy(() =>
+  import("@/routes/voice/VoiceControlBar").then((m) => ({ default: m.VoiceControlBar }))
+);
 import type { AgentMessageAttachment } from "@shared/agent-message-types";
 import type { Mention } from "@shared/mentions";
 import type { PageQuote } from "@shared/page-quotes";
@@ -35,18 +39,21 @@ import { CHAT_COLUMN_MAX_PX, CHAT_GUTTER_CLASS } from "./chat-column";
 import { ThreadModelControl } from "./ThreadModelControl";
 import { ShareSelectionContext, useShareSelection } from "./share-selection-state";
 import { ShareSelectionBar } from "./ShareSelectionBar";
-import { ShareDialog } from "./ShareDialog";
 import { ComposerMention, type ComposerMentionTarget } from "./composer-mention-target";
 import { setComposerMentionAvailability } from "./composer-mention-request";
 import { PageKeptContext } from "@/lib/page-shown";
 import { cardItems, type ShareItem } from "./share-selection";
+const ShareDialog = lazy(() =>
+  import("./ShareDialog").then((m) => ({ default: m.ShareDialog }))
+);
 
 const NO_WORKERS: WorkerStripRow[] = [];
+const NO_QUEUED_MESSAGES: never[] = [];
 
 /** Where the transcript's first row would be: its gutters and column. */
-function ChatColumnState({ children }: { children: ReactNode }) {
+function ChatColumnState({ ref, children }: { ref?: RefObject<HTMLDivElement | null>; children: ReactNode }) {
   return (
-    <div className={cn("min-w-0 flex-1 px-(--chat-gutter) py-4", CHAT_GUTTER_CLASS)}>
+    <div ref={ref} className={cn("min-w-0 flex-1 px-(--chat-gutter) py-4", CHAT_GUTTER_CLASS)}>
       <div className="mx-auto w-full min-w-0" style={{ maxWidth: CHAT_COLUMN_MAX_PX }}>{children}</div>
     </div>
   );
@@ -90,7 +97,8 @@ export function ChatConversation({ scope, emptyState, onOpenWorker, readOnlyNote
   /** Lets the host fill and focus the composer without sending (empty-chat starters). */
   fillDraftRef?: RefObject<((text: string) => void) | null>;
 }) {
-  const { thread, send, retry, deleteQueued, loadOlder } = useAgentChat(scope);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const { thread, send, retry, deleteQueued, loadOlder } = useAgentChat(scope, rootRef);
   const ensureThreadLoaded = useAgentChatStore((s) => s.ensureThreadLoaded);
   const cancelWake = useAgentChatStore((s) => s.cancelWake);
   const retryWake = useAgentChatStore((s) => s.retryWake);
@@ -117,8 +125,8 @@ export function ChatConversation({ scope, emptyState, onOpenWorker, readOnlyNote
   const [shareOpen, setShareOpen] = useState<{ key: string; items: ShareItem[] } | null>(null);
   // Another conversation shown closes it, as it ends the picking: coming back
   // (the browser's Back, then Forward) brings neither back.
-  if (shareOpen !== null && shareOpen.key !== key) setShareOpen(null);
-  const sharing = shareOpen !== null && shareOpen.key === key;
+  if (shareOpen !== null && (shareOpen.key !== key || !share.selecting)) setShareOpen(null);
+  const sharing = share.selecting && shareOpen !== null && shareOpen.key === key;
   useEffect(() => {
     if (!share.selecting || sharing) return;
     const leaveOnEscape = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented) share.leave(); };
@@ -157,22 +165,51 @@ export function ChatConversation({ scope, emptyState, onOpenWorker, readOnlyNote
   // its page: the composer works without them until they arrive.
   useEffect(() => { if (!readOnlyNote) void loadCommands(scope); }, [loadCommands, scope, key, readOnlyNote]);
 
+  const pendingUserMessages = thread?.pendingUserMessages;
   const queuedMessages = useMemo(
-    () => (thread ? [...thread.pendingUserMessages.values()].filter((m) => m.status === "queued") : []),
-    [thread]
+    () => (pendingUserMessages && pendingUserMessages.size > 0
+      ? [...pendingUserMessages.values()].filter((m) => m.status === "queued")
+      : NO_QUEUED_MESSAGES),
+    [pendingUserMessages]
   );
   const handleSend = useCallback((content: string, attachments?: AgentMessageAttachment[], mentions?: Mention[], pageQuotes?: PageQuote[]) => {
     void send(content, attachments, mentions, pageQuotes);
   }, [send]);
-  // The personal agent's and a manager thread's composers can @ a thread; a thread
-  // is not offered to itself. A worker's cannot.
-  const mentionTarget = useMemo(
-    () => scope.type === "personal" || scope.type === "side_chat" || scope.type === "manager" ? { excludeId: scope.type === "manager" ? scope.threadId : null } : undefined,
-    [scope]
+  const handleCancelWake = useCallback(() => {
+    void cancelWake(scope);
+  }, [cancelWake, scope]);
+  const handleDeleteQueued = useCallback((id: string) => {
+    void deleteQueued(id);
+  }, [deleteQueued]);
+  const handleRetryFailed = useCallback((id: string) => {
+    void retry(id);
+  }, [retry]);
+  const handleRetryWake = useCallback((wakeId: string) => retryWake(scope, wakeId), [retryWake, scope]);
+  const handleContinueTurn = useCallback(() => continueTurn(scope), [continueTurn, scope]);
+  // Personal/manager/side-chat composers offer all mention categories (a
+  // manager thread is not offered to itself). A worker's composer offers only
+  // skills readable by that worker (and its project).
+  const workerProjectId = useProjectsStore((s) =>
+    scope.type === "worker"
+      ? s.projects.find((p) => p.workers.some((w) => w.id === scope.workerId))?.id ?? null
+      : null
   );
+  const mentionTarget = useMemo(() => {
+    if (scope.type === "personal" || scope.type === "side_chat") {
+      return { excludeId: null, skillScope: "personal" as const };
+    }
+    if (scope.type === "manager") {
+      return { excludeId: scope.threadId, skillScope: "manager" as const };
+    }
+    if (scope.type === "worker") {
+      return { excludeId: null, skillScope: "worker" as const, projectId: workerProjectId, skillsOnly: true };
+    }
+    return undefined;
+  }, [scope, workerProjectId]);
   // A chip in the transcript (a task, a thread, a canvas) is mentioned in
   // this composer from its menu, while the composer is drawn: not in voice,
-  // while rows are picked to share, or in a thread read only.
+  // while rows are picked to share, in a thread read only, or in a worker's
+  // skills-only composer.
   const insertRef = useRef<((mention: Mention) => void) | null>(null);
   const loadFailed = loadError?.key === key && loadError.threadId === (thread?.threadId ?? null) && !thread?.loaded;
   const waitingForFirstPage = thread === null || (!ready && !thread.loaded);
@@ -189,7 +226,7 @@ export function ChatConversation({ scope, emptyState, onOpenWorker, readOnlyNote
     };
   }, [key, composerShown, kept]);
   const chipMention = useMemo<ComposerMentionTarget | null>(
-    () => (mentionTarget && composerShown ? { insert: (mention) => insertRef.current?.(mention), excludeId: mentionTarget.excludeId } : null),
+    () => (mentionTarget && !mentionTarget.skillsOnly && composerShown ? { insert: (mention) => insertRef.current?.(mention), excludeId: mentionTarget.excludeId } : null),
     [mentionTarget, composerShown]
   );
   // A typed command answers on the line above the composer.
@@ -278,7 +315,6 @@ export function ChatConversation({ scope, emptyState, onOpenWorker, readOnlyNote
   // A row's steps or list closing as the strip changes its shape leave
   // focus nowhere: it goes to the row that replaced the one they opened from,
   // else to the composer.
-  const rootRef = useRef<HTMLDivElement>(null);
   const stripFocus = useCallback(({ composer }: { composer: boolean }) => {
     const root = rootRef.current;
     const row = root?.querySelector<HTMLElement>('[data-slot="worker-strip"] [data-slot="task-strip-open"], [data-slot="worker-strip"] [data-slot="task-strip-group"]');
@@ -310,7 +346,7 @@ export function ChatConversation({ scope, emptyState, onOpenWorker, readOnlyNote
   // as "No messages yet"), and none is coming until asked again.
   if (loadFailed) {
     return (
-      <ChatColumnState>
+      <ChatColumnState ref={rootRef}>
         <InlineError
           detail={loadError.message}
           onRetry={() => { setLoadError(null); setReadyKey(null); setAttempt((n) => n + 1); }}
@@ -323,7 +359,7 @@ export function ChatConversation({ scope, emptyState, onOpenWorker, readOnlyNote
   // Until the first page settles: a live row that lands before it is not the
   // transcript (the history before it has not arrived).
   if (waitingForFirstPage) {
-    return <ChatColumnState><LoadingLine /></ChatColumnState>;
+    return <ChatColumnState ref={rootRef}><LoadingLine /></ChatColumnState>;
   }
   const wakeBusy = thread.wakePhase.phase !== "idle";
   return (
@@ -335,17 +371,19 @@ export function ChatConversation({ scope, emptyState, onOpenWorker, readOnlyNote
         holdKey={key}
         onLoadOlder={loadOlder}
         {...(offerReadBeside ? { offerReadBeside } : {})}
-        onRetryFailed={readOnlyNote ? undefined : (id) => void retry(id)}
-        onRetryWake={readOnlyNote ? undefined : (wakeId) => retryWake(scope, wakeId)}
+        onRetryFailed={readOnlyNote ? undefined : handleRetryFailed}
+        onRetryWake={readOnlyNote ? undefined : handleRetryWake}
         // A turn that stopped goes on as a message asks it to: the control's,
         // which answers none of the questions the turn had asked.
-        onContinue={readOnlyNote ? undefined : () => continueTurn(scope)}
+        onContinue={readOnlyNote ? undefined : handleContinueTurn}
         hideQueuedPending
         emptyHelp={scope.type === "worker" || scope.type === "manager" ? scope.type : null}
         emptyState={emptyState}
         onOpenWorker={onOpenWorker}
         openQuestionIds={openQuestionIds}
         newSince={newSince}
+        canSwitchModel={scope.type !== "subagent" && !readOnlyNote}
+        readOnly={Boolean(readOnlyNote)}
       />
       <QuestionAnnouncer questions={questions} />
       {/* Voice takes the composer's place; what stood above the composer
@@ -357,18 +395,48 @@ export function ChatConversation({ scope, emptyState, onOpenWorker, readOnlyNote
         </div>
       )}
       {share.selecting ? (
-        <ShareSelectionBar count={share.selected.size} onCancel={share.leave} onShare={() => setShareOpen({ key, items: cardItems(share.rows(), share.selected) })} />
+        <ShareSelectionBar
+          count={share.selected.size}
+          onCancel={() => { setShareOpen(null); share.leave(); }}
+          onShare={() => setShareOpen({ key, items: cardItems(share.rows(), share.selected) })}
+        />
       ) : readOnlyNote ? (
-        <div className="px-3 pb-3">
-          <div data-slot="archived-note" className="mx-auto flex w-full max-w-[640px] items-center rounded-xl border border-border-soft bg-panel px-3 py-2.5 text-sm text-muted-foreground">
+        <div className={cn("w-full min-w-0 px-(--chat-gutter) pb-3", CHAT_GUTTER_CLASS)}>
+          <div
+            data-slot="archived-note"
+            className="mx-auto flex w-full items-center rounded-xl border border-border-soft bg-panel px-3.5 py-2.5 text-sm text-muted-foreground"
+            style={{ maxWidth: CHAT_COLUMN_MAX_PX }}
+          >
             {readOnlyNote}
           </div>
         </div>
       ) : voiceHere ? (
-        <VoiceControlBar />
+        <LazyBoundary
+          resetKey={key}
+          dismissLabel="Stop voice"
+          onDismiss={() => stopVoice()}
+          fallback={(
+            <div className={cn("w-full min-w-0 px-(--chat-gutter) pb-3", CHAT_GUTTER_CLASS)}>
+              <div
+                data-slot="voice-loading"
+                className="mx-auto flex w-full items-center gap-2 rounded-xl border border-border-soft bg-panel px-3.5 py-2 text-sm text-muted-foreground"
+                style={{ maxWidth: CHAT_COLUMN_MAX_PX }}
+              >
+                <span className="flex-1">Voice active…</span>
+                <Button size="xs" variant="ghost" onClick={() => stopVoice()}>Stop</Button>
+              </div>
+            </div>
+          )}
+        >
+          <VoiceControlBar />
+        </LazyBoundary>
       ) : voiceMoved ? (
-        <div className="px-3 pb-3">
-          <div data-slot="voice-moved" className="mx-auto flex w-full max-w-[640px] items-center gap-2 rounded-xl border border-border bg-panel px-3 py-2 text-sm text-muted-foreground">
+        <div className={cn("w-full min-w-0 px-(--chat-gutter) pb-3", CHAT_GUTTER_CLASS)}>
+          <div
+            data-slot="voice-moved"
+            className="mx-auto flex w-full items-center gap-2 rounded-xl border border-border-soft bg-panel px-3.5 py-2 text-sm text-muted-foreground"
+            style={{ maxWidth: CHAT_COLUMN_MAX_PX }}
+          >
             <span className="flex-1">Voice moved to another device.</span>
             <Button size="xs" variant="outline" onClick={resumeVoice}>Resume here</Button>
             {/* Leaves voice on this device; the other keeps its voice. */}
@@ -385,9 +453,9 @@ export function ChatConversation({ scope, emptyState, onOpenWorker, readOnlyNote
             scope={scope}
             onSend={handleSend}
             busyHint={wakeBusy}
-            onCancel={wakeBusy && thread.wakePhase.wakeId ? () => { void cancelWake(scope); } : undefined}
+            onCancel={wakeBusy && thread.wakePhase.wakeId ? handleCancelWake : undefined}
             queuedMessages={queuedMessages}
-            onDeleteQueuedMessage={(id) => void deleteQueued(id)}
+            onDeleteQueuedMessage={handleDeleteQueued}
             commands={commands}
             commandState={conversationState(thread)}
             onCommand={handleCommand}
@@ -402,11 +470,13 @@ export function ChatConversation({ scope, emptyState, onOpenWorker, readOnlyNote
         </>
       )}
       {sharing && (
-        <ShareDialog
-          items={shareOpen.items}
-          onClose={() => setShareOpen(null)}
-          onDone={() => { setShareOpen(null); share.leave(); }}
-        />
+        <LazyBoundary overlay resetKey={key} onDismiss={() => setShareOpen(null)}>
+          <ShareDialog
+            items={shareOpen.items}
+            onClose={() => setShareOpen(null)}
+            onDone={() => { setShareOpen(null); share.leave(); }}
+          />
+        </LazyBoundary>
       )}
     </div>
     </ComposerMention.Provider>

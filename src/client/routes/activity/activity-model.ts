@@ -53,9 +53,34 @@ export function formatShare(rate: number | null): string {
  * means.
  */
 export function sharePercent(part: number | null, whole: number | null): number | null {
+  if (part === null) return null;
   const total = whole ?? 0;
   if (total === 0) return null;
-  return Math.round(((part ?? 0) / total) * 1000) / 10;
+  return Math.round((part / total) * 1000) / 10;
+}
+
+/** Input tokens eligible for a cache-hit denominator: falls back to `inputTokens`
+ *  when an older payload omits `cacheReportedInputTokens`. */
+export function reportedCacheInput(row: {
+  inputTokens: number;
+  cacheReportedInputTokens?: number;
+}): number {
+  return row.cacheReportedInputTokens ?? row.inputTokens;
+}
+
+/** Whether a summary row has any reported output reading (distinct from a
+ *  provider that never reported `output_tokens` at all). */
+export function hasReportedOutput(row: {
+  outputTokens: number;
+  outputReportedCalls?: number;
+  calls?: number;
+}): boolean {
+  return (
+    row.outputTokens > 0 ||
+    row.outputReportedCalls === undefined ||
+    row.outputReportedCalls > 0 ||
+    (row.calls ?? 0) === 0
+  );
 }
 
 /** Milliseconds as a figure that fits a column: sub-second in ms, then one
@@ -104,6 +129,8 @@ function emptyDay(date: string): ActivityDailyDto {
     inputTokens: 0,
     outputTokens: 0,
     cacheReadTokens: 0,
+    cacheReportedInputTokens: 0,
+    outputReportedCalls: 0,
     p50Ms: 0,
     p95Ms: 0
   };
@@ -115,6 +142,8 @@ interface ActivityWindowTotals {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  cacheReportedInputTokens: number;
+  outputReportedCalls: number;
 }
 
 /** The window's headline figures, added up from the same rows the chart draws
@@ -126,7 +155,9 @@ export function summarizeDailyTotals(daily: ActivityDailyDto[]): ActivityWindowT
     failed: 0,
     inputTokens: 0,
     outputTokens: 0,
-    cacheReadTokens: 0
+    cacheReadTokens: 0,
+    cacheReportedInputTokens: 0,
+    outputReportedCalls: 0
   };
   for (const day of daily) {
     totals.calls += day.calls;
@@ -134,6 +165,8 @@ export function summarizeDailyTotals(daily: ActivityDailyDto[]): ActivityWindowT
     totals.inputTokens += day.inputTokens;
     totals.outputTokens += day.outputTokens;
     totals.cacheReadTokens += day.cacheReadTokens;
+    totals.cacheReportedInputTokens += day.cacheReportedInputTokens ?? day.inputTokens;
+    totals.outputReportedCalls += day.outputReportedCalls ?? day.calls;
   }
   return totals;
 }

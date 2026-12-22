@@ -62,7 +62,7 @@ for (const [name, w, h] of [["375×667", 375, 667], ["390×844", 390, 844], ["la
       // title and × have not moved.
       const list = page.locator('[data-slot="provider-templates"]');
       await list.evaluate((el) => { el.scrollTop = el.scrollHeight; });
-      const last = page.getByRole("button", { name: /OpenAI compatible/ });
+      const last = page.getByRole("button", { name: /Custom API/ });
       const lastBox = (await last.boundingBox())!;
       expect({ name, lastBottom: Math.round(lastBox.y + lastBox.height) <= h - 16 }).toEqual({ name, lastBottom: true });
       const after = await measure(page);
@@ -136,11 +136,11 @@ const focusedOnScreen = (page: Page) => page.evaluate(() => {
 test("Add provider at 844×350: Tab wrapping from × back to the first card brings that card into view", async () => {
   const { page, close } = await open(touch(844, 350), "/settings?tab=providers", "Add provider");
   try {
-    await page.getByRole("button", { name: /OpenAI compatible/ }).focus();
+    await page.getByRole("button", { name: /Custom API/ }).focus();
     await page.keyboard.press("Tab");
     expect(await page.evaluate(() => document.activeElement?.getAttribute("data-slot"))).toBe("dialog-close");
     await page.keyboard.press("Tab");
-    expect(await focusedOnScreen(page)).toEqual({ name: "ChatGPT planUse your Cha", onScreen: true });
+    expect(await focusedOnScreen(page)).toEqual({ name: "Codex CLI (app-server)Ru", onScreen: true });
   } finally {
     await close();
   }
@@ -158,8 +158,8 @@ test("any scrolling dialog: Tab onto × keeps its ring and touch area inside the
       const c = document.activeElement!.getBoundingClientRect();
       return { focused: document.activeElement!.getAttribute("data-slot"), reachAbove: Math.round(c.top - d.top) };
     });
-    // Its touch area reaches 14px above its 16px box (44px in all).
-    expect({ focused: at.focused, roomAbove: at.reachAbove >= 14 }).toEqual({ focused: "dialog-close", roomAbove: true });
+    // The 28px close button's 36px touch area reaches 4px above its box (and its 3px focus ring stays inside).
+    expect({ focused: at.focused, roomAbove: at.reachAbove >= 4 }).toEqual({ focused: "dialog-close", roomAbove: true });
   } finally {
     await close();
   }

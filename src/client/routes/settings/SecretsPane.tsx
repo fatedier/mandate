@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Pencil, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { InlineError } from "@/components/ViewState";
@@ -54,10 +55,11 @@ export function SecretsPane() {
   return (
     <div className="flex flex-col gap-3">
       <p data-slot="secrets-intro" className="px-1 text-xs leading-relaxed text-muted-foreground">
-        Keys and tokens for agents. Each is saved as a file in <code className="font-mono">{data.dir}/</code> that agents&apos; commands can read. Values are never shown here. One an agent prints shows in its conversation.
+        Saved as files in <code className="font-mono">{data.dir}/</code> for agent commands. Values aren&apos;t shown here, but anything an agent prints appears in chat.
       </p>
       <SettingsSection
         title="Secrets"
+        titleMeta={data.secrets.length > 0 ? <span className="num text-2xs text-faint">{data.secrets.length} stored</span> : undefined}
         rows
         headerSlot={<Button variant="outline" size="xs" disabled={adding} onClick={() => { setAdding(true); setReplacing(null); }}>Add secret</Button>}
       >
@@ -68,9 +70,21 @@ export function SecretsPane() {
             onSaved={(next, name) => { setData(next); setAdding(false); toast.success(`Saved ${name}.`); }}
           />
         )}
+        {data.secrets.length > 0 && (
+          <div
+            data-slot="secrets-head"
+            aria-hidden
+            className="hidden grid-cols-[minmax(0,1.2fr)_minmax(0,1.6fr)_4.5rem_4.25rem] items-center gap-3 bg-background/45 px-3.5 py-1.5 text-2xs font-medium text-faint sm:grid"
+          >
+            <span>Name</span>
+            <span>For</span>
+            <span className="text-right">Updated</span>
+            <span />
+          </div>
+        )}
         {data.secrets.length === 0 && !adding ? (
           <div data-slot="secrets-empty" className="px-4 py-6 text-center text-sm text-muted-foreground">
-            No secrets yet. Add one here, or an agent asks you for one when it needs it.
+            No secrets yet.
           </div>
         ) : data.secrets.map((secret) => (
           <SecretRow
@@ -97,14 +111,35 @@ function SecretRow({ secret, replacing, onReplace, onCancel, onSaved, onDelete }
   onDelete: () => void;
 }) {
   return (
-    <div data-slot="secret-row" data-name={secret.name} className="px-3.5 py-2">
-      <div className="grid min-w-0 grid-cols-[minmax(0,1.2fr)_minmax(0,1.6fr)_4.5rem_auto] items-center gap-3 max-sm:grid-cols-[minmax(0,1fr)_auto] max-sm:gap-x-2 max-sm:gap-y-0.5">
+    <div data-slot="secret-row" data-name={secret.name} className="group/row px-3.5 py-2 transition-colors hover:bg-sel">
+      <div className="grid min-w-0 grid-cols-[minmax(0,1.2fr)_minmax(0,1.6fr)_4.5rem_4.25rem] items-center gap-3 max-sm:grid-cols-[minmax(0,1fr)_auto] max-sm:gap-x-2 max-sm:gap-y-0.5">
         <span data-slot="secret-name" className="min-w-0 truncate font-mono text-xs font-semibold" title={secret.name}>{secret.name}</span>
         <span className="min-w-0 truncate text-xs text-muted-foreground max-sm:order-3 max-sm:col-span-2 max-sm:whitespace-normal" title={secret.for}>{secret.for}</span>
-        <span className="shrink-0 text-right text-2xs whitespace-nowrap text-chrome max-sm:order-4 max-sm:col-span-2 max-sm:text-left">{formatRelativeTime(secret.updatedAt)}</span>
-        <span className="flex shrink-0 items-center gap-1 max-sm:order-2">
-          <Button variant="ghost" size="xs" disabled={replacing} onClick={onReplace}>Replace</Button>
-          <Button variant="ghost" size="xs" className="text-destructive hover:text-destructive" onClick={onDelete}>Delete</Button>
+        <span className="num shrink-0 text-right text-2xs whitespace-nowrap text-chrome max-sm:order-4 max-sm:col-span-2 max-sm:text-left">{formatRelativeTime(secret.updatedAt)}</span>
+        <span className="flex shrink-0 items-center justify-end gap-0.5 pointer-coarse:gap-4 max-sm:order-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label="Replace"
+            title="Replace"
+            disabled={replacing}
+            onClick={onReplace}
+            className="text-faint group-hover/row:text-muted-foreground hover:text-foreground"
+          >
+            <Pencil aria-hidden="true" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label="Delete"
+            title="Delete"
+            onClick={onDelete}
+            className="text-faint group-hover/row:text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+          >
+            <Trash2 aria-hidden="true" />
+          </Button>
         </span>
       </div>
       {replacing && <ReplaceSecretForm secret={secret} onCancel={onCancel} onSaved={onSaved} />}
@@ -148,7 +183,7 @@ function AddSecretForm({ taken, onCancel, onSaved }: {
         mono
         value={name}
         onChange={setName}
-        hint={nameError ? <span data-slot="secret-name-error" className="text-destructive">{nameError}</span> : "Letters, digits, -, _ and . — agents use it to find the file."}
+        hint={nameError ? <span data-slot="secret-name-error" className="text-destructive">{nameError}</span> : "Letters, digits, -, _, and . (used as filename)."}
       />
       <TextField label="For" value={purpose} placeholder={'What it is, such as "Staging API admin key"'} onChange={setPurpose} />
       <MaskedValue label="Value" value={value} onChange={setValue} />

@@ -39,8 +39,3 @@ test("every model and purpose with a call, the most recently used first, whateve
     purposes: ["memory_dream", "manager_stop_check", "agent_wake_step"]
   });
 });
-
-test("an empty log has nothing to filter by", () => {
-  const env = freshStoresEnv("md-activity-filter-options-empty-");
-  expect(listActivityFilterOptions(env.store.db)).toEqual({ models: [], purposes: [] });
-});

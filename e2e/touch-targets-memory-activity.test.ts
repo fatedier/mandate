@@ -157,12 +157,26 @@ test("Activity: overview, single model, logs", async () => {
       await waitFor(page.locator('[data-slot="activity-all-models-btn"]'));
     }),
     phoneFit("activity logs, filtered", `${server.baseUrl}/activity?tab=logs&status=succeeded`, 'button:has-text("Clear")'),
-    phoneFit("activity logs, a select open", `${server.baseUrl}/activity?tab=logs`, '[aria-label="Status"]', async (page) => {
-      await page.locator('[aria-label="Status"]').tap();
-      await waitFor(page.getByRole("option").first());
+    deviceFit("activity logs, long call id pill at 320", NARROW, `${server.baseUrl}/activity?tab=logs&q=llm_very_long_synthetic_call_identifier_01K9A8F2Q1XYZ`, 'button[aria-label="Clear call ID"]'),
+    phoneFit("activity logs, filter menu open", `${server.baseUrl}/activity?tab=logs`, '[data-slot="log-filter-trigger"]', async (page) => {
+      await page.locator('[data-slot="log-filter-trigger"]').tap();
+      await waitFor(page.locator('[data-slot="log-filter-sheet"]'));
+    }),
+    phoneFit("activity logs, model filter sheet open", `${server.baseUrl}/activity?tab=logs`, '[data-slot="log-filter-trigger"]', async (page) => {
+      await page.locator('[data-slot="log-filter-trigger"]').tap();
+      await waitFor(page.locator('[data-filter-field="model"]'));
+      await page.locator('[data-filter-field="model"]').tap();
+      const input = page.getByPlaceholder("Search models…");
+      await waitFor(input);
+      await input.fill("5.5");
+      await waitFor(page.getByRole("button", { name: "Clear model search" }));
     }),
     // Older calls fail, so the log's foot is the failure and its Retry rather than loading.
     phoneFit("activity logs, a call open", `${server.baseUrl}/activity?tab=logs`, "[data-log-row]", async (page) => {
+      await page.locator("[data-log-row]").first().tap();
+      await waitFor(page.getByTitle("Copy JSON").first());
+    }),
+    deviceFit("activity logs, a call open at 320", NARROW, `${server.baseUrl}/activity?tab=logs`, "[data-log-row]", async (page) => {
       await page.locator("[data-log-row]").first().tap();
       await waitFor(page.getByTitle("Copy JSON").first());
     }),
@@ -176,6 +190,60 @@ test("Activity: overview, single model, logs", async () => {
         ? route.fulfill({ status: 500, json: { error: "older failed" } })
         : route.fallback());
     }),
+    ...([["phone", PHONE], ["320", NARROW]] as const).map(([name, device]) =>
+      deviceFit(`activity quotas (${name})`, device, `${server.baseUrl}/activity?tab=quotas`, '[data-slot="quota-pool-card"]', async (page) => {
+        await page.locator('[data-slot="quota-pool-toggle"]').first().tap();
+        await waitFor(page.locator('[data-slot="quota-pool-accounts"]'));
+      }, async (page) => {
+        const fetchedAt = at(2);
+        const reset5h = new Date(Date.now() + 2 * 3_600_000).toISOString();
+        const reset7d = new Date(Date.now() + 4 * 86_400_000).toISOString();
+        await page.route("**/api/settings/acp/quotas*", (route) => route.fulfill({
+          json: {
+            ok: true,
+            providers: [
+              {
+                providerName: "codex-work",
+                status: "ok",
+                groupName: "Codex",
+                buckets: [
+                  { id: "c1-5h", name: "5-hour limit", window: "5h", remainingFraction: 0.74, remainingPercent: 74, resetAt: reset5h },
+                  { id: "c1-7d", name: "Weekly limit", window: "weekly", remainingFraction: 0.8, remainingPercent: 80, resetAt: reset7d }
+                ],
+                fetchedAt,
+                cached: true
+              },
+              {
+                providerName: "codex-side",
+                status: "ok",
+                groupName: "Codex",
+                buckets: [
+                  { id: "c2-5h", name: "5-hour limit", window: "5h", remainingFraction: 0.12, remainingPercent: 12, resetAt: reset5h },
+                  { id: "c2-7d", name: "Weekly limit", window: "weekly", remainingFraction: 0.56, remainingPercent: 56, resetAt: reset7d }
+                ],
+                fetchedAt,
+                cached: true
+              },
+              {
+                providerName: "codex-backup",
+                status: "error",
+                error: "CLI token expired",
+                fetchedAt
+              },
+              {
+                providerName: "agy-main",
+                status: "ok",
+                groupName: "Gemini Models",
+                buckets: [
+                  { id: "g1-5h", name: "5-hour limit", window: "5h", remainingFraction: 0.88, remainingPercent: 88, resetAt: reset5h }
+                ],
+                fetchedAt,
+                cached: true
+              }
+            ]
+          }
+        }));
+      })),
   ]);
 }, 90_000);
 

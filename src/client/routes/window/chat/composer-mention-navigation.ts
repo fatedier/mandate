@@ -90,11 +90,15 @@ export function usePageComposerMentionTarget(scope: AgentChatScope, excludeId: s
  *  queues the insertion for the conversation being returned to, then goes
  *  there; ChatInput consumes it on arrival. */
 export function useStandaloneComposerMentionTarget(enabled: boolean): ComposerMentionTarget | null {
+  const location = useLocation();
   const navigate = useNavigate();
   const personalThreadId = usePersonalAgentStore((s) => s.agent?.named ? s.agent.threadId : null);
   const archived = useManagerThreadsStore((s) => s.archived);
   const voiceMode = useVoiceStore((s) => s.voiceMode);
-  const destination = useMemo(() => enabled ? mentionDestination(getLastNonCanvasPath(), personalThreadId) : null, [enabled, personalThreadId]);
+  const sourcePath = location.pathname.startsWith("/canvas/")
+    ? getLastNonCanvasPath()
+    : `${location.pathname}${location.search}${location.hash}`;
+  const destination = useMemo(() => enabled ? mentionDestination(sourcePath, personalThreadId) : null, [enabled, sourcePath, personalThreadId]);
   // KeptPage retains both the conversation and this registration. Selection
   // mode (and every other hidden-composer state) is therefore known here.
   const retainedUnavailable = useComposerMentionRequests((s) => destination ? s.available[destination.draftKey] === false : false);
@@ -103,7 +107,7 @@ export function useStandaloneComposerMentionTarget(enabled: boolean): ComposerMe
     // thread's composer is read-only, and voice owns the personal agent's composer.
     if (!destination || retainedUnavailable || (destination.kind === "manager" && archived.some((t) => `manager:${t.id}` === destination.draftKey)) || (destination.kind === "personal" && voiceMode)) return null;
     return {
-      excludeId: null,
+      excludeId: destination.kind === "manager" ? destination.draftKey.slice("manager:".length) : null,
       insert: (mention: Mention) => {
         requestComposerMention(destination.draftKey, mention);
         if (destination.kind === "personal") showPersonalMentionComposer();

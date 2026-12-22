@@ -1,5 +1,6 @@
 import type { AgentMessageContent } from "./agent-message-types.js";
 import type { AgentMessageDto } from "./api/agents.js";
+import { CALL_TOOL_NAME } from "./deferred-tools.js";
 
 /** Secrets the user keeps for agents: one file per secret, holding only its
  *  value, under the data directory's `private/secrets/`. Agents read a file
@@ -90,9 +91,13 @@ export function secretSettledMetadata(requestId: string, name: string, outcome: 
 
 type Row = Pick<AgentMessageDto, "role" | "source" | "content" | "createdAt">;
 
+function isSecretsToolName(toolName: string): boolean {
+  return toolName === SECRETS_TOOL || toolName === CALL_TOOL_NAME;
+}
+
 /** The request a row asked, or null: only an ask the tool accepted. */
 export function secretAskedOf(content: AgentMessageContent, createdAt: string): SecretRequestDto | null {
-  if (content.type !== "tool_result" || content.toolName !== SECRETS_TOOL || content.isError) return null;
+  if (content.type !== "tool_result" || !isSecretsToolName(content.toolName) || content.isError) return null;
   const result = content.result;
   if (!result || typeof result !== "object" || Array.isArray(result)) return null;
   const r = result as Record<string, unknown>;
@@ -111,7 +116,7 @@ export function secretAskedOf(content: AgentMessageContent, createdAt: string): 
 
 /** The request a `secrets` `withdraw` tool result took back, or null. */
 export function secretWithdrawnOf(content: AgentMessageContent): { requestId: string; name: string; threadId?: string } | null {
-  if (content.type !== "tool_result" || content.toolName !== SECRETS_TOOL || content.isError) return null;
+  if (content.type !== "tool_result" || !isSecretsToolName(content.toolName) || content.isError) return null;
   const result = content.result;
   if (!result || typeof result !== "object" || Array.isArray(result)) return null;
   const r = result as Record<string, unknown>;

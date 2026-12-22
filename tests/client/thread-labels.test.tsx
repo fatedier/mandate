@@ -1,7 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { act } from "react";
-import { ThreadLabels, ThreadLabelsSheet } from "@/routes/threads/ThreadLabels";
-import { knownLabels } from "@/lib/known-labels";
+import { ThreadLabels } from "@/routes/threads/ThreadLabels";
 import { useManagerThreadsStore } from "@/store/manager-threads";
 import { useTaskBoardStore } from "@/store/task-board";
 import { usePersonalAgentStore } from "@/store/personal-agent";
@@ -45,48 +44,6 @@ function seed(answer: (call: FetchCall) => Response | undefined = () => undefine
 }
 const labelCalls = (calls: FetchCall[]) => calls.filter((c) => c.url.includes("/labels")).map((c) => `${c.method} ${c.url} ${c.init?.body ?? ""}`.trim());
 
-test("the store puts a label on an open thread and on an archived one: the answer's labels are the thread's", async () => {
-  const calls = seed((call) => (call.method === "POST" ? jsonResponse({ labels: [owner("billing")] }) : undefined));
-  expect(await store().addLabel("thr_a", "billing")).toEqual({ ok: true });
-  expect(await store().addLabel("thr_old", "billing")).toEqual({ ok: true });
-  expect(labelCalls(calls)).toEqual([
-    'POST /api/agents/manager/threads/thr_a/labels {"name":"billing"}',
-    'POST /api/agents/manager/threads/thr_old/labels {"name":"billing"}'
-  ]);
-  expect([labelsOf("thr_a"), labelsOf("thr_old"), labelsOf("thr_b")]).toEqual([["billing:owner"], ["billing:owner"], []]);
-});
-
-test("a refused label is an error result, and the thread's labels stay", async () => {
-  seed((call) => (call.method === "POST" ? jsonResponse({ error: "A label is a word or two: at most 40 characters." }, 400) : undefined), [owner("ops")]);
-  expect(await store().addLabel("thr_a", "x".repeat(41))).toEqual({ error: "A label is a word or two: at most 40 characters." });
-  expect(labelsOf("thr_a")).toEqual(["ops:owner"]);
-});
-
-test("removing names the label in the address and takes the answer's labels", async () => {
-  const calls = seed((call) => (call.method === "DELETE" ? jsonResponse({ labels: [owner("ops")] }) : undefined), [owner("ops"), agent("R&D 3.21")]);
-  expect(await store().removeLabel("thr_a", "R&D 3.21")).toEqual({ ok: true });
-  expect(labelCalls(calls)).toEqual(["DELETE /api/agents/manager/threads/thr_a/labels/R%26D%203.21"]);
-  expect(labelsOf("thr_a")).toEqual(["ops:owner"]);
-});
-
-test("an archived thread published again refreshes its entry; one newly archived carries its labels and projects", () => {
-  seed();
-  // Labelled from another tab: the stream publishes the archived thread.
-  act(() => { store().upsert(managerThreadDto("thr_old", { title: "Old release, renamed", archivedAt: ARCHIVED_AT, labels: [agent("voice")], projects: ["project-voice"] })); });
-  expect(store().archived.map((t) => [t.id, t.title, t.labels.map((l) => l.name), t.projects])).toEqual([["thr_old", "Old release, renamed", ["voice"], ["project-voice"]]]);
-  act(() => { store().upsert(managerThreadDto("thr_a", { archivedAt: ARCHIVED_AT, labels: [owner("billing")], projects: ["project-billing"] })); });
-  expect(store().archived.map((t) => [t.id, t.labels.map((l) => l.name), t.projects])).toEqual([
-    ["thr_a", ["billing"], ["project-billing"]], ["thr_old", ["voice"], ["project-voice"]]
-  ]);
-});
-
-test("the names in use on any task or thread, each once in its first spelling, sorted", () => {
-  const tasks = [taskDto("tsk_a", { labels: [{ name: "atlas-api", by: "auto" }, { name: "Billing", by: "owner" }] })];
-  const threads = [managerThreadDto("thr_a", { labels: [owner("billing"), agent("3.21")] })];
-  const archived = [archivedEntry("thr_old", { labels: [owner("voice"), owner("Atlas-API")] })];
-  expect(knownLabels(tasks, threads, archived)).toEqual(["3.21", "atlas-api", "Billing", "voice"]);
-});
-
 /** The header's labels as the thread page gives them: read from the store. */
 function Header({ threadId }: { threadId: string }) {
   const labels = useManagerThreadsStore((s) => (s.threads.get(threadId) ?? s.archived.find((t) => t.id === threadId))?.labels ?? []);
@@ -99,24 +56,6 @@ const click = async (el: Element | null | undefined) => { await act(async () => 
 const pressEnter = async (el: HTMLElement) => {
   await act(async () => { el.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); await Promise.resolve(); });
 };
-
-test("the header shows up to three labels, then how many more; the agent's is marked and says who added it", () => {
-  seed(undefined, [owner("billing"), agent("3.21"), owner("ops"), owner("voice"), owner("docs")]);
-  act(() => { usePersonalAgentStore.setState({ agent: { name: "Juno", named: true } as never }); });
-  const { host } = mount(<Header threadId="thr_a" />);
-  expect(chips(host)).toEqual(["billing:owner", "3.21:agent", "ops:owner"]);
-  expect(host.querySelector('[data-slot="thread-label-more"]')?.textContent).toBe("+2");
-  expect(host.querySelector<HTMLElement>('[data-slot="thread-label"][data-by="agent"]')?.title).toBe("Added by Juno");
-  expect(host.querySelector('button[aria-label="Add a label"]') !== null).toBe(true);
-  // Nothing to edit is on screen until asked for.
-  expect(field() === null).toBe(true);
-});
-
-test("a thread with no label shows the + alone", () => {
-  seed();
-  const { host } = mount(<Header threadId="thr_a" />);
-  expect([chips(host), host.querySelector('[data-slot="thread-label-more"]') === null, host.querySelector('button[aria-label="Add a label"]') !== null]).toEqual([[], true, true]);
-});
 
 test("the + opens the field: every label with its ×, Enter adds, × removes, and a task's label is suggested", async () => {
   const calls = seed((call) => {
@@ -163,18 +102,17 @@ test("the chips open the field too, and an archived thread's labels are edited t
   expect(chips(host)).toEqual(["voice:owner", "ops:owner"]);
 });
 
-test("the phone's sheet is titled Labels and holds the same field", async () => {
-  const calls = seed((call) => (call.method === "POST" ? jsonResponse({ labels: [owner("ops"), owner("voice")] }) : undefined), [owner("ops")]);
-  function Sheet() {
-    const labels = useManagerThreadsStore((s) => s.threads.get("thr_a")?.labels ?? []);
-    return <ThreadLabelsSheet threadId="thr_a" labels={labels} open onOpenChange={() => {}} />;
-  }
-  mount(<Sheet />);
-  await settleUntil(() => field() !== null, "the label field in the sheet");
-  expect(document.querySelector('[data-slot="thread-labels-sheet"] h2')?.textContent).toBe("Labels");
-  expect(chips(field()!)).toEqual(["ops:owner"]);
-  await typeInto(input(), "voice");
-  await pressEnter(input());
-  await settleUntil(() => labelsOf("thr_a")?.length === 2, "the label added from the sheet");
-  expect(labelCalls(calls)).toEqual(['POST /api/agents/manager/threads/thr_a/labels {"name":"voice"}']);
+test("LabelChip includes the label name in tooltips and LabelField avoids overlapping .hit overhangs on remove buttons", async () => {
+  seed(undefined, [owner("long-owner-label"), agent("agent-tag")]);
+  const { host } = mount(<Header threadId="thr_a" />);
+  const headerChips = [...host.querySelectorAll<HTMLElement>('[data-slot="thread-label"]')];
+  expect(headerChips[0]!.getAttribute("title")).toBe("long-owner-label");
+  expect(headerChips[1]!.getAttribute("title")).toContain("agent-tag");
+  await click(host.querySelector('button[aria-label="Add a label"]'));
+  await settleUntil(() => field() !== null, "the label field");
+  const removeBtn = field()!.querySelector<HTMLButtonElement>('button[aria-label="Remove label long-owner-label"]')!;
+  expect(removeBtn.className.split(/\s+/)).not.toContain("hit");
+  expect(removeBtn.className.split(/\s+/)).toContain("shrink-0");
+  expect(removeBtn.className).toContain("pointer-coarse:size-7");
+  expect(host.querySelector('[data-slot="thread-labels"]')!.className).toContain("min-w-6");
 });

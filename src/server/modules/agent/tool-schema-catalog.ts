@@ -2,6 +2,7 @@ import type { z } from "zod";
 import * as agentAlarmTools from "./tools/alarm-tools-schema.js";
 import * as agentBash from "./tools/bash-schema.js";
 import * as agentChatHistory from "./tools/chat-history-schema.js";
+import * as agentDeferredTools from "./tools/deferred-tools-schema.js";
 import * as agentEditFile from "./tools/edit-file-schema.js";
 import * as agentWorkerMessageTools from "./tools/worker-message-tools-schema.js";
 import * as agentMonitor from "./tools/monitor-schema.js";
@@ -25,11 +26,14 @@ import * as projectsProjectsTools from "../projects/tools/projects-tools-schema.
 import * as schedulesScheduleTools from "../schedules/tools/schedule-tools-schema.js";
 import * as taskBoardTaskBoardTools from "../task-board/tools/task-board-tools-schema.js";
 import * as stickyNotesStickyNotesTools from "../sticky-notes/tools/sticky-notes-tools-schema.js";
+import * as bookmarksBookmarksTools from "../bookmarks/tools/bookmarks-tools-schema.js";
 import * as calendarCalendarTools from "../calendar/tools/calendar-tools-schema.js";
 import * as secretsSecretsTool from "../secrets/secrets-tool-schema.js";
+import * as settingsSettingsTool from "../settings/settings-tool-schema.js";
 import * as skillsSkillTool from "../skills/skill-tool-schema.js";
 import * as webWebFetchTool from "../web/web-fetch-tool-schema.js";
 import * as webWebSearchTool from "../web/web-search-tool-schema.js";
+import * as mcpMcpTool from "../mcp/mcp-tool-schema.js";
 
 /**
  * Every tool's input schema, by "<module>.<export>": the same zod objects the
@@ -42,6 +46,7 @@ const MODULES: Record<string, Record<string, unknown>> = {
   "agent/alarm-tools": agentAlarmTools,
   "agent/bash": agentBash,
   "agent/chat-history": agentChatHistory,
+  "agent/deferred-tools": agentDeferredTools,
   "agent/edit-file": agentEditFile,
   "agent/worker-message-tools": agentWorkerMessageTools,
   "agent/monitor": agentMonitor,
@@ -65,11 +70,14 @@ const MODULES: Record<string, Record<string, unknown>> = {
   "schedules/schedule-tools": schedulesScheduleTools,
   "task-board/task-board-tools": taskBoardTaskBoardTools,
   "sticky-notes/sticky-notes-tools": stickyNotesStickyNotesTools,
+  "bookmarks/bookmarks-tools": bookmarksBookmarksTools,
   "calendar/calendar-tools": calendarCalendarTools,
   "secrets/secrets-tool": secretsSecretsTool,
+  "settings/settings-tool": settingsSettingsTool,
   "skills/skill-tool": skillsSkillTool,
   "web/web-fetch-tool": webWebFetchTool,
   "web/web-search-tool": webWebSearchTool,
+  "mcp/mcp-tool": mcpMcpTool,
 };
 
 const isSchema = (value: unknown): value is z.ZodType<unknown> =>

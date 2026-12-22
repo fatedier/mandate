@@ -32,7 +32,7 @@ function WorkerReportCardImpl({ report, onOpen }: {
           {WORKER_REPORT_LABEL[report.key]}
         </span>
       </div>
-      {report.line && <p className="mt-1 text-sm text-muted-foreground [overflow-wrap:anywhere]">{report.line}</p>}
+      {report.line && <p data-chat-prose="text" className="mt-1 text-sm text-muted-foreground [overflow-wrap:anywhere]">{report.line}</p>}
       {onOpen && (
         <Button variant="ghost" size="sm" className="mt-1 -ml-2 h-7 text-xs" onClick={() => onOpen(report.workerId)}>
           <PanelRightOpen className="h-3.5 w-3.5" />

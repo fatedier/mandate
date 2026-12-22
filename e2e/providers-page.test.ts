@@ -7,9 +7,10 @@ import { trackPageErrors } from "./helpers/page-diagnostics.js";
 import { seedStubProvider } from "./helpers/responses-stub.js";
 import { waitFor } from "./helpers/wait.js";
 
-// Settings › Providers: a list whose rows open a page per provider, with
-// the browser's Back between them; a check that lists the provider's
-// models; a model's protocol chosen in its dialog and saved.
+// Settings › Providers: split rail on wide screens and stacked list → page on
+// narrow ones; Connection & Models tabs; inline model editing and in-use
+// switch guard; group reordering persisted to SQLite; rail search with model
+// jump; OAuth pending layout and per-provider SOCKS5 proxy.
 
 const browser = browserForFile();
 let server: RunningServer;
@@ -42,39 +43,58 @@ afterAll(() => {
 
 const providerParam = (url: string) => new URL(url).searchParams.get("provider");
 
-test("a row opens the provider's page, which says the check's answer; the browser's Back returns to the list", async () => {
+test("desktop opens split with the first provider selected and shows its check on Connection; narrow stacks and Back returns to the list", async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(8000);
   const errors = trackPageErrors(page);
   try {
     await page.goto(`${server.baseUrl}/settings?tab=providers`);
-    const row = page.locator('[data-provider-row="openai"]');
-    await waitFor(row.getByText("Ready"));
-    await row.click();
-    await waitFor(page.locator('[data-slot="provider-page"]'));
-    expect(providerParam(page.url())).toBe("openai");
-    await waitFor(page.locator('[data-slot="provider-check"]').getByText("Ready — the key works and 2 models are listed."));
-    await page.goBack();
+    await waitFor(page.locator('[data-slot="providers-pane"][data-layout="split"]'));
     await waitFor(page.locator('[data-provider-row="openai"]'));
-    expect(providerParam(page.url())).toBeNull();
-    expect(await page.locator('[data-slot="provider-page"]').count()).toBe(0);
+    await waitFor(page.locator('[data-slot="provider-page"]'));
+    await page.getByRole("tab", { name: "Connection" }).click();
+    await waitFor(page.locator('[data-slot="provider-check"]').getByText("Ready — the key works and 2 models are listed."));
     expect(errors).toEqual([]);
   } finally {
     await page.close();
   }
+
+  const narrow = await browser.newPage({ viewport: { width: 600, height: 900 } });
+  narrow.setDefaultTimeout(8000);
+  const narrowErrors = trackPageErrors(narrow);
+  try {
+    await narrow.goto(`${server.baseUrl}/settings?tab=providers`);
+    await waitFor(narrow.locator('[data-slot="providers-pane"][data-layout="stacked"]'));
+    expect(await narrow.locator('[data-slot="provider-page"]').count()).toBe(0);
+    const row = narrow.locator('[data-provider-row="openai"]');
+    await waitFor(row);
+    await row.click();
+    await waitFor(narrow.locator('[data-slot="provider-page"]'));
+    expect(providerParam(narrow.url())).toBe("openai");
+    await narrow.getByRole("tab", { name: "Connection" }).click();
+    await waitFor(narrow.locator('[data-slot="provider-check"]').getByText("Ready — the key works and 2 models are listed."));
+    await narrow.goBack();
+    await waitFor(narrow.locator('[data-provider-row="openai"]'));
+    expect(providerParam(narrow.url())).toBeNull();
+    expect(await narrow.locator('[data-slot="provider-page"]').count()).toBe(0);
+    expect(narrowErrors).toEqual([]);
+  } finally {
+    await narrow.close();
+  }
 });
 
-test("a model's protocol chosen in its dialog is saved by its Save, before the dialog closes; no save bar is left", async () => {
+test("a model's protocol chosen in its inline editor is saved by Save, before it closes; no save bar is left", async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(8000);
   const errors = trackPageErrors(page);
   try {
     await page.goto(`${server.baseUrl}/settings?tab=providers&provider=openai`);
-    await page.locator('[data-model-row="gpt-5.5"] button').first().click();
-    const dialog = page.getByRole("dialog");
-    await dialog.getByRole("radio", { name: /Messages/ }).click();
-    await dialog.getByRole("button", { name: "Save" }).click();
-    await waitFor(dialog, { state: "detached" });
+    await page.locator('[data-model-row="gpt-5.5"] button[aria-expanded]').click();
+    const editor = page.locator('[data-slot="model-editor"]');
+    await waitFor(editor);
+    await editor.getByRole("radio", { name: /Messages/ }).click();
+    await editor.getByRole("button", { name: "Save" }).click();
+    await waitFor(editor, { state: "detached" });
     // Closed means saved: no polling.
     const settings = await (await fetch(`${server.baseUrl}/api/settings/config`)).json() as Record<string, any>;
     const saved = (settings.models.providers.openai.models as Array<Record<string, unknown>>).find((m) => m.id === "gpt-5.5");
@@ -99,8 +119,9 @@ test("on a phone: rows are a thumb tall, and an edit's Save is on screen", async
     await waitFor(row);
     expect(Math.round((await row.boundingBox())!.height)).toBeGreaterThanOrEqual(44);
     await row.tap();
+    await page.getByRole("tab", { name: "Connection" }).tap();
     await page.getByRole("textbox", { name: "Base URL" }).fill("http://127.0.0.1:9/v1");
-    const save = page.locator('[data-slot="provider-save-bar"]').getByRole("button", { name: "Save" });
+    const save = page.locator('[data-slot="provider-save-bar"]').getByRole("button", { name: "Save & check" });
     await waitFor(save);
     const box = (await save.boundingBox())!;
     expect(box.y + box.height).toBeLessThanOrEqual(844);
@@ -110,17 +131,18 @@ test("on a phone: rows are a thumb tall, and an edit's Save is on screen", async
   }
 });
 
-test("the default model cannot be removed: its menu's Remove is off and says what uses it", async () => {
+test("the default model cannot be turned off: its switch stays on and says what uses it", async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(8000);
   const errors = trackPageErrors(page);
   try {
     await page.goto(`${server.baseUrl}/settings?tab=providers&provider=openai`);
-    await page.getByRole("button", { name: "Actions for gpt-5.5" }).click();
-    const remove = page.getByRole("menuitem", { name: "Remove" });
-    expect(await remove.getAttribute("data-disabled")).not.toBeNull();
+    const toggle = page.locator('[data-model-row="gpt-5.5"]').getByRole("switch");
+    await waitFor(toggle);
+    await toggle.click();
+    expect(await toggle.getAttribute("aria-checked")).toBe("true");
     // The seeded config's own routes for managers and workers are off: they follow the default.
-    expect(await page.locator('[data-slot="remove-blocked"]').textContent()).toBe("In use by Routing (default model). Change that first.");
+    expect(await page.locator('[data-slot="model-in-use"]').textContent()).toBe("In use by Routing (default model). Change that first.");
     expect(errors).toEqual([]);
   } finally {
     await page.close();
@@ -133,10 +155,11 @@ test("renaming a provider's display name saves via PATCH, persists across reload
   const errors = trackPageErrors(page);
   try {
     await page.goto(`${server.baseUrl}/settings?tab=providers&provider=openai`);
+    await page.getByRole("tab", { name: "Connection" }).click();
     const nameInput = page.getByRole("textbox", { name: "Provider name" });
     await waitFor(nameInput);
     await nameInput.fill("Work OpenAI");
-    const save = page.locator('[data-slot="provider-save-bar"]').getByRole("button", { name: "Save" });
+    const save = page.locator('[data-slot="provider-save-bar"]').getByRole("button", { name: "Save & check" });
     await waitFor(save);
     await save.click();
     await waitFor(page.locator('[data-slot="provider-save-bar"]'), { state: "detached" });
@@ -148,9 +171,9 @@ test("renaming a provider's display name saves via PATCH, persists across reload
 
     // Reloading shows the persisted display name on both the provider page and list row.
     await page.reload();
+    await page.getByRole("tab", { name: "Connection" }).click();
     await waitFor(page.getByRole("textbox", { name: "Provider name" }));
     expect(await page.getByRole("textbox", { name: "Provider name" }).inputValue()).toBe("Work OpenAI");
-    await page.goto(`${server.baseUrl}/settings?tab=providers`);
     const row = page.locator('[data-provider-row="openai"]');
     await waitFor(row.getByText("Work OpenAI"));
     expect(errors).toEqual([]);
@@ -196,6 +219,7 @@ test("ChatGPT Use link pending panel stays constrained within the Account row on
       );
 
       await page.goto(`${server.baseUrl}/settings?tab=providers&provider=${encodeURIComponent(created.id)}`);
+      await page.getByRole("tab", { name: "Connection" }).click();
       await waitFor(page.getByRole("button", { name: "Use link" }));
       await page.getByRole("button", { name: "Use link" }).click();
 
@@ -356,7 +380,7 @@ test("per-provider SOCKS5 proxy saves from UI, redacts credentials, routes real 
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       name: "SOCKS5 Test",
-      type: "openai-compatible",
+      type: "custom",
       baseURL: `http://127.0.0.1:${stub.port}/v1`,
       apiKey: "sk-e2e-proxy-key",
       models: [{ id: "model-a", input: ["text"] }]
@@ -370,12 +394,13 @@ test("per-provider SOCKS5 proxy saves from UI, redacts credentials, routes real 
   const errors = trackPageErrors(page);
   try {
     await page.goto(`${server.baseUrl}/settings?tab=providers&provider=${encodeURIComponent(created.id)}`);
+    await page.getByRole("tab", { name: "Connection" }).click();
     await waitFor(page.getByRole("combobox", { name: "Proxy mode" }));
 
     await page.getByRole("combobox", { name: "Proxy mode" }).click();
     await page.getByRole("option", { name: "Custom proxy" }).click();
     await page.getByRole("textbox", { name: "Proxy URL" }).fill(`socks5://e2euser:e2esecret@127.0.0.1:${socks.port}`);
-    await page.locator('[data-slot="provider-save-bar"]').getByRole("button", { name: "Save" }).click();
+    await page.locator('[data-slot="provider-save-bar"]').getByRole("button", { name: "Save & check" }).click();
     await waitFor(page.locator('[data-slot="provider-save-bar"]'), { state: "detached" });
 
     // Real compiled-binary /check routes through the SOCKS5 loopback bridge with credentials.
@@ -385,7 +410,7 @@ test("per-provider SOCKS5 proxy saves from UI, redacts credentials, routes real 
     // Credentials are stripped immediately in UI & API; password never appears in DOM or config.
     const expectedClean = `socks5://127.0.0.1:${socks.port}`;
     expect(await page.getByRole("textbox", { name: "Proxy URL" }).inputValue()).toBe(expectedClean);
-    await waitFor(page.getByText("Saved proxy credentials are kept"));
+    await waitFor(page.getByText("Saved credentials kept"));
     expect(await page.content()).not.toContain("e2esecret");
 
     const settings = await (await fetch(`${server.baseUrl}/api/settings/config`)).json() as Record<string, any>;
@@ -395,15 +420,16 @@ test("per-provider SOCKS5 proxy saves from UI, redacts credentials, routes real 
 
     // Reloading preserves Custom proxy mode, sanitized URL, and saved-credentials hint.
     await page.reload();
+    await page.getByRole("tab", { name: "Connection" }).click();
     await waitFor(page.getByRole("textbox", { name: "Proxy URL" }));
     expect(await page.getByRole("textbox", { name: "Proxy URL" }).inputValue()).toBe(expectedClean);
-    await waitFor(page.getByText("Saved proxy credentials are kept"));
+    await waitFor(page.getByText("Saved credentials kept"));
 
     // Switching to Direct (no proxy) persists "direct" and still passes /check without SOCKS5.
     const hitsBeforeDirect = socks.getAuthConnections();
     await page.getByRole("combobox", { name: "Proxy mode" }).click();
     await page.getByRole("option", { name: "Direct (no proxy)" }).click();
-    await page.locator('[data-slot="provider-save-bar"]').getByRole("button", { name: "Save" }).click();
+    await page.locator('[data-slot="provider-save-bar"]').getByRole("button", { name: "Save & check" }).click();
     await waitFor(page.locator('[data-slot="provider-save-bar"]'), { state: "detached" });
     await waitFor(page.locator('[data-slot="provider-check"]').getByText("Ready — the key works and 2 models are listed."));
     expect(socks.getAuthConnections()).toBe(hitsBeforeDirect);
@@ -417,3 +443,97 @@ test("per-provider SOCKS5 proxy saves from UI, redacts credentials, routes real 
     await socks.close();
   }
 }, 25_000);
+
+test("reordering providers persists across reload and flows into All models, and rail search jumps directly to a matched model editor", async () => {
+  const createRes = await fetch(`${server.baseUrl}/api/settings/providers`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      name: "Second API",
+      type: "custom",
+      baseURL: `http://127.0.0.1:${stub.port}/v1`,
+      apiKey: "sk-e2e-second-key",
+      models: [{ id: "jump-target-model", input: ["text"] }]
+    })
+  });
+  expect(createRes.status).toBe(201);
+  const created = await createRes.json() as { ok: true; id: string };
+
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(8000);
+  const errors = trackPageErrors(page);
+  try {
+    await page.goto(`${server.baseUrl}/settings?tab=providers&provider=${encodeURIComponent(created.id)}`);
+    await waitFor(page.locator(`[data-provider-row="${created.id}"]`));
+
+    const apiOrder = () => page.locator('[data-slot="provider-rail-group"][data-group="api"] [data-provider-row]').evaluateAll((els) =>
+      els.map((el) => el.getAttribute("data-provider-row"))
+    );
+    const before = await apiOrder();
+    const createdIndex = before.indexOf(created.id);
+    expect(createdIndex).toBeGreaterThan(0);
+
+    // Move the new provider up one slot via the provider actions menu.
+    await page.getByRole("button", { name: "Provider actions" }).click();
+    await page.getByRole("menuitem", { name: "Move up" }).click();
+    await page.waitForFunction(
+      ([id, prevIndex]) => {
+        const rows = [...document.querySelectorAll('[data-slot="provider-rail-group"][data-group="api"] [data-provider-row]')];
+        return rows.findIndex((el) => el.getAttribute("data-provider-row") === id) === (prevIndex as number) - 1;
+      },
+      [created.id, createdIndex] as const
+    );
+
+    const after = await apiOrder();
+    expect(after.indexOf(created.id)).toBe(createdIndex - 1);
+
+    // Persists in SQLite and survives reload.
+    await page.reload();
+    await waitFor(page.locator(`[data-provider-row="${created.id}"]`));
+    expect(await apiOrder()).toEqual(after);
+
+    const settings = await (await fetch(`${server.baseUrl}/api/settings/config`)).json() as Record<string, any>;
+    const configKeys = Object.keys(settings.models.providers);
+    expect(configKeys.indexOf(created.id)).toBeLessThan(configKeys.indexOf(before[createdIndex - 1]!));
+
+    // All models reflects the same provider order.
+    await page.locator('[data-slot="provider-rail-all"]').click();
+    await waitFor(page.locator('[data-slot="all-models"]'));
+    await waitFor(page.locator(`[data-all-models-row="${created.id}/jump-target-model"]`));
+
+    // Rail search matches by model ID, hides drag handles while searching, and jumps to its inline editor.
+    const search = page.getByRole("searchbox", { name: "Search providers and models" });
+    await search.fill("jump-target-model");
+    const hit = page.locator('[data-model-hit="jump-target-model"]');
+    await waitFor(hit);
+    expect(await page.locator("[data-drag-handle]").count()).toBe(0);
+    await hit.click();
+    await waitFor(page.locator('[data-slot="model-editor"]'));
+    expect(await page.locator('[data-model-row="jump-target-model"] button[aria-expanded]').getAttribute("aria-expanded")).toBe("true");
+    expect(errors).toEqual([]);
+  } finally {
+    await page.close();
+  }
+
+  // On touch phones, left drag handles and an explicit Reorder mode are omitted
+  // (reordering uses direct 350ms long-press drag), and tapping a row opens the
+  // provider page with its merged mobile top bar.
+  const touchCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const touchPage = await touchCtx.newPage();
+  touchPage.setDefaultTimeout(8000);
+  const touchErrors = trackPageErrors(touchPage);
+  try {
+    await touchPage.goto(`${server.baseUrl}/settings?tab=providers`);
+    const row = touchPage.locator(`[data-provider-row="${created.id}"]`);
+    await waitFor(row);
+    expect(await touchPage.locator("[data-drag-handle]").count()).toBe(0);
+    expect(await touchPage.locator('[data-slot="provider-reorder-toggle"]').count()).toBe(0);
+
+    await row.tap();
+    await waitFor(touchPage.locator('[data-slot="provider-page"]'));
+    await waitFor(touchPage.locator('[data-slot="provider-mobile-bar"]'));
+    expect(touchErrors).toEqual([]);
+  } finally {
+    await touchCtx.close();
+  }
+}, 35_000);

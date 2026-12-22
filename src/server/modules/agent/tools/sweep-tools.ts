@@ -34,8 +34,8 @@ export function buildEndSweepTool(controller: SweepController): ToolDefinition<
     description:
       "Stop this thread's periodic stall sweep. Call this only when every one of this thread's " +
       "workers is either finished, moving, or waiting on the user. You will not be woken by the sweep " +
-      "again until new work arrives. If anything is still outstanding, do NOT call " +
-      "this — do nothing instead and you will be woken again to check.",
+      "again until new work arrives. If anything is still stalled and unchanged, do NOT call " +
+      "this — act on it now or schedule an alarm (`alarms` `schedule`), because unchanged stalled items will not trigger another sweep wake.",
     parameters: endSweepParams,
     handler: async (input, ctx) => {
       controller.endSweep(ctx.threadId);

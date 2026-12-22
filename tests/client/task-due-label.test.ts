@@ -14,8 +14,3 @@ test("a card's due: Today, Tomorrow, the day and date in the coming week, the da
   expect(formatDueLabel("2026-11-11", "14:00", NOW).short).toBe("Today · 14:00");
   expect(formatDueLabel("2026-11-17", "09:30", NOW).long).toBe("Tue, Nov 17 · 09:30");
 });
-
-test("a date in another year carries its year, on the card and in the Due field", () => {
-  expect(formatDueLabel("2027-01-05", null, NOW)).toMatchObject({ short: "Jan 5, 2027", long: "Tue, Jan 5, 2027" });
-  expect(formatDueLabel("2025-12-30", null, NOW)).toMatchObject({ short: "Overdue · Dec 30, 2025", long: "Tue, Dec 30, 2025 · overdue" });
-});

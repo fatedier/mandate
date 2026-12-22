@@ -15,7 +15,7 @@ test("browser renders incremental text, reconnects mid-step, and replaces the st
   // The thread list names the fixture's conversation, so its page opens.
   const managerThread = {
     id: "zoom-thread", title: "Streaming", named: true, createdAt: "2026-09-13T00:00:00.000Z",
-    lastActivityAt: "2026-09-13T00:00:00.000Z", lastVisibleSeq: 0, seenSeq: 0, running: false, failed: false, stopReason: null, questions: [], archivedAt: null, duty: null, labels: [], projects: []
+    lastActivityAt: "2026-09-13T00:00:00.000Z", lastVisibleSeq: 0, seenSeq: 0, running: false, failed: false, stopReason: null, questions: [], archivedAt: null, duty: null, longLived: false, labels: [], projects: []
   };
   mountSseRoutes(app, {
     sse, getSnapshot: () => null, getProjectsState: async () => [], getManagerThreads: () => [managerThread], heartbeatMs: 60000

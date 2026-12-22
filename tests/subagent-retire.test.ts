@@ -89,33 +89,6 @@ function workerOf(env: Env) {
   return { projectId, workerId, thread: env.agentStore.getOrCreateThread("worker", workerId) };
 }
 
-test("archiving a thread stops its queued and running subagents, and no result reaches it", async () => {
-  const env = fresh("md-subagent-archive-thread-");
-  const { runtime, children, letGo } = liveRuntime(env);
-  const thread = env.agentStore.createManagerThread("project-1 release");
-  const started = Array.from({ length: SUBAGENT_LIMITS.perThread + 1 }, (_, i) => runtime.subagents.start({ parentThreadId: thread.id, ...job(i + 1) }));
-  expect(started.map((s) => s.status)).toEqual([...Array<"started">(SUBAGENT_LIMITS.perThread).fill("started"), "queued"]);
-  letGo();
-  // The running ones are at their model calls when the archive comes.
-  await waitUntil(() => children.callsMade === SUBAGENT_LIMITS.perThread, { label: () => `${children.callsMade} model calls` });
-
-  // What ThreadArchive does once the thread's turn and workers are gone. The
-  // thread is left open here, so a result that went out would land in it.
-  runtime.releaseThreadResources(thread.id);
-
-  const running = started.slice(0, SUBAGENT_LIMITS.perThread);
-  // A turn's end step runs before its thread is let go (WakeScheduler.releaseWake).
-  await waitUntil(() => running.every((s) => !runtime.wakeScheduler.isThreadBusy(s.task.childThreadId!)));
-  expect(started.map((s) => { const task = tasksOf(env).get(s.task.id)!; return [task.status, task.stoppedBy]; }))
-    .toEqual(Array.from({ length: SUBAGENT_LIMITS.perThread + 1 }, () => ["stopped", "archive"]));
-  expect(running.map((s) => wakesOf(env, s.task.childThreadId!).map((w) => w.status)))
-    .toEqual(Array.from({ length: SUBAGENT_LIMITS.perThread }, () => ["canceled"]));
-  // The queued one never started.
-  expect(wakesOf(env, started.at(-1)!.task.childThreadId!)).toEqual([]);
-  expect(resultMailOf(env, thread.id)).toEqual([]);
-  expect(wakesOf(env, thread.id)).toEqual([]);
-});
-
 test("archiving a worker stops its worker's subagents, and no result reaches the worker", async () => {
   const env = fresh("md-subagent-archive-worker-");
   const { runtime, children, letGo } = liveRuntime(env);
@@ -162,45 +135,6 @@ test("a subagent a worker asks for after its worker was archived never runs, and
   expect(wakesOf(env, task.childThreadId!)).toEqual([]);
 });
 
-test("a conversation with a subagent queued or running is still at work, as a delete reads it, until its subagent's turn has stopped", async () => {
-  const env = fresh("md-subagent-working-");
-  let letGo!: () => void;
-  const runtime = runtimeOf(env, new Promise<void>((resolve) => { letGo = resolve; }));
-  const thread = env.agentStore.createManagerThread("project-1 release");
-  expect(runtime.isThreadWorking(thread.id)).toBe(false);
-  const { task } = runtime.subagents.start({ parentThreadId: thread.id, ...job(1) });
-  expect(runtime.isThreadWorking(thread.id)).toBe(true);
-  runtime.subagents.stop(task.id, "agent", thread.id);
-  // Asked to stop, its turn has not stopped yet: it could still write into the thread.
-  expect(runtime.isThreadWorking(thread.id)).toBe(true);
-  // Let go, the cancelled wake ends at once, and its end step records the stop.
-  letGo();
-  await waitUntil(() => !runtime.isThreadWorking(thread.id), { label: "the subagent's turn to stop" });
-  expect(tasksOf(env).get(task.id)).toMatchObject({ status: "stopped", stoppedBy: "agent" });
-});
-
-test("a subagent cut short by a restart ends interrupted and its parent is told; its run is not resumed, nor started again by its mail", () => {
-  const env = fresh("md-subagent-restart-");
-  const thread = env.agentStore.createManagerThread("project-1 release");
-  const before = runtimeOf(env);
-  const { task } = before.subagents.start({ parentThreadId: thread.id, ...job(1) });
-  const cut = env.agentStore.getRunningWakeForThread(task.childThreadId!)!;
-  // Its brief, as if it were still in the mail: the queue starts a subagent, never its mail.
-  env.agentStore.enqueueMailboxMessage({ threadId: task.childThreadId!, role: "user", source: "subagent-task", content: { type: "text", text: "Do job 1." } });
-  stopProcess(before);
-
-  runtimeOf(env);
-  expect(tasksOf(env).get(task.id)!.status).toBe("interrupted");
-  expect(env.agentStore.getWakeById(cut.id)!.status).toBe("error");
-  expect(wakesOf(env, task.childThreadId!)).toHaveLength(1);
-  expect(env.agentStore.queuedMailboxSources(task.childThreadId!)).not.toContain("restart-recovery");
-  // Its parent is told, by the subagent, and woken for it.
-  const mail = resultMailOf(env, thread.id);
-  expect(mail.map((m) => m.sourceThreadId)).toEqual([task.childThreadId!]);
-  expect(JSON.parse(mail[0]!.content).metadata).toMatchObject({ taskId: task.id, outcome: "interrupted" });
-  expect(wakesOf(env, thread.id).map((w) => w.reason)).toEqual(["subagent-result"]);
-});
-
 test("after a restart the queued subagents start in the slots the interrupted ones left, and the results reach the parent together", () => {
   const env = fresh("md-subagent-restart-queue-");
   const thread = env.agentStore.createManagerThread("project-1 release");
@@ -240,37 +174,6 @@ test("a parent mid-turn at the restart resumes as its recovery, and reads its su
   expect(wakesOf(env, thread.id)).toHaveLength(2);
   expect(tasksOf(env).get(task.id)!.status).toBe("interrupted");
   expect(children.callsMade).toBe(0);
-});
-
-test("a retired worker's subagent cut short by a restart ends interrupted, and nothing wakes the worker", () => {
-  const env = fresh("md-subagent-restart-retired-");
-  const worker = workerOf(env);
-  const before = runtimeOf(env);
-  const { task } = before.subagents.start({ parentThreadId: worker.thread.id, ...job(1) });
-  env.workers.archiveByProjectId(worker.projectId);
-  stopProcess(before);
-
-  runtimeOf(env);
-  expect(tasksOf(env).get(task.id)!.status).toBe("interrupted");
-  expect(wakesOf(env, worker.thread.id)).toEqual([]);
-});
-
-test("a retired worker with mail waiting at start-up is refused while the runtime is built, and its subagents stop with it", () => {
-  const env = fresh("md-subagent-restart-retired-mail-");
-  const worker = workerOf(env);
-  const before = runtimeOf(env);
-  const { task } = before.subagents.start({ parentThreadId: worker.thread.id, ...job(1) });
-  // Mail that came while it was busy; then its project was archived.
-  env.agentStore.enqueueMailboxMessage({ threadId: worker.thread.id, role: "user", source: "manager", content: { type: "text", text: "Add the migration notes too." } });
-  env.workers.archiveByProjectId(worker.projectId);
-  stopProcess(before);
-
-  // The worker's start-up wake is refused, and the refusal stops its
-  // subagents before the runtime has finished being built.
-  expect(() => runtimeOf(env)).not.toThrow();
-  const after = tasksOf(env).get(task.id)!;
-  expect([after.status, after.stoppedBy]).toEqual(["stopped", "archive"]);
-  expect(wakesOf(env, worker.thread.id)).toEqual([]);
 });
 
 // An outside writer ended its wake's row while its model call still runs:

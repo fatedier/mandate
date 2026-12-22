@@ -91,7 +91,7 @@ const card = (page: Page, id: string) => page.locator(`[data-slot="sticky-note"]
 test("the Notes page: a wall of paper by kind in both themes, its count on the sidebar gone once seen, long words and code kept inside", async () => {
   const page = await open({ width: 1440, height: 900 }, "/home");
   try {
-    const nav = page.locator('button[data-slot="notes-nav"]');
+    const nav = page.locator('button[data-slot="desk-nav"]');
     await waitFor(nav, { timeout: 15_000 });
     await waitFor(nav.locator('[role="img"][aria-label="4 items to look at"]'), { timeout: 10_000 });
     await nav.click();
@@ -210,7 +210,7 @@ test("phone: one column, Done without a hover, and the drawer and the agent's me
     await waitFor(page.getByRole("menuitem", { name: "Notes" }));
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "Open navigation" }).click();
-    await page.locator('button[data-slot="notes-nav"]').click();
+    await page.locator('button[data-slot="desk-nav"]').click();
     await waitFor(card(page, ids.alert!), { timeout: 15_000 });
     const lefts = await page.locator('[data-slot="sticky-note"]').evaluateAll((all) => [...new Set(all.map((el) => Math.round(el.getBoundingClientRect().left)))]);
     expect(lefts.length).toBe(1);

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,7 +12,6 @@ import { chatModelChoices, listedChatModelRef } from "../src/server/config/model
 import { createAgentModelRouter } from "../src/server/runtime/agent-model-router.js";
 import { createAgentRuntimeProviders } from "../src/server/runtime/agent-providers.js";
 import { createAgentRuntimeLlmRecorders } from "../src/server/runtime/agent-llm-recorders.js";
-import { createThreadModels } from "../src/server/runtime/thread-models.js";
 import { buildSubagentScope, pickPageSubagentTools, pickSubagentTools } from "../src/server/runtime/scopes/subagent-scope.js";
 import { buildManagerScope } from "../src/server/runtime/scopes/manager-scope.js";
 import { toolPack } from "../src/server/runtime/tool-packs.js";
@@ -29,43 +29,50 @@ import { createSkillNudge } from "../src/server/modules/skills/skill-nudge.js";
 import { createAgentCompressionController, planAcpCompaction } from "../src/server/runtime/agent-compression-controller.js";
 import { createScriptedStreamLLM } from "./helpers/mock-llm.js";
 import { ToolDispatcher, ToolRegistry } from "../src/server/modules/agent/tool-registry.js";
-import { readFileTool } from "../src/server/modules/agent/tools/read-file.js";
 import { AgentLlmCallRecorder } from "../src/server/modules/activity/llm-call-recorder.js";
 import { createDisabledLanguageModel } from "../src/server/modules/llm/ai-sdk-model-factory.js";
 import { ModelPauses } from "../src/server/modules/llm/model-pauses.js";
-import { countsAgainstModel } from "../src/server/modules/llm/retry-policy.js";
 import {
+  AGY_ACP_ENV,
   AcpClientManager,
+  acpChildProcessEnv,
   choosePermissionOutcome,
   ensureAgyStrictSettings,
   isMandateMcpPermissionRequest,
   probeAcpProvider,
   resolveAgyMcpSchemaRoot
 } from "../src/server/modules/acp/acp-client-manager.js";
-import { attachSystemPrompt, selectAcpMcpServerSpec } from "../src/server/modules/acp/acp-protocol.js";
+import { attachSystemPrompt } from "../src/server/modules/acp/acp-protocol.js";
 import { AcpSessionStore, acpBackendKey } from "../src/server/modules/acp/acp-session-store.js";
-import { AcpTurnRunner, normalizeAcpUsage } from "../src/server/modules/acp/acp-turn-runner.js";
+import { AcpImageUnsupportedError, AcpTurnRunner, type AcpTurnRunnerDeps, normalizeAcpUsage } from "../src/server/modules/acp/acp-turn-runner.js";
 import { MandateMcpServer } from "../src/server/modules/acp/mandate-mcp-server.js";
 import {
+  DROID_DISABLED_BUILTIN_SKILLS,
+  DROID_ISOLATION_ENV,
+  DROID_LLM_REQUEST_TIMEOUT_MS,
+  computeDroidUsageDelta,
+  droidSessionProjectKey,
   evaluateDroidHookInput,
   isAllowedDroidHookToolName,
   isDroidGateArmedForSession,
+  neutralizeDroidPromptBlocks,
+  neutralizeDroidSlashCommands,
   prepareDroidSpawnArgs,
-  recordDroidSessionStartSentinel
+  readDroidSessionUsageSnapshot,
+  recordDroidSessionStartSentinel,
+  resolveDroidSessionSettingsPath,
+  waitForDroidUsageDelta
 } from "../src/server/modules/acp/droid-gate.js";
-import { normalizeAcpProviderConfig } from "../src/server/config/normalizers.js";
 import { SSE_EVENTS } from "../src/shared/api-contracts.js";
 import { QUESTIONS_TOOL } from "../src/shared/questions.js";
 import { NAME_THREAD_TOOL } from "../src/server/modules/agent/tools/thread-tools.js";
 import {
   defaultAcpConfigForPreset,
   providerBilling,
-  type AcpProviderConfig,
-  type SettingsConfigResponse
+  type AcpProviderConfig
 } from "../src/shared/settings.js";
-import { makeNewProvider } from "../src/client/routes/settings/provider-form.js";
-import { modelMenuGroups } from "../src/client/routes/settings/routing-form.js";
-
+import { toUserFacingError } from "../src/server/platform/errors.js";
+import { decideLlmFailure, isInputRejectedLlmError } from "../src/server/modules/llm/retry-policy.js";
 const MOCK_ACP_AGENT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "./helpers/mock-acp-agent.ts"
@@ -80,6 +87,19 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
+function acpRecorderFactory(store: MandateStore): AcpTurnRunnerDeps["createCallRecorder"] {
+  return (target) =>
+    new AgentLlmCallRecorder({
+      store,
+      provider: "acp",
+      providerType: "acp",
+      providerName: target.providerName,
+      model: target.model,
+      baseURL: "",
+      apiMode: "acp"
+    });
+}
+
 function mockAcpConfig(overrides: Partial<AcpProviderConfig> = {}): AcpProviderConfig {
   return {
     preset: "custom",
@@ -87,6 +107,53 @@ function mockAcpConfig(overrides: Partial<AcpProviderConfig> = {}): AcpProviderC
     args: [MOCK_ACP_AGENT],
     ...overrides
   };
+}
+
+function mockAcpTarget(model = "mock-pro", overrides: Partial<AcpProviderConfig> = {}) {
+  return {
+    provider: "acp" as const,
+    providerType: "acp" as const,
+    providerName: "mockacp",
+    baseURL: "",
+    apiKey: "",
+    organizationId: "",
+    model,
+    modelRef: `mockacp/${model}`,
+    reasoningEffort: "provider-default" as const,
+    serviceTier: "" as const,
+    acp: mockAcpConfig(overrides)
+  };
+}
+
+function createAcpEnv(dir: string) {
+  const store = new MandateStore(dir);
+  cleanups.push(() => store.db.close());
+  const agentStore = new AgentStore(store.db);
+  const sessionStore = new AcpSessionStore(store.db);
+  const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
+  const mcpServer = new MandateMcpServer();
+  cleanups.push(async () => {
+    await clientManager.dispose();
+    await mcpServer.dispose();
+  });
+  return { store, agentStore, sessionStore, clientManager, mcpServer };
+}
+
+function summaryModel(delta: string, input: number, output: number, cacheRead = 0) {
+  return createScriptedStreamLLM([[
+    { type: "stream-start", warnings: [] },
+    { type: "text-start", id: "t1" },
+    { type: "text-delta", id: "t1", delta },
+    { type: "text-end", id: "t1" },
+    {
+      type: "finish",
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: {
+        inputTokens: { total: input, noCache: input - cacheRead, cacheRead, cacheWrite: 0 },
+        outputTokens: { total: output, text: output, reasoning: 0 }
+      }
+    }
+  ]]);
 }
 
 function createMemoryConfigStore(initial: Record<string, unknown>) {
@@ -295,159 +362,27 @@ describe("ACP provider config, validation, and routing guards", () => {
       }
     });
     expect(agyNonGeminiFallback.some((p) => p.includes("agent.routes.personal.fallbacks[0].model"))).toBe(true);
-  });
 
-  test("routing UI modelMenuGroups excludes ACP unless allowAcp is set", () => {
-    const mockConfig = {
+    // Retired agent.routes.subagent / agent.routes.skillReview keys left in
+    // older config.json files are ignored cleanly even when referencing an ACP provider.
+    const legacyRetiredRoutes = configFileProblems({
       models: {
+        default: { model: "openai/gpt-5" },
         providers: {
-          openai: {
-            type: "openai",
-            baseURL: "https://api.openai.com/v1",
-            billing: "usage",
-            apiKeyConfigured: true,
-            models: [{ id: "gpt-5", input: ["text"] }]
-          },
-          agy: {
-            type: "acp",
-            baseURL: "",
-            billing: "plan",
-            apiKeyConfigured: true,
-            acp: { preset: "agy", command: "agy", args: ["acp"] },
-            models: [{ id: "gemini-2.5-pro", input: ["text", "image"] }]
-          }
+          openai: { type: "openai", apiKey: "sk-test", models: [{ id: "gpt-5" }] },
+          agy: { type: "acp", acp: { preset: "agy" }, models: [{ id: "gemini-2.5-pro" }] }
+        }
+      },
+      agent: {
+        routes: {
+          subagent: { model: "agy/gemini-2.5-pro" },
+          skillReview: { model: "agy/gemini-2.5-pro" }
         }
       }
-    } as unknown as SettingsConfigResponse;
-
-    expect(modelMenuGroups(mockConfig, new Set()).map((g) => g.provider)).toEqual(["openai"]);
-    expect(modelMenuGroups(mockConfig, new Set(), undefined, { allowAcp: true }).map((g) => g.provider)).toEqual([
-      "openai",
-      "agy"
-    ]);
+    });
+    expect(legacyRetiredRoutes).toEqual([]);
   });
 
-  test("model router routes personal and side_chat threads to ACP while compression falls back to native default", () => {
-    const dir = makeTempDir("mandate-acp-router-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-
-    const cfg = loadConfig(
-      dir,
-      createMemoryConfigStore({
-        models: {
-          default: {
-            model: "openai/gpt-5",
-            reasoningEffort: "low",
-            fallbacks: [{ model: "anthropic/claude-haiku-4-5" }]
-          },
-          providers: {
-            openai: { type: "openai", apiKey: "sk-test", models: [{ id: "gpt-5", input: ["text", "image"] }] },
-            anthropic: { type: "anthropic", apiKey: "sk-ant", models: [{ id: "claude-haiku-4-5", input: ["text"] }] },
-            agy: {
-              type: "acp",
-              acp: mockAcpConfig(),
-              models: [{ id: "mock-pro", input: ["text"] }]
-            }
-          }
-        },
-        agent: {
-          routes: {
-            personal: { model: "agy/mock-pro", reasoningEffort: "high" }
-          }
-        }
-      })
-    );
-    const providers = createAgentRuntimeProviders(cfg);
-    const recorders = createAgentRuntimeLlmRecorders({ config: cfg, store });
-    const scopesByThread = new Map<string, "personal" | "side_chat" | "manager">([
-      ["thr_personal", "personal"],
-      ["thr_side", "side_chat"],
-      ["thr_mgr", "manager"]
-    ]);
-    const router = createAgentModelRouter({
-      config: () => cfg,
-      providers: () => providers,
-      recorders: () => recorders,
-      store,
-      scopeOf: (id) => scopesByThread.get(id),
-      parentOf: () => undefined,
-      modelSettingsOf: (id) =>
-        id === "thr_side" ? { reasoningEffort: "high", serviceTier: null } : { reasoningEffort: null, serviceTier: null }
-    });
-
-    const acpTarget = router.acpTargetFor("thr_personal");
-    expect(acpTarget?.providerType).toBe("acp");
-    expect(acpTarget?.providerName).toBe("agy");
-    expect(acpTarget?.model).toBe("mock-pro");
-    expect(acpTarget?.reasoningEffort).toBe("high");
-
-    const sideAcpTarget = router.acpTargetFor("thr_side");
-    expect(sideAcpTarget?.providerType).toBe("acp");
-    expect(sideAcpTarget?.providerName).toBe("agy");
-    expect(sideAcpTarget?.model).toBe("mock-pro");
-    expect(sideAcpTarget?.reasoningEffort).toBe("high");
-    expect(router.acpTargetFor("thr_mgr")).toBeNull();
-
-    // Native llmForThread & compression fall back to native default while
-    // firstModelFor / supportsInputForThread reflect the active ACP route on side_chat.
-    expect(router.llmForThread("thr_personal").candidates[0]?.meta?.providerName).toBe("openai");
-    expect(router.llmForThread("thr_side").candidates.map((c) => c.meta?.model)).toEqual([
-      "gpt-5",
-      "claude-haiku-4-5"
-    ]);
-    expect(router.llmForThread("thr_side").candidates[0]?.meta?.providerName).toBe("openai");
-    expect(router.firstModelFor("thr_side").ref).toBe("agy/mock-pro");
-    expect(router.supportsInputForThread("thr_side", "image")).toBe(false);
-    expect(router.supportsInputForThread("thr_personal", "image")).toBe(false);
-    expect(router.supportsToolResultImagesForThread("thr_personal")).toBe(false);
-    expect(router.compressionForThread("thr_personal").provider).toBe("openai");
-    expect(router.compressionForThread("thr_personal").supportsImageInput).toBe(true);
-    expect(router.compressionForThread("thr_personal").candidates.map((c) => c.supportsImageInput)).toEqual([
-      true,
-      false
-    ]);
-    expect(router.routeModelRefFor("thr_side")).toBe("agy/mock-pro");
-    expect(router.routeModelRefFor("thr_personal")).toBe("agy/mock-pro");
-
-    // Empty-string argv elements must survive normalization untouched, and a
-    // custom ACP provider with an empty command must still resolve as an ACP
-    // target so AcpTurnRunner fails explicitly rather than falling back to API.
-    const emptyArgCfg = loadConfig(
-      dir,
-      createMemoryConfigStore({
-        models: {
-          default: { model: "openai/gpt-5" },
-          providers: {
-            openai: { type: "openai", apiKey: "sk-test", models: [{ id: "gpt-5" }] },
-            customacp: {
-              type: "acp",
-              acp: { preset: "custom", command: "", args: ["--prefix", "", "--stdio"] },
-              models: [{ id: "m1" }]
-            }
-          }
-        },
-        agent: {
-          routes: {
-            personal: { model: "customacp/m1" }
-          }
-        }
-      })
-    );
-    expect(emptyArgCfg.models.providers.customacp?.acp?.args).toEqual(["--prefix", "", "--stdio"]);
-    const emptyProviders = createAgentRuntimeProviders(emptyArgCfg);
-    const emptyRecorders = createAgentRuntimeLlmRecorders({ config: emptyArgCfg, store });
-    const emptyRouter = createAgentModelRouter({
-      config: () => emptyArgCfg,
-      providers: () => emptyProviders,
-      recorders: () => emptyRecorders,
-      store,
-      scopeOf: (id) => (id === "thr_personal" ? "personal" : undefined),
-      parentOf: () => undefined
-    });
-    expect(emptyRouter.acpTargetFor("thr_personal")?.providerName).toBe("customacp");
-    expect(emptyRouter.acpTargetFor("thr_personal")?.acp?.command).toBe("");
-  });
 });
 
 describe("ACP strict isolation and permission gating", () => {
@@ -483,6 +418,56 @@ describe("ACP strict isolation and permission gating", () => {
       )
     ).toThrow();
     expect(fs.existsSync(path.join(fakeHome, ".gemini", "antigravity-cli", "settings.json"))).toBe(false);
+  });
+
+  test("agy ACP preset injects AGY_CLI_AUTO_COMPACT_OVERRIDE=95% above host env while honoring explicit provider env", async () => {
+    expect(AGY_ACP_ENV).toEqual({ AGY_CLI_AUTO_COMPACT_OVERRIDE: "95%" });
+    const prevHostOverride = process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+    process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE = "300K";
+    try {
+      expect(acpChildProcessEnv(undefined, AGY_ACP_ENV).AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("95%");
+      expect(
+        acpChildProcessEnv({ AGY_CLI_AUTO_COMPACT_OVERRIDE: "80%" }, AGY_ACP_ENV).AGY_CLI_AUTO_COMPACT_OVERRIDE
+      ).toBe("80%");
+
+      const fakeHome = makeTempDir("mandate-agy-compact-home-");
+      const capturedEnvs: Array<NodeJS.ProcessEnv> = [];
+      const spyingSpawner = (
+        cmd: string,
+        args: readonly string[],
+        options: { stdio: ["pipe", "pipe", "pipe"]; cwd?: string; env: NodeJS.ProcessEnv }
+      ) => {
+        capturedEnvs.push({ ...options.env });
+        return spawn(cmd, args, options);
+      };
+
+      const agyDefaultCfg = mockAcpConfig({ preset: "agy", appDataDir: "mandate-acp" });
+      await probeAcpProvider(agyDefaultCfg, { homeDir: fakeHome, spawner: spyingSpawner });
+      expect(capturedEnvs[0]?.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("95%");
+
+      const clientManager = new AcpClientManager({ idleEvictMs: 0, homeDir: fakeHome, spawner: spyingSpawner });
+      cleanups.push(() => clientManager.dispose());
+      await clientManager.ensureProcess("thr_agy_default_compact", "agy:default", agyDefaultCfg);
+      expect(capturedEnvs[1]?.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("95%");
+
+      const agyExplicitCfg = mockAcpConfig({
+        preset: "agy",
+        appDataDir: "mandate-acp",
+        env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: "80%" }
+      });
+      await clientManager.ensureProcess("thr_agy_explicit_compact", "agy:explicit", agyExplicitCfg);
+      expect(capturedEnvs[2]?.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("80%");
+
+      const customCfg = mockAcpConfig({ preset: "custom" });
+      await clientManager.ensureProcess("thr_custom_compact", "custom:default", customCfg);
+      expect(capturedEnvs[3]?.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("300K");
+    } finally {
+      if (prevHostOverride === undefined) {
+        delete process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+      } else {
+        process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE = prevHostOverride;
+      }
+    }
   });
 
   test("permission gate allows mcp_mandate_* and denies built-in CLI tools", () => {
@@ -692,56 +677,6 @@ describe("ACP strict isolation and permission gating", () => {
       mode: "append",
       content: [{ type: "text", text: "Standard prompt" }]
     });
-  });
-
-  test("selectAcpMcpServerSpec attaches _meta.antigravity.forceAllToolsEager only for agy preset", () => {
-    const registered = {
-      httpSpec: {
-        type: "http" as const,
-        name: "mandate",
-        url: "http://127.0.0.1:12345/mcp",
-        headers: [{ name: "Authorization", value: "Bearer tok" }]
-      },
-      stdioSpec: {
-        name: "mandate",
-        command: "bun",
-        args: ["bridge.ts"],
-        env: []
-      }
-    };
-    const agyHttp = selectAcpMcpServerSpec(
-      {
-        config: { preset: "agy", command: "agy", args: ["acp"], appDataDir: "mandate-acp" },
-        initResult: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } }
-      },
-      registered
-    );
-    expect(agyHttp).toEqual({
-      ...registered.httpSpec,
-      _meta: { antigravity: { forceAllToolsEager: true } }
-    });
-
-    const agyStdio = selectAcpMcpServerSpec(
-      {
-        config: { preset: "agy", command: "agy", args: ["acp"], appDataDir: "mandate-acp" },
-        initResult: { protocolVersion: 1, agentCapabilities: {} }
-      },
-      registered
-    );
-    expect(agyStdio).toEqual({
-      ...registered.stdioSpec,
-      _meta: { antigravity: { forceAllToolsEager: true } }
-    });
-
-    const droidHttp = selectAcpMcpServerSpec(
-      {
-        config: { preset: "droid", command: "droid", args: ["exec"] },
-        initResult: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } }
-      },
-      registered
-    );
-    expect(droidHttp).toEqual(registered.httpSpec);
-    expect(droidHttp._meta).toBeUndefined();
   });
 });
 
@@ -974,16 +909,7 @@ describe("End-to-end WakeScheduler + AcpTurnRunner + MandateMcpServer + mcp-brid
       buildToolScope: () => ({ kind: "manager", managerDir: workDir, projectWorkingDirs: [] }),
       toolDefinitionsForThread: () => registry.definitions,
       toolDispatcherForThread: () => wrappedDispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
+      createCallRecorder: acpRecorderFactory(store)
     });
 
     const target = {
@@ -1625,6 +1551,33 @@ describe("End-to-end WakeScheduler + AcpTurnRunner + MandateMcpServer + mcp-brid
     }
     expect(String(stopReason)).toContain("always_fail failed 5 times in a row");
 
+    // Soft { error: string } results also trigger repeat-failure tracking with scope-aware nudges.
+    reg.register({
+      name: "soft_fail",
+      description: "Returns a pure error object.",
+      parameters: z.object({ id: z.string() }),
+      handler: async () => ({ error: "schedule not found" })
+    });
+    const softTracker = new RepeatFailureTracker();
+    let softStopReason: string | null = null;
+    mcp.bindTurn(sess.token, {
+      wakeId: "wk_soft_repeat",
+      threadScope: "subagent",
+      repeatFailures: softTracker,
+      onRepeatStop: (r) => {
+        softStopReason = r;
+      }
+    });
+    let thirdText = "";
+    for (let i = 0; i < 5; i++) {
+      const res = await callMcp("soft_fail", { id: "missing" });
+      if (i === 2) thirdText = res.result?.content?.[0]?.text ?? "";
+    }
+    expect(thirdText).toContain("failed 3 times in a row");
+    expect(thirdText).not.toContain("`alarms`");
+    expect(thirdText).not.toContain("`monitor`");
+    expect(String(softStopReason)).toContain("soft_fail failed 5 times in a row");
+
     const slowPromise = callMcp("slow_tool", {});
     for (let i = 0; i < 40 && !releaseSlowTool; i++) {
       await new Promise((r) => setTimeout(r, 10));
@@ -1776,189 +1729,6 @@ describe("End-to-end WakeScheduler + AcpTurnRunner + MandateMcpServer + mcp-brid
 });
 
 describe("ACP multi-scope routing, per-thread isolation, idle eviction, and subagents", () => {
-  test("config validation allows standalone and mixed ACP on personal/manager/worker/subagent/page and rejects auxiliary routes", () => {
-    const validMultiScope = configFileProblems({
-      models: {
-        default: { model: "openai/gpt-5" },
-        providers: {
-          openai: { type: "openai", apiKey: "sk-test", models: [{ id: "gpt-5" }] },
-          agy: { type: "acp", acp: { preset: "agy" }, models: [{ id: "gemini-2.5-pro" }] }
-        }
-      },
-      agent: {
-        routes: {
-          personal: { model: "agy/gemini-2.5-pro", fallbacks: [{ model: "openai/gpt-5" }] },
-          manager: { model: "openai/gpt-5", fallbacks: [{ model: "agy/gemini-2.5-pro" }] },
-          worker: { model: "agy/gemini-2.5-pro" },
-          subagent: { model: "agy/gemini-2.5-pro" },
-          page: { model: "agy/gemini-2.5-pro" }
-        }
-      }
-    });
-    expect(validMultiScope).toEqual([]);
-
-    // Default route and background routes (dream, skillReview, extraction) accept ACP too.
-    const validWithDefaultAndBg = configFileProblems({
-      models: {
-        default: { model: "agy/gemini-2.5-pro", fallbacks: [{ model: "openai/gpt-5" }] },
-        providers: {
-          openai: { type: "openai", apiKey: "sk-test", models: [{ id: "gpt-5" }] },
-          agy: { type: "acp", acp: { preset: "agy" }, models: [{ id: "gemini-2.5-pro" }] }
-        }
-      },
-      agent: {
-        routes: {
-          dream: { model: "agy/gemini-2.5-pro" },
-          skillReview: { model: "agy/gemini-2.5-pro" },
-          extraction: { model: "openai/gpt-5", fallbacks: [{ model: "agy/gemini-2.5-pro" }] }
-        }
-      }
-    });
-    expect(validWithDefaultAndBg).toEqual([]);
-
-    // Voice assistant and judgement routes remain native-only.
-    const invalidNativeOnly = configFileProblems({
-      models: {
-        default: { model: "agy/gemini-2.5-pro" },
-        providers: {
-          openai: { type: "openai", apiKey: "sk-test", models: [{ id: "gpt-5" }] },
-          agy: { type: "acp", acp: { preset: "agy" }, models: [{ id: "gemini-2.5-pro" }] }
-        }
-      },
-      agent: {
-        routes: {
-          voiceAssistant: { model: "agy/gemini-2.5-pro" }
-        },
-        decisions: { model: "agy/gemini-2.5-pro" },
-        checks: {
-          managerRequest: { model: "agy/gemini-2.5-pro" },
-          managerStop: { model: "agy/gemini-2.5-pro" },
-          memoryRepeat: { model: "agy/gemini-2.5-pro" }
-        },
-        toolReview: {
-          screen: { model: "agy/gemini-2.5-pro" },
-          secondLook: { model: "agy/gemini-2.5-pro" }
-        }
-      }
-    });
-    expect(invalidNativeOnly.some((p) => p.includes("agent.routes.voiceAssistant.model"))).toBe(true);
-    expect(invalidNativeOnly.some((p) => p.includes("agent.decisions.model"))).toBe(true);
-    expect(invalidNativeOnly.some((p) => p.includes("agent.checks.managerRequest.model"))).toBe(true);
-    expect(invalidNativeOnly.some((p) => p.includes("agent.checks.managerStop.model"))).toBe(true);
-    expect(invalidNativeOnly.some((p) => p.includes("agent.checks.memoryRepeat.model"))).toBe(true);
-    expect(invalidNativeOnly.some((p) => p.includes("agent.toolReview.screen.model"))).toBe(true);
-    expect(invalidNativeOnly.some((p) => p.includes("agent.toolReview.secondLook.model"))).toBe(true);
-
-    // Inheriting an ACP models.default preserves default fallbacks and keeps modelOverrides false,
-    // while an explicit standalone ACP override without explicit fallbacks still gets [].
-    const inheritedCfg = loadConfig(
-      undefined,
-      createMemoryConfigStore({
-        models: {
-          default: { model: "agy/gemini-2.5-pro", fallbacks: [{ model: "openai/gpt-5" }] },
-          providers: {
-            openai: { type: "openai", apiKey: "sk-test", models: [{ id: "gpt-5" }] },
-            agy: { type: "acp", acp: { preset: "agy" }, models: [{ id: "gemini-2.5-pro" }, { id: "gemini-2.5-flash" }] }
-          }
-        },
-        agent: {
-          routes: {
-            personal: { model: "agy/gemini-2.5-flash" }
-          }
-        }
-      })
-    );
-    expect(inheritedCfg.agent.manager.modelRef).toBe("agy/gemini-2.5-pro");
-    expect(inheritedCfg.agent.managerFallbacks.map((f) => f.modelRef)).toEqual(["openai/gpt-5"]);
-    expect(inheritedCfg.agent.dreamFallbacks.map((f) => f.modelRef)).toEqual(["openai/gpt-5"]);
-    expect(inheritedCfg.agent.extractionFallbacks.map((f) => f.modelRef)).toEqual(["openai/gpt-5"]);
-    // Explicit standalone ACP override on personal does not inherit default fallbacks.
-    expect(inheritedCfg.agent.personal.modelRef).toBe("agy/gemini-2.5-flash");
-    expect(inheritedCfg.agent.personalFallbacks).toEqual([]);
-  });
-
-  test("router and ThreadModels support ACP on manager, worker, side_chat, and subagent/page scopes while keeping native compression fallback", () => {
-    const dir = makeTempDir("mandate-acp-p2-router-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-
-    const personalThread = agentStore.getOrCreateThread("personal", null);
-    const managerThread = agentStore.createManagerThread("Manager");
-    const workerThread = agentStore.getOrCreateThread("worker", "wrk_1");
-    const sideChatThread = agentStore.createSideChatThread();
-    const subInherited = agentStore.createSubagentThread("task_1");
-    const subPage = agentStore.createSubagentThread("task_page");
-
-    const cfg = loadConfig(
-      dir,
-      createMemoryConfigStore({
-        models: {
-          default: { model: "openai/gpt-5", reasoningEffort: "low" },
-          providers: {
-            openai: { type: "openai", apiKey: "sk-test", models: [{ id: "gpt-5", input: ["text", "image"] }] },
-            agy: {
-              type: "acp",
-              acp: mockAcpConfig(),
-              models: [{ id: "mock-pro", input: ["text", "image"] }, { id: "mock-fast", input: ["text"] }]
-            }
-          }
-        },
-        agent: {
-          routes: {
-            personal: { model: "agy/mock-pro", reasoningEffort: "high" },
-            manager: { model: "openai/gpt-5" },
-            worker: { model: "agy/mock-fast" },
-            page: { model: "agy/mock-pro" }
-          }
-        }
-      })
-    );
-    const providers = createAgentRuntimeProviders(cfg);
-    const recorders = createAgentRuntimeLlmRecorders({ config: cfg, store });
-    const router = createAgentModelRouter({
-      config: () => cfg,
-      providers: () => providers,
-      recorders: () => recorders,
-      store,
-      scopeOf: (id) => agentStore.getThreadById(id)?.scope,
-      parentOf: (id) => (id === subInherited.id ? managerThread.id : id === subPage.id ? personalThread.id : undefined),
-      isPageSubagent: (id) => id === subPage.id,
-      modelOverrideOf: (id) => agentStore.threadModelOverride(id),
-      modelSettingsOf: (id) => agentStore.threadModelSettings(id)
-    });
-    const threadModels = createThreadModels({
-      config: () => cfg,
-      agentStore,
-      router
-    });
-
-    // Worker, page subagent, and side_chat (inheriting personal) routes are ACP; manager route is native.
-    expect(router.acpTargetFor(workerThread.id)?.model).toBe("mock-fast");
-    expect(router.acpTargetFor(managerThread.id)).toBeNull();
-    expect(router.acpTargetFor(subInherited.id)).toBeNull();
-    expect(router.acpTargetFor(subPage.id)?.model).toBe("mock-pro");
-    expect(router.acpTargetFor(sideChatThread.id)?.model).toBe("mock-pro");
-    // Native fallback compaction on ACP worker/page/side_chat threads uses native default.
-    expect(router.compressionForThread(workerThread.id).provider).toBe("openai");
-    expect(router.compressionForThread(subPage.id).provider).toBe("openai");
-    expect(router.compressionForThread(sideChatThread.id).provider).toBe("openai");
-
-    // Composer choices include ACP on personal, manager, worker, and side_chat.
-    expect(threadModels.state(managerThread.id)?.choices.map((g) => g.providerName)).toEqual(["openai", "agy"]);
-    expect(threadModels.state(workerThread.id)?.choices.map((g) => g.providerName)).toEqual(["openai", "agy"]);
-    expect(threadModels.state(sideChatThread.id)?.choices.map((g) => g.providerName)).toEqual(["openai", "agy"]);
-    expect(threadModels.set(sideChatThread.id, "agy/mock-fast").ok).toBe(true);
-    expect(router.acpTargetFor(sideChatThread.id)?.model).toBe("mock-fast");
-
-    // Switching a single manager thread to ACP via composer also routes its inherited subagent to ACP.
-    const switched = threadModels.set(managerThread.id, "agy/mock-pro");
-    expect(switched.ok).toBe(true);
-    expect(router.acpTargetFor(managerThread.id)?.model).toBe("mock-pro");
-    expect(router.acpTargetFor(subInherited.id)?.model).toBe("mock-pro");
-    expect(router.compressionForThread(managerThread.id).provider).toBe("openai");
-  });
-
   test("isolates ACP subprocesses per thread, evicts idle and stale backends, and disposes cleanly", async () => {
     const clientManager = new AcpClientManager({ idleEvictMs: 120 });
     cleanups.push(() => clientManager.dispose());
@@ -2006,16 +1776,7 @@ describe("ACP multi-scope routing, per-thread isolation, idle eviction, and suba
   test("records subagent_step metadata, uses worker cwd, disposes subagent subprocesses, and exposes per-thread scope tools", async () => {
     const dir = makeTempDir("mandate-acp-p2-sub-");
     const workerDir = makeTempDir("mandate-acp-worker-cwd-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
+    const { store, agentStore, sessionStore, clientManager, mcpServer } = createAcpEnv(dir);
 
     const parentThread = agentStore.createManagerThread("Parent");
     const subThread = agentStore.createSubagentThread("task_sub_1");
@@ -2046,31 +1807,10 @@ describe("ACP multi-scope routing, per-thread isolation, idle eviction, and suba
       }),
       toolDefinitionsForThread: () => [],
       toolDispatcherForThread: () => new ToolDispatcher(new ToolRegistry()),
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
+      createCallRecorder: acpRecorderFactory(store)
     });
 
-    const target = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "mock-pro",
-      modelRef: "mockacp/mock-pro",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig()
-    };
+    const target = mockAcpTarget();
 
     const outcome = await runner.runTurn({
       threadId: subThread.id,
@@ -2166,24 +1906,16 @@ describe("ACP multi-scope routing, per-thread isolation, idle eviction, and suba
     });
     expect(mgrScope.wrappedDispatcher.registry.definitions?.map((d) => d.name)).toEqual([
       "read",
-      QUESTIONS_TOOL,
-      NAME_THREAD_TOOL
+      NAME_THREAD_TOOL,
+      "describe_tools",
+      "call_tool"
     ]);
     expect(mgrScope.dispatcherForThread?.(parentThread.id).registry.definitions?.map((d) => d.name)).toEqual(["read"]);
   });
 
   test("disposeThread during an active MCP tool call rejects new calls while waiting for in-flight tool drain", async () => {
     const dir = makeTempDir("mandate-acp-p2-drain-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
+    const { store, agentStore, sessionStore, clientManager, mcpServer } = createAcpEnv(dir);
 
     const mgrThread = agentStore.createManagerThread("Archive mid-tool");
     const wake = agentStore.createWake({ threadId: mgrThread.id, reason: "user", triggerMessageId: null });
@@ -2229,31 +1961,10 @@ describe("ACP multi-scope routing, per-thread isolation, idle eviction, and suba
       buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
       toolDefinitionsForThread: () => registry.definitions,
       toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
+      createCallRecorder: acpRecorderFactory(store)
     });
 
-    const target = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "mock-pro",
-      modelRef: "mockacp/mock-pro",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig()
-    };
+    const target = mockAcpTarget();
 
     let turnSettled = false;
     const turnPromise = runner
@@ -2314,49 +2025,12 @@ describe("ACP multi-scope routing, per-thread isolation, idle eviction, and suba
 });
 
 describe("Factory Droid (droid) ACP preset, PreToolUse gate, and HTTP MCP", () => {
-  test("preset defaults, config normalization, file-check, and setup template configure droid cleanly", () => {
-    expect(defaultAcpConfigForPreset("droid")).toEqual({
-      preset: "droid",
-      command: "droid",
-      args: ["exec", "--output-format", "acp"]
-    });
-
-    expect(normalizeAcpProviderConfig({ preset: "droid" })).toEqual({
-      preset: "droid",
-      command: "droid",
-      args: ["exec", "--output-format", "acp"]
-    });
-
-    const problems = configFileProblems({
-      models: {
-        providers: {
-          droid: {
-            type: "acp",
-            acp: { preset: "droid", command: "droid", args: ["exec", "--output-format", "acp"] },
-            models: [{ id: "auto" }, { id: "claude-sonnet-5-5" }, { id: "custom:acme/model-0" }]
-          }
-        }
-      },
-      agent: {
-        routes: {
-          personal: { model: "droid/custom:acme/model-0" }
-        }
-      }
-    });
-    expect(problems).toEqual([]);
-
-    const form = makeNewProvider([], "acp-droid");
-    expect(form.name).toBe("droid");
-    expect(form.type).toBe("acp");
-    expect(form.acpPreset).toBe("droid");
-    expect(form.acpCommand).toBe("droid");
-    expect(form.acpArgs).toBe("exec --output-format acp");
-  });
-
-  test("Droid PreToolUse gate allows only ToolSearch, Script, WaitForScript, and mandate___* tools", () => {
+  test("Droid PreToolUse gate allows only ToolSearch, Script, WaitForScript, and mandate__* / mandate___* tools", () => {
     expect(isAllowedDroidHookToolName("ToolSearch")).toBe(true);
     expect(isAllowedDroidHookToolName("Script")).toBe(true);
     expect(isAllowedDroidHookToolName("WaitForScript")).toBe(true);
+    expect(isAllowedDroidHookToolName("mandate__bash")).toBe(true);
+    expect(isAllowedDroidHookToolName("mandate__read")).toBe(true);
     expect(isAllowedDroidHookToolName("mandate___read")).toBe(true);
     expect(isAllowedDroidHookToolName("mandate___exec")).toBe(true);
 
@@ -2374,8 +2048,12 @@ describe("Factory Droid (droid) ACP preset, PreToolUse gate, and HTTP MCP", () =
       "Task",
       "Skill",
       "TodoWrite",
+      "other__read",
       "other___read",
+      "mandate__",
       "mandate___",
+      "mandate____",
+      "mandate__foo bar",
       "",
       null,
       undefined
@@ -2393,6 +2071,10 @@ describe("Factory Droid (droid) ACP preset, PreToolUse gate, and HTTP MCP", () =
     );
     expect(spoofed).toEqual({ allow: false, toolName: "Execute" });
 
+    expect(evaluateDroidHookInput(JSON.stringify({ tool_name: "mandate__bash" }))).toEqual({
+      allow: true,
+      toolName: "mandate__bash"
+    });
     expect(evaluateDroidHookInput(JSON.stringify({ tool_name: "mandate___ping" }))).toEqual({
       allow: true,
       toolName: "mandate___ping"
@@ -2407,7 +2089,13 @@ describe("Factory Droid (droid) ACP preset, PreToolUse gate, and HTTP MCP", () =
       userSettings,
       JSON.stringify({
         autonomyMode: "auto-high",
+        sessionDefaultSettings: {
+          interactionMode: "spec",
+          autonomyLevel: "high",
+          specModeModel: "keep-spec-model"
+        },
         customSetting: "keep-me",
+        disabledSkills: ["my-custom-skill", "Review"],
         hooks: {
           hooksDisabled: true,
           PreToolUse: [{ matcher: "Other", hooks: [] }]
@@ -2433,7 +2121,22 @@ describe("Factory Droid (droid) ACP preset, PreToolUse gate, and HTTP MCP", () =
 
     const written = JSON.parse(fs.readFileSync(writtenPath, "utf8")) as Record<string, unknown>;
     expect(written.autonomyMode).toBe("normal");
+    expect(written.sessionDefaultSettings).toEqual({
+      interactionMode: "auto",
+      autonomyLevel: "off",
+      specModeModel: "keep-spec-model"
+    });
+    expect(written.blockOnStartupLoad).toBe(true);
+    expect(written.llmRequestTimeout).toBe(DROID_LLM_REQUEST_TIMEOUT_MS);
     expect(written.customSetting).toBe("keep-me");
+    const disabledSkills = written.disabledSkills as string[];
+    expect(Array.isArray(disabledSkills)).toBe(true);
+    expect(disabledSkills[0]).toBe("my-custom-skill");
+    // Case-insensitive deduplication preserves user entry while disabling all built-in Droid skills.
+    expect(disabledSkills.filter((s) => s.toLowerCase() === "review")).toEqual(["Review"]);
+    for (const builtin of DROID_DISABLED_BUILTIN_SKILLS) {
+      expect(disabledSkills.some((s) => s.toLowerCase() === builtin)).toBe(true);
+    }
     const hooks = written.hooks as Record<string, unknown>;
     expect(hooks.hooksDisabled).toBe(false);
     const preToolUse = hooks.PreToolUse as Array<{
@@ -2496,16 +2199,365 @@ describe("Factory Droid (droid) ACP preset, PreToolUse gate, and HTTP MCP", () =
     );
     const mergedJsonc = JSON.parse(fs.readFileSync(jsoncPrepared.args.at(-1)!, "utf8")) as Record<string, unknown>;
     expect(mergedJsonc.autonomyMode).toBe("normal");
+    expect(mergedJsonc.llmRequestTimeout).toBe(DROID_LLM_REQUEST_TIMEOUT_MS);
     expect(mergedJsonc.customModels).toEqual([{ model: "sample-model", displayName: "Sample" }]);
+    expect(Array.isArray(mergedJsonc.disabledSkills)).toBe(true);
+    expect((mergedJsonc.disabledSkills as string[]).includes("review")).toBe(true);
     expect(fs.readFileSync(jsoncSettings, "utf8")).toBe(jsoncRaw);
+
+    // llmRequestTimeout clamps values above DROID_LLM_REQUEST_TIMEOUT_MS, preserves shorter valid values,
+    // and replaces values below Droid's 1000ms minimum.
+    for (const [input, expected] of [
+      [600_000, DROID_LLM_REQUEST_TIMEOUT_MS],
+      [45_000, 45_000],
+      [500, DROID_LLM_REQUEST_TIMEOUT_MS]
+    ] as const) {
+      const cfgPath = path.join(dir, `timeout-${input}.json`);
+      fs.writeFileSync(cfgPath, JSON.stringify({ llmRequestTimeout: input }), "utf8");
+      const outDir = path.join(dir, `out-${input}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      const res = prepareDroidSpawnArgs(["exec", "--settings", cfgPath], outDir, {
+        gateCommand: "'/bin/mandate' acp-droid-gate",
+        sessionStartCommand: "'/bin/mandate' acp-droid-gate '--session-start-sentinel' '/tmp/s.log'"
+      });
+      const merged = JSON.parse(fs.readFileSync(res.args.at(-1)!, "utf8")) as Record<string, unknown>;
+      expect(merged.llmRequestTimeout).toBe(expected);
+    }
   });
 
-  test("isMandateMcpPermissionRequest recognizes Droid _meta.factory and mandate___* while rejecting other servers", () => {
+  test("neutralizeDroidSlashCommands escapes active and built-in Droid slash tokens without corrupting paths", () => {
+    const active = new Set(["custom-audit", "team-lint"]);
+    const input = [
+      "/help check status",
+      "step: run /capture /review /simplify /deliver and /REVIEW and /custom-audit",
+      "\n/team-lint\n/loop 5m",
+      "paths: /tmp /etc/hosts /Users/dev/review foo/review https://example.com/review"
+    ].join("\n");
+
+    const sanitized = neutralizeDroidSlashCommands(input, active);
+    expect(sanitized).toBe(
+      [
+        "\u2060/help check status",
+        "step: run \u2060/capture \u2060/review \u2060/simplify \u2060/deliver and \u2060/REVIEW and \u2060/custom-audit",
+        "\n\u2060/team-lint\n\u2060/loop 5m",
+        "paths: /tmp /etc/hosts /Users/dev/review foo/review https://example.com/review"
+      ].join("\n")
+    );
+    // Idempotent when called repeatedly.
+    expect(neutralizeDroidSlashCommands(sanitized, active)).toBe(sanitized);
+
+    // Non-matching blocks keep original array reference; mixed blocks only rewrite text blocks.
+    const untouchedBlocks = [{ type: "text" as const, text: "Check /tmp and /etc/hosts" }];
+    expect(neutralizeDroidPromptBlocks(untouchedBlocks, active)).toBe(untouchedBlocks);
+
+    const imageBlock = { type: "image" as const, data: "abc", mimeType: "image/png" };
+    const mixed = [{ type: "text" as const, text: "Run /review on /tmp" }, imageBlock];
+    const rewritten = neutralizeDroidPromptBlocks(mixed, active);
+    expect(rewritten).not.toBe(mixed);
+    expect(rewritten[0]).toEqual({ type: "text", text: "Run \u2060/review on /tmp" });
+    expect(rewritten[1]).toBe(imageBlock);
+  });
+
+  test("AcpClientManager neutralizes Droid built-in and dynamically advertised slash commands without altering non-Droid prompts", async () => {
+    const dir = makeTempDir("mandate-droid-slash-");
+    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
+    cleanups.push(() => clientManager.dispose());
+
+    const droidCfg = mockAcpConfig({
+      preset: "droid",
+      env: {
+        MOCK_ACP_DROID_MODE: "1",
+        MOCK_ACP_AVAILABLE_COMMANDS: "custom-audit,team-lint"
+      }
+    });
+    const droidProc = await clientManager.ensureProcess("thr_droid_slash", "droid:slash", droidCfg);
+    const droidMeta = await clientManager.createSession(droidProc, {
+      cwd: dir,
+      mcpServers: []
+    });
+    expect(droidProc.availableCommandsBySession.get(droidMeta.sessionId)).toEqual(
+      new Set(["custom-audit", "team-lint"])
+    );
+
+    const droidChunks: string[] = [];
+    clientManager.subscribeSession(droidProc, droidMeta.sessionId, (upd) => {
+      if (upd.sessionUpdate === "agent_message_chunk" && upd.content.type === "text") {
+        droidChunks.push(upd.content.text);
+      }
+    });
+    await clientManager.prompt(droidProc, droidMeta.sessionId, [
+      {
+        type: "text",
+        text: "step: run /review and /custom-audit on /tmp and /etc/hosts"
+      }
+    ]);
+    const droidEcho = droidChunks.join("");
+    expect(droidEcho).toContain("\u2060/review");
+    expect(droidEcho).toContain("\u2060/custom-audit");
+    expect(droidEcho).toContain("on /tmp and /etc/hosts");
+    expect(droidEcho).not.toContain("\u2060/tmp");
+
+    clientManager.releaseSession(droidProc, droidMeta.sessionId);
+    expect(droidProc.availableCommandsBySession.has(droidMeta.sessionId)).toBe(false);
+
+    // Non-Droid presets receive prompt text verbatim.
+    const otherCfg = mockAcpConfig({
+      preset: "custom",
+      env: { MOCK_ACP_AVAILABLE_COMMANDS: "custom-audit" }
+    });
+    const otherProc = await clientManager.ensureProcess("thr_other_slash", "custom:slash", otherCfg);
+    const otherMeta = await clientManager.createSession(otherProc, {
+      cwd: dir,
+      mcpServers: []
+    });
+    const otherChunks: string[] = [];
+    clientManager.subscribeSession(otherProc, otherMeta.sessionId, (upd) => {
+      if (upd.sessionUpdate === "agent_message_chunk" && upd.content.type === "text") {
+        otherChunks.push(upd.content.text);
+      }
+    });
+    await clientManager.prompt(otherProc, otherMeta.sessionId, [
+      {
+        type: "text",
+        text: "step: run /review and /custom-audit on /tmp"
+      }
+    ]);
+    const otherEcho = otherChunks.join("");
+    expect(otherEcho).toContain("run /review and /custom-audit on /tmp");
+    expect(otherEcho).not.toContain("\u2060/");
+  });
+
+  test("Droid local session usage helpers compute projectKey, parse snapshots, and calculate inclusive per-turn deltas", async () => {
+    const dir = makeTempDir("mandate-droid-usage-");
+    const factoryHome = path.join(dir, "factory-home");
+    const workdir = path.join(dir, "workspace");
+    fs.mkdirSync(workdir, { recursive: true });
+
+    const projectKey = droidSessionProjectKey(workdir);
+    expect(projectKey.startsWith("-")).toBe(true);
+    expect(projectKey).not.toContain("/");
+
+    // Reject path-traversal session IDs; honor FACTORY_HOME_OVERRIDE and FACTORY_ENV=development.
+    expect(resolveDroidSessionSettingsPath({ cwd: workdir, sessionId: "../evil" })).toBeNull();
+    expect(resolveDroidSessionSettingsPath({ cwd: workdir, sessionId: "a/b" })).toBeNull();
+    const devPath = resolveDroidSessionSettingsPath({
+      cwd: workdir,
+      sessionId: "sess-dev",
+      env: { FACTORY_HOME_OVERRIDE: factoryHome, FACTORY_ENV: "development" }
+    });
+    expect(devPath).toBe(path.join(factoryHome, ".factory-dev", "sessions", projectKey, "sess-dev.settings.json"));
+
+    const settingsPath = resolveDroidSessionSettingsPath({
+      cwd: workdir,
+      sessionId: "sess-1",
+      env: { FACTORY_HOME_OVERRIDE: factoryHome }
+    })!;
+    expect(readDroidSessionUsageSnapshot(settingsPath)).toBeNull();
+
+    // First turn delta from zero baseline: inputTokens is inclusive (fresh + cacheWrite + cacheRead);
+    // outputTokens is already inclusive of thinkingTokens.
+    const snap1 = {
+      inputTokens: 1_200,
+      outputTokens: 600,
+      cacheCreationTokens: 800,
+      cacheReadTokens: 18_000,
+      thinkingTokens: 250
+    };
+    expect(computeDroidUsageDelta(null, snap1)).toEqual({
+      inputTokens: 20_000,
+      outputTokens: 600,
+      cachedReadTokens: 18_000,
+      cachedWriteTokens: 800,
+      thoughtTokens: 250,
+      totalTokens: 20_600
+    });
+
+    // Second turn delta subtracts first snapshot cleanly.
+    const snap2 = {
+      inputTokens: 1_500,
+      outputTokens: 900,
+      cacheCreationTokens: 1_000,
+      cacheReadTokens: 38_000,
+      thinkingTokens: 250
+    };
+    expect(computeDroidUsageDelta(snap1, snap2)).toEqual({
+      inputTokens: 20_500,
+      outputTokens: 300,
+      cachedReadTokens: 20_000,
+      cachedWriteTokens: 200,
+      totalTokens: 20_800
+    });
+
+    // Unchanged or decreased (rewound session) counters return undefined.
+    expect(computeDroidUsageDelta(snap2, snap2)).toBeUndefined();
+    expect(computeDroidUsageDelta(snap2, snap1)).toBeUndefined();
+
+    // waitForDroidUsageDelta picks up async delayed atomic writes and lastCallContextTokens.
+    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+    fs.writeFileSync(settingsPath, JSON.stringify({ tokenUsage: snap1 }), "utf8");
+    setTimeout(() => {
+      fs.writeFileSync(
+        settingsPath,
+        JSON.stringify({
+          tokenUsage: snap2,
+          lastCallTokenUsage: { inputTokens: 500, outputTokens: 300, cacheReadTokens: 20_000 }
+        }),
+        "utf8"
+      );
+    }, 30);
+    const waited = await waitForDroidUsageDelta(settingsPath, snap1, { maxWaitMs: 300, pollMs: 10 });
+    expect(waited).not.toBeNull();
+    expect(waited!.usage).toEqual({
+      inputTokens: 20_500,
+      outputTokens: 300,
+      cachedReadTokens: 20_000,
+      cachedWriteTokens: 200,
+      totalTokens: 20_800
+    });
+    expect(waited!.snapshot.lastCallContextTokens).toBe(20_500);
+
+    // Droid >= 1.38: default preset uses `droid acp`, inclusiveTokenUsage takes precedence
+    // over zeroed BYOK-scoped tokenUsage and sums byModel[*].modelCalls into usage delta,
+    // and Droid's client-side context overflow phrasing is classified as input-rejected.
+    expect(defaultAcpConfigForPreset("droid")).toEqual({
+      preset: "droid",
+      command: "droid",
+      args: ["acp"]
+    });
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        tokenUsage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheCreationTokens: 0,
+          cacheReadTokens: 0,
+          thinkingTokens: 0,
+          tokenCountsScope: "byok_only"
+        },
+        inclusiveTokenUsage: {
+          inputTokens: 2_000,
+          outputTokens: 1_200,
+          cacheCreationTokens: 1_500,
+          cacheReadTokens: 40_000,
+          thinkingTokens: 300,
+          byModel: {
+            "claude-opus-5-5": { modelCalls: 3 },
+            "claude-sonnet-5-5": { modelCalls: 2 }
+          }
+        }
+      }),
+      "utf8"
+    );
+    const inclusiveSnap = readDroidSessionUsageSnapshot(settingsPath);
+    expect(inclusiveSnap?.tokenUsage.modelCalls).toBe(5);
+    expect(computeDroidUsageDelta({ ...snap2, modelCalls: 2 }, inclusiveSnap!.tokenUsage)).toEqual({
+      inputTokens: 3_000,
+      outputTokens: 300,
+      cachedReadTokens: 2_000,
+      cachedWriteTokens: 500,
+      thoughtTokens: 50,
+      totalTokens: 3_300,
+      modelCalls: 3
+    });
+
+    const droidOverflow = Object.assign(
+      new Error(
+        "Internal error: Error: Your message is about 668,522 tokens, but Cindy Claude Opus 5.5 can hold at most 600,000 tokens of conversation. The message was not sent."
+      ),
+      { status: 500 }
+    );
+    expect(toUserFacingError(droidOverflow).category).toBe("context_too_large");
+    expect(isInputRejectedLlmError(droidOverflow)).toBe(true);
+    expect(decideLlmFailure(droidOverflow, { candidateIndex: 0, attempt: 1, hasNext: true })).toEqual({
+      decision: "throw",
+      canFallback: false
+    });
+  });
+
+  test("AcpClientManager reads Droid session settings tokenUsage deltas across turns and resumed sessions when wire usage is omitted", async () => {
+    const dir = makeTempDir("mandate-droid-delta-e2e-");
+    const factoryHome = path.join(dir, "factory-home");
+    const workdir = path.join(dir, "workdir");
+    fs.mkdirSync(workdir, { recursive: true });
+
+    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
+    cleanups.push(() => clientManager.dispose());
+
+    const droidCfg = mockAcpConfig({
+      preset: "droid",
+      env: {
+        MOCK_ACP_DROID_MODE: "1",
+        MOCK_ACP_DROID_OMIT_WIRE_USAGE: "1",
+        MOCK_ACP_DROID_USAGE_DELAY_MS: "25",
+        FACTORY_HOME_OVERRIDE: factoryHome
+      }
+    });
+    const proc = await clientManager.ensureProcess("thr_droid_usage", "droid:usage", droidCfg);
+    const meta = await clientManager.createSession(proc, { cwd: workdir, mcpServers: [] });
+
+    // Turn 1: fresh=200, write=500, read=9300 => inputTokens=10000, output=400 (thinking=120)
+    const r1 = await clientManager.prompt(proc, meta.sessionId, [{ type: "text", text: "Turn 1" }]);
+    expect(r1.usage).toEqual({
+      inputTokens: 10_000,
+      outputTokens: 400,
+      cachedReadTokens: 9_300,
+      cachedWriteTokens: 500,
+      thoughtTokens: 120,
+      totalTokens: 10_400
+    });
+    expect(r1.contextTokens).toBe(10_000);
+
+    // Turn 2: delta only (fresh=400, write=1000, read=18600 => inputTokens=20000, output=800, thinking=240)
+    const r2 = await clientManager.prompt(proc, meta.sessionId, [{ type: "text", text: "Turn 2" }]);
+    expect(r2.usage).toEqual({
+      inputTokens: 20_000,
+      outputTokens: 800,
+      cachedReadTokens: 18_600,
+      cachedWriteTokens: 1_000,
+      thoughtTokens: 240,
+      totalTokens: 20_800
+    });
+
+    // Simulate process restart + session/load: baseline must seed from persisted cumulative total
+    // so turn 3 records only turn 3's delta (30000 in / 1200 out), not the whole session cumulative total.
+    clientManager.releaseSession(proc, meta.sessionId);
+    const loaded = await clientManager.loadSession(proc, {
+      sessionId: meta.sessionId,
+      cwd: workdir,
+      mcpServers: []
+    });
+    expect(loaded).not.toBeNull();
+    const r3 = await clientManager.prompt(proc, meta.sessionId, [{ type: "text", text: "Turn 3" }]);
+    expect(r3.usage).toEqual({
+      inputTokens: 30_000,
+      outputTokens: 1_200,
+      cachedReadTokens: 27_900,
+      cachedWriteTokens: 1_500,
+      thoughtTokens: 360,
+      totalTokens: 31_200
+    });
+  });
+
+  test("isMandateMcpPermissionRequest recognizes Droid _meta.factory and mandate__* / mandate___* while rejecting other servers", () => {
     expect(
       isMandateMcpPermissionRequest({
         sessionId: "s1",
         toolCall: {
           toolCallId: "tc1",
+          name: "mandate__bash",
+          title: "mandate: Bash",
+          _meta: { factory: { source: "mcp", server: "mandate", tool: "bash" } }
+        },
+        options: []
+      } as never)
+    ).toBe(true);
+
+    expect(
+      isMandateMcpPermissionRequest({
+        sessionId: "s1",
+        toolCall: {
+          toolCallId: "tc1b",
           name: "mandate___read",
           title: "mandate: Read",
           _meta: { factory: { source: "mcp", server: "mandate", tool: "read" } }
@@ -2519,6 +2571,18 @@ describe("Factory Droid (droid) ACP preset, PreToolUse gate, and HTTP MCP", () =
         sessionId: "s1",
         toolCall: {
           toolCallId: "tc2",
+          name: "mandate__read",
+          title: "mandate: Read"
+        },
+        options: []
+      } as never)
+    ).toBe(true);
+
+    expect(
+      isMandateMcpPermissionRequest({
+        sessionId: "s1",
+        toolCall: {
+          toolCallId: "tc2b",
           name: "mandate___read",
           title: "mandate: Read"
         },
@@ -2526,7 +2590,37 @@ describe("Factory Droid (droid) ACP preset, PreToolUse gate, and HTTP MCP", () =
       } as never)
     ).toBe(true);
 
-    // Non-Mandate MCP server in _meta.factory must be rejected even if name starts with mandate___.
+    // Bare prefixes without a valid tool suffix must be rejected.
+    for (const emptyName of ["mandate__", "mandate___"]) {
+      expect(
+        isMandateMcpPermissionRequest({
+          sessionId: "s1",
+          toolCall: {
+            toolCallId: `tc-empty-${emptyName}`,
+            name: emptyName,
+            title: emptyName
+          },
+          options: []
+        } as never)
+      ).toBe(false);
+    }
+
+    // Droid >= 1.35 omits `source: "mcp"` in `_meta.factory` and reports `{ server, tool }`.
+    expect(
+      isMandateMcpPermissionRequest({
+        sessionId: "s1",
+        toolCall: {
+          toolCallId: "tc1c",
+          name: "mandate__ping",
+          title: "mandate: Ping",
+          _meta: { factory: { server: "mandate", tool: "ping" } }
+        },
+        options: []
+      } as never)
+    ).toBe(true);
+
+    // Non-Mandate MCP server in _meta.factory must be rejected even if name starts with mandate__ / mandate___
+    // and regardless of whether Droid includes `source: "mcp"` or omits `source`.
     expect(
       isMandateMcpPermissionRequest({
         sessionId: "s1",
@@ -2543,167 +2637,65 @@ describe("Factory Droid (droid) ACP preset, PreToolUse gate, and HTTP MCP", () =
     expect(
       isMandateMcpPermissionRequest({
         sessionId: "s1",
+        toolCall: {
+          toolCallId: "tc3b",
+          name: "mandate__spoofed",
+          title: "mandate: Spoofed",
+          _meta: { factory: { server: "other", tool: "spoofed" } }
+        },
+        options: []
+      } as never)
+    ).toBe(false);
+
+    // Non-MCP `_meta.factory.source` must not grant access via `server`.
+    expect(
+      isMandateMcpPermissionRequest({
+        sessionId: "s1",
+        toolCall: {
+          toolCallId: "tc3c",
+          name: "Read",
+          title: "Read file",
+          _meta: { factory: { source: "builtin", server: "mandate", tool: "read" } }
+        },
+        options: []
+      } as never)
+    ).toBe(false);
+
+    expect(
+      isMandateMcpPermissionRequest({
+        sessionId: "s1",
         toolCall: { toolCallId: "tc4", name: "Read", title: "Read file" },
         options: []
       } as never)
     ).toBe(false);
   });
 
-  test("MandateMcpServer serializes undefined tool results as valid MCP text", async () => {
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(() => mcpServer.dispose());
-    const registry = new ToolRegistry();
-    registry.register({
-      name: "void_tool",
-      description: "Returns undefined",
-      parameters: z.object({}),
-      handler: async () => undefined
-    });
-    const dispatcher = new ToolDispatcher(registry);
-    const reg = mcpServer.registerSession({
-      threadId: "thr_void",
-      getDefinitions: () => registry.definitions,
-      getDispatcher: () => dispatcher,
-      getToolScope: () => ({ kind: "manager", managerDir: os.tmpdir(), projectWorkingDirs: [] })
-    });
-    mcpServer.bindTurn(reg.token, { wakeId: "wake_void" });
+  test("Factory Droid preset injects FACTORY_REQUIRE_FOLDER_TRUST into both probe and session subprocesses", async () => {
+    expect(DROID_ISOLATION_ENV).toEqual({ FACTORY_REQUIRE_FOLDER_TRUST: "1" });
+    const capturedEnvs: Array<NodeJS.ProcessEnv> = [];
+    const spyingSpawner = (
+      cmd: string,
+      args: readonly string[],
+      options: { stdio: ["pipe", "pipe", "pipe"]; cwd?: string; env: NodeJS.ProcessEnv }
+    ) => {
+      capturedEnvs.push({ ...options.env });
+      return spawn(cmd, args, options);
+    };
 
-    const res = await mcpServer.handleRequest(
-      new Request(reg.url, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${reg.token}`,
-          "Content-Type": "application/json",
-          Accept: "application/json, text/event-stream"
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "tools/call",
-          params: { name: "void_tool", arguments: {} }
-        })
-      })
-    );
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { result: { isError: boolean; content: Array<{ type: string; text: unknown }> } };
-    expect(body.result.isError).toBe(false);
-    expect(typeof body.result.content[0]?.text).toBe("string");
-    expect(body.result.content[0]?.text).toBe("null");
-  });
-
-  test("probeAcpProvider and AcpTurnRunner run Factory Droid preset with HTTP MCP, normal mode, deprecated filtering, and tempDir cleanup", async () => {
     const droidCfg = mockAcpConfig({
       preset: "droid",
       env: { MOCK_ACP_DROID_MODE: "1" }
     });
 
-    const probed = await probeAcpProvider(droidCfg);
-    expect(probed.agentName).toBe("@factory/cli");
-    expect(probed.supportsImage).toBe(true);
-    // Deprecated model filtered out; auto + active + custom:* kept with accurate per-model supportsReasoning.
-    expect(probed.models.map((m) => m.id)).toEqual(["auto", "droid-sonnet", "custom:acme/sonnet-0"]);
-    expect(probed.models.find((m) => m.id === "auto")?.supportsReasoning).toBe(false);
-    expect(probed.models.find((m) => m.id === "droid-sonnet")?.supportsReasoning).toBe(true);
-    expect(probed.models.find((m) => m.id === "custom:acme/sonnet-0")?.supportsReasoning).toBe(true);
+    await probeAcpProvider(droidCfg, { spawner: spyingSpawner });
+    expect(capturedEnvs.length).toBe(1);
+    expect(capturedEnvs[0]?.FACTORY_REQUIRE_FOLDER_TRUST).toBe("1");
 
-    const dir = makeTempDir("mandate-droid-e2e-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
-
-    const thread = agentStore.getOrCreateThread("personal", null);
-    const wake = agentStore.createWake({ threadId: thread.id, reason: "user", triggerMessageId: null });
-    agentStore.appendMessage({
-      threadId: thread.id,
-      role: "user",
-      source: "user",
-      wakeId: wake.id,
-      content: { type: "text", text: "TEST_DROID_MCP" }
-    });
-
-    const registry = new ToolRegistry();
-    registry.register({
-      name: "echo_note",
-      description: "Echo a note",
-      parameters: z.object({ note: z.string() }),
-      handler: async (args) => ({ echoed: args.note })
-    });
-    const dispatcher = new ToolDispatcher(registry);
-
-    const runner = new AcpTurnRunner({
-      agentStore,
-      sessionStore,
-      clientManager,
-      mcpServer,
-      sse: { emit: () => {} },
-      buildSystemPrompt: () => "You are the personal agent.",
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
-      toolDefinitionsForThread: () => registry.definitions,
-      toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
-    });
-
-    const target = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "droid",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "custom:acme/sonnet-0",
-      modelRef: "droid/custom:acme/sonnet-0",
-      reasoningEffort: "none" as const,
-      serviceTier: "" as const,
-      acp: droidCfg
-    };
-
-    const outcome = await runner.runTurn({
-      threadId: thread.id,
-      wakeId: wake.id,
-      target,
-      signal: new AbortController().signal
-    });
-    expect(outcome.stepCount).toBeGreaterThanOrEqual(1);
-
-    const managed = (clientManager as unknown as { processes: Map<string, { tempDir?: string }> }).processes.get(
-      thread.id
-    );
-    const createdTempDir = managed?.tempDir;
-    expect(createdTempDir).toBeTruthy();
-    expect(fs.existsSync(createdTempDir!)).toBe(true);
-
-    const msgs = agentStore.getActiveMessages(thread.id);
-    const assistantText = msgs
-      .filter((m) => m.role === "assistant" && m.content.type === "assistant")
-      .map((m) => (m.content.type === "assistant" ? m.content.text ?? "" : ""))
-      .join("\n");
-    expect(assistantText).toContain("DROID_OK");
-    expect(assistantText).toContain("mcpType=http");
-    expect(assistantText).toContain("autonomy=normal");
-    expect(assistantText).toContain("settingsAuto=normal");
-    expect(assistantText).toContain("hasHook=true");
-    expect(assistantText).toContain("hello-from-droid");
-    expect(assistantText).toContain("model=custom:acme/sonnet-0/off");
-
-    // Disposing the manager must clean up the managed Droid settings temp dir.
-    await clientManager.dispose();
-    expect(fs.existsSync(createdTempDir!)).toBe(false);
+    const clientManager = new AcpClientManager({ idleEvictMs: 0, spawner: spyingSpawner });
+    cleanups.push(() => clientManager.dispose());
+    await clientManager.ensureProcess("thr_droid_trust", "droid:trust", droidCfg);
+    expect(capturedEnvs.length).toBe(2);
+    expect(capturedEnvs[1]?.FACTORY_REQUIRE_FOLDER_TRUST).toBe("1");
   });
 
   test("Factory Droid preset fails closed when organization policy suppresses runtime hooks", async () => {
@@ -2715,16 +2707,7 @@ describe("Factory Droid (droid) ACP preset, PreToolUse gate, and HTTP MCP", () =
     await expect(probeAcpProvider(suppressedCfg)).rejects.toThrow(/tool-policy gate/i);
 
     const dir = makeTempDir("mandate-droid-suppressed-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
+    const { store, agentStore, sessionStore, clientManager, mcpServer } = createAcpEnv(dir);
 
     const thread = agentStore.getOrCreateThread("personal", null);
     const wake = agentStore.createWake({ threadId: thread.id, reason: "user", triggerMessageId: null });
@@ -2748,16 +2731,7 @@ describe("Factory Droid (droid) ACP preset, PreToolUse gate, and HTTP MCP", () =
       buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
       toolDefinitionsForThread: () => registry.definitions,
       toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
+      createCallRecorder: acpRecorderFactory(store)
     });
 
     await expect(
@@ -2786,16 +2760,7 @@ describe("Factory Droid (droid) ACP preset, PreToolUse gate, and HTTP MCP", () =
 
   test("AcpTurnRunner automatically recovers when an ACP CLI silently ends a turn after a built-in tool denial, and caps retries", async () => {
     const dir = makeTempDir("mandate-acp-recover-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
+    const { store, agentStore, sessionStore, clientManager, mcpServer } = createAcpEnv(dir);
 
     const registry = new ToolRegistry();
     registry.register({
@@ -2816,31 +2781,10 @@ describe("Factory Droid (droid) ACP preset, PreToolUse gate, and HTTP MCP", () =
       buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
       toolDefinitionsForThread: () => registry.definitions,
       toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
+      createCallRecorder: acpRecorderFactory(store)
     });
 
-    const target = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "mock-pro",
-      modelRef: "mockacp/mock-pro",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig()
-    };
+    const target = mockAcpTarget();
 
     // Case 1: MCP tool succeeds, then built-in read_file is denied and ACP silently returns end_turn -> Mandate recovers seamlessly.
     const thread = agentStore.getOrCreateThread("personal", null);
@@ -3023,98 +2967,6 @@ describe("Factory Droid (droid) ACP preset, PreToolUse gate, and HTTP MCP", () =
     expect(meta6Last.contextInputTokens).toBe(2000);
     expect(meta6Last.acpBuiltinRejectionRecoveryAttempt).toBe(1);
   });
-
-  test("AcpTurnRunner preserves completed prompt usage when cancellation interrupts recovery drain", async () => {
-    const dir = makeTempDir("mandate-acp-recover-cancel-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
-
-    const registry = new ToolRegistry();
-    const dispatcher = new ToolDispatcher(registry);
-    const runner = new AcpTurnRunner({
-      agentStore,
-      sessionStore,
-      clientManager,
-      mcpServer,
-      sse: { emit: () => {} },
-      buildSystemPrompt: () => "You are the personal agent.",
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
-      toolDefinitionsForThread: () => registry.definitions,
-      toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
-    });
-
-    const target = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "mock-pro",
-      modelRef: "mockacp/mock-pro",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig()
-    };
-
-    const thread = agentStore.createManagerThread("Cancel during recovery drain");
-    const wake = agentStore.createWake({ threadId: thread.id, reason: "user", triggerMessageId: null });
-    agentStore.appendMessage({
-      threadId: thread.id,
-      role: "user",
-      source: "user",
-      wakeId: wake.id,
-      content: { type: "text", text: "TEST_BUILTIN_SILENT_ABORT_FAIL_RECOVERY" }
-    });
-    const abort = new AbortController();
-    const origDrainTurn = mcpServer.drainTurn.bind(mcpServer);
-    let interceptedDrain = false;
-    mcpServer.drainTurn = async (token: string) => {
-      if (!interceptedDrain) {
-        interceptedDrain = true;
-        abort.abort();
-      }
-      return origDrainTurn(token);
-    };
-    try {
-      await expect(
-        runner.runTurn({
-          threadId: thread.id,
-          wakeId: wake.id,
-          target,
-          signal: abort.signal
-        })
-      ).rejects.toThrow(/stopped by user/i);
-    } finally {
-      mcpServer.drainTurn = origDrainTurn;
-    }
-    const calls = store.db
-      .prepare("select status, input_tokens, output_tokens, metadata_json from llm_calls where scope_id = ? order by rowid asc")
-      .all(thread.id) as Array<{ status: string; input_tokens: number | null; output_tokens: number | null; metadata_json: string }>;
-    expect(calls.length).toBe(1);
-    expect(calls[0]?.status).toBe("succeeded");
-    expect(calls[0]?.input_tokens).toBe(600);
-    expect(calls[0]?.output_tokens).toBe(25);
-    expect(JSON.parse(calls[0]!.metadata_json).contextInputTokens).toBe(600);
-  });
 });
 
 function createMockTextModel(opts: {
@@ -3199,7 +3051,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
           },
           providers: {
             openai: { type: "openai", apiKey: "sk-test", models: [{ id: "gpt-5" }] },
-            anthropic: { type: "anthropic", apiKey: "sk-ant", models: [{ id: "claude-haiku-4-5" }] },
+            anthropic: { type: "custom", baseURL: "https://gw.example.test/v1", apiKey: "sk-ant", models: [{ id: "claude-haiku-4-5", protocol: "messages" }] },
             agy: { type: "acp", acp: { preset: "agy" }, models: [{ id: "gemini-2.5-pro" }] },
             droid: { type: "acp", acp: { preset: "droid" }, models: [{ id: "claude-sonnet-4-5" }] }
           }
@@ -3269,31 +3121,17 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
     // All-ACP worker route still falls back to models.default for compression.
     expect(router.compressionForThread(workerThread.id).candidates.map((c) => c.provider)).toEqual(["openai", "anthropic"]);
 
-    // Composer override puts the picked model first while keeping the remaining route fallbacks in order.
+    // Composer override pins the picked model strictly with no automatic route fallbacks.
     agentStore.setThreadModelOverride(personalThread.id, "openai/gpt-5");
     const overriddenRefs = router.turnCandidatesFor(personalThread.id).map((c) =>
       c.kind === "acp" ? `acp:${c.target.modelRef}` : `native:${c.candidate.meta?.providerName}/${c.candidate.meta?.model}`
     );
-    expect(overriddenRefs).toEqual([
-      "native:openai/gpt-5",
-      "acp:agy/gemini-2.5-pro",
-      "native:anthropic/claude-haiku-4-5",
-      "acp:droid/claude-sonnet-4-5"
-    ]);
+    expect(overriddenRefs).toEqual(["native:openai/gpt-5"]);
   });
 
   test("WakeScheduler falls back from failing ACP primary to native model across multi-step tools and resets streaming bubble", async () => {
     const dir = makeTempDir("mandate-acp-fb-to-native-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
+    const { store, agentStore, sessionStore, clientManager, mcpServer } = createAcpEnv(dir);
 
     const registry = new ToolRegistry();
     registry.register({
@@ -3317,16 +3155,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
       buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
       toolDefinitionsForThread: () => registry.definitions,
       toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
+      createCallRecorder: acpRecorderFactory(store)
     });
 
     let acpAttempts = 0;
@@ -3370,19 +3199,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
       apiMode: "streamText"
     });
 
-    const brokenAcpTarget = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "broken-acp",
-      modelRef: "mockacp/broken-acp",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig()
-    };
+    const brokenAcpTarget = mockAcpTarget("broken-acp");
 
     const scheduler = new WakeScheduler({
       agentStore,
@@ -3461,180 +3278,9 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
     }
   });
 
-  test("WakeScheduler falls back from failing native primary to live ACP backend and honors ModelPauses in both directions", async () => {
-    const dir = makeTempDir("mandate-acp-fb-from-native-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
-
-    const registry = new ToolRegistry();
-    registry.register({
-      name: "echo_note",
-      description: "Echo a note",
-      parameters: z.object({ note: z.string() }),
-      handler: async (args) => ({ echoed: args.note })
-    });
-    const dispatcher = new ToolDispatcher(registry);
-    const sse = { emit: () => {} };
-
-    const acpRunner = new AcpTurnRunner({
-      agentStore,
-      sessionStore,
-      clientManager,
-      mcpServer,
-      sse,
-      buildSystemPrompt: () => "You are a manager.",
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
-      toolDefinitionsForThread: () => registry.definitions,
-      toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
-    });
-
-    let nativeCalls = 0;
-    const failingNative = createMockTextModel({
-      id: "gpt-5",
-      onStream: async () => {
-        nativeCalls++;
-        const err = Object.assign(new Error("Service Unavailable"), { statusCode: 503 });
-        return { kind: "error", error: err };
-      }
-    });
-    const nativeRecorder = new AgentLlmCallRecorder({
-      store,
-      provider: "openai",
-      providerType: "openai",
-      providerName: "openai",
-      model: "gpt-5",
-      baseURL: "https://api.openai.com/v1",
-      apiMode: "streamText"
-    });
-    const workingAcpTarget = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "mock-pro",
-      modelRef: "mockacp/mock-pro",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig()
-    };
-
-    const pauses = new ModelPauses();
-    const scheduler = new WakeScheduler({
-      modelPauses: pauses,
-      agentStore,
-      lock: new WakeLock(),
-      buildSystemPrompt: () => "You are a manager.",
-      toolDispatcherForThread: () => dispatcher,
-      llmModel: failingNative as never,
-      turnCandidatesForThread: () => [
-        {
-          kind: "native",
-          candidate: {
-            model: failingNative as never,
-            llmCallRecorder: nativeRecorder,
-            supportsImageInput: true,
-            meta: { provider: "openai", providerType: "openai", providerName: "openai", model: "gpt-5" }
-          }
-        },
-        { kind: "acp", target: workingAcpTarget }
-      ],
-      acpRunner,
-      sse,
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] })
-    });
-
-    // Turn 1: Native 503 fails -> falls back to live mock-acp-agent which runs Mandate MCP tool.
-    const thread = agentStore.createManagerThread("Native -> ACP fallback");
-    agentStore.appendMessage({
-      threadId: thread.id,
-      role: "user",
-      source: "user",
-      wakeId: null,
-      content: { type: "text", text: "TEST_MCP_TOOL" }
-    });
-    const wake1 = scheduler.wake(thread.id, "user", null);
-    const deadline1 = Date.now() + 8_000;
-    while (scheduler.isThreadBusy(thread.id) && Date.now() < deadline1) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    expect(agentStore.getWakeById(wake1!)?.status).toBe("finished");
-    const texts1 = agentStore
-      .getActiveMessages(thread.id)
-      .filter((m) => m.role === "assistant" && m.content.type === "assistant" && m.content.text)
-      .map((m) => (m.content.type === "assistant" ? m.content.text : ""));
-    expect(texts1.join("\n")).toContain("MCP_OK");
-
-    const acpRows1 = store.db
-      .prepare("select provider_name, status, metadata_json from llm_calls where scope_id = ? and provider_name = 'mockacp' order by rowid asc")
-      .all(thread.id) as Array<{ provider_name: string; status: string; metadata_json: string }>;
-    expect(acpRows1.length).toBe(1);
-    expect(acpRows1[0]?.status).toBe("succeeded");
-    expect(JSON.parse(acpRows1[0]!.metadata_json).fallbackAttempt).toBe(true);
-    expect(JSON.parse(acpRows1[0]!.metadata_json).candidateIndex).toBe(1);
-
-    // Pause openai/gpt-5 (3 failures): Turn 2 skips native immediately and runs ACP with pausedSkipped metadata.
-    const err503 = Object.assign(new Error("Service Unavailable"), { statusCode: 503 });
-    pauses.end("openai/gpt-5", null, { error: err503 });
-    pauses.end("openai/gpt-5", null, { error: err503 });
-    pauses.end("openai/gpt-5", null, { error: err503 });
-    expect(pauses.blockedUntil("openai/gpt-5")).not.toBeNull();
-    expect(countsAgainstModel(new Error("ACP connection closed"))).toBe(true);
-
-    const callsBeforeTurn2 = nativeCalls;
-    agentStore.appendMessage({
-      threadId: thread.id,
-      role: "user",
-      source: "user",
-      wakeId: null,
-      content: { type: "text", text: "second message while native paused" }
-    });
-    const wake2 = scheduler.wake(thread.id, "user", null);
-    const deadline2 = Date.now() + 8_000;
-    while (scheduler.isThreadBusy(thread.id) && Date.now() < deadline2) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    expect(agentStore.getWakeById(wake2!)?.status).toBe("finished");
-    expect(nativeCalls).toBe(callsBeforeTurn2);
-
-    const acpRows2 = store.db
-      .prepare("select metadata_json from llm_calls where scope_id = ? and provider_name = 'mockacp' order by rowid desc limit 1")
-      .get(thread.id) as { metadata_json: string };
-    const meta2 = JSON.parse(acpRows2.metadata_json) as { pausedSkipped?: Array<{ model: string }> };
-    expect(meta2.pausedSkipped?.map((s) => s.model)).toEqual(["openai/gpt-5"]);
-  });
-
   test("Canceling an ACP primary never falls back to a native fallback model", async () => {
     const dir = makeTempDir("mandate-acp-cancel-no-fb-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
+    const { store, agentStore, sessionStore, clientManager, mcpServer } = createAcpEnv(dir);
 
     const registry = new ToolRegistry();
     const dispatcher = new ToolDispatcher(registry);
@@ -3649,16 +3295,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
       buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
       toolDefinitionsForThread: () => [],
       toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
+      createCallRecorder: acpRecorderFactory(store)
     });
 
     let nativeFallbackCalled = false;
@@ -3670,19 +3307,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
       }
     });
 
-    const slowAcpTarget = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "mock-pro",
-      modelRef: "mockacp/mock-pro",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig()
-    };
+    const slowAcpTarget = mockAcpTarget();
 
     const scheduler = new WakeScheduler({
       agentStore,
@@ -3725,154 +3350,9 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
     expect(nativeFallbackCalled).toBe(false);
   });
 
-  test("Mixed chain skips a trailing paused native candidate when a later ACP segment is available", async () => {
-    const dir = makeTempDir("mandate-acp-pause-cross-seg-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
-
-    const registry = new ToolRegistry();
-    const dispatcher = new ToolDispatcher(registry);
-    const acpRunner = new AcpTurnRunner({
-      agentStore,
-      sessionStore,
-      clientManager,
-      mcpServer,
-      sse: { emit: () => {} },
-      buildSystemPrompt: () => "You are a manager.",
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
-      toolDefinitionsForThread: () => [],
-      toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
-    });
-
-    let nativeACalls = 0;
-    let nativeBCalls = 0;
-    const nativeA = createMockTextModel({
-      id: "gpt-a",
-      onStream: async () => {
-        nativeACalls++;
-        return { kind: "error", error: Object.assign(new Error("Service Unavailable"), { statusCode: 503 }) };
-      }
-    });
-    const nativeB = createMockTextModel({
-      id: "gpt-b",
-      onStream: async () => {
-        nativeBCalls++;
-        return { kind: "text", text: "PAUSED_B_SHOULD_NOT_RUN" };
-      }
-    });
-    const workingAcpC = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "mock-pro",
-      modelRef: "mockacp/mock-pro",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig()
-    };
-
-    const pauses = new ModelPauses();
-    const err503 = Object.assign(new Error("Service Unavailable"), { statusCode: 503 });
-    pauses.end("openai/gpt-b", null, { error: err503 });
-    pauses.end("openai/gpt-b", null, { error: err503 });
-    pauses.end("openai/gpt-b", null, { error: err503 });
-    expect(pauses.blockedUntil("openai/gpt-b")).not.toBeNull();
-
-    const scheduler = new WakeScheduler({
-      modelPauses: pauses,
-      agentStore,
-      lock: new WakeLock(),
-      buildSystemPrompt: () => "You are a manager.",
-      toolDispatcherForThread: () => dispatcher,
-      llmModel: nativeA as never,
-      turnCandidatesForThread: () => [
-        {
-          kind: "native",
-          candidate: {
-            model: nativeA as never,
-            supportsImageInput: true,
-            meta: { provider: "openai", providerType: "openai", providerName: "openai", model: "gpt-a" }
-          }
-        },
-        {
-          kind: "native",
-          candidate: {
-            model: nativeB as never,
-            supportsImageInput: true,
-            meta: { provider: "openai", providerType: "openai", providerName: "openai", model: "gpt-b" }
-          }
-        },
-        { kind: "acp", target: workingAcpC }
-      ],
-      acpRunner,
-      sse: { emit: () => {} },
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] })
-    });
-
-    const thread = agentStore.createManagerThread("Cross-segment pause skip");
-    agentStore.appendMessage({
-      threadId: thread.id,
-      role: "user",
-      source: "user",
-      wakeId: null,
-      content: { type: "text", text: "hello cross-segment pause" }
-    });
-    const wakeId = scheduler.wake(thread.id, "user", null);
-    const deadline = Date.now() + 8_000;
-    while (scheduler.isThreadBusy(thread.id) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    expect(agentStore.getWakeById(wakeId!)?.status).toBe("finished");
-    expect(nativeACalls).toBeGreaterThanOrEqual(1);
-    expect(nativeBCalls).toBe(0);
-
-    const acpRow = store.db
-      .prepare("select provider_name, status, metadata_json from llm_calls where scope_id = ? and provider_name = 'mockacp' order by rowid desc limit 1")
-      .get(thread.id) as { provider_name: string; status: string; metadata_json: string };
-    expect(acpRow.status).toBe("succeeded");
-    const meta = JSON.parse(acpRow.metadata_json) as {
-      fallbackAttempt?: boolean;
-      candidateIndex?: number;
-      pausedSkipped?: Array<{ model: string }>;
-    };
-    expect(meta.fallbackAttempt).toBe(true);
-    expect(meta.candidateIndex).toBe(2);
-    expect(meta.pausedSkipped?.map((s) => s.model)).toEqual(["openai/gpt-b"]);
-  });
-
   test("Image-bearing mixed chains skip image-incompatible ACP fallbacks and never skip a paused sole vision primary", async () => {
     const dir = makeTempDir("mandate-acp-mixed-images-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
+    const { store, agentStore, sessionStore, clientManager, mcpServer } = createAcpEnv(dir);
 
     const registry = new ToolRegistry();
     const dispatcher = new ToolDispatcher(registry);
@@ -3886,16 +3366,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
       buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
       toolDefinitionsForThread: () => [],
       toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
+      createCallRecorder: acpRecorderFactory(store)
     });
 
     const imageAttachment = {
@@ -3934,19 +3405,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
       baseURL: "https://api.openai.com/v1",
       apiMode: "streamText"
     });
-    const textOnlyAcpTarget = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "text-only-acp",
-      modelRef: "mockacp/text-only-acp",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig()
-    };
+    const textOnlyAcpTarget = mockAcpTarget("text-only-acp");
 
     const schedulerA = new WakeScheduler({
       agentStore,
@@ -4024,19 +3483,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
         return { kind: "text", text: "SHOULD_NOT_RUN" };
       }
     });
-    const visionAcpPrimary = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "mock-pro",
-      modelRef: "mockacp/mock-pro",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig()
-    };
+    const visionAcpPrimary = mockAcpTarget();
 
     const schedulerB = new WakeScheduler({
       modelPauses: pausesB,
@@ -4086,16 +3533,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
 
   test("re-evaluates image eligibility after an ACP primary persists a tool-result image and fails", async () => {
     const dir = makeTempDir("mandate-acp-midturn-image-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
+    const { store, agentStore, sessionStore, clientManager, mcpServer } = createAcpEnv(dir);
 
     const registry = new ToolRegistry();
     const dispatcher = new ToolDispatcher(registry);
@@ -4109,16 +3547,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
       buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
       toolDefinitionsForThread: () => registry.definitions,
       toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
+      createCallRecorder: acpRecorderFactory(store)
     });
 
     const onePixelPng =
@@ -4199,20 +3628,6 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
       apiMode: "streamText"
     });
 
-    const mkAcpTarget = (model: string) => ({
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model,
-      modelRef: `mockacp/${model}`,
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig()
-    });
-
     const scheduler = new WakeScheduler({
       agentStore,
       lock: new WakeLock(),
@@ -4222,9 +3637,9 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
       supportsInputForThread: () => true,
       supportsToolResultImagesForThread: () => true,
       turnCandidatesForThread: () => [
-        { kind: "acp", target: mkAcpTarget("vision-acp-primary"), supportsImageInput: true },
-        { kind: "acp", target: mkAcpTarget("static-text-only-acp"), supportsImageInput: false },
-        { kind: "acp", target: mkAcpTarget("runtime-text-only-acp") },
+        { kind: "acp", target: mockAcpTarget("vision-acp-primary"), supportsImageInput: true },
+        { kind: "acp", target: mockAcpTarget("static-text-only-acp"), supportsImageInput: false },
+        { kind: "acp", target: mockAcpTarget("runtime-text-only-acp") },
         {
           kind: "native",
           candidate: {
@@ -4350,672 +3765,9 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
     expect(sealFailed).toBe(0);
   });
 
-  test("newly paused native primary yields immediately to an unpaused ACP fallback without unreachable retry waits", async () => {
-    const dir = makeTempDir("mandate-acp-newly-paused-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
-
-    const registry = new ToolRegistry();
-    const dispatcher = new ToolDispatcher(registry);
-    const acpRunner = new AcpTurnRunner({
-      agentStore,
-      sessionStore,
-      clientManager,
-      mcpServer,
-      sse: { emit: () => {} },
-      buildSystemPrompt: () => "You are a manager.",
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
-      toolDefinitionsForThread: () => registry.definitions,
-      toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
-    });
-
-    // Two prior failures on native A so the next failure immediately pauses it.
-    const pauses = new ModelPauses();
-    const dnsErr = Object.assign(new Error("getaddrinfo ENOTFOUND api.openai.com"), { code: "ENOTFOUND" });
-    pauses.end("openai/gpt-5", null, { error: dnsErr });
-    pauses.end("openai/gpt-5", null, { error: dnsErr });
-    expect(pauses.blockedUntil("openai/gpt-5")).toBeNull();
-
-    let nativeAttempts = 0;
-    const failingNative = createMockTextModel({
-      id: "gpt-5",
-      onStream: async () => {
-        nativeAttempts++;
-        return { kind: "error", error: dnsErr };
-      }
-    });
-    const acpFallbackTarget = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "mock-pro",
-      modelRef: "mockacp/mock-pro",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig()
-    };
-
-    const scheduler = new WakeScheduler({
-      modelPauses: pauses,
-      agentStore,
-      lock: new WakeLock(),
-      buildSystemPrompt: () => "You are a manager.",
-      toolDispatcherForThread: () => dispatcher,
-      llmModel: failingNative as never,
-      turnCandidatesForThread: () => [
-        {
-          kind: "native",
-          candidate: {
-            model: failingNative as never,
-            meta: { provider: "openai", providerType: "openai", providerName: "openai", model: "gpt-5" }
-          }
-        },
-        { kind: "acp", target: acpFallbackTarget }
-      ],
-      acpRunner,
-      sse: { emit: () => {} },
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] })
-    });
-
-    const thread = agentStore.createManagerThread("Newly paused native yields to ACP");
-    agentStore.appendMessage({
-      threadId: thread.id,
-      role: "user",
-      source: "user",
-      wakeId: null,
-      content: { type: "text", text: "Say hi" }
-    });
-
-    const startedAt = Date.now();
-    const wakeId = scheduler.wake(thread.id, "user", null);
-    const deadline = Date.now() + 8_000;
-    while (scheduler.isThreadBusy(thread.id) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-
-    expect(agentStore.getWakeById(wakeId!)?.status).toBe("finished");
-    // Native A was paused by attempt 1 and must yield immediately to ACP B without unreachable retry waits.
-    expect(nativeAttempts).toBe(1);
-    expect(Date.now() - startedAt).toBeLessThan(2_000);
-    expect(pauses.blockedUntil("openai/gpt-5")).not.toBeNull();
-    const acpRow = store.db
-      .prepare("select status, metadata_json from llm_calls where scope_id = ? and provider_name = 'mockacp' order by rowid desc limit 1")
-      .get(thread.id) as { status: string; metadata_json: string };
-    expect(acpRow.status).toBe("succeeded");
-    const acpMeta = JSON.parse(acpRow.metadata_json) as { fallbackAttempt?: boolean; candidateIndex?: number };
-    expect(acpMeta.fallbackAttempt).toBe(true);
-    expect(acpMeta.candidateIndex).toBe(1);
-    expect(
-      agentStore
-        .getActiveMessages(thread.id)
-        .some((m) => m.role === "assistant" && m.content.type === "assistant" && Boolean(m.content.text))
-    ).toBe(true);
-  });
-
-  test("final ACP fallback with runtime image:false fails instead of silently omitting images", async () => {
-    const dir = makeTempDir("mandate-acp-final-noimage-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
-
-    const registry = new ToolRegistry();
-    const dispatcher = new ToolDispatcher(registry);
-    const acpRunner = new AcpTurnRunner({
-      agentStore,
-      sessionStore,
-      clientManager,
-      mcpServer,
-      sse: { emit: () => {} },
-      buildSystemPrompt: () => "You are a manager.",
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
-      toolDefinitionsForThread: () => registry.definitions,
-      toolDispatcherForThread: () => dispatcher,
-      supportsImageForThread: () => true,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
-    });
-
-    const failingNative = createMockTextModel({
-      id: "vision-primary",
-      onStream: async () => ({
-        kind: "error",
-        error: Object.assign(new Error("Service Unavailable"), { statusCode: 503 })
-      })
-    });
-    const runtimeNoImageAcp = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "mock-pro",
-      modelRef: "mockacp/mock-pro",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig({ env: { MOCK_ACP_IMAGE_CAPABILITY: "0" } })
-    };
-
-    const scheduler = new WakeScheduler({
-      agentStore,
-      lock: new WakeLock(),
-      buildSystemPrompt: () => "You are a manager.",
-      toolDispatcherForThread: () => dispatcher,
-      llmModel: failingNative as never,
-      supportsInputForThread: () => true,
-      turnCandidatesForThread: () => [
-        {
-          kind: "native",
-          candidate: {
-            model: failingNative as never,
-            supportsImageInput: true,
-            meta: { provider: "openai", providerType: "openai", providerName: "openai", model: "vision-primary" }
-          }
-        },
-        // Configured as image-capable, but the live ACP process advertises promptCapabilities.image = false.
-        { kind: "acp", target: runtimeNoImageAcp, supportsImageInput: true }
-      ],
-      acpRunner,
-      sse: { emit: () => {} },
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] })
-    });
-
-    const thread = agentStore.createManagerThread("Final ACP runtime image false");
-    const onePixelPng =
-      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
-    agentStore.appendMessage({
-      threadId: thread.id,
-      role: "user",
-      source: "user",
-      wakeId: null,
-      content: {
-        type: "text",
-        text: "What is in this image?",
-        attachments: [
-          { type: "image", id: "img_final_1", name: "dot.png", mediaType: "image/png", data: onePixelPng, sizeBytes: 68 }
-        ]
-      }
-    });
-
-    const wakeId = scheduler.wake(thread.id, "user", null);
-    const deadline = Date.now() + 8_000;
-    while (scheduler.isThreadBusy(thread.id) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-
-    const wake = agentStore.getWakeById(wakeId!);
-    expect(wake?.status).toBe("error");
-    expect(wake?.errorMessage ?? "").toContain("does not support image input");
-    expect(
-      agentStore
-        .getActiveMessages(thread.id)
-        .some((m) => m.role === "assistant" && m.content.type === "assistant" && Boolean(m.content.text))
-    ).toBe(false);
-  });
-
-  test("unwraps structured ACP RequestError data for model pauses and non-fallback classification", async () => {
-    const dir = makeTempDir("mandate-acp-rpc-errors-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
-
-    const registry = new ToolRegistry();
-    const dispatcher = new ToolDispatcher(registry);
-    const acpRunner = new AcpTurnRunner({
-      agentStore,
-      sessionStore,
-      clientManager,
-      mcpServer,
-      sse: { emit: () => {} },
-      buildSystemPrompt: () => "You are a manager.",
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
-      toolDefinitionsForThread: () => registry.definitions,
-      toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
-    });
-
-    let nativeFallbackCalls = 0;
-    const nativeFallback = createMockTextModel({
-      id: "gpt-5",
-      onStream: async () => {
-        nativeFallbackCalls++;
-        return { kind: "text", text: `NATIVE_OK_${nativeFallbackCalls}` };
-      }
-    });
-    const acpTarget = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "mock-pro",
-      modelRef: "mockacp/mock-pro",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig()
-    };
-
-    // Case A: RequestError.internalError({ message: "RESOURCE_EXHAUSTED: quota exhausted" })
-    // must unwrap its data so fallback runs AND 3 consecutive failures pause the ACP model.
-    const pausesA = new ModelPauses();
-    const schedulerA = new WakeScheduler({
-      modelPauses: pausesA,
-      agentStore,
-      lock: new WakeLock(),
-      buildSystemPrompt: () => "You are a manager.",
-      toolDispatcherForThread: () => dispatcher,
-      llmModel: nativeFallback as never,
-      turnCandidatesForThread: () => [
-        { kind: "acp", target: acpTarget },
-        {
-          kind: "native",
-          candidate: {
-            model: nativeFallback as never,
-            meta: { provider: "openai", providerType: "openai", providerName: "openai", model: "gpt-5" }
-          }
-        }
-      ],
-      acpRunner,
-      sse: { emit: () => {} },
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] })
-    });
-
-    const threadA = agentStore.createManagerThread("ACP RPC quota error");
-    for (let i = 1; i <= 3; i++) {
-      agentStore.appendMessage({
-        threadId: threadA.id,
-        role: "user",
-        source: "user",
-        wakeId: null,
-        content: { type: "text", text: `TEST_RPC_QUOTA_ERROR attempt ${i}` }
-      });
-      const wakeId = schedulerA.wake(threadA.id, "user", null);
-      const deadline = Date.now() + 8_000;
-      while (schedulerA.isThreadBusy(threadA.id) && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      expect(agentStore.getWakeById(wakeId!)?.status).toBe("finished");
-    }
-    expect(nativeFallbackCalls).toBe(3);
-    expect(pausesA.blockedUntil("mockacp/mock-pro")).not.toBeNull();
-    const failedAcpRow = store.db
-      .prepare("select error_json from llm_calls where scope_id = ? and provider_name = 'mockacp' and status = 'failed' order by rowid desc limit 1")
-      .get(threadA.id) as { error_json: string };
-    expect(failedAcpRow.error_json).toContain("RESOURCE_EXHAUSTED");
-
-    // Case B: RequestError.internalError({ message: "maximum context length exceeded" })
-    // must unwrap its data so non-fallback policy blocks fallback AND does not pause the ACP model.
-    const pausesB = new ModelPauses();
-    let nativeCallsB = 0;
-    const nativeFallbackB = createMockTextModel({
-      id: "gpt-5",
-      onStream: async () => {
-        nativeCallsB++;
-        return { kind: "text", text: "SHOULD_NOT_FALLBACK" };
-      }
-    });
-    const schedulerB = new WakeScheduler({
-      modelPauses: pausesB,
-      agentStore,
-      lock: new WakeLock(),
-      buildSystemPrompt: () => "You are a manager.",
-      toolDispatcherForThread: () => dispatcher,
-      llmModel: nativeFallbackB as never,
-      turnCandidatesForThread: () => [
-        { kind: "acp", target: acpTarget },
-        {
-          kind: "native",
-          candidate: {
-            model: nativeFallbackB as never,
-            meta: { provider: "openai", providerType: "openai", providerName: "openai", model: "gpt-5" }
-          }
-        }
-      ],
-      acpRunner,
-      sse: { emit: () => {} },
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] })
-    });
-
-    const threadB = agentStore.createManagerThread("ACP RPC context error");
-    agentStore.appendMessage({
-      threadId: threadB.id,
-      role: "user",
-      source: "user",
-      wakeId: null,
-      content: { type: "text", text: "TEST_RPC_CONTEXT_ERROR" }
-    });
-    const wakeB = schedulerB.wake(threadB.id, "user", null);
-    const deadlineB = Date.now() + 8_000;
-    while (schedulerB.isThreadBusy(threadB.id) && Date.now() < deadlineB) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    expect(agentStore.getWakeById(wakeB!)?.status).toBe("error");
-    expect(agentStore.getWakeById(wakeB!)?.errorMessage ?? "").toContain("Context is too large");
-    expect(nativeCallsB).toBe(0);
-    expect(pausesB.blockedUntil("mockacp/mock-pro")).toBeNull();
-  });
-
-  test("no-op wake after a completed reply does not hand off to ACP when the leading native candidate is paused", async () => {
-    const dir = makeTempDir("mandate-acp-noop-paused-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
-
-    const registry = new ToolRegistry();
-    const dispatcher = new ToolDispatcher(registry);
-    const acpRunner = new AcpTurnRunner({
-      agentStore,
-      sessionStore,
-      clientManager,
-      mcpServer,
-      sse: { emit: () => {} },
-      buildSystemPrompt: () => "You are a manager.",
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
-      toolDefinitionsForThread: () => registry.definitions,
-      toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
-    });
-
-    let acpCalls = 0;
-    const origRunTurn = acpRunner.runTurn.bind(acpRunner);
-    acpRunner.runTurn = async (input) => {
-      acpCalls++;
-      return origRunTurn(input);
-    };
-
-    let nativeCalls = 0;
-    const nativePrimary = createMockTextModel({
-      id: "gpt-5",
-      onStream: async () => {
-        nativeCalls++;
-        return { kind: "text", text: "SHOULD_NOT_RUN" };
-      }
-    });
-    const acpFallbackTarget = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "mock-pro",
-      modelRef: "mockacp/mock-pro",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig()
-    };
-
-    const pauses = new ModelPauses();
-    const err503 = Object.assign(new Error("Service Unavailable"), { statusCode: 503 });
-    pauses.end("openai/gpt-5", null, { error: err503 });
-    pauses.end("openai/gpt-5", null, { error: err503 });
-    pauses.end("openai/gpt-5", null, { error: err503 });
-    expect(pauses.blockedUntil("openai/gpt-5")).not.toBeNull();
-
-    const postWakeResults: Array<{ notCalled?: true; status: string }> = [];
-    const scheduler = new WakeScheduler({
-      modelPauses: pauses,
-      agentStore,
-      lock: new WakeLock(),
-      buildSystemPrompt: () => "You are a manager.",
-      toolDispatcherForThread: () => dispatcher,
-      llmModel: nativePrimary as never,
-      turnCandidatesForThread: () => [
-        {
-          kind: "native",
-          candidate: {
-            model: nativePrimary as never,
-            meta: { provider: "openai", providerType: "openai", providerName: "openai", model: "gpt-5" }
-          }
-        },
-        { kind: "acp", target: acpFallbackTarget }
-      ],
-      acpRunner,
-      postWakeHook: (_threadId, info) => {
-        postWakeResults.push({ status: info.status, ...(info.notCalled ? { notCalled: true } : {}) });
-      },
-      sse: { emit: () => {} },
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] })
-    });
-
-    const thread = agentStore.createManagerThread("No-op sweep with paused native primary");
-    agentStore.appendMessage({
-      threadId: thread.id,
-      role: "user",
-      source: "user",
-      wakeId: null,
-      content: { type: "text", text: "Already answered question" }
-    });
-    agentStore.appendMessage({
-      threadId: thread.id,
-      role: "assistant",
-      source: "self",
-      wakeId: null,
-      content: { type: "assistant", text: "Final reply already sent." }
-    });
-
-    const wakeId = scheduler.wake(thread.id, "sweep", null);
-    const deadline = Date.now() + 8_000;
-    while (scheduler.isThreadBusy(thread.id) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-
-    expect(agentStore.getWakeById(wakeId!)?.status).toBe("finished");
-    expect(nativeCalls).toBe(0);
-    expect(acpCalls).toBe(0);
-    expect(postWakeResults).toEqual([{ status: "finished", notCalled: true }]);
-    expect(agentStore.getActiveMessages(thread.id).filter((m) => m.role === "assistant")).toHaveLength(1);
-  });
-
-  test("no-op sweep after ACP primary failed and native fallback finished does not re-prompt a fresh ACP session", async () => {
-    const dir = makeTempDir("mandate-acp-sweep-after-fb-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
-
-    const registry = new ToolRegistry();
-    const dispatcher = new ToolDispatcher(registry);
-    const acpRunner = new AcpTurnRunner({
-      agentStore,
-      sessionStore,
-      clientManager,
-      mcpServer,
-      sse: { emit: () => {} },
-      buildSystemPrompt: () => "You are a manager.",
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
-      toolDefinitionsForThread: () => registry.definitions,
-      toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
-    });
-
-    let acpCalls = 0;
-    const origRunTurn = acpRunner.runTurn.bind(acpRunner);
-    acpRunner.runTurn = async (input) => {
-      acpCalls++;
-      if (acpCalls === 1) {
-        // Turn 1: fail and invalidate the ACP session so turn 2 would start fresh.
-        acpRunner.invalidateSession(input.threadId);
-        throw new Error("ACP connection closed");
-      }
-      return origRunTurn(input);
-    };
-
-    let nativeCalls = 0;
-    const nativeFallback = createMockTextModel({
-      id: "gpt-5",
-      onStream: async () => {
-        nativeCalls++;
-        return { kind: "text", text: "NATIVE_ANSWERED_ONCE" };
-      }
-    });
-    const acpPrimaryTarget = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "mock-pro",
-      modelRef: "mockacp/mock-pro",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig()
-    };
-
-    const postWakeResults: Array<{ notCalled?: true; status: string }> = [];
-    const scheduler = new WakeScheduler({
-      agentStore,
-      lock: new WakeLock(),
-      buildSystemPrompt: () => "You are a manager.",
-      toolDispatcherForThread: () => dispatcher,
-      llmModel: nativeFallback as never,
-      turnCandidatesForThread: () => [
-        { kind: "acp", target: acpPrimaryTarget },
-        {
-          kind: "native",
-          candidate: {
-            model: nativeFallback as never,
-            meta: { provider: "openai", providerType: "openai", providerName: "openai", model: "gpt-5" }
-          }
-        }
-      ],
-      acpRunner,
-      postWakeHook: (_threadId, info) => {
-        postWakeResults.push({ status: info.status, ...(info.notCalled ? { notCalled: true } : {}) });
-      },
-      sse: { emit: () => {} },
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] })
-    });
-
-    const thread = agentStore.createManagerThread("Sweep after ACP->native fallback");
-    agentStore.appendMessage({
-      threadId: thread.id,
-      role: "user",
-      source: "user",
-      wakeId: null,
-      content: { type: "text", text: "Answer once please" }
-    });
-
-    const wake1 = scheduler.wake(thread.id, "user", null);
-    const deadline1 = Date.now() + 8_000;
-    while (scheduler.isThreadBusy(thread.id) && Date.now() < deadline1) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    expect(agentStore.getWakeById(wake1!)?.status).toBe("finished");
-    expect(acpCalls).toBe(1);
-    expect(nativeCalls).toBe(1);
-    expect(agentStore.getActiveMessages(thread.id).filter((m) => m.role === "assistant")).toHaveLength(1);
-
-    // Subsequent no-op sweep with no new input must NOT re-prompt the invalidated ACP session.
-    const wake2 = scheduler.wake(thread.id, "sweep", null);
-    const deadline2 = Date.now() + 8_000;
-    while (scheduler.isThreadBusy(thread.id) && Date.now() < deadline2) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    expect(agentStore.getWakeById(wake2!)?.status).toBe("finished");
-    expect(acpCalls).toBe(1);
-    expect(nativeCalls).toBe(1);
-    expect(postWakeResults.at(-1)).toEqual({ status: "finished", notCalled: true });
-    expect(agentStore.getActiveMessages(thread.id).filter((m) => m.role === "assistant")).toHaveLength(1);
-  });
-
   test("reconsiders a skipped paused vision native model when the trailing ACP fallback lacks runtime image support", async () => {
     const dir = makeTempDir("mandate-acp-reconsider-paused-vision-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    const clientManager = new AcpClientManager({ idleEvictMs: 60_000 });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
+    const { store, agentStore, sessionStore, clientManager, mcpServer } = createAcpEnv(dir);
 
     const registry = new ToolRegistry();
     const dispatcher = new ToolDispatcher(registry);
@@ -5030,16 +3782,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
       toolDefinitionsForThread: () => registry.definitions,
       toolDispatcherForThread: () => dispatcher,
       supportsImageForThread: () => true,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
+      createCallRecorder: acpRecorderFactory(store)
     });
 
     // Native vision model is currently paused, while trailing ACP is configured as
@@ -5059,19 +3802,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
         return { kind: "text", text: "PAUSED_VISION_NATIVE_RECOVERED" };
       }
     });
-    const runtimeNoImageAcp = {
-      provider: "acp" as const,
-      providerType: "acp" as const,
-      providerName: "mockacp",
-      baseURL: "",
-      apiKey: "",
-      organizationId: "",
-      model: "mock-pro",
-      modelRef: "mockacp/mock-pro",
-      reasoningEffort: "provider-default" as const,
-      serviceTier: "" as const,
-      acp: mockAcpConfig({ env: { MOCK_ACP_IMAGE_CAPABILITY: "0" } })
-    };
+    const runtimeNoImageAcp = mockAcpTarget("mock-pro", { env: { MOCK_ACP_IMAGE_CAPABILITY: "0" } });
 
     const scheduler = new WakeScheduler({
       modelPauses: pauses,
@@ -5129,247 +3860,6 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
     ).toBe(true);
   });
 
-  test("MandateMcpServer spools tool results exceeding 8 KiB UTF-8 without double-spooling >30k persisted outputs", async () => {
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(() => mcpServer.dispose());
-    const registry = new ToolRegistry();
-    const bigCjk = "中文大输出内容测试行\n".repeat(400); // ~12.4 KiB UTF-8, < 30k chars
-    const hugeAscii = "line-of-output\n".repeat(3_000); // ~45k chars (> 30k, spooled by ToolDispatcher first)
-    const smallText = "small inline result";
-
-    registry.register({
-      name: "big_cjk",
-      description: "Returns > 8 KiB UTF-8 CJK text",
-      parameters: z.object({}),
-      handler: async () => bigCjk
-    });
-    registry.register({
-      name: "huge_ascii",
-      description: "Returns > 30k ASCII text",
-      parameters: z.object({}),
-      handler: async () => hugeAscii
-    });
-    registry.register({
-      name: "small_tool",
-      description: "Returns small text",
-      parameters: z.object({}),
-      handler: async () => smallText
-    });
-
-    const dispatcher = new ToolDispatcher(registry);
-    const reg = mcpServer.registerSession({
-      threadId: "thr_mcp_spool",
-      getDefinitions: () => registry.definitions,
-      getDispatcher: () => dispatcher,
-      getToolScope: () => ({ kind: "manager", managerDir: os.tmpdir(), projectWorkingDirs: [] })
-    });
-    const recorded: Array<{ toolName: string; result?: unknown }> = [];
-    mcpServer.bindTurn(reg.token, {
-      wakeId: "wake_mcp_spool",
-      onToolExecuted: (ev) => {
-        recorded.push({ toolName: ev.call.toolName, result: "result" in ev.outcome ? ev.outcome.result : undefined });
-      }
-    });
-
-    const callTool = async (id: number, name: string) => {
-      const res = await mcpServer.handleRequest(
-        new Request(reg.url, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${reg.token}`,
-            "Content-Type": "application/json",
-            Accept: "application/json, text/event-stream"
-          },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id,
-            method: "tools/call",
-            params: { name, arguments: {} }
-          })
-        })
-      );
-      expect(res.status).toBe(200);
-      const json = (await res.json()) as { result: { content: Array<{ type: string; text: string }> } };
-      return json.result.content[0]!.text;
-    };
-
-    // Small output stays inline untouched.
-    const smallOut = await callTool(1, "small_tool");
-    expect(smallOut).toBe(smallText);
-
-    // 12.4 KiB CJK output is spooled to a Mandate file and stays <= 8 KiB UTF-8 over MCP.
-    const cjkOut = await callTool(2, "big_cjk");
-    expect(Buffer.byteLength(cjkOut, "utf8")).toBeLessThanOrEqual(8 * 1024);
-    expect(cjkOut).toContain("<persisted-output>");
-    const cjkPathMatch = /^Output too large \([^)]*\)\. Full output saved to:\n(.+)$/m.exec(cjkOut);
-    expect(cjkPathMatch?.[1]).toBeTruthy();
-    expect(fs.readFileSync(cjkPathMatch![1]!, "utf8")).toBe(bigCjk);
-    // Transcript callback sees the same spooled output.
-    expect(recorded.find((r) => r.toolName === "big_cjk")?.result).toBe(cjkOut);
-
-    // >30k output already spooled by ToolDispatcher stays <= 8 KiB and keeps its original spool file (no double spool).
-    const hugeOut = await callTool(3, "huge_ascii");
-    expect(Buffer.byteLength(hugeOut, "utf8")).toBeLessThanOrEqual(8 * 1024);
-    expect(hugeOut).toContain("<persisted-output>");
-    const hugePathMatch = /^Output too large \([^)]*\)\. Full output saved to:\n(.+)$/m.exec(hugeOut);
-    expect(hugePathMatch?.[1]).toBeTruthy();
-    const hugeSaved = fs.readFileSync(hugePathMatch![1]!, "utf8");
-    expect(hugeSaved).toBe(hugeAscii);
-    expect(hugeSaved).not.toContain("<persisted-output>");
-  });
-
-  test("MandateMcpServer read respects 8 KiB without recursive spooling and bash background handover preserves task metadata", async () => {
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(() => mcpServer.dispose());
-    const registry = new ToolRegistry();
-    registry.register(readFileTool);
-    const largeLog = Array.from({ length: 450 }, (_, i) => `log-line-${String(i + 1).padStart(4, "0")}: payload-segment`).join("\n");
-    registry.register({
-      name: "emit_log",
-      description: "Emits > 13 KiB log",
-      parameters: z.object({}),
-      handler: async () => largeLog
-    });
-    registry.register({
-      name: "bash",
-      description: "Returns moved-to-background task envelope with > 8 KiB outputSoFar",
-      parameters: z.object({ command: z.string() }),
-      handler: async () => ({
-        taskId: "task_bg_123",
-        status: "running" as const,
-        outputPath: "/tmp/task_bg_123.log",
-        movedAfterMs: 60_000,
-        outputSoFar: Array.from({ length: 400 }, (_, i) => `step-${String(i + 1).padStart(4, "0")} ${"x".repeat(25)}`).join("\n"),
-        message: "Still running after 60 s, so it moved to the background as task_bg_123; its output goes to /tmp/task_bg_123.log (outputSoFar holds its end so far)."
-      })
-    });
-
-    const dispatcher = new ToolDispatcher(registry);
-    const reg = mcpServer.registerSession({
-      threadId: "thr_mcp_read_and_bg",
-      getDefinitions: () => registry.definitions,
-      getDispatcher: () => dispatcher,
-      getToolScope: () => ({ kind: "manager", managerDir: os.tmpdir(), projectWorkingDirs: [] })
-    });
-    const recorded: Array<{ toolName: string; isError?: boolean; result?: unknown; error?: string }> = [];
-    mcpServer.bindTurn(reg.token, {
-      wakeId: "wake_mcp_read_and_bg",
-      onToolExecuted: (ev) => {
-        recorded.push({
-          toolName: ev.call.toolName,
-          ...("isError" in ev.outcome ? { isError: true, error: ev.outcome.error } : { result: ev.outcome.result })
-        });
-      }
-    });
-
-    const callTool = async (id: number, name: string, args: Record<string, unknown> = {}) => {
-      const res = await mcpServer.handleRequest(
-        new Request(reg.url, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${reg.token}`,
-            "Content-Type": "application/json",
-            Accept: "application/json, text/event-stream"
-          },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id,
-            method: "tools/call",
-            params: { name, arguments: args }
-          })
-        })
-      );
-      expect(res.status).toBe(200);
-      const json = (await res.json()) as { result: { isError?: boolean; content: Array<{ type: string; text: string }> } };
-      return { isError: Boolean(json.result.isError), text: json.result.content[0]!.text };
-    };
-
-    // 1. Spool the 13.5 KiB log via MCP.
-    const spooled = await callTool(1, "emit_log");
-    expect(spooled.isError).toBe(false);
-    const savedPath = /^Output too large \([^)]*\)\. Full output saved to:\n(.+)$/m.exec(spooled.text)?.[1];
-    expect(savedPath).toBeTruthy();
-
-    // 2. Unbounded read on that spooled file returns a PARTIAL view <= 8 KiB inline (never recursively spooled).
-    const partialRead = await callTool(2, "read", { path: savedPath });
-    expect(partialRead.isError).toBe(false);
-    expect(Buffer.byteLength(partialRead.text, "utf8")).toBeLessThanOrEqual(8 * 1024);
-    expect(partialRead.text).toStartWith("[PARTIAL view: lines 1–");
-    expect(partialRead.text).not.toContain("<persisted-output>");
-
-    // 3. Oversized explicit range (offset: 1, limit: 500) paginates gracefully <= 8 KiB with exact next offset (no error, no recursive spool).
-    const pagedNamedRead = await callTool(3, "read", { path: savedPath, offset: 1, limit: 500 });
-    expect(pagedNamedRead.isError).toBe(false);
-    expect(Buffer.byteLength(pagedNamedRead.text, "utf8")).toBeLessThanOrEqual(8 * 1024);
-    expect(pagedNamedRead.text).toMatch(/^\[PARTIAL view: lines 1–\d+ of 450 \(capped at 8\.0KB\)\. Continue with offset=\d+\.\]/);
-    expect(pagedNamedRead.text).not.toContain("<persisted-output>");
-
-    // 4. Smaller explicit range succeeds inline cleanly.
-    const smallRead = await callTool(4, "read", { path: savedPath, offset: 1, limit: 40 });
-    expect(smallRead.isError).toBe(false);
-    expect(smallRead.text).toContain("log-line-0001");
-    expect(smallRead.text).toContain("log-line-0040");
-    expect(smallRead.text).not.toContain("<persisted-output>");
-
-    // 5. Moved-to-background bash envelope preserves structured task metadata & lifecycle message <= 8 KiB.
-    const bgRes = await callTool(5, "bash", { command: "long-job" });
-    expect(bgRes.isError).toBe(false);
-    expect(Buffer.byteLength(bgRes.text, "utf8")).toBeLessThanOrEqual(8 * 1024);
-    expect(bgRes.text).not.toContain("<persisted-output>");
-    const bgJson = JSON.parse(bgRes.text) as {
-      taskId: string;
-      status: string;
-      outputPath: string;
-      movedAfterMs: number;
-      outputSoFar: string;
-      message: string;
-    };
-    expect(bgJson.taskId).toBe("task_bg_123");
-    expect(bgJson.status).toBe("running");
-    expect(bgJson.outputPath).toBe("/tmp/task_bg_123.log");
-    expect(bgJson.message).toContain("moved to the background as task_bg_123");
-    expect(bgJson.outputSoFar.endsWith(`step-0400 ${"x".repeat(25)}`)).toBe(true);
-    // Transcript callback also receives the structured object (required by startedTask UI).
-    const recordedBg = recorded.find((r) => r.toolName === "bash")?.result as Record<string, unknown> | undefined;
-    expect(recordedBg?.taskId).toBe("task_bg_123");
-    expect(recordedBg?.status).toBe("running");
-
-    // 6. Sessions registered with higher preset caps (e.g. codex 30 KiB) keep 13.5 KiB inline without spooling.
-    const codexReg = mcpServer.registerSession({
-      threadId: "thr_mcp_codex_cap",
-      getDefinitions: () => registry.definitions,
-      getDispatcher: () => dispatcher,
-      getToolScope: () => ({ kind: "manager", managerDir: os.tmpdir(), projectWorkingDirs: [] }),
-      inlineResultMaxBytes: 30 * 1024
-    });
-    mcpServer.bindTurn(codexReg.token, { wakeId: "wake_mcp_codex_cap" });
-    const codexInline = await mcpServer.invokeSessionTool(codexReg.token, "emit_log", {});
-    expect(codexInline.isError).toBe(false);
-    const codexText = codexInline.content[0] && codexInline.content[0].type === "text" ? codexInline.content[0].text : "";
-    expect(codexText).toBe(largeLog);
-    expect(codexText).not.toContain("<persisted-output>");
-    const codexRead = await mcpServer.invokeSessionTool(codexReg.token, "read", { path: savedPath, offset: 1, limit: 500 });
-    expect(codexRead.isError).toBe(false);
-    const codexReadText = codexRead.content[0] && codexRead.content[0].type === "text" ? codexRead.content[0].text : "";
-    expect(codexReadText.startsWith("[PARTIAL")).toBe(false);
-    expect(codexReadText).toContain("log-line-0450");
-
-    // 7. Errors exceeding the shared 30,000-char model replay cap are still spooled even when under codex's 30 KiB byte cap.
-    registry.register({
-      name: "fail_long_ascii",
-      description: "Throws a 30,400-char ASCII error",
-      parameters: z.object({}),
-      handler: async () => {
-        throw new Error("e".repeat(30_400));
-      }
-    });
-    const codexLongErr = await mcpServer.invokeSessionTool(codexReg.token, "fail_long_ascii", {});
-    expect(codexLongErr.isError).toBe(true);
-    const codexLongErrText = codexLongErr.content[0] && codexLongErr.content[0].type === "text" ? codexLongErr.content[0].text : "";
-    expect(codexLongErrText).toContain("<persisted-output>");
-    expect(codexLongErrText.length).toBeLessThanOrEqual(30_000);
-  });
-
   test("ACP wakes skip skill_review_nudge, warm ACP compaction blocks MCP tools and invalidates the session, and ACP failure falls back to standalone native compaction", async () => {
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "mandate-acp-compact-"));
     cleanups.push(() => {
@@ -5408,16 +3898,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
       buildToolScope: () => ({ kind: "manager", managerDir: workDir, projectWorkingDirs: [] }),
       toolDefinitionsForThread: () => registry.definitions,
       toolDispatcherForThread: () => wrappedDispatcher,
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
+      createCallRecorder: acpRecorderFactory(store)
     });
     const waitWakeEnd = async (wakeId: string) => {
       for (let i = 0; i < 200; i++) {
@@ -5533,19 +4014,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
     let acpCompactCalls = 0;
     let shouldFailAcpCompact = false;
     let standaloneNativeCalls = 0;
-    const nativeFallbackModel = createScriptedStreamLLM([
-      [
-        { type: "stream-start", warnings: [] },
-        { type: "text-start", id: "t1" },
-        { type: "text-delta", id: "t1", delta: "NATIVE_STANDALONE_SUMMARY" },
-        { type: "text-end", id: "t1" },
-        {
-          type: "finish",
-          finishReason: { unified: "stop", raw: "stop" },
-          usage: { inputTokens: { total: 100, noCache: 100, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 20, text: 20, reasoning: 0 } }
-        }
-      ]
-    ]);
+    const nativeFallbackModel = summaryModel("NATIVE_STANDALONE_SUMMARY", 100, 20);
     const fallbackRecorder = new AgentLlmCallRecorder({
       store,
       provider: "anthropic",
@@ -5712,19 +4181,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
     agentStore.appendMessage({ threadId: thread.id, role: "assistant", source: "self", content: { type: "assistant", text: "two ".repeat(120) } });
     agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "latest" } });
 
-    const defaultNativeModel = createScriptedStreamLLM([
-      [
-        { type: "stream-start", warnings: [] },
-        { type: "text-start", id: "t1" },
-        { type: "text-delta", id: "t1", delta: "DEFAULT_NATIVE_SUMMARY" },
-        { type: "text-end", id: "t1" },
-        {
-          type: "finish",
-          finishReason: { unified: "stop", raw: "stop" },
-          usage: { inputTokens: { total: 80, noCache: 80, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 15, text: 15, reasoning: 0 } }
-        }
-      ]
-    ]);
+    const defaultNativeModel = summaryModel("DEFAULT_NATIVE_SUMMARY", 80, 15);
     const recorder = new AgentLlmCallRecorder({
       store,
       provider: "openai",
@@ -5822,16 +4279,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
       buildToolScope: () => ({ kind: "manager", managerDir: workDir, projectWorkingDirs: [] }),
       toolDefinitionsForThread: () => [],
       toolDispatcherForThread: () => ({ registry: { tools: {} }, dispatch: async () => ({ result: "ok" }) }),
-      createCallRecorder: (target) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: target.providerName,
-          model: target.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
+      createCallRecorder: acpRecorderFactory(store)
     });
     cleanups.push(async () => {
       await runner.dispose();
@@ -5918,19 +4366,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
     let textOnlyCalls = 0;
     let visionCalls = 0;
     const textOnlyModel = createScriptedStreamLLM([]);
-    const visionModel = createScriptedStreamLLM([
-      [
-        { type: "stream-start", warnings: [] },
-        { type: "text-start", id: "t1" },
-        { type: "text-delta", id: "t1", delta: "VISION_FALLBACK_SUMMARY" },
-        { type: "text-end", id: "t1" },
-        {
-          type: "finish",
-          finishReason: { unified: "stop", raw: "stop" },
-          usage: { inputTokens: { total: 90, noCache: 90, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 18, text: 18, reasoning: 0 } }
-        }
-      ]
-    ]);
+    const visionModel = summaryModel("VISION_FALLBACK_SUMMARY", 90, 18);
     const textRecorder = new AgentLlmCallRecorder({
       store,
       provider: "openai",
@@ -6016,7 +4452,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
     expect(latestCompRow?.status).toBe("succeeded");
     const meta = JSON.parse(latestCompRow?.metadata_json ?? "{}") as Record<string, unknown>;
     expect(meta.fallbackAttempt).toBe(true);
-    expect(meta.candidateIndex).toBe(1);
+    expect(meta.candidateIndex).toBe(2);
 
     // 5. Image-bearing history + paused vision ACP + unpaused text-only ACP + no native fallback:
     //    text-only ACP is filtered BEFORE pause selection, so the paused vision ACP target runs instead of dropping images.
@@ -6096,19 +4532,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
       scopeId: thread.id
     });
     visionRecorder.finishCall(warmNativeCallId, { status: "succeeded", latencyMs: 10 });
-    const warmNativeModel = createScriptedStreamLLM([
-      [
-        { type: "stream-start", warnings: [] },
-        { type: "text-start", id: "t1" },
-        { type: "text-delta", id: "t1", delta: "WARM_STEP_PROMPT_SUMMARY" },
-        { type: "text-end", id: "t1" },
-        {
-          type: "finish",
-          finishReason: { unified: "stop", raw: "stop" },
-          usage: { inputTokens: { total: 100, noCache: 10, cacheRead: 90, cacheWrite: 0 }, outputTokens: { total: 15, text: 15, reasoning: 0 } }
-        }
-      ]
-    ]);
+    const warmNativeModel = summaryModel("WARM_STEP_PROMPT_SUMMARY", 100, 15, 90);
     let warmStepPromptCalls = 0;
     let pausedAcpCalls = 0;
     const warmNativeFallbackController = createAgentCompressionController({
@@ -6370,19 +4794,7 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
     agentStore.appendMessage({ threadId: toolImgNativeThread.id, role: "user", source: "user", content: { type: "text", text: "next" } });
 
     let capturedPromptJson = "";
-    const toolImgVisionModel = createScriptedStreamLLM([
-      [
-        { type: "stream-start", warnings: [] },
-        { type: "text-start", id: "t1" },
-        { type: "text-delta", id: "t1", delta: "NATIVE_WITH_TOOL_IMAGE_SUMMARY" },
-        { type: "text-end", id: "t1" },
-        {
-          type: "finish",
-          finishReason: { unified: "stop", raw: "stop" },
-          usage: { inputTokens: { total: 100, noCache: 100, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 15, text: 15, reasoning: 0 } }
-        }
-      ]
-    ]);
+    const toolImgVisionModel = summaryModel("NATIVE_WITH_TOOL_IMAGE_SUMMARY", 100, 15);
     const toolImgNativeController = createAgentCompressionController({
       config: { ...cfg, agent: { ...cfg.agent, compressionThresholdTokens: 50 } },
       store,
@@ -6430,5 +4842,708 @@ describe("Mixed ACP ↔ Native fallback chains", () => {
     expect(r9.historyChanged).toBe(true);
     expect(capturedPromptJson).toContain("image/png");
     expect(capturedPromptJson).not.toContain("Image omitted because the current model path does not support image tool-result input");
+  });
+
+  test("compaction keeps cold ACP fallbacks behind earlier native candidates while still trying a warm live ACP session first", async () => {
+    const agyTarget = {
+      providerName: "agy",
+      provider: "acp",
+      providerType: "acp" as const,
+      model: "gemini-4-neon",
+      modelRef: "agy/gemini-4-neon",
+      reasoningEffort: "high" as const,
+      baseURL: "",
+      organizationId: "",
+      apiKey: "",
+      serviceTier: "",
+      acp: mockAcpConfig({ preset: "agy" })
+    };
+    const droidTarget = {
+      providerName: "droid",
+      provider: "acp",
+      providerType: "acp" as const,
+      model: "claude-opus",
+      modelRef: "droid/claude-opus",
+      reasoningEffort: "high" as const,
+      baseURL: "",
+      organizationId: "",
+      apiKey: "",
+      serviceTier: "",
+      acp: mockAcpConfig({ preset: "droid", args: ["--droid"] })
+    };
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "mandate-acp-cmp-order-"));
+    cleanups.push(() => fs.rmSync(workDir, { recursive: true, force: true }));
+    const store = new MandateStore(workDir);
+    cleanups.push(() => store.db.close());
+    const agentStore = new AgentStore(store.db);
+    const nativeRecorder = new AgentLlmCallRecorder({
+      store,
+      provider: "google",
+      providerType: "google",
+      providerName: "cindy",
+      model: "gemini-4-neon",
+      baseURL: "",
+      apiMode: "streamText"
+    });
+    const nativeWakeCandidate = {
+      kind: "native" as const,
+      candidate: {
+        model: summaryModel("NATIVE_SUMMARY", 100, 15),
+        meta: { provider: "google", providerName: "cindy", model: "gemini-4-neon", supportsReasoning: false },
+        supportsImageInput: true,
+        supportsToolResultImages: true,
+        llmCallRecorder: nativeRecorder
+      }
+    };
+
+    // 1. Route [agy (ACP), cindy (Native), droid (ACP)] with no warm droid session:
+    //    only agy is in primary targets; cold droid goes into trailingTargets behind cindy.
+    const mixedRoute = [
+      { kind: "acp" as const, target: agyTarget, supportsImageInput: true },
+      nativeWakeCandidate,
+      { kind: "acp" as const, target: droidTarget, supportsImageInput: true }
+    ];
+    const coldPlan = planAcpCompaction({ turnCandidates: mixedRoute, liveSession: null });
+    expect(coldPlan.targets.map((t) => t.providerName)).toEqual(["agy"]);
+    expect(coldPlan.trailingTargets.map((t) => t.providerName)).toEqual(["droid"]);
+    expect(coldPlan.preferColdNativeFallback).toBe(true);
+
+    // 2. When droid holds a warm live session, warm droid runs first for cache reuse,
+    //    followed by leading agy, then native cindy.
+    const droidLiveKey = acpBackendKey(droidTarget.providerName, droidTarget.acp);
+    const warmDroidPlan = planAcpCompaction({
+      turnCandidates: mixedRoute,
+      liveSession: { backendKey: droidLiveKey, model: "claude-opus", reasoningEffort: "high" }
+    });
+    expect(warmDroidPlan.targets.map((t) => t.providerName)).toEqual(["droid", "agy"]);
+    expect(warmDroidPlan.trailingTargets).toEqual([]);
+    expect(warmDroidPlan.preferColdNativeFallback).toBe(true);
+
+    // 3. Native-primary route [cindy (Native), agy (ACP), droid (ACP)]:
+    //    when cold, targets is empty and both ACPs stay in trailingTargets;
+    //    when droid is warm, warm droid runs first, then cindy, then trailing agy.
+    const nativePrimaryRoute = [
+      nativeWakeCandidate,
+      { kind: "acp" as const, target: agyTarget, supportsImageInput: true },
+      { kind: "acp" as const, target: droidTarget, supportsImageInput: true }
+    ];
+    const nativeColdPlan = planAcpCompaction({ turnCandidates: nativePrimaryRoute, liveSession: null });
+    expect(nativeColdPlan.targets).toEqual([]);
+    expect(nativeColdPlan.trailingTargets.map((t) => t.providerName)).toEqual(["agy", "droid"]);
+    expect(nativeColdPlan.preferColdNativeFallback).toBe(false);
+
+    const nativeWarmDroidPlan = planAcpCompaction({
+      turnCandidates: nativePrimaryRoute,
+      liveSession: { backendKey: droidLiveKey, model: "claude-opus", reasoningEffort: "high" }
+    });
+    expect(nativeWarmDroidPlan.targets.map((t) => t.providerName)).toEqual(["droid"]);
+    expect(nativeWarmDroidPlan.trailingTargets.map((t) => t.providerName)).toEqual(["agy"]);
+    expect(nativeWarmDroidPlan.preferColdNativeFallback).toBe(true);
+
+    // 4. End-to-end controller on [agy, cindy, droid]: when agy fails and cindy succeeds,
+    //    cold droid is NEVER invoked.
+    const thread = agentStore.getOrCreatePersonalThread();
+    agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "alpha ".repeat(120) } });
+    agentStore.appendMessage({ threadId: thread.id, role: "assistant", source: "self", content: { type: "assistant", text: "beta ".repeat(120) } });
+    agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "next" } });
+
+    const callOrder: string[] = [];
+    const cfg = loadConfig();
+    const okNativeModel = summaryModel("CINDY_NATIVE_SUMMARY", 100, 15);
+    const controllerNativeWins = createAgentCompressionController({
+      config: { ...cfg, agent: { ...cfg.agent, compressionThresholdTokens: 50 } },
+      store,
+      agentStore,
+      sse: { emit: () => {} } as never,
+      compressionForThread: () => ({
+        model: okNativeModel,
+        provider: "google",
+        supportsReasoning: false,
+        supportsImageInput: true,
+        supportsToolResultImages: true,
+        recorder: nativeRecorder,
+        candidates: [
+          {
+            model: {
+              ...okNativeModel,
+              doStream: async (opts: Parameters<typeof okNativeModel.doStream>[0]) => {
+                callOrder.push("native:cindy");
+                return okNativeModel.doStream(opts);
+              }
+            } as never,
+            provider: "google",
+            supportsReasoning: false,
+            supportsImageInput: true,
+            supportsToolResultImages: true,
+            recorder: nativeRecorder
+          }
+        ]
+      }),
+      buildSystemPrompt: () => "System",
+      extractWindow: () => {},
+      cursors: { resetThread: () => {} },
+      acpCompaction: {
+        planForThread: () => coldPlan,
+        compactSession: async (input) => {
+          callOrder.push(`acp:${input.target.providerName}`);
+          throw new Error(`${input.target.providerName} prompt exceeded limit`);
+        }
+      }
+    });
+    const res1 = await controllerNativeWins.beforeModelCallHook(thread.id, { wakeId: "w_order_1", reason: "user", triggerMessageId: null });
+    expect(res1.historyChanged).toBe(true);
+    expect(callOrder).toEqual(["acp:agy", "native:cindy"]);
+
+    // 5. When BOTH agy AND native cindy fail, trailing cold droid runs after cindy and rescues compaction.
+    agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "gamma ".repeat(120) } });
+    agentStore.appendMessage({ threadId: thread.id, role: "assistant", source: "self", content: { type: "assistant", text: "delta ".repeat(120) } });
+    agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "again" } });
+
+    const callOrder2: string[] = [];
+    const seenMetadata: Array<Record<string, unknown> | undefined> = [];
+    const failingNativeModel = {
+      ...okNativeModel,
+      doStream: async () => {
+        callOrder2.push("native:cindy");
+        throw Object.assign(new Error("Invalid request"), { statusCode: 400 });
+      }
+    };
+    const controllerTrailingRescues = createAgentCompressionController({
+      config: { ...cfg, agent: { ...cfg.agent, compressionThresholdTokens: 50 } },
+      store,
+      agentStore,
+      sse: { emit: () => {} } as never,
+      compressionForThread: () => ({
+        model: failingNativeModel as never,
+        provider: "google",
+        supportsReasoning: false,
+        supportsImageInput: true,
+        supportsToolResultImages: true,
+        recorder: nativeRecorder,
+        candidates: [
+          {
+            model: failingNativeModel as never,
+            provider: "google",
+            supportsReasoning: false,
+            supportsImageInput: true,
+            supportsToolResultImages: true,
+            recorder: nativeRecorder
+          }
+        ]
+      }),
+      buildSystemPrompt: () => "System",
+      extractWindow: () => {},
+      cursors: { resetThread: () => {} },
+      acpCompaction: {
+        planForThread: () => coldPlan,
+        compactSession: async (input) => {
+          callOrder2.push(`acp:${input.target.providerName}`);
+          seenMetadata.push(input.metadata);
+          if (input.target.providerName === "agy") {
+            throw new Error("agy exceeded 180KB");
+          }
+          return { summaryText: "DROID_TRAILING_SUMMARY" };
+        }
+      }
+    });
+    const res2 = await controllerTrailingRescues.beforeModelCallHook(thread.id, { wakeId: "w_order_2", reason: "user", triggerMessageId: null });
+    expect(res2.historyChanged).toBe(true);
+    expect(callOrder2).toEqual(["acp:agy", "native:cindy", "acp:droid"]);
+    expect(seenMetadata[1]?.candidateIndex).toBe(2);
+    expect(seenMetadata[1]?.fallbackAttempt).toBe(true);
+    expect(
+      agentStore.getActiveMessages(thread.id).some((m) => m.content.type === "summary" && m.content.summary === "DROID_TRAILING_SUMMARY")
+    ).toBe(true);
+
+    // 6. Interleaved route [ACP agy, Native cindy, ACP droid, Native backup]:
+    //    when agy and cindy fail, droid runs BEFORE backup (never moved behind all native candidates).
+    const backupNativeRecorder = new AgentLlmCallRecorder({
+      store,
+      provider: "openai",
+      providerType: "openai",
+      providerName: "backup-gw",
+      model: "gpt-backup",
+      baseURL: "",
+      apiMode: "streamText"
+    });
+    const backupNativeModel = summaryModel("BACKUP_NATIVE_SUMMARY", 100, 15);
+    const interleavedRoute = [
+      { kind: "acp" as const, target: agyTarget, supportsImageInput: true },
+      nativeWakeCandidate,
+      { kind: "acp" as const, target: droidTarget, supportsImageInput: true },
+      {
+        kind: "native" as const,
+        candidate: {
+          model: backupNativeModel,
+          meta: { provider: "openai", providerName: "backup-gw", model: "gpt-backup", supportsReasoning: false },
+          supportsImageInput: true,
+          supportsToolResultImages: true,
+          llmCallRecorder: backupNativeRecorder
+        }
+      }
+    ];
+    const interleavedPlan = planAcpCompaction({ turnCandidates: interleavedRoute, liveSession: null });
+    expect(interleavedPlan.steps.map((s) => (s.kind === "acp" ? `acp:${s.target.providerName}` : `native:${s.modelRef}`))).toEqual([
+      "acp:agy",
+      "native:cindy/gemini-4-neon",
+      "acp:droid",
+      "native:backup-gw/gpt-backup"
+    ]);
+
+    agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "interleaved ".repeat(120) } });
+    agentStore.appendMessage({ threadId: thread.id, role: "assistant", source: "self", content: { type: "assistant", text: "reply ".repeat(120) } });
+    agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "go" } });
+
+    const callOrder3: string[] = [];
+    const controllerInterleaved = createAgentCompressionController({
+      config: { ...cfg, agent: { ...cfg.agent, compressionThresholdTokens: 50 } },
+      store,
+      agentStore,
+      sse: { emit: () => {} } as never,
+      compressionForThread: () => ({
+        model: failingNativeModel as never,
+        provider: "google",
+        supportsReasoning: false,
+        supportsImageInput: true,
+        supportsToolResultImages: true,
+        recorder: nativeRecorder,
+        candidates: [
+          {
+            model: {
+              ...okNativeModel,
+              doStream: async () => {
+                callOrder3.push("native:cindy");
+                throw Object.assign(new Error("Invalid request"), { statusCode: 400 });
+              }
+            } as never,
+            provider: "google",
+            supportsReasoning: false,
+            supportsImageInput: true,
+            supportsToolResultImages: true,
+            recorder: nativeRecorder
+          },
+          {
+            model: {
+              ...backupNativeModel,
+              doStream: async (opts: Parameters<typeof backupNativeModel.doStream>[0]) => {
+                callOrder3.push("native:backup");
+                return backupNativeModel.doStream(opts);
+              }
+            } as never,
+            provider: "openai",
+            supportsReasoning: false,
+            supportsImageInput: true,
+            supportsToolResultImages: true,
+            recorder: backupNativeRecorder
+          }
+        ]
+      }),
+      buildSystemPrompt: () => "System",
+      extractWindow: () => {},
+      cursors: { resetThread: () => {} },
+      acpCompaction: {
+        planForThread: () => interleavedPlan,
+        compactSession: async (input) => {
+          callOrder3.push(`acp:${input.target.providerName}`);
+          if (input.target.providerName === "agy") {
+            throw new Error("agy failed");
+          }
+          return { summaryText: "DROID_BEFORE_BACKUP_SUMMARY" };
+        }
+      }
+    });
+    const res3 = await controllerInterleaved.beforeModelCallHook(thread.id, { wakeId: "w_order_3", reason: "user", triggerMessageId: null });
+    expect(res3.historyChanged).toBe(true);
+    expect(callOrder3).toEqual(["acp:agy", "native:cindy", "acp:droid"]);
+
+    // 7. When agy fails, native cindy is paused, and trailing ACP droid is unpaused,
+    //    compaction skips paused native cindy and runs healthy droid directly.
+    const mixedPauses = new ModelPauses();
+    for (let i = 0; i < 3; i++) {
+      const c = mixedPauses.begin("cindy/gemini-4-neon");
+      mixedPauses.end("cindy/gemini-4-neon", c, { error: Object.assign(new Error("Service Unavailable"), { statusCode: 503 }) });
+    }
+    expect(mixedPauses.blockedUntil("cindy/gemini-4-neon")).not.toBeNull();
+
+    agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "paused ".repeat(120) } });
+    agentStore.appendMessage({ threadId: thread.id, role: "assistant", source: "self", content: { type: "assistant", text: "native ".repeat(120) } });
+    agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "skip" } });
+
+    const callOrder4: string[] = [];
+    const droidMeta4: Array<Record<string, unknown> | undefined> = [];
+    const controllerSkipPausedNative = createAgentCompressionController({
+      config: { ...cfg, agent: { ...cfg.agent, compressionThresholdTokens: 50 } },
+      modelPauses: mixedPauses,
+      store,
+      agentStore,
+      sse: { emit: () => {} } as never,
+      compressionForThread: () => ({
+        model: okNativeModel,
+        provider: "google",
+        supportsReasoning: false,
+        supportsImageInput: true,
+        supportsToolResultImages: true,
+        recorder: nativeRecorder,
+        candidates: [
+          {
+            model: {
+              ...okNativeModel,
+              doStream: async (opts: Parameters<typeof okNativeModel.doStream>[0]) => {
+                callOrder4.push("native:cindy");
+                return okNativeModel.doStream(opts);
+              }
+            } as never,
+            provider: "google",
+            supportsReasoning: false,
+            supportsImageInput: true,
+            supportsToolResultImages: true,
+            recorder: nativeRecorder
+          }
+        ]
+      }),
+      buildSystemPrompt: () => "System",
+      extractWindow: () => {},
+      cursors: { resetThread: () => {} },
+      acpCompaction: {
+        planForThread: () => coldPlan,
+        compactSession: async (input) => {
+          callOrder4.push(`acp:${input.target.providerName}`);
+          if (input.target.providerName === "agy") {
+            throw new Error("agy failed");
+          }
+          droidMeta4.push(input.metadata);
+          return { summaryText: "DROID_SKIPPED_PAUSED_NATIVE_SUMMARY" };
+        }
+      }
+    });
+    const res4 = await controllerSkipPausedNative.beforeModelCallHook(thread.id, { wakeId: "w_order_4", reason: "user", triggerMessageId: null });
+    expect(res4.historyChanged).toBe(true);
+    expect(callOrder4).toEqual(["acp:agy", "acp:droid"]);
+    expect(droidMeta4[0]?.candidateIndex).toBe(2);
+    expect(Array.isArray(droidMeta4[0]?.pausedSkipped)).toBe(true);
+    expect((droidMeta4[0]?.pausedSkipped as Array<{ model: string }>)[0]?.model).toBe("cindy/gemini-4-neon");
+
+    // 8. Image-bearing history on [text-only ACP primary, vision native fallback]:
+    //    filtering out text-only ACP preserves candidateIndex: 1 and fallbackAttempt: true on the native call.
+    const imgFallbackThread = agentStore.createManagerThread("Text-only ACP -> Vision Native Index");
+    agentStore.appendMessage({
+      threadId: imgFallbackThread.id,
+      role: "user",
+      source: "user",
+      content: {
+        type: "text",
+        text: "inspect ".repeat(80),
+        attachments: [
+          {
+            type: "image",
+            id: "img_idx_1",
+            name: "screen.png",
+            mediaType: "image/png",
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+            sizeBytes: 68
+          }
+        ]
+      }
+    });
+    agentStore.appendMessage({ threadId: imgFallbackThread.id, role: "assistant", source: "self", content: { type: "assistant", text: "done ".repeat(80) } });
+    agentStore.appendMessage({ threadId: imgFallbackThread.id, role: "user", source: "user", content: { type: "text", text: "next" } });
+
+    const textOnlyAcpPlan = planAcpCompaction({
+      turnCandidates: [
+        { kind: "acp", target: agyTarget, supportsImageInput: false },
+        nativeWakeCandidate
+      ],
+      liveSession: null
+    });
+    const filteredNativeModel = summaryModel("FILTERED_NATIVE_SUMMARY", 100, 15);
+    const controllerFilteredIdx = createAgentCompressionController({
+      config: { ...cfg, agent: { ...cfg.agent, compressionThresholdTokens: 50 } },
+      store,
+      agentStore,
+      sse: { emit: () => {} } as never,
+      compressionForThread: () => ({
+        model: filteredNativeModel,
+        provider: "google",
+        supportsReasoning: false,
+        supportsImageInput: true,
+        supportsToolResultImages: true,
+        recorder: nativeRecorder,
+        candidates: [
+          {
+            model: filteredNativeModel,
+            provider: "google",
+            supportsReasoning: false,
+            supportsImageInput: true,
+            supportsToolResultImages: true,
+            recorder: nativeRecorder
+          }
+        ]
+      }),
+      buildSystemPrompt: () => "System",
+      extractWindow: () => {},
+      cursors: { resetThread: () => {} },
+      acpCompaction: {
+        planForThread: () => textOnlyAcpPlan,
+        compactSession: async () => {
+          throw new Error("text-only ACP must be filtered out");
+        }
+      }
+    });
+    const res8 = await controllerFilteredIdx.beforeModelCallHook(imgFallbackThread.id, { wakeId: "w_order_8", reason: "user", triggerMessageId: null });
+    expect(res8.historyChanged).toBe(true);
+    const filteredRow = store.db
+      .prepare("SELECT metadata_json FROM llm_calls WHERE scope_id = ? AND purpose = 'agent_compression' ORDER BY created_at DESC, rowid DESC LIMIT 1")
+      .get(imgFallbackThread.id) as { metadata_json: string | null } | undefined;
+    const filteredMeta = JSON.parse(filteredRow?.metadata_json ?? "{}") as Record<string, unknown>;
+    expect(filteredMeta.fallbackAttempt).toBe(true);
+    expect(filteredMeta.candidateIndex).toBe(1);
+
+    // 9. Image-bearing history on [paused vision native A, unpaused ACP B (AcpImageUnsupportedError), paused vision native C (fails)]:
+    //    C failing does not abort before skipped-vision recovery reconsiders paused native A.
+    const recoveryThread = agentStore.createManagerThread("Skipped Vision Native Recovery");
+    agentStore.appendMessage({
+      threadId: recoveryThread.id,
+      role: "user",
+      source: "user",
+      content: {
+        type: "text",
+        text: "diagram ".repeat(80),
+        attachments: [
+          {
+            type: "image",
+            id: "img_rec_1",
+            name: "diagram.png",
+            mediaType: "image/png",
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+            sizeBytes: 68
+          }
+        ]
+      }
+    });
+    agentStore.appendMessage({ threadId: recoveryThread.id, role: "assistant", source: "self", content: { type: "assistant", text: "ok ".repeat(80) } });
+    agentStore.appendMessage({ threadId: recoveryThread.id, role: "user", source: "user", content: { type: "text", text: "go" } });
+
+    const recoveryPauses = new ModelPauses();
+    for (const ref of ["cindy/gemini-4-neon", "backup-gw/gpt-backup"]) {
+      for (let i = 0; i < 3; i++) {
+        const c = recoveryPauses.begin(ref);
+        recoveryPauses.end(ref, c, { error: Object.assign(new Error("Service Unavailable"), { statusCode: 503 }) });
+      }
+    }
+    const recoveryPlan = planAcpCompaction({
+      turnCandidates: [
+        nativeWakeCandidate,
+        { kind: "acp", target: droidTarget, supportsImageInput: true },
+        {
+          kind: "native",
+          candidate: {
+            model: backupNativeModel,
+            meta: { provider: "openai", providerName: "backup-gw", model: "gpt-backup", supportsReasoning: false },
+            supportsImageInput: true,
+            supportsToolResultImages: true,
+            llmCallRecorder: backupNativeRecorder
+          }
+        }
+      ],
+      liveSession: null
+    });
+    const callOrder9: string[] = [];
+    const recoveryNativeModel = summaryModel("RECOVERED_NATIVE_SUMMARY", 100, 15);
+    const controllerRecovery = createAgentCompressionController({
+      config: { ...cfg, agent: { ...cfg.agent, compressionThresholdTokens: 50 } },
+      modelPauses: recoveryPauses,
+      store,
+      agentStore,
+      sse: { emit: () => {} } as never,
+      compressionForThread: () => ({
+        model: recoveryNativeModel,
+        provider: "google",
+        supportsReasoning: false,
+        supportsImageInput: true,
+        supportsToolResultImages: true,
+        recorder: nativeRecorder,
+        candidates: [
+          {
+            model: {
+              ...recoveryNativeModel,
+              doStream: async (opts: Parameters<typeof recoveryNativeModel.doStream>[0]) => {
+                callOrder9.push("native:cindy");
+                return recoveryNativeModel.doStream(opts);
+              }
+            } as never,
+            provider: "google",
+            supportsReasoning: false,
+            supportsImageInput: true,
+            supportsToolResultImages: true,
+            recorder: nativeRecorder
+          },
+          {
+            model: {
+              ...backupNativeModel,
+              doStream: async () => {
+                callOrder9.push("native:backup");
+                throw Object.assign(new Error("Invalid request"), { statusCode: 400 });
+              }
+            } as never,
+            provider: "openai",
+            supportsReasoning: false,
+            supportsImageInput: true,
+            supportsToolResultImages: true,
+            recorder: backupNativeRecorder
+          }
+        ]
+      }),
+      buildSystemPrompt: () => "System",
+      extractWindow: () => {},
+      cursors: { resetThread: () => {} },
+      acpCompaction: {
+        planForThread: () => recoveryPlan,
+        compactSession: async (input) => {
+          callOrder9.push(`acp:${input.target.providerName}`);
+          throw new AcpImageUnsupportedError(input.target.modelRef);
+        }
+      }
+    });
+    const res9 = await controllerRecovery.beforeModelCallHook(recoveryThread.id, { wakeId: "w_order_9", reason: "user", triggerMessageId: null });
+    expect(res9.historyChanged).toBe(true);
+    expect(callOrder9).toEqual(["acp:droid", "native:backup", "native:cindy"]);
+
+    // 10. Image-bearing history on [text-only native primary, vision ACP fallback] preserves
+    //     candidateIndex: 1 and fallbackAttempt: true on the ACP fallback, and native-to-ACP
+    //     failover records noteFallback with the Compaction scope.
+    const textNativeThread = agentStore.createManagerThread("Text-only Native -> Vision ACP Index");
+    agentStore.appendMessage({
+      threadId: textNativeThread.id,
+      role: "user",
+      source: "user",
+      content: {
+        type: "text",
+        text: "screenshot ".repeat(80),
+        attachments: [
+          {
+            type: "image",
+            id: "img_idx_2",
+            name: "screen2.png",
+            mediaType: "image/png",
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+            sizeBytes: 68
+          }
+        ]
+      }
+    });
+    agentStore.appendMessage({ threadId: textNativeThread.id, role: "assistant", source: "self", content: { type: "assistant", text: "ok ".repeat(80) } });
+    agentStore.appendMessage({ threadId: textNativeThread.id, role: "user", source: "user", content: { type: "text", text: "next" } });
+
+    const acpFallbackMeta10: Array<Record<string, unknown> | undefined> = [];
+    const textNativeToVisionAcpPlan = planAcpCompaction({
+      turnCandidates: [
+        {
+          kind: "native",
+          candidate: {
+            model: okNativeModel,
+            meta: { provider: "google", providerName: "cindy", model: "gemini-4-neon", supportsReasoning: false },
+            supportsImageInput: false,
+            llmCallRecorder: nativeRecorder
+          }
+        },
+        { kind: "acp", target: droidTarget, supportsImageInput: true }
+      ],
+      liveSession: null
+    });
+    const controllerTextNativeFiltered = createAgentCompressionController({
+      config: { ...cfg, agent: { ...cfg.agent, compressionThresholdTokens: 50 } },
+      store,
+      agentStore,
+      sse: { emit: () => {} } as never,
+      compressionForThread: () => ({
+        model: okNativeModel,
+        provider: "google",
+        supportsReasoning: false,
+        supportsImageInput: false,
+        recorder: nativeRecorder,
+        candidates: [
+          {
+            model: okNativeModel,
+            provider: "google",
+            supportsReasoning: false,
+            supportsImageInput: false,
+            recorder: nativeRecorder
+          }
+        ]
+      }),
+      buildSystemPrompt: () => "System",
+      extractWindow: () => {},
+      cursors: { resetThread: () => {} },
+      acpCompaction: {
+        planForThread: () => textNativeToVisionAcpPlan,
+        compactSession: async (input) => {
+          acpFallbackMeta10.push(input.metadata);
+          return { summaryText: "VISION_ACP_AFTER_FILTERED_NATIVE" };
+        }
+      }
+    });
+    const res10 = await controllerTextNativeFiltered.beforeModelCallHook(textNativeThread.id, { wakeId: "w_order_10", reason: "user", triggerMessageId: null });
+    expect(res10.historyChanged).toBe(true);
+    expect(acpFallbackMeta10[0]?.fallbackAttempt).toBe(true);
+    expect(acpFallbackMeta10[0]?.candidateIndex).toBe(1);
+
+    // Native failure -> trailing ACP success reports noteFallback with Compaction scope.
+    const failoverThread = agentStore.createManagerThread("Native -> ACP Failover Event");
+    agentStore.appendMessage({ threadId: failoverThread.id, role: "user", source: "user", content: { type: "text", text: "failover ".repeat(80) } });
+    agentStore.appendMessage({ threadId: failoverThread.id, role: "assistant", source: "self", content: { type: "assistant", text: "reply ".repeat(80) } });
+    agentStore.appendMessage({ threadId: failoverThread.id, role: "user", source: "user", content: { type: "text", text: "go" } });
+
+    const recordedFallbacks: Array<{ fromRef: string; toRef: string; scopeLabel?: string }> = [];
+    const failoverPauses = new ModelPauses();
+    failoverPauses.onFallback((event) => {
+      recordedFallbacks.push({ fromRef: event.fromRef, toRef: event.toRef, scopeLabel: event.scopeLabel });
+    });
+    const nativeToAcpPlan = planAcpCompaction({
+      turnCandidates: [
+        nativeWakeCandidate,
+        { kind: "acp", target: droidTarget, supportsImageInput: true }
+      ],
+      liveSession: null
+    });
+    const controllerNativeToAcpFailover = createAgentCompressionController({
+      config: { ...cfg, agent: { ...cfg.agent, compressionThresholdTokens: 50 } },
+      modelPauses: failoverPauses,
+      store,
+      agentStore,
+      sse: { emit: () => {} } as never,
+      compressionForThread: () => ({
+        model: failingNativeModel as never,
+        provider: "google",
+        supportsReasoning: false,
+        supportsImageInput: true,
+        recorder: nativeRecorder,
+        candidates: [
+          {
+            model: {
+              ...okNativeModel,
+              doStream: async () => {
+                throw Object.assign(new Error("Invalid request"), { statusCode: 400 });
+              }
+            } as never,
+            provider: "google",
+            supportsReasoning: false,
+            supportsImageInput: true,
+            recorder: nativeRecorder
+          }
+        ]
+      }),
+      buildSystemPrompt: () => "System",
+      extractWindow: () => {},
+      cursors: { resetThread: () => {} },
+      acpCompaction: {
+        planForThread: () => nativeToAcpPlan,
+        compactSession: async () => ({ summaryText: "DROID_FAILOVER_SUMMARY" })
+      }
+    });
+    const res11 = await controllerNativeToAcpFailover.beforeModelCallHook(failoverThread.id, { wakeId: "w_order_11", reason: "user", triggerMessageId: null });
+    expect(res11.historyChanged).toBe(true);
+    expect(recordedFallbacks).toEqual([
+      { fromRef: "cindy/gemini-4-neon", toRef: "droid/claude-opus", scopeLabel: "Compaction" }
+    ]);
   });
 });

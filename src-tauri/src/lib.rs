@@ -1,11 +1,13 @@
 use std::{
     collections::VecDeque,
     env, fs,
+    io::Read,
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -35,7 +37,8 @@ const DEFAULT_SIDECAR_HOST: &str = "127.0.0.1";
 struct MandateSidecar {
     child: Arc<Mutex<Option<CommandChild>>>,
     host: String,
-    port: u16,
+    /// Bound port, or 0 before the OS assigns one via `--port 0`.
+    port: Arc<Mutex<u16>>,
     /// Set right before we kill the child ourselves (quit, restart, replace),
     /// so its Terminated event is not mistaken for a crash.
     expected_exit: Arc<AtomicBool>,
@@ -65,7 +68,10 @@ const DATA_DIR_IN_USE_EXIT: i32 = 75;
 #[derive(Clone, serde::Serialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
 enum BackendStatus {
-    Running,
+    Running {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
     Restarting {
         attempt: usize,
         code: Option<i32>,
@@ -93,13 +99,38 @@ impl MandateSidecar {
         Self {
             child: Arc::new(Mutex::new(None)),
             host,
-            port,
+            port: Arc::new(Mutex::new(port)),
             expected_exit: Arc::new(AtomicBool::new(false)),
             crashes: Arc::new(Mutex::new(Vec::new())),
             log: Arc::new(Mutex::new(VecDeque::with_capacity(BACKEND_LOG_LINES))),
-            status: Arc::new(Mutex::new(BackendStatus::Running)),
+            status: Arc::new(Mutex::new(BackendStatus::Running { url: None })),
             reports: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    fn current_port(&self) -> u16 {
+        *self.port.lock().expect("sidecar port poisoned")
+    }
+
+    fn set_port(&self, port: u16) {
+        *self.port.lock().expect("sidecar port poisoned") = port;
+    }
+
+    /// Atomically binds `port` only while `pid` is still the live child in the
+    /// slot, so a child that exits right after becoming ready cannot race its
+    /// replacement's `--port 0` startup.
+    fn set_port_if_current(&self, pid: u32, port: u16) -> bool {
+        let slot = self.child.lock().expect("sidecar lock poisoned");
+        if slot.as_ref().map(|child| child.pid()) != Some(pid) {
+            return false;
+        }
+        *self.port.lock().expect("sidecar port poisoned") = port;
+        true
+    }
+
+    fn api_base_url(&self) -> String {
+        let host = host_for_url(&sidecar_connect_host(&self.host));
+        format!("http://{host}:{}", self.current_port())
     }
 
     /// Keeps the status for `backend_status` and tells the page.
@@ -129,7 +160,8 @@ impl MandateSidecar {
 
     /// Starts the sidecar; the new child's pid.
     fn start(&self, app: &AppHandle) -> Result<u32, String> {
-        let port_arg = self.port.to_string();
+        let port_arg = self.current_port().to_string();
+        let data_dir_arg = resolve_data_dir().to_string_lossy().into_owned();
         // The sidecar watches this pid and shuts down when we are gone, so a
         // crashed or force-quit shell leaves no server holding the port.
         let parent_pid = std::process::id().to_string();
@@ -143,6 +175,8 @@ impl MandateSidecar {
                 self.host.as_str(),
                 "--port",
                 port_arg.as_str(),
+                "--data-dir",
+                data_dir_arg.as_str(),
                 "--parent-pid",
                 parent_pid.as_str(),
             ])
@@ -269,17 +303,30 @@ impl MandateSidecar {
             // Over as soon as its child is gone or replaced (a crash that
             // brings the next attempt, the user's Restart): then the child
             // now in the slot is another's to judge.
-            let ready = wait_until_ready_or_stopped(
+            let data_dir = resolve_data_dir();
+            let expected_port = sidecar.current_port();
+            let ready = wait_until_pid_ready_or_stopped(
+                &data_dir,
+                || Some(pid),
                 &connect_host,
-                sidecar.port,
+                expected_port,
                 Duration::from_secs(20),
                 || sidecar.current_pid() != Some(pid),
             );
-            match restart_verdict(ready, sidecar.current_pid() == Some(pid)) {
+            let claimed = ready.is_some_and(|(ready_pid, port)| {
+                sidecar.set_port_if_current(ready_pid, port)
+            });
+            match restart_verdict(claimed, sidecar.current_pid() == Some(pid)) {
                 RestartVerdict::Superseded => {}
-                RestartVerdict::Running => sidecar.report(&app, BackendStatus::Running),
+                RestartVerdict::Running => {
+                    let url = (sidecar.current_port() > 0).then(|| sidecar.api_base_url());
+                    sidecar.report(&app, BackendStatus::Running { url });
+                }
                 RestartVerdict::Stopped => {
                     if sidecar.kill_if_current(pid) {
+                        sidecar.remember_log(
+                            "[mandate-desktop] mandate sidecar did not become ready within 20s",
+                        );
                         sidecar.report(&app, stopped);
                     }
                 }
@@ -322,31 +369,56 @@ impl MandateSidecar {
         }
     }
 
-    fn restart(&self, app: &AppHandle) -> Result<(), String> {
+    fn restart(&self, app: &AppHandle) -> Result<String, String> {
         let connect_host = sidecar_connect_host(&self.host);
         let before = self.status();
+        let previous_port = self.current_port();
         self.kill();
-        if !wait_for_server_shutdown(&connect_host, self.port, Duration::from_secs(5)) {
+        if previous_port > 0
+            && !wait_for_server_shutdown(&connect_host, previous_port, Duration::from_secs(5))
+        {
             return Err("backend did not stop before restart timeout".into());
+        }
+        // Keep the existing port when it is still free so the open webview
+        // does not need to reload; if it was never bound or another process
+        // took it meanwhile, fall back to `--port 0`.
+        if previous_port > 0 && ensure_configured_port_available(&self.host, previous_port).is_err() {
+            self.set_port(0);
         }
         let since = self.reports();
         let pid = match self.start(app) {
             Ok(pid) => pid,
             Err(error) => {
+                self.remember_log(&format!("[mandate-desktop] {error}"));
                 self.report(app, failed_restart_status(&before));
                 return Err(error);
             }
         };
-        if wait_until_ready_or_stopped(&connect_host, self.port, Duration::from_secs(20), || {
-            restart_given_up(since, self.reports(), &self.status())
-        }) {
-            return Ok(());
+        let data_dir = resolve_data_dir();
+        let expected_port = self.current_port();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some((ready_pid, bound_port)) = wait_until_pid_ready_or_stopped(
+                &data_dir,
+                || self.current_pid(),
+                &connect_host,
+                expected_port,
+                remaining,
+                || restart_given_up(since, self.reports(), &self.status()),
+            ) else {
+                break;
+            };
+            if self.set_port_if_current(ready_pid, bound_port) {
+                return Ok(self.api_base_url());
+            }
         }
         // A child killed here reports nothing of its own: say this attempt
         // failed, so the status it started on (another server holding the
         // directory) is not shown as the reason. A child no longer in the
         // slot has been, or will be, reported by its own exit or retry.
         if self.kill_if_current(pid) {
+            self.remember_log("[mandate-desktop] backend did not become ready after restart");
             self.report(app, failed_restart_status(&before));
         }
         Err("backend did not become ready after restart".into())
@@ -388,15 +460,36 @@ fn in_use_status(code: Option<i32>, data_dir: &Path) -> Option<BackendStatus> {
     })
 }
 
-fn running_server_url(data_dir: &Path) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+struct ServerAddress {
+    pid: u32,
+    host: String,
+    port: u16,
+    url: String,
+}
+
+fn read_server_address(data_dir: &Path) -> Option<ServerAddress> {
     let text = std::fs::read_to_string(data_dir.join("server.json")).ok()?;
     let address: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let pid = address.get("pid")?.as_i64()?;
+    let pid = u32::try_from(address.get("pid")?.as_u64()?).ok()?;
+    let host = address.get("host")?.as_str()?.to_string();
+    let port = u16::try_from(address.get("port")?.as_u64()?).ok()?;
+    let url = address.get("url")?.as_str()?.to_string();
+    Some(ServerAddress {
+        pid,
+        host,
+        port,
+        url,
+    })
+}
+
+fn running_server_url(data_dir: &Path) -> Option<String> {
+    let address = read_server_address(data_dir)?;
     // A record a crashed server left behind names nobody to open.
-    if !process_exists(pid) {
+    if !process_exists(i64::from(address.pid)) {
         return None;
     }
-    address.get("url")?.as_str().map(str::to_string)
+    Some(address.url)
 }
 
 /// Whether a process with this pid exists: signal 0 checks without
@@ -412,11 +505,6 @@ fn process_exists(pid: i64) -> bool {
     alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-fn pick_unused_port(host: &str) -> std::io::Result<u16> {
-    let listener = TcpListener::bind((host, 0))?;
-    Ok(listener.local_addr()?.port())
-}
-
 fn select_sidecar_endpoint() -> Result<(String, u16), String> {
     select_sidecar_endpoint_from_config(sidecar_config_or_automatic(&desktop_config_path()))
 }
@@ -430,25 +518,28 @@ fn select_sidecar_endpoint_from_config(config: SidecarConfig) -> Result<(String,
             Ok(()) => Ok((host, port)),
             Err(error) => {
                 eprintln!("[mandate-desktop] {error}; falling back to an automatic port");
-                pick_available_endpoint(&host)
+                select_automatic_endpoint(&host)
             }
         },
-        None => pick_available_endpoint(&host),
+        None => select_automatic_endpoint(&host),
     }
 }
 
-fn pick_available_endpoint(host: &str) -> Result<(String, u16), String> {
-    match pick_unused_port(host) {
-        Ok(port) => Ok((host.to_string(), port)),
-        Err(error) if host != DEFAULT_SIDECAR_HOST => {
+/// Automatic port selection delegates port assignment to the sidecar itself
+/// via `--port 0` (avoiding bind-then-drop TOCTOU races). Non-default hosts
+/// are still probed once so an unbindable configured host falls back cleanly.
+fn select_automatic_endpoint(host: &str) -> Result<(String, u16), String> {
+    if host == DEFAULT_SIDECAR_HOST {
+        return Ok((DEFAULT_SIDECAR_HOST.to_string(), 0));
+    }
+    match TcpListener::bind((host, 0)) {
+        Ok(_) => Ok((host.to_string(), 0)),
+        Err(error) => {
             eprintln!(
                 "[mandate-desktop] could not bind automatic port on {host}: {error}; falling back to {DEFAULT_SIDECAR_HOST}"
             );
-            pick_unused_port(DEFAULT_SIDECAR_HOST)
-                .map(|port| (DEFAULT_SIDECAR_HOST.to_string(), port))
-                .map_err(|error| format!("failed to pick Mandate port: {error}"))
+            Ok((DEFAULT_SIDECAR_HOST.to_string(), 0))
         }
-        Err(error) => Err(format!("failed to pick Mandate port: {error}")),
     }
 }
 
@@ -518,18 +609,48 @@ fn desktop_config_path() -> PathBuf {
     resolve_data_dir().join("config.json")
 }
 
-fn resolve_data_dir() -> PathBuf {
-    if let Some(raw) = env::var_os("MANDATE_DATA_DIR") {
-        let raw = raw.to_string_lossy();
+fn resolve_data_dir_from(mandate_data_dir: Option<&str>, home: Option<&str>) -> PathBuf {
+    if let Some(raw) = mandate_data_dir.filter(|value| !value.is_empty()) {
         if let Some(rest) = raw.strip_prefix("~/") {
-            if let Some(home) = env::var_os("HOME") {
+            if let Some(home) = home.filter(|value| !value.is_empty()) {
                 return PathBuf::from(home).join(rest);
             }
         }
-        return PathBuf::from(raw.as_ref());
+        return PathBuf::from(raw);
     }
-    let home = env::var_os("HOME").unwrap_or_else(|| ".".into());
+    let home = home.filter(|value| !value.is_empty()).unwrap_or(".");
     PathBuf::from(home).join(".mandate")
+}
+
+fn resolve_home_dir() -> Option<String> {
+    if let Some(home) = env::var_os("HOME") {
+        let home = home.to_string_lossy();
+        if !home.is_empty() {
+            return Some(home.into_owned());
+        }
+    }
+    #[cfg(unix)]
+    {
+        let pw = unsafe { libc::getpwuid(libc::getuid()) };
+        if !pw.is_null() {
+            let dir = unsafe { (*pw).pw_dir };
+            if !dir.is_null() {
+                let cstr = unsafe { std::ffi::CStr::from_ptr(dir) };
+                if let Ok(text) = cstr.to_str() {
+                    if !text.is_empty() {
+                        return Some(text.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_data_dir() -> PathBuf {
+    let raw = env::var_os("MANDATE_DATA_DIR").map(|value| value.to_string_lossy().into_owned());
+    let home = resolve_home_dir();
+    resolve_data_dir_from(raw.as_deref(), home.as_deref())
 }
 
 fn parse_port_value(label: &str, value: &serde_json::Value) -> Result<Option<u16>, String> {
@@ -606,26 +727,51 @@ fn restart_verdict(ready: bool, still_ours: bool) -> RestartVerdict {
     }
 }
 
-/// Whether the server answers within `timeout`; over as soon as `stopped`
-/// says the sidecar gave up (a server that cannot start ends long before the
-/// timeout).
-fn wait_until_ready_or_stopped(
-    host: &str,
-    port: u16,
+/// Verifies that `server.json` names `pid` (and `expected_port`, when non-zero)
+/// and that its TCP listener accepts connections.
+fn server_ready_port_for_pid(
+    data_dir: &Path,
+    pid: u32,
+    expected_port: u16,
+    connect_host: &str,
+) -> Option<u16> {
+    let address = read_server_address(data_dir)?;
+    if address.pid != pid || address.port == 0 {
+        return None;
+    }
+    if expected_port != 0 && address.port != expected_port {
+        return None;
+    }
+    TcpStream::connect((connect_host, address.port))
+        .ok()
+        .map(|_| address.port)
+}
+
+/// Waits until the sidecar's current `pid` publishes its bound port in
+/// `server.json` and accepts connections, or until `stopped` signals that
+/// startup gave up.
+fn wait_until_pid_ready_or_stopped(
+    data_dir: &Path,
+    current_pid: impl Fn() -> Option<u32>,
+    connect_host: &str,
+    expected_port: u16,
     timeout: Duration,
     stopped: impl Fn() -> bool,
-) -> bool {
+) -> Option<(u32, u16)> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if stopped() {
-            return false;
+            return None;
         }
-        if TcpStream::connect((host, port)).is_ok() {
-            return true;
+        if let Some(pid) = current_pid() {
+            if let Some(port) = server_ready_port_for_pid(data_dir, pid, expected_port, connect_host)
+            {
+                return Some((pid, port));
+            }
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(50));
     }
-    false
+    None
 }
 
 fn wait_for_server_shutdown(host: &str, port: u16, timeout: Duration) -> bool {
@@ -639,39 +785,200 @@ fn wait_for_server_shutdown(host: &str, port: u16, timeout: Duration) -> bool {
     false
 }
 
-fn desktop_path() -> String {
-    let mut paths = vec![
+const PATH_MARKER: &str = "__MANDATE_PATH__";
+const LOGIN_SHELL_PATH_TIMEOUT: Duration = Duration::from_millis(1500);
+
+fn extract_marked_path(output: &str) -> Option<String> {
+    let start = output.find(PATH_MARKER)? + PATH_MARKER.len();
+    let rest = &output[start..];
+    let end = rest.find(PATH_MARKER)?;
+    let value = rest[..end].trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn login_shell_path_probe_script(shell: &str) -> String {
+    if Path::new(shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some("fish")
+    {
+        format!("printf '{PATH_MARKER}%s{PATH_MARKER}' (string join : -- $PATH)")
+    } else {
+        format!("printf '{PATH_MARKER}%s{PATH_MARKER}' \"$PATH\"")
+    }
+}
+
+#[cfg(unix)]
+fn run_bounded_probe(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // Put the shell in its own process group so a timeout kills any grandchild
+    // processes spawned by shell startup files (which would otherwise hold the
+    // inherited stdout pipe open past the timeout).
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().ok()?;
+    let pgid = child.id() as libc::pid_t;
+    let kill_group = || unsafe {
+        if pgid > 0 {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    };
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(128 * 1024).read_to_end(&mut buf);
+        let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+    });
+    let deadline = Instant::now() + timeout;
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_group();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                kill_group();
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !exited_ok {
+        kill_group();
+        return None;
+    }
+    // Bound stdout drain by the remaining timeout in case a detached grandchild
+    // still holds stdout open after the shell itself exited.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(output) => Some(output),
+        Err(_) => {
+            kill_group();
+            None
+        }
+    }
+}
+
+fn probe_login_shell_path(timeout: Duration) -> Option<String> {
+    #[cfg(not(unix))]
+    {
+        let _ = timeout;
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let shell = env::var("SHELL")
+            .ok()
+            .filter(|s| Path::new(s).is_absolute() && Path::new(s).exists())
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "macos") {
+                    "/bin/zsh".to_string()
+                } else {
+                    "/bin/sh".to_string()
+                }
+            });
+        let script = login_shell_path_probe_script(&shell);
+        let output = run_bounded_probe(&shell, &["-lc", &script], timeout)?;
+        extract_marked_path(&output)
+    }
+}
+
+fn push_unique_path(paths: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !paths.iter().any(|existing| existing == trimmed) {
+        paths.push(trimmed.to_string());
+    }
+}
+
+fn build_desktop_path(
+    login_shell_path: Option<&str>,
+    existing_path: Option<&str>,
+    home: Option<&str>,
+) -> String {
+    let mut paths = Vec::new();
+
+    if let Some(shell_path) = login_shell_path {
+        for entry in env::split_paths(shell_path) {
+            push_unique_path(&mut paths, &entry.to_string_lossy());
+        }
+    }
+
+    if let Some(home) = home.filter(|h| !h.is_empty()) {
+        for suffix in [
+            ".bun/bin",
+            ".local/bin",
+            ".cargo/bin",
+            ".volta/bin",
+            ".local/share/mise/shims",
+            ".asdf/shims",
+            ".npm-global/bin",
+            ".nix-profile/bin",
+        ] {
+            push_unique_path(&mut paths, &format!("{home}/{suffix}"));
+        }
+    }
+
+    for standard in [
         "/opt/homebrew/bin",
         "/opt/homebrew/sbin",
         "/usr/local/bin",
         "/usr/local/sbin",
         "/opt/local/bin",
         "/opt/local/sbin",
+        "/run/current-system/sw/bin",
+        "/nix/var/nix/profiles/default/bin",
         "/usr/bin",
         "/bin",
         "/usr/sbin",
         "/sbin",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect::<Vec<_>>();
-
-    if let Some(home) = env::var_os("HOME") {
-        let home = home.to_string_lossy();
-        paths.push(format!("{home}/.local/bin"));
-        paths.push(format!("{home}/.cargo/bin"));
+    ] {
+        push_unique_path(&mut paths, standard);
     }
 
-    if let Some(existing) = env::var_os("PATH") {
-        for path in env::split_paths(&existing) {
-            let path = path.to_string_lossy().into_owned();
-            if !paths.iter().any(|existing| existing == &path) {
-                paths.push(path);
-            }
+    if let Some(existing) = existing_path {
+        for entry in env::split_paths(existing) {
+            push_unique_path(&mut paths, &entry.to_string_lossy());
         }
     }
 
     paths.join(":")
+}
+
+fn desktop_path() -> &'static str {
+    static DESKTOP_PATH: OnceLock<String> = OnceLock::new();
+    DESKTOP_PATH
+        .get_or_init(|| {
+            let login_path = probe_login_shell_path(LOGIN_SHELL_PATH_TIMEOUT);
+            let existing = env::var_os("PATH").map(|v| v.to_string_lossy().into_owned());
+            let home = env::var_os("HOME").map(|v| v.to_string_lossy().into_owned());
+            build_desktop_path(
+                login_path.as_deref(),
+                existing.as_deref(),
+                home.as_deref(),
+            )
+        })
+        .as_str()
 }
 
 /// ⌘W / the close button: the app lives in the tray, so the window hides
@@ -705,12 +1012,12 @@ fn hide_to_tray(window: tauri::Window) {
     }
 }
 
-/// `--panel` of the theme the system is in: dark #1e1e21, light #f5f5f7.
+/// `--sidebar` of the theme the system is in: dark #18181b, light #f1efe9.
 fn first_frame_color() -> tauri::window::Color {
     if system_prefers_dark() {
-        tauri::window::Color(0x1e, 0x1e, 0x21, 0xff)
+        tauri::window::Color(0x18, 0x18, 0x1b, 0xff)
     } else {
-        tauri::window::Color(0xf5, 0xf5, 0xf7, 0xff)
+        tauri::window::Color(0xf1, 0xef, 0xe9, 0xff)
     }
 }
 
@@ -764,10 +1071,29 @@ fn show_main_window(app: &AppHandle) {
 
 fn desktop_init_script(host: &str, port: u16) -> String {
     let host = host_for_url(&sidecar_connect_host(host));
+    let default_url = format!("http://{host}:{port}");
+    let expected_prefix = format!("http://{host}:");
     format!(
-        r#"window.__MANDATE_DESKTOP__ = Object.freeze({{
-  apiBaseUrl: "http://{host}:{port}"
-}});"#
+        r#"(() => {{
+  let apiBaseUrl = "{default_url}";
+  const accept = (value) =>
+    typeof value === "string" && value.startsWith("{expected_prefix}") && /^http:\/\/[^/\s]+:[1-9]\d*$/.test(value);
+  let override = null;
+  try {{
+    if (typeof window.name === "string" && window.name.startsWith("__mandate_api__:")) {{
+      override = window.name.slice("__mandate_api__:".length);
+    }}
+  }} catch {{}}
+  if (!accept(override)) {{
+    try {{
+      override = window.sessionStorage.getItem("mandate.desktop.apiBaseUrl");
+    }} catch {{}}
+  }}
+  if (accept(override)) {{
+    apiBaseUrl = override;
+  }}
+  window.__MANDATE_DESKTOP__ = Object.freeze({{ apiBaseUrl }});
+}})();"#
     )
 }
 
@@ -992,15 +1318,15 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
 async fn restart_backend(
     app: AppHandle,
     sidecar: tauri::State<'_, MandateSidecar>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let sidecar = sidecar.inner().clone();
     let reporter = sidecar.clone();
     let handle = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || sidecar.restart(&app))
         .await
         .map_err(|error| format!("backend restart task failed: {error}"))?;
-    if result.is_ok() {
-        reporter.report(&handle, BackendStatus::Running);
+    if let Ok(ref url) = result {
+        reporter.report(&handle, BackendStatus::Running { url: Some(url.clone()) });
     }
     result
 }
@@ -1057,10 +1383,28 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            let (host, port) = select_sidecar_endpoint()?;
+            let (host, requested_port, endpoint_error) = match select_sidecar_endpoint() {
+                Ok((host, port)) => (host, port, None),
+                Err(error) => (DEFAULT_SIDECAR_HOST.to_string(), 0, Some(error)),
+            };
             let connect_host = sidecar_connect_host(&host);
-            let sidecar = MandateSidecar::new(host.clone(), port);
-            sidecar.start(app.handle())?;
+            let sidecar = MandateSidecar::new(host.clone(), requested_port);
+            let start_error = if let Some(error) = endpoint_error {
+                Some(error)
+            } else {
+                sidecar.start(app.handle()).err()
+            };
+            if let Some(error) = start_error {
+                eprintln!("[mandate-desktop] {error}");
+                sidecar.remember_log(&format!("[mandate-desktop] {error}"));
+                sidecar.report(
+                    app.handle(),
+                    BackendStatus::Stopped {
+                        attempts: 1,
+                        code: None,
+                    },
+                );
+            }
             let watched = sidecar.clone();
             app.manage(sidecar);
             install_tray(app)?;
@@ -1069,16 +1413,53 @@ pub fn run() {
 
             let app_handle = app.handle().clone();
             thread::spawn(move || {
-                // The window opens either way: one whose server stopped at
-                // start shows the banner and its log.
-                if !wait_until_ready_or_stopped(
-                    &connect_host,
-                    port,
-                    Duration::from_secs(20),
-                    || watched.stopped(),
-                ) {
-                    eprintln!("[mandate-desktop] mandate sidecar did not become ready");
-                }
+                // The window opens either way: if startup fails or times out,
+                // transition out of Running so BackendBanner shows Restart & Show log.
+                let bound_port = if watched.stopped() {
+                    watched.current_port()
+                } else {
+                    let data_dir = resolve_data_dir();
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    let mut ready_port = None;
+                    while Instant::now() < deadline {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let Some((ready_pid, port)) = wait_until_pid_ready_or_stopped(
+                            &data_dir,
+                            || watched.current_pid(),
+                            &connect_host,
+                            requested_port,
+                            remaining,
+                            || watched.stopped(),
+                        ) else {
+                            break;
+                        };
+                        if watched.set_port_if_current(ready_pid, port) {
+                            ready_port = Some(port);
+                            break;
+                        }
+                    }
+                    if let Some(port) = ready_port {
+                        port
+                    } else {
+                        eprintln!("[mandate-desktop] mandate sidecar did not become ready");
+                        if !watched.stopped() {
+                            watched.remember_log(
+                                "[mandate-desktop] mandate sidecar did not become ready within 20s",
+                            );
+                            if let Some(pid) = watched.current_pid() {
+                                watched.kill_if_current(pid);
+                            }
+                            watched.report(
+                                &app_handle,
+                                BackendStatus::Stopped {
+                                    attempts: 1,
+                                    code: None,
+                                },
+                            );
+                        }
+                        watched.current_port()
+                    }
+                };
 
                 let opener = app_handle.clone();
                 let window_builder = WebviewWindowBuilder::new(
@@ -1090,7 +1471,11 @@ pub fn run() {
                 .inner_size(1280.0, 860.0)
                 .min_inner_size(960.0, 640.0)
                 .resizable(true)
-                .initialization_script(desktop_init_script(&connect_host, port))
+                // Let DOM drag-and-drop events (e.g. terminal image drops) reach the webview,
+                // and block top-level file:// navigations as a defense-in-depth backstop.
+                .disable_drag_drop_handler()
+                .on_navigation(|url| allow_webview_navigation(url))
+                .initialization_script(desktop_init_script(&connect_host, bound_port))
                 // The webview drops a request for a new window unless it is
                 // handled here: see external_browser_url.
                 .on_new_window(move |url, _features| {
@@ -1111,7 +1496,7 @@ pub fn run() {
                 // circles, so they mislead by 2px). y = 20 puts the centre at 16,
                 // 2px below the strip's middle, where they are meant to sit; x = 14 lands them at 15, level with the sidebar's
                 // brand mark.
-                // The background colour is the --panel token of the theme that
+                // The background colour is the --sidebar token of the theme that
                 // will show, so the first frame is the sidebar's colour and not
                 // a flash of the other theme. The shell cannot read the page's
                 // own preference, so it follows the system appearance — right
@@ -1168,6 +1553,13 @@ pub fn run() {
 /// tauri:) is refused.
 fn external_browser_url(url: &tauri::Url) -> Option<&str> {
     matches!(url.scheme(), "http" | "https").then(|| url.as_str())
+}
+
+/// Prevent top-level webview navigation to local `file://` URLs (for example
+/// when a file is dropped outside an active drop target while DOM drag-and-drop
+/// is enabled). The app itself runs on `tauri://` / `http://localhost` (dev).
+fn allow_webview_navigation(url: &tauri::Url) -> bool {
+    url.scheme() != "file"
 }
 
 #[cfg(test)]
@@ -1229,6 +1621,22 @@ mod tests {
             "blob:http://127.0.0.1:4100/0b1f",
         ] {
             assert_eq!(external_browser_url(&url(other)), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn file_urls_cannot_navigate_the_main_webview() {
+        let url = |text: &str| tauri::Url::parse(text).unwrap();
+        assert!(!allow_webview_navigation(&url("file:///tmp/screenshot.png")));
+        assert!(!allow_webview_navigation(&url("file:///Users/alice/test.html")));
+        for allowed in [
+            "tauri://localhost/index.html",
+            "http://localhost:5173/terminals",
+            "https://tauri.localhost/index.html",
+            "about:blank",
+            "blob:tauri://localhost/0b1f",
+        ] {
+            assert!(allow_webview_navigation(&url(allowed)), "{allowed}");
         }
     }
 
@@ -1331,8 +1739,19 @@ mod tests {
             json!({ "state": "stopped", "attempts": 4, "code": null })
         );
         assert_eq!(
-            after(BackendStatus::Running),
+            after(BackendStatus::Running { url: None }),
             json!({ "state": "stopped", "attempts": 1, "code": null })
+        );
+        assert_eq!(
+            serde_json::to_value(BackendStatus::Running { url: None }).unwrap(),
+            json!({ "state": "running" })
+        );
+        assert_eq!(
+            serde_json::to_value(BackendStatus::Running {
+                url: Some("http://127.0.0.1:54321".into())
+            })
+            .unwrap(),
+            json!({ "state": "running", "url": "http://127.0.0.1:54321" })
         );
     }
 
@@ -1349,14 +1768,21 @@ mod tests {
 
     #[test]
     fn the_wait_for_the_server_ends_once_it_has_stopped() {
-        let free = pick_unused_port(DEFAULT_SIDECAR_HOST).unwrap();
+        let dir = std::env::temp_dir().join(format!("mandate-shell-wait-stop-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
         let started = Instant::now();
-        assert!(!wait_until_ready_or_stopped(
-            DEFAULT_SIDECAR_HOST,
-            free,
-            Duration::from_secs(20),
-            || true
-        ));
+        assert_eq!(
+            wait_until_pid_ready_or_stopped(
+                &dir,
+                || Some(4242),
+                DEFAULT_SIDECAR_HOST,
+                0,
+                Duration::from_secs(20),
+                || true,
+            ),
+            None
+        );
+        fs::remove_dir_all(&dir).ok();
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
@@ -1401,6 +1827,147 @@ mod tests {
         .unwrap();
 
         assert_eq!(host, DEFAULT_SIDECAR_HOST);
+        assert_eq!(port, 0);
         assert_ne!(port, busy_port);
+    }
+
+    #[test]
+    fn desktop_path_merges_login_shell_and_version_manager_bins_without_duplicates() {
+        let merged = build_desktop_path(
+            Some("/Users/example/.nvm/versions/node/v22/bin:/opt/homebrew/bin"),
+            Some("/usr/bin:/bin"),
+            Some("/Users/example"),
+        );
+        let entries: Vec<&str> = merged.split(':').collect();
+        assert_eq!(entries[0], "/Users/example/.nvm/versions/node/v22/bin");
+        assert_eq!(entries[1], "/opt/homebrew/bin");
+        assert!(entries.contains(&"/Users/example/.bun/bin"));
+        assert!(entries.contains(&"/Users/example/.volta/bin"));
+        assert!(entries.contains(&"/Users/example/.local/share/mise/shims"));
+        assert!(entries.contains(&"/Users/example/.asdf/shims"));
+        assert!(entries.contains(&"/Users/example/.npm-global/bin"));
+        assert!(entries.contains(&"/Users/example/.nix-profile/bin"));
+        assert_eq!(
+            entries.iter().filter(|&&p| p == "/opt/homebrew/bin").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn marked_login_shell_path_ignores_shell_banner_noise_and_supports_fish() {
+        let noisy = "Welcome to zsh!\n__MANDATE_PATH__/custom/bin:/usr/bin__MANDATE_PATH__\nbye";
+        assert_eq!(
+            extract_marked_path(noisy).as_deref(),
+            Some("/custom/bin:/usr/bin")
+        );
+        assert_eq!(extract_marked_path("no markers here"), None);
+        assert_eq!(extract_marked_path("__MANDATE_PATH__   __MANDATE_PATH__"), None);
+        assert!(login_shell_path_probe_script("/opt/homebrew/bin/fish").contains("string join :"));
+        assert!(login_shell_path_probe_script("/bin/zsh").contains("\"$PATH\""));
+    }
+
+    #[test]
+    fn server_ready_check_requires_matching_pid_and_bound_port_in_server_json() {
+        let dir = std::env::temp_dir().join(format!("mandate-shell-ready-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind((DEFAULT_SIDECAR_HOST, 0)).unwrap();
+        let bound_port = listener.local_addr().unwrap().port();
+        let my_pid = std::process::id();
+
+        // No server.json yet -> not ready even though a TCP listener is open.
+        assert_eq!(
+            server_ready_port_for_pid(&dir, my_pid, 0, DEFAULT_SIDECAR_HOST),
+            None
+        );
+
+        // Wrong PID in server.json -> refused (prevents attaching to another server).
+        fs::write(
+            dir.join("server.json"),
+            format!(
+                r#"{{"pid":{},"host":"127.0.0.1","port":{bound_port},"url":"http://127.0.0.1:{bound_port}"}}"#,
+                my_pid + 1
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            server_ready_port_for_pid(&dir, my_pid, 0, DEFAULT_SIDECAR_HOST),
+            None
+        );
+
+        // Matching PID + open listener -> returns bound port for automatic mode (expected_port = 0)
+        // and rejects a mismatched expected_port.
+        fs::write(
+            dir.join("server.json"),
+            format!(
+                r#"{{"pid":{my_pid},"host":"127.0.0.1","port":{bound_port},"url":"http://127.0.0.1:{bound_port}"}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            server_ready_port_for_pid(&dir, my_pid, 0, DEFAULT_SIDECAR_HOST),
+            Some(bound_port)
+        );
+        assert_eq!(
+            server_ready_port_for_pid(&dir, my_pid, bound_port, DEFAULT_SIDECAR_HOST),
+            Some(bound_port)
+        );
+        let other_port = if bound_port == u16::MAX {
+            bound_port - 1
+        } else {
+            bound_port + 1
+        };
+        assert_eq!(
+            server_ready_port_for_pid(&dir, my_pid, other_port, DEFAULT_SIDECAR_HOST),
+            None
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn desktop_init_script_scopes_session_override_to_same_host_and_nonzero_port() {
+        let script = desktop_init_script("127.0.0.1", 49152);
+        assert!(script.contains(r#"apiBaseUrl = "http://127.0.0.1:49152""#));
+        assert!(script.contains(r#"value.startsWith("http://127.0.0.1:")"#));
+        assert!(script.contains(r#":[1-9]\d*$"#));
+        assert!(script.contains("__mandate_api__:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_probe_stops_hanging_grandchild_within_timeout() {
+        let started = Instant::now();
+        let hanging = run_bounded_probe("/bin/sh", &["-c", "sleep 3"], Duration::from_millis(120));
+        assert_eq!(hanging, None);
+        assert!(started.elapsed() < Duration::from_millis(800));
+
+        let started_bg = Instant::now();
+        let detached = run_bounded_probe(
+            "/bin/sh",
+            &["-c", "sleep 3 & exit 0"],
+            Duration::from_millis(120),
+        );
+        assert_eq!(detached, None);
+        assert!(started_bg.elapsed() < Duration::from_millis(800));
+    }
+
+    #[test]
+    fn resolve_data_dir_treats_empty_override_as_unset_like_server() {
+        assert_eq!(
+            resolve_data_dir_from(None, Some("/Users/example")),
+            PathBuf::from("/Users/example/.mandate")
+        );
+        assert_eq!(
+            resolve_data_dir_from(Some(""), Some("/Users/example")),
+            PathBuf::from("/Users/example/.mandate")
+        );
+        assert_eq!(
+            resolve_data_dir_from(Some("~/custom-mandate"), Some("/Users/example")),
+            PathBuf::from("/Users/example/custom-mandate")
+        );
+        assert_eq!(
+            resolve_data_dir_from(Some("/tmp/custom"), Some("/Users/example")),
+            PathBuf::from("/tmp/custom")
+        );
     }
 }

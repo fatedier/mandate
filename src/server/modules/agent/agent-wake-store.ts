@@ -150,6 +150,33 @@ export class AgentWakeStore {
     return r ? toWake(r) : null;
   }
 
+  /** Bulk version of `getLatestWakeForThread` using the same `(thread_id, rowid)` index. */
+  getLatestWakesForThreads(threadIds: readonly string[]): Map<string, AgentWakeDto> {
+    const result = new Map<string, AgentWakeDto>();
+    if (threadIds.length === 0) return result;
+    const rows = this.db
+      .prepare(
+        `with latest as (
+           select (
+             select w.rowid
+             from agent_wakes w indexed by idx_agent_wakes_thread_rowid
+             where w.thread_id = ids.value
+             order by w.rowid desc limit 1
+           ) as wake_rowid
+           from json_each(?) as ids
+         )
+         select ${WAKE_COLUMNS}
+         from latest
+         join agent_wakes on agent_wakes.rowid = latest.wake_rowid`
+      )
+      .all(JSON.stringify([...new Set(threadIds)])) as RawWake[];
+    for (const row of rows) {
+      const wake = toWake(row);
+      result.set(wake.threadId, wake);
+    }
+    return result;
+  }
+
   /** All running wakes joined with their thread's scope. Powers
    *  GET /api/agents/active-wakes so clients can rebuild live-activity
    *  state at boot and after SSE reconnects. */

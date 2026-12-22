@@ -38,8 +38,9 @@ export const SKILL_TOOL_ERRORS = {
   duplicateReference: (path: string) => `Duplicate reference path in one call: ${path}`
 } as const;
 
-/** A blank the model filled in for a field it had no value for. */
-export const given = (value: string | undefined): string | undefined => (value !== undefined && value.trim() !== "" ? value : undefined);
+/** A blank or null the model filled in for a field it had no value for. */
+export const given = (value: string | null | undefined): string | undefined =>
+  typeof value === "string" && value.trim() !== "" ? value : undefined;
 
 /** How many times `part` occurs in `text`, counting overlaps. */
 export function occurrences(text: string, part: string): number {
@@ -50,17 +51,21 @@ export function occurrences(text: string, part: string): number {
 
 /** A patch's text: `old_text` replaced once by `new_text`; an empty
  *  replacement deletes the passage, a missing one is a mistake. */
-export function patched(body: string, oldText: string | undefined, newText: string | undefined): { body: string } | { error: string } {
+export function patched(
+  body: string,
+  oldText: string | null | undefined,
+  newText: string | null | undefined
+): { body: string } | { error: string } {
   const passage = given(oldText);
   if (passage === undefined) return { error: SKILL_TOOL_ERRORS.needs("old_text") };
-  if (newText === undefined) return { error: SKILL_TOOL_ERRORS.needs("new_text") };
+  if (newText == null) return { error: SKILL_TOOL_ERRORS.needs("new_text") };
   if (occurrences(body, passage) !== 1) return { error: SKILL_TOOL_ERRORS.passage };
   return { body: body.replace(passage, () => newText) };
 }
 
 /** Convert schema-safe `[{ path, content }]` array into a reference patch map. */
 export function parseReferencesArg(
-  entries: ReadonlyArray<{ path: string; content: string | null }> | undefined
+  entries: ReadonlyArray<{ path: string; content: string | null }> | null | undefined
 ): { patch: LearnedSkillReferencePatch | undefined } | { error: string } {
   if (!entries || entries.length === 0) return { patch: undefined };
   const patch: LearnedSkillReferencePatch = {};
@@ -90,8 +95,9 @@ function wrapAsSystemReminder(name: string, body: string): string {
 }
 
 function readFileReference(entry: NonNullable<ReturnType<SkillRegistry["getEntry"]>>, name: string, relpath: string): string | { error: string } {
-  const resolved = entry.resolveReference(relpath);
-  if (!resolved) return { error: `Reference not found: ${name}/references/${relpath}` };
+  const cleaned = cleanReferencePath(relpath);
+  const resolved = entry.resolveReference(cleaned);
+  if (!resolved) return { error: `Reference not found: ${name}/references/${cleaned}` };
   let raw: string;
   try {
     raw = fs.readFileSync(resolved, "utf8");
@@ -109,21 +115,46 @@ function answer(skill: LearnedSkill, projectName: (id: string) => string | null)
 }
 
 /**
+ * Wraps a `skill` tool with the narrowed read-only schema and runtime guard so
+ * subagents can load skills and references visible to their parent without
+ * modifying learned skills or requesting reviews.
+ */
+export function wrapReadOnlySkillTool(tool: ToolDefinition): ToolDefinition {
+  return {
+    name: SKILL_TOOL_NAME,
+    description: SKILL_TOOL_DESCRIPTIONS.worker,
+    parameters: WORKER_SKILL_PARAMS as z.ZodType<unknown>,
+    handler: async (args, ctx) => {
+      const action = args && typeof args === "object" ? (args as { action?: unknown }).action : undefined;
+      if (action !== "read") {
+        throw new Error(`action "${typeof action === "string" ? action : "(none)"}" is not permitted for read-only skill access`);
+      }
+      return tool.handler(args as never, ctx);
+    }
+  };
+}
+
+/**
  * Unified `skill` tool:
- * - Workers get `action: "read"` (load skill body or one of its `references/`).
- * - Managers and the personal agent get `read` plus learned-skill management
+ * - Workers and managers get `action: "read"` (load skill body or one of its `references/`).
+ * - The personal agent gets `read` plus learned-skill management
  *   (`patch`, `rewrite`, `revert`, `archive`, `restore`, `move`) and `review`.
  */
 export function buildSkillTool(
   registry: SkillRegistry,
   scope: SkillScope
 ): ToolDefinition<SkillToolArgs, SkillResult> {
+  const canManage = scope === "personal";
   return {
     name: SKILL_TOOL_NAME,
-    description: scope === "worker" ? SKILL_TOOL_DESCRIPTIONS.worker : SKILL_TOOL_DESCRIPTIONS.agent,
-    parameters: (scope === "worker" ? WORKER_SKILL_PARAMS : AGENT_SKILL_PARAMS) as z.ZodType<SkillToolArgs>,
+    description: canManage ? SKILL_TOOL_DESCRIPTIONS.agent : SKILL_TOOL_DESCRIPTIONS.worker,
+    parameters: (canManage ? AGENT_SKILL_PARAMS : WORKER_SKILL_PARAMS) as z.ZodType<SkillToolArgs>,
     handler: async (rawArgs, ctx) => {
       const args = rawArgs as SkillToolArgs;
+
+      if (!canManage && args.action !== "read") {
+        throw new Error(`action "${args.action}" is not permitted for read-only skill access`);
+      }
 
       if (args.action === "read") {
         const name = given(args.name);
@@ -151,8 +182,9 @@ export function buildSkillTool(
         const focus = given(args.focus)?.trim();
         if (!focus) return { error: SKILL_TOOL_ERRORS.needs("focus") };
         const source = registry.learnedSource;
-        const target = source?.reviewTarget?.(ctx.threadId, args.thread);
-        if (!source || !target) return { error: `There is no conversation ${args.thread?.trim() || ctx.threadId} you can ask a review of.` };
+        const threadArg = given(args.thread)?.trim();
+        const target = source?.reviewTarget?.(ctx.threadId, threadArg);
+        if (!source || !target) return { error: `There is no conversation ${threadArg || ctx.threadId} you can ask a review of.` };
         source.store.requestReview({ threadId: target.threadId, requestedBy: ctx.threadId, focus, fromSeq: target.fromSeq, toSeq: target.toSeq });
         source.reviewRequested?.();
         return REQUESTED;
@@ -182,7 +214,7 @@ export function buildSkillTool(
           if (skill.status === "archived") return { error: SKILL_TOOL_ERRORS.archived };
           const loaded = registry.loadedRevision(ctx.threadId, skill.id);
           if (loaded === null) return { error: SKILL_TOOL_ERRORS.notLoaded };
-          if (loaded !== skill.revision || (args.revision !== undefined && args.revision !== skill.revision)) return { error: SKILL_TOOL_ERRORS.stale };
+          if (loaded !== skill.revision || (args.revision != null && args.revision !== skill.revision)) return { error: SKILL_TOOL_ERRORS.stale };
           const description = given(args.description);
           let nextBody: string | undefined;
           if (args.action === "patch") {
@@ -211,7 +243,7 @@ export function buildSkillTool(
           break;
         }
         case "revert": {
-          const toRevision = args.to_revision !== undefined && args.to_revision > 0 ? args.to_revision : undefined;
+          const toRevision = args.to_revision != null && args.to_revision > 0 ? args.to_revision : undefined;
           const reverted = source.store.revert(skill.id, { ...by, toRevision });
           result = reverted;
           if (reverted.ok) archivedNotices = reverted.archived;
@@ -228,7 +260,7 @@ export function buildSkillTool(
           if (body !== undefined || refPatch !== undefined) {
             const loaded = registry.loadedRevision(ctx.threadId, skill.id);
             if (loaded === null) return { error: SKILL_TOOL_ERRORS.notLoaded };
-            if (loaded !== skill.revision || (args.revision !== undefined && args.revision !== skill.revision)) return { error: SKILL_TOOL_ERRORS.stale };
+            if (loaded !== skill.revision || (args.revision != null && args.revision !== skill.revision)) return { error: SKILL_TOOL_ERRORS.stale };
           }
           result = source.store.change(skill.id, skill.revision, {
             ...by,
@@ -242,7 +274,8 @@ export function buildSkillTool(
           break;
         }
         case "move": {
-          const targetScope = given(args.scope)?.trim() ?? "";
+          const targetScope = given(args.scope)?.trim();
+          if (!targetScope) return { error: SKILL_TOOL_ERRORS.needs("scope") };
           const where = targetScope.toLowerCase() === "global" ? { scope: "user" as const } : (() => {
             const projectId = source.projectIdByName(targetScope);
             return projectId ? { scope: "project" as const, projectId } : null;

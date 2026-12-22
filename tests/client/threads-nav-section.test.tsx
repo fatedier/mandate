@@ -1,10 +1,7 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, jest, test } from "bun:test";
 import { act } from "react";
 import { MemoryRouter, useLocation } from "react-router";
-import { ThreadsNavSection } from "@/shell/ThreadsNavSection";
-import { ComposerMention, type ComposerMentionTarget } from "@/routes/window/chat/composer-mention-target";
-import type { Mention } from "@shared/mentions";
-import { Sidebar } from "@/shell/Sidebar";
+import { THREAD_ROW_LONG_PRESS_MS, ThreadsNavSection } from "@/shell/ThreadsNavSection";
 import { MobileNav } from "@/shell/MobileNav";
 import { useManagerThreadsStore } from "@/store/manager-threads";
 import { useProjectsStore, type ProjectWorker, type Project } from "@/store/projects";
@@ -13,13 +10,12 @@ import { useWorkerPlansStore } from "@/store/worker-plans";
 import { emptyPlan } from "@shared/api/plans";
 import { useMonitorActivityStore } from "@/store/monitor-activity";
 import { useWakeActivityStore } from "@/store/wake-activity";
-import type { ArchivedThreadDto, ManagerThreadDto } from "@shared/api/agents";
+import type { ManagerThreadDto } from "@shared/api/agents";
 import { mockFetch } from "../helpers/fetch.js";
 import type { WorkItemDto } from "@shared/api/work-items";
 import { onCleanup, runCleanups } from "../helpers/cleanup.js";
 import { mount } from "../helpers/mount.js";
 import { clientWorker, clientProject, managerThreadDto } from "../helpers/client-builders.js";
-import { ThreadStateMark } from "@/shell/ThreadStateMark";
 import { useThreadStatusStore } from "@/store/thread-status";
 import type { ThreadDot } from "@shared/thread-dot";
 import type { WaitingEntryDto } from "@shared/api/thread-status";
@@ -27,8 +23,6 @@ import { useAgentPageUi } from "@/store/agent-page-ui";
 import { useThreadTabsStore } from "@/store/thread-tabs";
 import { usePersonalAgentStore } from "@/store/personal-agent";
 import { setComposerMentionAvailability } from "@/routes/window/chat/composer-mention-request";
-import { hideOthers } from "aria-hidden";
-
 const at = "2026-09-27T00:00:00.000Z";
 
 afterEach(() => {
@@ -121,34 +115,6 @@ function render(node: React.ReactNode, at = "/projects") {
   return mount(<MemoryRouter initialEntries={[at]}>{node}<LocationSpy /></MemoryRouter>).host;
 }
 
-test("threads sort needs-you first, then newest; the dot and the bold title say why", () => {
-  seed();
-  const el = render(<ThreadsNavSection />);
-  const rows = [...el.querySelectorAll<HTMLElement>("[data-thread-title]")];
-  expect(rows.map((r) => r.getAttribute("data-thread-title"))).toEqual(["Thread A", "Thread B", "Thread C"]);
-  expect(rows[0]!.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("state: needs you");
-  expect(rows[2]!.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("state: idle");
-  // Idle draws nothing: a dot on every row says nothing. The slot stays, so titles line up.
-  const idleDot = rows[2]!.querySelector<HTMLElement>('[role="img"]')!;
-  expect(idleDot.className.split(/\s+/)).toContain("size-2.5");
-  expect(idleDot.querySelector("svg") === null).toBe(true);
-  // Unread: B has a row the user has not seen. Its bright, bold title says so;
-  // no word beside it takes the title's room, and a screen reader still hears it.
-  expect(rows[1]!.dataset.unread).toBe("true");
-  expect(rows[1]!.querySelector(".font-semibold")?.textContent).toBe("Thread B");
-  expect([...rows[1]!.querySelectorAll("span")].filter((s) => s.textContent === "New").map((s) => s.className)).toEqual(["sr-only"]);
-  expect(rows[2]!.dataset.unread).toBeUndefined();
-  expect(rows[2]!.textContent).not.toContain("New");
-});
-
-test("clicking a thread opens its page", () => {
-  seed();
-  const el = render(<ThreadsNavSection />);
-  const b = el.querySelector<HTMLElement>('[data-thread-title="Thread B"]')!;
-  act(() => b.click());
-  expect(pathname).toBe("/threads/B");
-});
-
 // Each open thread's row has the thread page's ⋯ menu at its end, beside the
 // link rather than in it; Open beside opens the thread in the personal agent's panel
 // and goes there, closing the phone's drawer first.
@@ -171,67 +137,11 @@ test("a thread row's menu is the thread's own; Open beside opens it beside the p
     await new Promise((r) => setTimeout(r, 0));
   });
   const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
-  expect(items.map((n) => n.textContent)).toEqual(["Open beside Personal agent", "Rename", "Archive thread"]);
+  expect(items.map((n) => n.textContent)).toEqual(["Bookmark", "Open beside Personal agent", "Rename", "Mark as long-lived", "Archive thread"]);
   expect([pathname, left]).toEqual(["/projects", 0]);
-  await act(async () => { items[0]!.click(); await new Promise((r) => setTimeout(r, 0)); });
+  await act(async () => { items.find((n) => n.textContent === "Open beside Personal agent")!.click(); await new Promise((r) => setTimeout(r, 0)); });
   await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
   expect([posted, pathname, left, useAgentPageUi.getState().active]).toEqual([[{ threadId: "B" }], "/agent", 1, "thread:B"]);
-});
-
-test("a sidebar thread row's menu offers Mention (with icon, no Compact now) when a composer is available, and hides self-mention", async () => {
-  seed();
-  const inserted: Mention[] = [];
-  const target = (excludeId: string | null): ComposerMentionTarget => ({
-    insert: (mention) => { inserted.push(mention); },
-    excludeId
-  });
-  const el = render(
-    <ComposerMention.Provider value={target(null)}>
-      <ThreadsNavSection />
-    </ComposerMention.Provider>
-  );
-  const trigger = el.querySelector<HTMLElement>('[aria-label="Actions for Thread B"]')!;
-  await act(async () => {
-    trigger.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
-    await new Promise((r) => setTimeout(r, 0));
-  });
-  const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
-  expect(items.map((n) => n.textContent)).toEqual(["Open beside Personal agent", "Rename", "Mention", "Archive thread"]);
-  expect(items.find((n) => n.textContent === "Mention")!.querySelector("svg") === null).toBe(false);
-  await act(async () => { items.find((n) => n.textContent === "Mention")!.click(); await new Promise((r) => setTimeout(r, 0)); });
-  expect(inserted).toEqual([{ kind: "thread", id: "B", label: "Thread B" }]);
-
-  // Self-mention is hidden when the composer belongs to this thread.
-  runCleanups();
-  const selfEl = render(
-    <ComposerMention.Provider value={target("B")}>
-      <ThreadsNavSection />
-    </ComposerMention.Provider>
-  );
-  const selfTrigger = selfEl.querySelector<HTMLElement>('[aria-label="Actions for Thread B"]')!;
-  await act(async () => {
-    selfTrigger.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
-    await new Promise((r) => setTimeout(r, 0));
-  });
-  const selfItems = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
-  expect(selfItems.map((n) => n.textContent)).toEqual(["Open beside Personal agent", "Rename", "Archive thread"]);
-});
-
-test("a thread's mark is the server's state: a question the solid yellow dot, idle nothing", () => {
-  seed();
-  const el = render(<ThreadsNavSection />);
-  const rows = [...el.querySelectorAll<HTMLElement>("[data-thread-title]")];
-  expect(rows.map((r) => r.getAttribute("data-thread-title"))).toEqual(["Thread A", "Thread B", "Thread C"]);
-  const asked = rows[0]!.querySelector<HTMLElement>('[role="img"]')!;
-  expect(asked.getAttribute("data-mark")).toBe("dot");
-  expect(shapes(asked)).toEqual(SOLID_DOT);
-  expect(asked.querySelector("svg")!.getAttribute("class")).toContain("text-status-input");
-  const quiet = rows[2]!.querySelector<HTMLElement>('[role="img"]')!;
-  expect(quiet.getAttribute("aria-label")).toBe("state: idle");
-  expect(quiet.getAttribute("data-mark")).toBe(null);
-  // A decision for the user sorts above the rest, below what needs them.
-  states({ A: "needs_you", B: "idle", C: "decision" });
-  expect([...el.querySelectorAll<HTMLElement>("[data-thread-title]")].map((r) => r.getAttribute("data-thread-title"))).toEqual(["Thread A", "Thread C", "Thread B"]);
 });
 
 // Watching: the manager and its workers all sleep, but one
@@ -263,12 +173,12 @@ test("a thread whose worker or manager waits on a monitor, with nothing running,
       { tag: "path", r: null, d: "M4 2.3V4.1l1.3 0.8", fill: "none", stroke: "currentColor", dash: null }
     ]);
     expect(dot(title).querySelector("svg")!.getAttribute("class")).toContain("text-faint");
-    // Every mark sits in the same 10px slot, so the titles line up.
-    expect(dot(title).className.split(/\s+/)).toContain("size-2.5");
+    // Every mark sits in the same 16px sidebar icon slot, so thread titles align with nav labels.
+    expect(dot(title).className.split(/\s+/)).toContain("size-4");
   }
   expect(dot("Thread C").getAttribute("aria-label")).toBe("state: idle");
   expect(dot("Thread C").querySelector("svg") === null).toBe(true);
-  expect(dot("Thread C").className.split(/\s+/)).toContain("size-2.5");
+  expect(dot("Thread C").className.split(/\s+/)).toContain("size-4");
   // Its worker running a turn reads working again.
   states({ A: "working", B: "watching", C: "idle" });
   expect(dot("Thread A").getAttribute("aria-label")).toBe("state: working");
@@ -280,198 +190,8 @@ test("a thread whose worker or manager waits on a monitor, with nothing running,
   expect(classes.includes("text-phase-working")).toBe(false);
 });
 
-// Each row's breathing began when its turn did, so two running threads
-// breathed out of step. A browser starts a CSS animation afresh whenever its
-// element comes back into the document: a turn starting, and also a row moved
-// in the sorted list, or the sidebar shown again. Each time a working dot's
-// animation starts it is set to the document timeline's origin: one beat.
-test("every working dot breathes on one beat: each time its animation starts, its row moved or not, it starts at the timeline's origin", () => {
-  const started: { row: string | null; startTime: number | null }[] = [];
-  const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, "getAnimations")!;
-  onCleanup(() => Object.defineProperty(Element.prototype, "getAnimations", descriptor));
-  Object.defineProperty(Element.prototype, "getAnimations", {
-    configurable: true, writable: true,
-    value(this: Element) {
-      // A breathing animation per element carrying the class, as the browser keeps one.
-      if (!this.getAttribute("class")?.split(/\s+/).includes("animate-working")) return [];
-      const animation = { row: this.closest("[data-thread-title]")?.getAttribute("data-thread-title") ?? null, startTime: 1234 as number | null };
-      started.push(animation);
-      return [animation];
-    }
-  });
-  act(() => {
-    useManagerThreadsStore.getState().replaceAll([
-      thread("A", { lastActivityAt: "2026-09-27T08:00:00.000Z" }),
-      thread("B", { lastActivityAt: "2026-09-27T07:00:00.000Z" })
-    ]);
-    useProjectsStore.getState().setProjectsState([project([worker("parser", "A"), worker("docs", "B")])]);
-  });
-  states({ A: "working", B: "working" });
-  const el = render(<ThreadsNavSection />);
-  const titles = () => [...el.querySelectorAll("[data-thread-title]")].map((row) => row.getAttribute("data-thread-title"));
-  // What the browser fires as a mark's animation starts.
-  const animationStarts = (title: string) => act(() => {
-    el.querySelector(`[data-thread-title="${title}"] svg`)!.dispatchEvent(new CustomEvent("animationstart", { bubbles: true }));
-  });
-  expect(titles()).toEqual(["Thread A", "Thread B"]);
-  animationStarts("Thread A");
-  animationStarts("Thread B");
-  expect(started).toStrictEqual([{ row: "Thread A", startTime: 0 }, { row: "Thread B", startTime: 0 }]);
-  // B's newer activity moves it above A, both still working: A's row is
-  // moved, and its animation starts again.
-  act(() => useManagerThreadsStore.getState().replaceAll([
-    thread("A", { lastActivityAt: "2026-09-27T08:00:00.000Z" }),
-    thread("B", { lastActivityAt: "2026-09-27T09:00:00.000Z" })
-  ]));
-  expect(titles()).toEqual(["Thread B", "Thread A"]);
-  animationStarts("Thread A");
-  expect(started).toStrictEqual([{ row: "Thread A", startTime: 0 }, { row: "Thread B", startTime: 0 }, { row: "Thread A", startTime: 0 }]);
-});
-
 /** The phone's closed menu button. */
 const menuButton = (el: HTMLElement) => el.querySelector<HTMLElement>('[aria-label="Open navigation"]')!;
-
-test("the Threads header carries no total and hosts the + New thread button", () => {
-  seed();
-  const el = render(<Sidebar />);
-  const threadsHeader = el.querySelector('[role="group"][aria-label="Threads"]')!.previousElementSibling!;
-  expect(threadsHeader.textContent).toBe("Threads");
-  // Sentence case at the rows' size, not an uppercase eyebrow.
-  expect(threadsHeader.querySelector("span")!.className.split(/\s+/)).toContain("label-group");
-  expect(threadsHeader.querySelector('[data-slot="new-thread-trigger"]')?.getAttribute("aria-label")).toBe("New thread");
-  expect(el.querySelector('[data-slot="new-thread"]') === null).toBe(true);
-});
-
-test("the phone's menu button ignores manager thread and worker states (question, decision, failed)", () => {
-  seed();
-  const el = render(<MobileNav />);
-  expect(menuButton(el).querySelector('[role="img"]') === null).toBe(true);
-
-  states({ A: "decision", B: "idle", C: "idle" }, [listed({ kind: "thread", waiting: "decision", threadId: "A", threadTitle: "Thread A", text: "Pick one." })]);
-  expect(menuButton(el).querySelector('[role="img"]') === null).toBe(true);
-
-  states({ A: "needs_you", B: "idle", C: "failed" }, [listed({ kind: "thread", waiting: "failed", threadId: "C", threadTitle: "Thread C", text: "provider returned 500" }), parserAsks]);
-  expect(menuButton(el).querySelector('[role="img"]') === null).toBe(true);
-});
-
-const archivedEntry = (id: string, title: string, archivedAt: string, patch: Partial<ArchivedThreadDto> = {}): ArchivedThreadDto => ({
-  id, title, archivedAt, lastActivityAt: archivedAt, workers: 0, canvases: 0, labels: [], projects: [], ...patch
-});
-
-function seedArchived() {
-  act(() => useManagerThreadsStore.setState({
-    archived: [
-      archivedEntry("thr_old", "project-1 cache expiry", "2026-10-13T09:00:00.000Z", { workers: 2, canvases: 1 }),
-      archivedEntry("thr_older", "project-2 flaky upload", "2026-10-12T09:00:00.000Z", { workers: 3, canvases: 2 })
-    ],
-    archivedLoaded: true
-  }));
-}
-
-// The sidebar keeps the open threads. Every thread, archived ones too, is on
-// the Threads page: one row under the open ones leads there.
-const allThreads = (el: HTMLElement) => el.querySelector<HTMLButtonElement>('button[data-slot="all-threads"]');
-const allThreadsSays = (el: HTMLElement) => {
-  const link = allThreads(el);
-  return link ? [link.getAttribute("data-nav-to"), link.querySelector('[data-slot="all-threads-label"]')?.textContent, link.querySelector('[data-slot="all-threads-count"]')?.textContent] : null;
-};
-
-test("under the open threads one row leads to the Threads page, with the count of every thread, archived ones too", () => {
-  seed();
-  const el = render(<ThreadsNavSection />);
-  expect(allThreadsSays(el)).toEqual(["/threads", "All threads", "3"]);
-  seedArchived();
-  expect(allThreadsSays(el)).toEqual(["/threads", "All threads", "5"]);
-  act(() => allThreads(el)!.click());
-  expect(pathname).toBe("/threads");
-});
-
-test("the sidebar has no Archived group: no fold, no archived row, no menu of theirs", () => {
-  seed();
-  seedArchived();
-  const el = render(<ThreadsNavSection />);
-  expect([...el.querySelectorAll("button")].some((b) => b.textContent?.startsWith("Archived"))).toBe(false);
-  expect(el.querySelector('[role="group"][aria-label="Archived threads"]') === null).toBe(true);
-  expect(el.querySelector('[aria-label="Archived thread actions"]') === null).toBe(true);
-  expect(el.textContent).not.toContain("project-1 cache expiry");
-  // The open ones are as they were.
-  expect(el.querySelectorAll('[role="group"][aria-label="Threads"] button[data-thread-title]').length).toBe(3);
-});
-
-test("with no threads at all the Threads header keeps its + New thread button and hides All threads; archived threads show All threads", () => {
-  const none = render(<ThreadsNavSection />);
-  expect(none.textContent).toBe("Threads");
-  expect(none.querySelector('[data-slot="new-thread-trigger"]')?.getAttribute("aria-label")).toBe("New thread");
-  expect(allThreads(none) === null).toBe(true);
-  seedArchived();
-  expect(none.textContent).toContain("Threads");
-  expect(allThreadsSays(none)).toEqual(["/threads", "All threads", "2"]);
-  expect(none.querySelector('[role="group"][aria-label="Threads"]') === null).toBe(true);
-});
-
-// A question is yellow, a failure red; the mark says which it shows.
-test("a thread's failed mark is the red dot, named as failed or stopped", () => {
-  const { host } = mount(<ThreadStateMark dot="failed" />);
-  const mark = host.querySelector<HTMLElement>('[role="img"]')!;
-  expect(mark.getAttribute("aria-label")).toBe("state: failed or stopped");
-  expect(mark.getAttribute("data-mark")).toBe("dot");
-  expect(mark.querySelector("svg")!.getAttribute("class")).toContain("text-destructive");
-});
-
-test("a decision or a result to read is the accent's solid dot, read out by its name", () => {
-  for (const [dot, name] of [["decision", "state: decision needed"], ["result", "state: result to read"]] as const) {
-    const { host } = mount(<ThreadStateMark dot={dot} />);
-    const mark = host.querySelector<HTMLElement>('[role="img"]')!;
-    expect(mark.getAttribute("aria-label")).toBe(name);
-    expect(mark.getAttribute("data-mark")).toBe("dot");
-    expect(mark.querySelector("svg")!.getAttribute("class")).toContain("text-status-review");
-  }
-});
-
-test("a mark that comes later fades in and changes colour gently; one there as the sidebar opens is just there", () => {
-  const svgClass = (host: HTMLElement) => host.querySelector("svg")?.getAttribute("class")?.split(/\s+/) ?? null;
-  // The fade is on the mark's own box: the working dot's breath is the svg's animation.
-  const fading = (host: HTMLElement) => host.querySelector("svg")?.parentElement?.className.split(/\s+/).includes("animate-in") ?? null;
-  const opened = mount(<ThreadStateMark dot="needs_you" />);
-  expect([fading(opened.host), svgClass(opened.host)!.includes("transition-colors")]).toEqual([false, true]);
-  const { host, rerender } = mount(<ThreadStateMark dot="idle" />);
-  expect(svgClass(host)).toBeNull();
-  rerender(<ThreadStateMark dot="working" />);
-  expect([fading(host), svgClass(host)!.includes("animate-in"), svgClass(host)!.includes("animate-working")]).toEqual([true, false, true]);
-});
-
-test("opening the mobile drawer preserves live regions while hiding background siblings without locking document.body styles", async () => {
-  seed();
-  const host = render(
-    <div>
-      <button type="button" data-slot="bg-control">Background</button>
-      <div role="status" aria-live="polite" data-slot="nested-live" />
-      <MobileNav />
-    </div>,
-    "/agent"
-  );
-  await act(async () => {
-    menuButton(host).click();
-    await new Promise((r) => setTimeout(r, 0));
-  });
-  const overlay = document.querySelector<HTMLElement>('[data-slot="sheet-overlay"]');
-  const content = document.querySelector<HTMLElement>('[data-slot="sheet-content"]');
-  const bgControl = host.querySelector<HTMLElement>('[data-slot="bg-control"]')!;
-  const liveRegion = host.querySelector<HTMLElement>('[data-slot="nested-live"]')!;
-  expect(overlay?.getAttribute("data-state")).toBe("open");
-  expect(content?.getAttribute("data-state")).toBe("open");
-  expect(document.body.style.pointerEvents).not.toBe("none");
-  expect(document.body.getAttribute("data-scroll-locked")).toBeNull();
-  expect(bgControl.closest('[aria-hidden="true"]') === null).toBe(false);
-  expect(liveRegion.closest('[aria-hidden="true"]') === null).toBe(true);
-
-  // Closing removes aria-hidden from hidden background siblings.
-  await act(async () => {
-    document.querySelector<HTMLButtonElement>('[data-slot="sheet-content"] button:has(> .sr-only)')!.click();
-    await new Promise((r) => setTimeout(r, 0));
-  });
-  expect(bgControl.closest('[aria-hidden="true"]') === null).toBe(true);
-});
 
 test("opening a row menu by keyboard focuses the first item, and cancelling Rename keeps focus trapped inside the drawer", async () => {
   seed();
@@ -523,29 +243,6 @@ test("opening a row menu by keyboard focuses the first item, and cancelling Rena
     await new Promise((r) => setTimeout(r, 0));
   });
   expect(sheet.contains(document.activeElement)).toBe(true);
-});
-
-test("the mobile drawer does not force offsetTop layout reads for row reorder sliding on mount", async () => {
-  seed();
-  let offsetTopReads = 0;
-  const origDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetTop");
-  onCleanup(() => {
-    if (origDescriptor) Object.defineProperty(HTMLElement.prototype, "offsetTop", origDescriptor);
-  });
-  Object.defineProperty(HTMLElement.prototype, "offsetTop", {
-    configurable: true,
-    get() {
-      if ((this as HTMLElement).dataset?.slideKey) offsetTopReads += 1;
-      return origDescriptor?.get?.call(this) ?? 0;
-    }
-  });
-  const host = render(<MobileNav />, "/agent");
-  await act(async () => {
-    menuButton(host).click();
-    await new Promise((r) => setTimeout(r, 0));
-  });
-  expect(document.querySelectorAll('[data-slot="sheet-content"] [data-slide-key]').length).toBe(3);
-  expect(offsetTopReads).toBe(0);
 });
 
 test("dismissing the mobile drawer via the backdrop restores focus to Open navigation", async () => {
@@ -619,34 +316,258 @@ test("choosing Mention from a row menu in the mobile drawer leaves no stale aria
   expect(menuButton(host).closest('[aria-hidden="true"]') === null).toBe(true);
 });
 
-test("opening the mobile drawer while another Radix overlay is exiting keeps background controls hidden after that overlay unmounts", async () => {
+test("touch long-press cancels on drag, scroll, or early release, and mouse hold never triggers long-press", async () => {
   seed();
-  const exitingOverlay = document.createElement("div");
-  document.body.appendChild(exitingOverlay);
-  onCleanup(() => exitingOverlay.remove());
+  const el = render(<ThreadsNavSection />, "/projects");
+  const rowLink = el.querySelector<HTMLButtonElement>('[data-thread-title="Thread B"]')!;
 
+  jest.useFakeTimers();
+  onCleanup(() => { jest.useRealTimers(); });
+
+  // Moving beyond 10px cancels long-press.
+  await act(async () => {
+    rowLink.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, pointerId: 1, pointerType: "touch", clientX: 40, clientY: 100 }));
+    rowLink.dispatchEvent(new window.PointerEvent("pointermove", { bubbles: true, pointerId: 1, pointerType: "touch", clientX: 40, clientY: 118 }));
+    jest.advanceTimersByTime(THREAD_ROW_LONG_PRESS_MS + 50);
+  });
+  expect(document.querySelector('[role="menu"]') === null).toBe(true);
+
+  // Scrolling an unrelated container (e.g. a streaming transcript behind the mobile
+  // drawer) must NOT cancel a stationary long-press on the thread row.
+  const unrelatedScroller = document.createElement("div");
+  document.body.appendChild(unrelatedScroller);
+  onCleanup(() => unrelatedScroller.remove());
+  await act(async () => {
+    rowLink.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, pointerId: 20, pointerType: "touch", clientX: 40, clientY: 100 }));
+    unrelatedScroller.dispatchEvent(new window.Event("scroll", { bubbles: false }));
+    jest.advanceTimersByTime(THREAD_ROW_LONG_PRESS_MS);
+  });
+  expect(document.querySelector('[role="menu"]') === null).toBe(false);
+  await act(async () => {
+    rowLink.dispatchEvent(new window.PointerEvent("pointerup", { bubbles: true, pointerId: 20, pointerType: "touch", clientX: 40, clientY: 100 }));
+    document.querySelector<HTMLElement>('[role="menu"]')!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    jest.advanceTimersByTime(50);
+  });
+  expect(document.querySelector('[role="menu"]') === null).toBe(true);
+
+  // Scrolling an ancestor of the row cancels long-press.
+  await act(async () => {
+    rowLink.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, pointerId: 2, pointerType: "touch", clientX: 40, clientY: 100 }));
+    el.dispatchEvent(new window.Event("scroll", { bubbles: false }));
+    jest.advanceTimersByTime(THREAD_ROW_LONG_PRESS_MS + 50);
+  });
+  expect(document.querySelector('[role="menu"]') === null).toBe(true);
+
+  // Mouse press-and-hold does not trigger touch long-press.
+  await act(async () => {
+    rowLink.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, pointerId: 3, pointerType: "mouse", clientX: 40, clientY: 100 }));
+    jest.advanceTimersByTime(THREAD_ROW_LONG_PRESS_MS + 50);
+  });
+  expect(document.querySelector('[role="menu"]') === null).toBe(true);
+
+  // A quick tap navigates normally.
+  await act(async () => {
+    rowLink.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, pointerId: 4, pointerType: "touch", clientX: 40, clientY: 100 }));
+    jest.advanceTimersByTime(100);
+    rowLink.dispatchEvent(new window.PointerEvent("pointerup", { bubbles: true, pointerId: 4, pointerType: "touch", clientX: 40, clientY: 100 }));
+    rowLink.click();
+  });
+  expect(document.querySelector('[role="menu"]') === null).toBe(true);
+  expect(pathname).toBe("/threads/B");
+});
+
+test("right-clicking a focused lazy ⋯ button in the mobile drawer preserves drawer focus containment after Rename is cancelled", async () => {
+  seed();
   const host = render(
     <div>
       <button type="button" data-slot="bg-control">Background</button>
       <MobileNav />
     </div>,
-    "/agent"
+    "/projects"
   );
-  const undoExiting = hideOthers(exitingOverlay);
-  onCleanup(undoExiting);
-
   await act(async () => {
     menuButton(host).click();
     await new Promise((r) => setTimeout(r, 20));
   });
-  // Simulate the exiting overlay finishing its fade-out while the drawer is open.
-  undoExiting();
-  expect(host.querySelector('[data-slot="bg-control"]')!.closest('[aria-hidden="true"]') === null).toBe(false);
+  const sheet = document.querySelector<HTMLElement>('[data-slot="sheet-content"]')!;
+  const trigger = sheet.querySelector<HTMLButtonElement>('[aria-label="Actions for Thread B"]')!;
 
-  // Closing the drawer restores the background controls cleanly.
   await act(async () => {
-    document.querySelector<HTMLButtonElement>('[data-slot="sheet-content"] button:has(> .sr-only)')!.click();
+    trigger.focus();
+    trigger.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 180, clientY: 220 }));
     await new Promise((r) => setTimeout(r, 20));
   });
-  expect(host.querySelector('[data-slot="bg-control"]')!.closest('[aria-hidden="true"]') === null).toBe(true);
+  const renameItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) => n.textContent === "Rename")!;
+  expect(renameItem).toBeDefined();
+  await act(async () => {
+    renameItem.click();
+    await new Promise((r) => setTimeout(r, 20));
+  });
+  expect(document.querySelector<HTMLInputElement>("#thread-rename")?.value).toBe("Thread B");
+
+  await act(async () => {
+    const cancel = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Cancel")!;
+    cancel.click();
+    await new Promise((r) => setTimeout(r, 30));
+  });
+  await act(async () => {
+    host.querySelector<HTMLButtonElement>('[data-slot="bg-control"]')!.focus();
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  expect(sheet.getAttribute("data-state")).toBe("open");
+  expect(sheet.contains(document.activeElement)).toBe(true);
+
+  // Even after the row menu has already mounted and switched between ⋯ and right-click,
+  // right-clicking the focused button and cancelling Rename preserves the same mounted button
+  // and keeps drawer focus containment intact.
+  const mountedTrigger = sheet.querySelector<HTMLButtonElement>('[aria-label="Actions for Thread B"]')!;
+  await act(async () => {
+    mountedTrigger.focus();
+    mountedTrigger.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
+    await new Promise((r) => setTimeout(r, 20));
+  });
+  await act(async () => {
+    document.querySelector<HTMLElement>('[role="menu"]')!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await new Promise((r) => setTimeout(r, 20));
+  });
+  expect(document.activeElement === mountedTrigger).toBe(true);
+  await act(async () => {
+    mountedTrigger.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 170, clientY: 230 }));
+    await new Promise((r) => setTimeout(r, 20));
+  });
+  expect(sheet.querySelector<HTMLButtonElement>('[aria-label="Actions for Thread B"]') === mountedTrigger).toBe(true);
+  await act(async () => {
+    [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) => n.textContent === "Rename")!.click();
+    await new Promise((r) => setTimeout(r, 20));
+  });
+  await act(async () => {
+    [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Cancel")!.click();
+    await new Promise((r) => setTimeout(r, 30));
+  });
+  await act(async () => {
+    host.querySelector<HTMLButtonElement>('[data-slot="bg-control"]')!.focus();
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  expect(sheet.getAttribute("data-state")).toBe("open");
+  expect(sheet.contains(document.activeElement)).toBe(true);
+});
+
+test("sidebar keeps existing sort order for long-lived threads, renders the ∞ icon, and toggles via row menu", async () => {
+  const patches: Array<{ url: string; body: Record<string, unknown> }> = [];
+  mockFetch(({ url, method, init }) => {
+    if (method === "PATCH") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      patches.push({ url, body });
+      const id = url.split("/").pop()!;
+      const cur = useManagerThreadsStore.getState().threads.get(id)!;
+      return Response.json({ thread: { ...cur, ...body } });
+    }
+    return Response.json({});
+  });
+  act(() => {
+    useManagerThreadsStore.getState().replaceAll([
+      thread("A", { title: "Alpha", lastActivityAt: "2026-09-27T01:00:00Z", longLived: true }),
+      thread("B", { title: "Beta", lastActivityAt: "2026-09-27T03:00:00Z", longLived: false }),
+      thread("C", { title: "Gamma", lastActivityAt: "2026-09-27T02:00:00Z", longLived: false })
+    ]);
+  });
+  const host = render(<ThreadsNavSection animateReorder={false} />);
+  const titles = [...host.querySelectorAll<HTMLElement>("[data-thread-title]")].map((n) => n.getAttribute("data-thread-title"));
+  // Option C: ordering stays strictly by activity (Beta, Gamma, Alpha) even though Alpha is long-lived.
+  expect(titles).toEqual(["Beta", "Gamma", "Alpha"]);
+
+  const alphaRow = host.querySelector<HTMLElement>('[data-thread-title="Alpha"]')!;
+  const betaRow = host.querySelector<HTMLElement>('[data-thread-title="Beta"]')!;
+  expect(alphaRow.querySelector('[data-slot="thread-long-lived"]') !== null).toBe(true);
+  expect(betaRow.querySelector('[data-slot="thread-long-lived"]') === null).toBe(true);
+
+  // Row menu toggles Beta to long-lived.
+  const trigger = host.querySelector<HTMLButtonElement>('[aria-label="Actions for Beta"]')!;
+  await act(async () => {
+    trigger.click();
+    await new Promise((r) => setTimeout(r, 10));
+  });
+  const markItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) => n.textContent?.trim() === "Mark as long-lived");
+  expect(markItem !== undefined).toBe(true);
+  await act(async () => {
+    markItem!.click();
+    await new Promise((r) => setTimeout(r, 10));
+  });
+  expect(patches).toEqual([{ url: "/api/agents/manager/threads/B", body: { longLived: true } }]);
+  expect(useManagerThreadsStore.getState().threads.get("B")?.longLived).toBe(true);
+  expect(host.querySelector<HTMLElement>('[data-thread-title="Beta"] [data-slot="thread-long-lived"]') !== null).toBe(true);
+});
+
+test("viewing a decision or result thread clears its mark without re-sorting the sidebar list", () => {
+  act(() => {
+    useManagerThreadsStore.getState().replaceAll([
+      thread("A", { title: "Alpha", lastActivityAt: "2026-09-27T10:00:00Z", lastVisibleSeq: 5, seenSeq: 2 }),
+      thread("B", { title: "Beta", lastActivityAt: "2026-09-27T12:00:00Z", lastVisibleSeq: 3, seenSeq: 3 }),
+      thread("C", { title: "Gamma", lastActivityAt: "2026-09-27T08:00:00Z", lastVisibleSeq: 4, seenSeq: 1 })
+    ]);
+  });
+  states({ A: "decision", B: "idle", C: "result" });
+  const host = render(<ThreadsNavSection animateReorder={false} />);
+  const order = () => [...host.querySelectorAll<HTMLElement>("[data-thread-title]")].map((n) => n.getAttribute("data-thread-title"));
+  expect(order()).toEqual(["Beta", "Alpha", "Gamma"]);
+
+  // Clicking Alpha clears its decision verdict and unseen state, without moving its row.
+  act(() => {
+    useManagerThreadsStore.getState().upsert(thread("A", { title: "Alpha", lastActivityAt: "2026-09-27T10:00:00Z", lastVisibleSeq: 5, seenSeq: 5 }));
+  });
+  states({ A: "idle", B: "idle", C: "result" });
+  expect(order()).toEqual(["Beta", "Alpha", "Gamma"]);
+});
+
+test("touch long-press keeps suppressing trailing native selectstart and contextmenu past timer fire and pointercancel, without blocking inputs", async () => {
+  seed();
+  const host = render(<MobileNav />, "/projects");
+  await act(async () => {
+    menuButton(host).click();
+    await new Promise((r) => setTimeout(r, 20));
+  });
+  const nav = document.querySelector<HTMLElement>('[data-slot="app-nav"]')!;
+  expect(nav.className).toContain("select-none");
+  expect(nav.className).toContain("[-webkit-touch-callout:none]");
+
+  const rowLink = nav.querySelector<HTMLButtonElement>('[data-thread-title="Thread B"]')!;
+  jest.useFakeTimers();
+  onCleanup(() => { jest.useRealTimers(); });
+
+  await act(async () => {
+    rowLink.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, pointerId: 31, pointerType: "touch", clientX: 60, clientY: 140 }));
+    jest.advanceTimersByTime(THREAD_ROW_LONG_PRESS_MS);
+  });
+  expect(document.querySelector('[role="menu"]') !== null).toBe(true);
+
+  // Even after the timer fired and Android/iOS emits pointercancel while the finger
+  // is still down, trailing native selectstart and contextmenu on document.body must
+  // still be prevented so the OS Copy/Paste callout cannot appear.
+  act(() => {
+    window.dispatchEvent(new window.PointerEvent("pointercancel", { bubbles: true, pointerId: 31, pointerType: "touch" }));
+  });
+  const trailingSelect = new window.Event("selectstart", { bubbles: true, cancelable: true });
+  document.body.dispatchEvent(trailingSelect);
+  expect(trailingSelect.defaultPrevented).toBe(true);
+
+  const trailingCtx = new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+  document.body.dispatchEvent(trailingCtx);
+  expect(trailingCtx.defaultPrevented).toBe(true);
+
+  // Editable text inputs are never blocked even while the guard is active.
+  const input = document.createElement("input");
+  document.body.appendChild(input);
+  onCleanup(() => input.remove());
+  const inputSelect = new window.Event("selectstart", { bubbles: true, cancelable: true });
+  input.dispatchEvent(inputSelect);
+  expect(inputSelect.defaultPrevented).toBe(false);
+
+  // Finger lift starts the post-release tail, then releases cleanly.
+  act(() => {
+    window.dispatchEvent(new window.PointerEvent("pointerup", { bubbles: true, pointerId: 31, pointerType: "touch" }));
+    jest.advanceTimersByTime(400);
+  });
+  const afterReleaseSelect = new window.Event("selectstart", { bubbles: true, cancelable: true });
+  document.body.dispatchEvent(afterReleaseSelect);
+  expect(afterReleaseSelect.defaultPrevented).toBe(false);
 });

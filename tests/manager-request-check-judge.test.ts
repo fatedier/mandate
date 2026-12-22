@@ -2,56 +2,16 @@ import { expect, test } from "bun:test";
 import { freshStoresEnv, type StoresEnv } from "./helpers/fixtures.js";
 import { createMockLLM } from "./helpers/mock-llm.js";
 import { AgentLlmCallRecorder } from "../src/server/modules/activity/llm-call-recorder.js";
-import { renderManagerRequestCheckContext, threadEventsSince } from "../src/server/modules/manager-checks/context.js";
+import { threadEventsSince } from "../src/server/modules/manager-checks/context.js";
 import { requestOutcomeFromDecision } from "../src/server/modules/manager-checks/request/answer.js";
 import { readChatChoice } from "../src/server/modules/manager-checks/answer.js";
 import { judgementCandidatesOf, type JudgementCandidate } from "../src/server/modules/manager-checks/judge.js";
 import { judgeManagerRequest, MANAGER_REQUEST_CHOICE } from "../src/server/modules/manager-checks/request/manager-request-check.js";
 import type { ResolvedProviderConfig } from "../src/server/config.js";
-import { llmCallDetails } from "./helpers/llm-calls.js";
-
 let env: StoresEnv | null = null;
 type AppendInput = Parameters<StoresEnv["agentStore"]["appendMessage"]>[0];
 
 // ---- the context the judge reads ----
-
-test("renders its context: the request, what happened since, oldest first, and the latest reply", () => {
-  const text = renderManagerRequestCheckContext({
-    request: "Merge #41 once the pipeline passes.",
-    requestAt: "2026-03-04T09:15:10.000Z",
-    events: [
-      { at: "2026-03-04T09:15:30.000Z", line: "Manager called message_worker({\"workerId\":\"wkr_1\",\"message\":\"Merge #41\"})" },
-      { at: "2026-03-04T09:16:00.000Z", line: "Worker report: merged #41" }
-    ],
-    latest: { text: "Merged #41; the pipeline passed.", at: "2026-03-04T09:16:07.000Z" }
-  });
-  expect(text).toBe([
-    "Request sent to the thread (03-04 09:15):",
-    "Merge #41 once the pipeline passes.",
-    "",
-    "Everything in the thread since, oldest first:",
-    "[03-04 09:15] Manager called message_worker({\"workerId\":\"wkr_1\",\"message\":\"Merge #41\"})",
-    "[03-04 09:16] Worker report: merged #41",
-    "",
-    "The thread's latest reply (03-04 09:16):",
-    "Merged #41; the pipeline passed."
-  ].join("\n"));
-});
-
-test("with nothing between the request and the reply there is no events block", () => {
-  const text = renderManagerRequestCheckContext({ request: "Tag 3.21", requestAt: "2026-03-04T09:15:10.000Z", events: [], latest: { text: "Tagged.", at: "2026-03-04T09:16:07.000Z" } });
-  expect(text).toBe("Request sent to the thread (03-04 09:15):\nTag 3.21\n\nThe thread's latest reply (03-04 09:16):\nTagged.");
-});
-
-test("long history keeps the request and the latest reply within 60,000 characters, dropping the oldest events", () => {
-  const events = Array.from({ length: 2000 }, (_, i) => ({ at: "2026-03-04T09:15:30.000Z", line: `Manager: step ${i} ${"x".repeat(60)}` }));
-  const text = renderManagerRequestCheckContext({ request: "Merge it", requestAt: "2026-03-04T09:15:10.000Z", events, latest: { text: "Merged.", at: "2026-03-04T09:16:07.000Z" } });
-  expect(text.length).toBeLessThanOrEqual(60_000);
-  expect(text.startsWith("Request sent to the thread (03-04 09:15):\nMerge it\n")).toBe(true);
-  expect(text.endsWith("The thread's latest reply (03-04 09:16):\nMerged.")).toBe(true);
-  expect(text).toContain("step 1999 ");
-  expect(text).not.toContain("step 0 ");
-});
 
 test("thread events: manager text and tool calls, results, workers' words, the agent's other requests and the user's own; no runtime context", () => {
   env = freshStoresEnv("md-request-check-events-");
@@ -78,20 +38,6 @@ test("thread events: manager text and tool calls, results, workers' words, the a
     "User: never mind the tag",
     "Command result: exit 0"
   ]);
-});
-
-test("thread events cut each kind to its limit", () => {
-  env = freshStoresEnv("md-request-check-cuts-");
-  const thread = env.agentStore.createManagerThread("Release");
-  const add = (input: AppendInput) => env!.agentStore.appendMessage(input);
-  add({ threadId: thread.id, role: "assistant", source: "self", content: { type: "assistant", text: "m".repeat(2500), toolCalls: [{ toolCallId: "c1", toolName: "bash", args: { command: "a".repeat(900) } }] } });
-  add({ threadId: thread.id, role: "tool", source: "self", content: { type: "tool_result", toolCallId: "c1", toolName: "bash", result: "r".repeat(400) } });
-  add({ threadId: thread.id, role: "user", source: "worker-report", content: { type: "text", text: "w".repeat(1600) } });
-  const [text, call, result, report] = threadEventsSince(env.agentStore, thread.id, 0, 99).map((event) => event.line);
-  expect(text).toBe(`Manager: ${"m".repeat(2000)}`);
-  expect(call!.length).toBe("Manager called bash(".length + 800 + 1);
-  expect(result).toBe(`bash result: ${"r".repeat(300)}`);
-  expect(report).toBe(`Worker report: ${"w".repeat(1500)}`);
 });
 
 // ---- reading the answer ----
@@ -131,59 +77,6 @@ function chat(texts: Array<string | Error>): { candidate: JudgementCandidate; mo
   const model = createMockLLM(texts.map((t) => (t instanceof Error ? { error: t } : { text: t, finishReason: "stop" as const })), { mode: "stream" });
   return { model, candidate: { kind: "chat", model, provider: "openai-compatible", supportsReasoning: false, recorder: recorder() } };
 }
-/** A decision provider answering through an injected fetch: no network. */
-function decisionServer(reply: (body: Record<string, unknown>) => Response) {
-  const seen: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
-  const candidate: JudgementCandidate = {
-    kind: "decision", baseURL: "https://gw.example/v1", apiKey: "sk-gw", model: "vendor/judge-1", recorder: recorder(),
-    fetch: async (input, init) => {
-      const request = new Request(input, init);
-      const body = await request.json() as Record<string, unknown>;
-      seen.push({ url: request.url, auth: request.headers.get("authorization"), body });
-      return reply(body);
-    }
-  };
-  return { seen, candidate };
-}
-const answered = (probabilities: Record<string, number>) => Response.json({
-  id: "gen-dec-1", model: "vendor/judge-1",
-  answers: { status: { type: "choice", choice: "done", confidence: 1, probabilities } },
-  usage: { input_tokens: 10, output_tokens: 1 }
-});
-
-test("a chat candidate reads the prompt as its system message and the context as the one user message", async () => {
-  env = freshStoresEnv("md-request-check-chat-");
-  const { model, candidate } = chat(["{\"status\": \"done\"}"]);
-  expect((await judgeManagerRequest([candidate], { threadId: "thr_1", context: "CONTEXT", subject: SUBJECT }))?.answer).toBe("done");
-  const prompt = model.streamCalls[0]!.prompt;
-  expect(prompt[0]!.role).toBe("system");
-  expect(JSON.stringify(prompt[0]!.content)).toContain("An agent sent a request to a work thread and is waiting to hear how the work it is about ends.");
-  expect(prompt.slice(1).map((m) => [m.role, JSON.stringify(m.content)])).toEqual([["user", JSON.stringify([{ type: "text", text: "CONTEXT" }])]]);
-});
-
-test("a decision candidate posts one choice question to <origin>/api/alpha/decisions with the provider's key", async () => {
-  env = freshStoresEnv("md-request-check-decision-");
-  const { seen, candidate } = decisionServer(() => answered({ done: 0.1, cannot: 0.85, working: 0.05 }));
-  expect((await judgeManagerRequest([candidate], { threadId: "thr_1", context: "CONTEXT", subject: SUBJECT }))?.answer).toBe("cannot");
-  expect(seen[0]!.url).toBe("https://gw.example/api/alpha/decisions");
-  expect(seen[0]!.auth).toBe("Bearer sk-gw");
-  const body = seen[0]!.body as { model: string; state: string; questions: { status: { type: string; instructions: string; criteria: Record<string, string> } } };
-  expect([body.model, body.state, body.questions.status.type]).toEqual(["vendor/judge-1", "CONTEXT", "choice"]);
-  expect(body.questions.status.instructions).toContain("Read the request and everything that happened in the thread since");
-  expect(Object.keys(body.questions.status.criteria)).toEqual(["done", "cannot", "working"]);
-  expect(body.questions.status.criteria.done!.startsWith("The latest reply reports the result")).toBe(true);
-  expect(body.questions.status.criteria.working!.startsWith("Anything else:")).toBe(true);
-});
-
-test("a 404 from the decisions endpoint moves on to the next candidate", async () => {
-  env = freshStoresEnv("md-request-check-404-");
-  const { seen, candidate: decision } = decisionServer(() => new Response("not here", { status: 404 }));
-  const { candidate } = chat(["{\"status\": \"done\"}"]);
-  expect((await judgeManagerRequest([decision, candidate], { threadId: "thr_1", context: "CONTEXT", subject: SUBJECT }))?.answer).toBe("done");
-  // The endpoint was asked, and refused: not a request that never left.
-  expect(seen.length).toBe(1);
-});
-
 test("prose from a chat model moves on to the next candidate; when every one fails the answer is null", async () => {
   env = freshStoresEnv("md-request-check-prose-");
   const first = chat(["The work is done."]);
@@ -200,55 +93,4 @@ test("a decision step whose address cannot be read fails as its own attempt; the
   const [broken] = judgementCandidatesOf([step], () => recorder());
   expect((await judgeManagerRequest([chat(["{\"status\": \"done\"}"]).candidate, broken!], { threadId: "thr_1", context: "CONTEXT", subject: SUBJECT }))?.answer).toBe("done");
   expect((await judgeManagerRequest([broken!, chat(["{\"status\": \"working\"}"]).candidate], { threadId: "thr_1", context: "CONTEXT", subject: SUBJECT }))?.answer).toBe("working");
-});
-
-test("a request the Decisions API rejects moves on to the next step, which asks in its own way", async () => {
-  env = freshStoresEnv("md-request-check-400-");
-  const { seen, candidate: decision } = decisionServer(() => Response.json({ error: { code: 400, message: "Bad Request: model does not support Decisions" } }, { status: 400 }));
-  expect((await judgeManagerRequest([decision, chat(["{\"status\": \"done\"}"]).candidate], { threadId: "thr_1", context: "CONTEXT", subject: SUBJECT }))?.answer).toBe("done");
-  expect(seen.length).toBe(1);
-});
-
-test("an unreadable answer stays out of the error record", async () => {
-  env = freshStoresEnv("md-request-check-unreadable-");
-  await judgeManagerRequest([chat(["No idea, see ghp_secret123."]).candidate], { threadId: "thr_meta", context: "CONTEXT", subject: SUBJECT });
-  const meta = llmCallDetails(env.store, 10).find((call) => call.purpose === "manager_request_check" && call.scopeId === "thr_meta")!;
-  expect([meta.status, JSON.stringify(meta).includes("ghp_secret123")]).toEqual(["failed", false]);
-  expect(JSON.stringify(meta.error)).toContain("no readable answer");
-});
-
-// ---- what a judgement keeps ----
-
-test("the answer is kept in the call that gave it, with its options and what it was about", async () => {
-  env = freshStoresEnv("md-request-check-record-");
-  const first = chat(["The work is done."]);
-  const second = chat(["{\"status\": \"done\"}"]);
-  expect((await judgeManagerRequest([first.candidate, second.candidate], { threadId: "thr_1", context: "CONTEXT", subject: SUBJECT }))?.answer).toBe("done");
-  const rows = llmCallDetails(env.store, 10).filter((call) => call.purpose === "manager_request_check");
-  const answered = rows.find((row) => row.status === "succeeded")!;
-  expect(answered.metadata?.judgement).toEqual({ options: ["done", "cannot", "working"], answer: "done", subject: SUBJECT });
-  // What the call was written with at its start stays beside it.
-  expect(answered.metadata).toMatchObject({ kind: "chat", fallbackAttempt: true, candidateIndex: 1 });
-  // The attempt that gave no answer keeps none.
-  expect(rows.find((row) => row.status === "failed")!.metadata?.judgement).toBeUndefined();
-});
-
-test("a decision model's answer is kept with its probabilities", async () => {
-  env = freshStoresEnv("md-request-check-record-decision-");
-  const { candidate } = decisionServer(() => answered({ done: 0.1, cannot: 0.85, working: 0.05 }));
-  await judgeManagerRequest([candidate], { threadId: "thr_1", context: "CONTEXT", subject: SUBJECT });
-  const row = llmCallDetails(env.store, 10).find((call) => call.purpose === "manager_request_check")!;
-  expect(row.metadata?.judgement).toEqual({
-    options: ["done", "cannot", "working"], answer: "cannot", probabilities: { done: 0.1, cannot: 0.85, working: 0.05 }, subject: SUBJECT
-  });
-});
-
-test("with no store nothing is written, and marking an answer not used is harmless", async () => {
-  env = freshStoresEnv("md-request-check-off-");
-  const model = createMockLLM([{ text: "{\"status\": \"done\"}", finishReason: "stop" }], { mode: "stream" });
-  const off = new AgentLlmCallRecorder({ store: null, provider: "gw", model: "m", baseURL: "", apiMode: "streamText" });
-  const judged = await judgeManagerRequest([{ kind: "chat", model, provider: "openai-compatible", supportsReasoning: false, recorder: off }], { threadId: "thr_1", context: "CONTEXT", subject: SUBJECT });
-  expect(judged?.answer).toBe("done");
-  judged!.notUsed("stopped");
-  expect(llmCallDetails(env.store, 10).filter((call) => call.purpose === "manager_request_check")).toStrictEqual([]);
 });

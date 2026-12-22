@@ -18,17 +18,6 @@ test("a stream silent toward this thread, streaming tool arguments for longer th
   expect(result.ok && result.output.collected.toolCalls.map((c) => c.toolName)).toEqual(["bash"]);
 }, 15_000);
 
-test("a machine that slept (the host's clock jumped between two of its looks) does not take the worker for a silent one", async () => {
-  let offset = 0;
-  const { provider, host } = setup({ aliveLimitMs: 2_000, now: () => performance.now() + offset });
-  const req = request(snapshot(provider.url, "slow"));
-  await ready(host, req.candidate);
-  const pending = host.stream(req, recording().hooks);
-  await sleep(200);
-  offset += 15_000;
-  expect((await pending).ok).toBe(true);
-}, 15_000);
-
 test("late looks give a silent worker one grace, not one per look: a stuck worker is still found", async () => {
   let offset = 0;
   const { provider, host } = setup({

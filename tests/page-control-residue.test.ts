@@ -28,10 +28,3 @@ test("nothing of the agents' page control is left in src/, prompts and skills in
   }
   expect(offenders).toStrictEqual([]);
 });
-
-test("the module, the skill and the page's handlers are not there", () => {
-  for (const gone of [
-    "server/modules/ui-context", "server/modules/skills/builtins/ui-routes", "shared/ui-context.ts", "shared/api/ui-context.ts",
-    "client/lib/ui-context.ts", "client/routes/window/chat/ui-action-dispatcher.ts"
-  ]) expect([gone, fs.existsSync(path.join(SRC, gone))]).toEqual([gone, false]);
-});

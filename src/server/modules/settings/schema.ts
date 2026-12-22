@@ -31,4 +31,14 @@ export function initializeSettingsSchema(db: Database): void {
       updated_at text not null
     ) without rowid
   `);
+  db.exec(`
+    create table if not exists provider_quota_snapshots (
+      provider_id text primary key,
+      cache_fingerprint text not null,
+      entry_json text not null,
+      fetched_at_ms integer not null,
+      updated_at text not null
+    ) without rowid
+  `);
+  db.exec("update model_providers set type = 'custom' where lower(trim(type)) = 'openai-compatible'");
 }

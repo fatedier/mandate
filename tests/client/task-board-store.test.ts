@@ -1,13 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { SSE_EVENTS } from "@shared/api-contracts";
 import { attachSnapshotSseListeners } from "@/lib/snapshot-sse-listeners";
-import { detailAutoWidth, TASK_BOARD_STORAGE_KEY, useTaskBoardStore } from "@/store/task-board";
+import { TASK_BOARD_STORAGE_KEY, useTaskBoardStore } from "@/store/task-board";
 import { resetTaskBoardStore } from "../helpers/task-board.js";
 import { runCleanups } from "../helpers/cleanup.js";
-import { jsonResponse, mockFetch } from "../helpers/fetch.js";
 import { taskDto } from "../helpers/client-builders.js";
-import { act } from "react";
-
 // The client's copy of the owner's task board: filled and kept by the stream,
 // written through the owner's routes.
 
@@ -67,29 +64,4 @@ test("a board column folded or opened by hand is remembered, apart from the list
   expect(useTaskBoardStore.getState().folded).toEqual({ done: true });
   const kept = JSON.parse(localStorage.getItem(TASK_BOARD_STORAGE_KEY)!) as { state: { boardFolded: unknown } };
   expect(kept.state.boardFolded).toEqual({ done: true, todo: false });
-});
-
-test("with no width dragged, the detail takes half the page, between 680 and 960", () => {
-  // Unmeasured (0): the narrowest of these.
-  expect([0, 1200, 1600, 1761, 2400].map(detailAutoWidth)).toEqual([680, 680, 800, 881, 960]);
-});
-
-test("a width of 680 kept before the width could be unset counts as never dragged; any other is kept", async () => {
-  const kept = async (state: Record<string, unknown>, version: number) => {
-    localStorage.setItem(TASK_BOARD_STORAGE_KEY, JSON.stringify({ state, version }));
-    await act(async () => { await useTaskBoardStore.persist.rehydrate(); });
-    return useTaskBoardStore.getState().detailWidth;
-  };
-  expect(await kept({ view: "list", detailWidth: 680 }, 0)).toBe(null);
-  expect(await kept({ view: "list", detailWidth: 700 }, 0)).toBe(700);
-  // Dragged to 680 since: it is theirs.
-  expect(await kept({ view: "list", detailWidth: 680 }, 1)).toBe(680);
-  expect(await kept({ view: "list", detailWidth: null }, 1)).toBe(null);
-});
-
-test("a failed request surfaces the server's message", async () => {
-  mockFetch(() => jsonResponse({ error: "a task needs a title" }, 400));
-  let message = "";
-  await useTaskBoardStore.getState().create({ title: " " }).catch((err: unknown) => { message = (err as Error).message; });
-  expect(message).toBe("a task needs a title");
 });

@@ -4,7 +4,15 @@ import { NavButton } from "@/components/NavButton";
 import { Section } from "@/components/Section";
 import { formatCalendarDay } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { cacheHitRate, formatCount, formatModelScope, formatTokenCount, modelLogsParams } from "../activity-model";
+import {
+  cacheHitRate,
+  formatCount,
+  formatModelScope,
+  formatTokenCount,
+  hasReportedOutput,
+  modelLogsParams,
+  reportedCacheInput
+} from "../activity-model";
 import { formatUsd } from "../money";
 import { logsQuery } from "../useActivityFilters";
 import type { SummaryModelFilter } from "../useActivitySummary";
@@ -63,8 +71,11 @@ export function ModelDailySection({
           </thead>
           <tbody className="num">
             {rows.map((day) => {
-              const fresh = Math.max(0, day.inputTokens - day.cacheReadTokens);
-              const cached = cacheHitRate(day.inputTokens, day.cacheReadTokens);
+              const cacheDenom = reportedCacheInput(day);
+              const cacheUnreported = cacheDenom === 0 && day.inputTokens > 0;
+              const fresh = Math.max(0, cacheDenom - day.cacheReadTokens);
+              const cached = cacheDenom > 0 ? cacheHitRate(cacheDenom, day.cacheReadTokens) : null;
+              const outputReported = hasReportedOutput(day);
               const failRate = day.calls > 0 ? (day.failed / day.calls) * 100 : 0;
               const spendMicros = ledgerByDate.get(day.date)?.spendMicros ?? 0;
               const isPicked = day.date === pickedDay;
@@ -96,14 +107,20 @@ export function ModelDailySection({
                     {formatTokenCount(day.inputTokens)}
                   </td>
                   <td className="px-3 py-2.5 text-right align-middle text-muted-foreground @max-[40rem]:hidden">
-                    {formatTokenCount(fresh)}
+                    {cacheUnreported ? "—" : formatTokenCount(fresh)}
                   </td>
                   <td className="px-3 py-2.5 text-right align-middle text-muted-foreground whitespace-nowrap @max-[40rem]:hidden">
-                    {formatTokenCount(day.cacheReadTokens)}{" "}
-                    <span className="text-faint">({cached === null ? "—" : `${Math.round(cached)}%`})</span>
+                    {cacheUnreported ? (
+                      "—"
+                    ) : (
+                      <>
+                        {formatTokenCount(day.cacheReadTokens)}{" "}
+                        <span className="text-faint">({cached === null ? "—" : `${Math.round(cached)}%`})</span>
+                      </>
+                    )}
                   </td>
                   <td className="px-2 @min-[28rem]:px-3 py-2.5 text-right align-middle font-medium text-foreground whitespace-nowrap @max-[22rem]:hidden">
-                    {formatTokenCount(day.outputTokens)}
+                    {outputReported ? formatTokenCount(day.outputTokens) : "—"}
                   </td>
                   <td className={cn("pl-2 pr-3.5 @min-[28rem]:pl-3 @min-[40rem]:pr-3 py-2.5 text-right align-middle whitespace-nowrap", spendMicros === 0 && zeroSpendLabel ? "text-faint" : "text-foreground")}>
                     {spendMicros > 0 ? formatUsd(spendMicros, estimated) : day.calls > 0 ? (zeroSpendLabel ?? "—") : "—"}
@@ -136,7 +153,6 @@ export function ModelDailySection({
       trailing={
         <span className="num shrink-0 text-2xs text-faint">
           {rows.length} {rows.length === 1 ? "day" : "days"}
-          <span className="@max-[34rem]:hidden"> · click a row for logs</span>
         </span>
       }
     >

@@ -21,6 +21,7 @@ export function SettingRow({
   anchor,
   fit = "field",
   stacked,
+  className,
   children
 }: {
   label: ReactNode;
@@ -32,6 +33,7 @@ export function SettingRow({
   fit?: "field" | "wide" | "auto";
   /** Controls that need the full width (textarea, editable lists) go below. */
   stacked?: boolean;
+  className?: string;
   children?: ReactNode;
 }) {
   const control = children ? (
@@ -59,7 +61,7 @@ export function SettingRow({
       id={anchor ? `setting-${anchor}` : undefined}
       data-slot="setting-row"
       data-setting-anchor={anchor}
-      className="scroll-mt-4 px-3.5 py-3"
+      className={cn("scroll-mt-4 px-3.5 py-3", className)}
     >
       <div
         className={cn(
@@ -69,7 +71,7 @@ export function SettingRow({
         <div className="min-w-0">
           <div data-slot="setting-label" className="text-sm font-medium leading-snug">{label}</div>
           {description ? (
-            <p data-slot="setting-description" className="mt-0.5 text-xs leading-relaxed text-chrome">{description}</p>
+            <p data-slot="setting-description" className="mt-0.5 max-w-[60ch] text-xs leading-relaxed text-chrome">{description}</p>
           ) : null}
         </div>
         {control}

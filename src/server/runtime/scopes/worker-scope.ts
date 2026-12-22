@@ -12,13 +12,15 @@ import type { TmuxRuntime } from "../runtimes/tmux-runtime.js";
 import type { PaneMetadataStore } from "../../modules/panes/pane-metadata-store.js";
 import type { SkillRegistry } from "../../modules/skills/skill-registry.js";
 import { ToolRegistry, ToolDispatcher } from "../../modules/agent/tool-registry.js";
+import { DEFERRED_WORKER_TOOLS } from "../../modules/agent/deferred-tools.js";
 import {
   activeToolReviewRules,
   buildWorkerInitialContext,
   buildWorkerSystemPrompt,
-  buildWorkerRuntimeContext,
+  buildWorkerRuntimeSections,
   type PaneCtx
 } from "../../modules/agent/system-prompt.js";
+import { renderRuntimeContextOutput } from "../../modules/agent/wake-runtime-context.js";
 import type { ScopeRuntime, WrappedDispatcher } from "../scope.js";
 import { registerToolPacks, type ToolPack } from "../tool-packs.js";
 import type { MemoryManager } from "../../modules/memory/manager.js";
@@ -55,6 +57,7 @@ export interface WorkerScopeDeps {
 export function buildWorkerScope(deps: WorkerScopeDeps): ScopeRuntime {
   const registry = new ToolRegistry();
   registerToolPacks(registry, "worker", deps.toolPacks ?? []);
+  registry.deferTools(DEFERRED_WORKER_TOOLS);
 
   const dispatcher = new ToolDispatcher(registry);
 
@@ -138,7 +141,7 @@ export function buildWorkerScope(deps: WorkerScopeDeps): ScopeRuntime {
 
     buildMemorySection: memorySection,
 
-    async buildRuntimeContext(threadId) {
+    async buildRuntimeContextSections(threadId) {
       const thread = deps.agentStore.getThreadById(threadId);
       if (!thread || !thread.scopeId) return null;
       const worker = deps.workersStore.getById(thread.scopeId);
@@ -152,7 +155,11 @@ export function buildWorkerScope(deps: WorkerScopeDeps): ScopeRuntime {
         paneMetadata: deps.paneMetadata,
         analyzer: deps.analyzer
       });
-      return buildWorkerRuntimeContext({ panes });
+      return buildWorkerRuntimeSections({ panes });
+    },
+
+    async buildRuntimeContext(threadId) {
+      return renderRuntimeContextOutput(await this.buildRuntimeContextSections!(threadId));
     },
 
     buildToolScope(threadId) {
@@ -169,7 +176,7 @@ export function buildWorkerScope(deps: WorkerScopeDeps): ScopeRuntime {
     },
 
     wrappedDispatcher,
-    get toolDefinitions() { return registry.definitions; }
+    get toolDefinitions() { return registry.rawDefinitions; }
   };
 }
 

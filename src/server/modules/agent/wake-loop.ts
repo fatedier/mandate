@@ -1,4 +1,4 @@
-import type { ModelPauses } from "../llm/model-pauses.js";
+import type { ModelPauses, CheckTicket } from "../llm/model-pauses.js";
 import {
   type LanguageModel,
   type TimeoutConfiguration,
@@ -6,7 +6,7 @@ import {
 } from "ai";
 import {
   type AgentMessage, type AgentScope, type AgentStore, type AgentThread, type AgentWakeReason,
-  type AssistantContent
+  type AssistantContent, type ThreadFallbackState
 } from "./agent-store.js";
 import type { AgentWakeMetadata } from "../../../shared/api-contracts.js";
 import {
@@ -16,13 +16,14 @@ import {
 import { SSE_EVENTS } from "../../../shared/api-contracts.js";
 import type { ModelRefDto } from "../../../shared/api/agents.js";
 import type { WakeLock } from "./wake-lock.js";
-import { RepeatFailureTracker, REPEAT_NUDGE_TEXT, repeatStopText } from "./repeat-failures.js";
+import { extractPureErrorObject, RepeatFailureTracker, repeatNudgeText, repeatStopText } from "./repeat-failures.js";
+import { PersonalLookupNudgeTracker } from "./personal-lookup-nudge.js";
 import { OUTPUT_LIMIT_CALL_NOT_RUN, OUTPUT_LIMIT_RETRIES, OUTPUT_LIMIT_STOPPED, outputLimitNote } from "./output-limit.js";
 import { WakeLlmAttempts, wakeCandidateRef, type WakeLlmCandidate } from "./wake-llm-attempts.js";
-import { isNonFallbackLlmError } from "../llm/retry-policy.js";
+import { errorMessage, isNonFallbackLlmError, isQuotaLlmError, isTimeoutLlmError } from "../llm/retry-policy.js";
 import { WakeCanceledError } from "./wake-canceled-error.js";
 import { ReleaseFollowUps } from "./wake-follow-ups.js";
-import { WakeRuntimeContext } from "./wake-runtime-context.js";
+import { WakeRuntimeContext, type RuntimeContextOutput } from "./wake-runtime-context.js";
 import type { AgentLlmCallRecorder } from "../activity/llm-call-recorder.js";
 import type { AgentScope as AgentToolScope } from "./tool-scope.js";
 import { TOOL_CALL_STOPPED, type ToolContext } from "./tool-registry.js";
@@ -43,6 +44,18 @@ import type { ResolvedProviderConfig } from "../../config/types.js";
 import type { AcpTurnRunner } from "../acp/acp-turn-runner.js";
 import { normalizeAcpError } from "../acp/acp-client-manager.js";
 import {
+  hasCompletedToolCallsInCurrentTurn,
+  MID_TURN_CONTINUATION_NOTE
+} from "../acp/acp-turn-helpers.js";
+import { formatModelSwitchText, modelSwitchMetadata, type ModelSwitchNotice } from "../../../shared/model-switch.js";
+import { acpCompactionMetadata, formatAcpCompactionText, type AcpCompactionNotice } from "../../../shared/acp-compaction.js";
+import {
+  pauseDurationForVerdict,
+  pauseKindForVerdict,
+  type FallbackJudgeInput,
+  type FallbackJudgeVerdict
+} from "./fallback-judge.js";
+import {
   buildStepPrompt,
   endedItsTurn,
   filterEligibleTurnCandidates,
@@ -62,6 +75,32 @@ import {
 } from "./wake-step-prompt.js";
 
 export type { StepPrompt, WakeTurnCandidate };
+
+function fallbackReasonLabel(err: unknown): string {
+  if (isAcpImageUnsupportedError(err)) return "no image support";
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  if (/quota|rate[\s_-]?limit|too many requests|429|usage limit|credit/i.test(raw)) return "quota or rate limit";
+  if (/timed?\s*out|timeout|etimedout/i.test(raw)) return "timed out";
+  if (/502|503|504|overloaded|unavailable|service unavailable|bad gateway/i.test(raw)) return "provider unavailable";
+  if (/auth|unauthori|401|403|login|expired|forbidden/i.test(raw)) return "authentication error";
+  return "model error";
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new WakeCanceledError());
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new WakeCanceledError());
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export interface ToolCallSpec {
   toolCallId: string;
@@ -108,6 +147,8 @@ interface WakeSchedulerDeps {
   modelCalls?: ModelCallHost;
   /** The models paused now; absent, a step never skips one. */
   modelPauses?: ModelPauses;
+  /** Called whenever a thread records an automatic model switch or return to primary. */
+  onModelSwitch?: (event: { threadId: string; wakeId: string; notice: ModelSwitchNotice }) => void;
   /** The tool-call review; absent, nothing is reviewed. */
   toolReview?: ToolCallReview;
   /** Makes the images a step sends small enough for a model; the process's
@@ -124,13 +165,15 @@ interface WakeSchedulerDeps {
   /** What still runs in the background, for a first context only: after a
    *  compaction the conversation is told once (later wakes do not repeat it). */
   buildTasksContext?: (threadId: string) => string | null | Promise<string | null>;
-  buildRuntimeContext?: (threadId: string) => string | null | Promise<string | null>;
-  /** Whether a thread's digest updates go as the changes since its window's
-   *  last full digest (WakeRuntimeContext). */
+  buildRuntimeContext?: (threadId: string) => RuntimeContextOutput | Promise<RuntimeContextOutput>;
+  /** Whether a thread's runtime state updates send only changed/cleared
+   *  sections instead of a full snapshot (WakeRuntimeContext). */
   contextChangesOnly?: (threadId: string) => boolean;
   /** Whether building a thread's runtime context only reads, so a turn
    *  that updated it need not build it again (WakeRuntimeContext). */
   contextReadsOnly?: (threadId: string) => boolean;
+  /** Exact filesystem path of the thread's own `notes/index.md`, when it has one. */
+  notesIndexPathForThread?: (threadId: string) => string | null;
   /** The zone the times in a step's prompt are written in (each incoming
    *  message's arrival, a late tool result's finish). Unset: the machine's. */
   timeZone?: string;
@@ -148,17 +191,37 @@ interface WakeSchedulerDeps {
    *  provided, supersedes the legacy `acpTurnForThread` + `llmForThread` split
    *  so ACP and native models can fall back to each other in route order. */
   turnCandidatesForThread?: (threadId: string) => WakeTurnCandidate[];
+  /** Configured route primary model ref (`provider/model`) for `threadId`,
+   *  independent of any active sticky fallback promotion. */
+  routePrimaryRefForThread?: (threadId: string) => string | null;
   /** Legacy standalone ACP hook (used when `turnCandidatesForThread` is omitted). */
   acpTurnForThread?: (threadId: string) => ResolvedProviderConfig | null;
   acpRunner?: AcpTurnRunner;
+  /** Optional L2 LLM judge invoked synchronously when an ACP turn fails on a
+   *  non-trivial error to decide `retry_once` vs `fallback` (+ pause) vs `stop`. */
+  judgeAcpFallback?: (input: FallbackJudgeInput) => Promise<FallbackJudgeVerdict | null>;
+  /** Short backoff before executing an ACP `retry_once` decision (defaults to 1.5s). */
+  acpRetryBackoffMs?: number;
   /** Resolves a provider's user-facing display name from its stable id. */
   providerDisplayName?: (providerId: string) => string;
+  /** Called when an external ACP CLI compacts its own context internally during
+   *  a turn, so Mandate can run background memory extraction on the compacted
+   *  prefix without invalidating the warm CLI session. */
+  onAcpCompacted?: (threadId: string, extractedThroughSeq: number) => void;
+  /** Rechecks full-transcript compaction when a step falls back from an
+   *  optimistic warm/resumable ACP session to a full SQLite replay (failed
+   *  `session/load`, or mid-step fallback to native / another ACP candidate). */
+  onBeforeFullReplay?: (
+    threadId: string,
+    wakeId: string,
+    opts?: { targetKind?: "acp" | "native"; targetModelRef?: string }
+  ) => Promise<boolean>;
   supportsInputForThread?: (threadId: string, input: ModelInputType) => boolean;
   supportsToolResultImagesForThread?: (threadId: string) => boolean;
   /** The line a thread reads after each input it wakes to, or null for none
    *  (prepareAiSdkMessages' inputNote). */
   inputNoteForThread?: (threadId: string) => string | null;
-  contextBudgetTokens?: number | (() => number);
+  contextBudgetTokens?: number | ((threadId?: string) => number);
   /** Total/chunk timeout passed to the AI SDK streamText call. Defaults to the agent wake timeout. */
   llmTimeout?: TimeoutConfiguration<ToolSet> | (() => TimeoutConfiguration<ToolSet>);
   /** Mandate-level idle timeout for stream activity. Any non-terminal stream
@@ -211,7 +274,8 @@ interface WakeSchedulerDeps {
   /** The cache seal: the lifetime a wake step's message
    *  marks take, and the calls and answered steps that schedule or drop a
    *  seal. Absent: hour-long marks, nothing sealed. */
-  cacheSeal?: Pick<CacheSealer, "shortMarksFor" | "noteCallStarted" | "noteStepSucceeded" | "noteStepFailed" | "noteStepNotCalled">;
+  cacheSeal?: Pick<CacheSealer, "shortMarksFor" | "noteCallStarted" | "noteStepSucceeded" | "noteStepFailed" | "noteStepNotCalled">
+    & Partial<Pick<CacheSealer, "noteEphemeralPrefixCleared">>;
 }
 
 
@@ -345,8 +409,16 @@ export class WakeScheduler {
   private readonly notCalledWakes = new Set<string>();
   /** The backend/model that executed the last completed step of each wake. */
   private readonly lastExecutedByWake = new Map<string, WakeExecutedBy>();
+  /** Ephemeral wake-local tool result notes (e.g. personal-chat lookup nudges)
+   *  kept per running thread so mid-wake prompt rebuilds (such as cache-seal
+   *  and mid-wake compaction via `stepPromptFor`) match the active step prefix. */
+  private readonly activeToolResultNotesByThread = new Map<string, Map<string, string>>();
   /** The newest person message each running wake has seen (notePersonMessages). */
   private readonly personSeqByWake = new Map<string, number>();
+  private disposed = false;
+  /** Running wakes aborted by `dispose()` during server shutdown so they stay
+   *  `running` in SQLite for restart recovery instead of being marked `canceled`. */
+  private readonly shutdownAbortedWakes = new Set<string>();
 
   private readonly llmAttempts: WakeLlmAttempts;
   private readonly followUps: ReleaseFollowUps;
@@ -364,6 +436,13 @@ export class WakeScheduler {
     this.runtimeContext = new WakeRuntimeContext(deps);
   }
 
+  /** Wraps a thread's tool dispatcher so mutating tool calls targeting
+   *  runtime-context sections record pre/post snapshots for self-write
+   *  baseline tracking across both native and ACP turns. */
+  wrapToolDispatcherForRuntimeContext<D extends ToolDispatcher>(threadId: string, dispatcher: D): D {
+    return this.runtimeContext.wrapToolDispatcher(threadId, dispatcher);
+  }
+
   /** Synchronously creates the wake row and kicks off the async loop.
    *  Returns the wakeId so callers (e.g. voice agent) can correlate later
    *  agentWakeFinished events. Returns null if a wake is already in flight for
@@ -374,6 +453,7 @@ export class WakeScheduler {
     triggerMessageId: string | null,
     metadata: AgentWakeMetadata | null = null
   ): string | null {
+    if (this.disposed) return null;
     const thread = this.deps.agentStore.getThreadById(threadId);
     if (!thread || thread.archivedAt) return null;
     if (this.deps.isThreadRetired?.(threadId) && !this.isPersonInitiatedWake(reason, triggerMessageId)) {
@@ -543,13 +623,15 @@ export class WakeScheduler {
     // step will send it (placeholders past the seal's mark, never stored).
     const active = opts.pendingResults ? withPendingToolResults(stored) : stored;
     const fitted = await this.images().prepare(active, { dataDir: this.deps.agentStore.dataDir() });
+    const toolResultNotes = this.activeToolResultNotesByThread.get(threadId);
     // Hour-long marks unless asked: a compaction reads the step's cache, and
     // a seal takes the marks off.
     return this.stepPrompt(threadId, this.deps.toolDispatcherForThread(threadId), this.threadLlm(threadId), active, fitted, {
       stepMarks: opts.stepMarks === true,
       claimProbe: false,
       ...(opts.includeImages !== undefined ? { includeImages: opts.includeImages } : {}),
-      ...(opts.includeToolResultImages !== undefined ? { includeToolResultImages: opts.includeToolResultImages } : {})
+      ...(opts.includeToolResultImages !== undefined ? { includeToolResultImages: opts.includeToolResultImages } : {}),
+      ...(toolResultNotes && toolResultNotes.size > 0 ? { toolResultNotes } : {})
     });
   }
 
@@ -560,12 +642,19 @@ export class WakeScheduler {
     };
   }
 
-  /** Done with this scheduler (the server stopping): the follow-ups waiting to
-   *  be tried again are dropped, and none is asked for after. What queued
-   *  waits in the database for the next start, as it does for a follow-up
-   *  given up. */
+  /** Done with this scheduler (the server stopping): abort in-flight turns so
+   *  ACP subprocess teardown cannot trigger fallback judges, retries, or model
+   *  pauses, while leaving interrupted wake rows `running` in SQLite so the
+   *  next startup recovers them. */
   dispose(): void {
+    this.disposed = true;
     this.followUps.dispose();
+    for (const [wakeId, run] of this.running) {
+      if (!run.controller.signal.aborted) {
+        this.shutdownAbortedWakes.add(wakeId);
+        run.controller.abort(new WakeCanceledError());
+      }
+    }
   }
 
   /** A delivery outside a release (a monitor firing on an idle
@@ -628,6 +717,13 @@ export class WakeScheduler {
       }
       throwIfCanceled(signal);
       const outcome = await this.runSteps(run, tokens);
+      if (!outcome.stuck && !signal.aborted && !this.notCalledWakes.has(wakeId)) {
+        try {
+          await this.runtimeContext.recordSelfWriteBaseline(threadId, wakeId);
+        } catch (err) {
+          logError(`agent wake ${wakeId} runtime baseline update`, err);
+        }
+      }
       await this.endWithRetries(run, () => this.endRanWake(run, outcome));
     } catch (err) {
       await this.endWithRetries(run, () => this.endFailedWake(run, err));
@@ -642,8 +738,10 @@ export class WakeScheduler {
    *  next start closes such a row. A Stop accepted while it waits ends the
    *  wake stopped, as Stop said it would. */
   private async endWithRetries(run: WakeRun, end: () => void): Promise<void> {
+    if (this.disposed || this.shutdownAbortedWakes.has(run.wakeId)) return;
     const delays = this.deps.wakeEndRetryDelaysMs ?? WAKE_END_RETRY_DELAYS_MS;
     for (let attempt = 0; ; attempt++) {
+      if (this.disposed || this.shutdownAbortedWakes.has(run.wakeId)) return;
       try {
         if (run.signal.aborted) this.endFailedWake(run, new WakeCanceledError());
         else end();
@@ -671,27 +769,44 @@ export class WakeScheduler {
     // same wake are skipped on subsequent steps so multi-step turns stay on
     // the working fallback rather than re-failing every step.
     const failedRefs = new Set<string>();
-    while (true) {
-      throwIfCanceled(signal);
-      const step = await this.runStep(threadId, wakeId, {
-        reason: run.reason,
-        triggerMessageId: run.triggerMessageId,
-        firstStep: stepCount === 0,
-        signal,
-        onUsage: (inputTokens) => this.publishContextUsage(run, tokens, inputTokens),
-        cutRetry: cutStreak < OUTPUT_LIMIT_RETRIES,
-        failedRefs
-      });
-      throwIfCanceled(signal);
-      if (step.notCalled) { this.notCalledWakes.add(wakeId); break; }
-      stepCount += step.stepDelta ?? 1;
-      this.deps.agentStore.updateWakeStepCount(wakeId, stepCount);
-      cutStreak = step.cut ? cutStreak + 1 : 0;
-      if (step.stuck) { stuck = step.stuck; break; }
-      if (step.cutOff) { cutOff = true; break; }
-      if (step.done) break;
+    // Personal main chat only: gentle count-based lookup nudges scoped to this
+    // wake (never stored in SQLite, never blocking, reset on every new wake).
+    const isPersonal = this.deps.agentStore.getThreadById(threadId)?.scope === "personal";
+    const lookupNudge = isPersonal ? new PersonalLookupNudgeTracker() : undefined;
+    const toolResultNotes = isPersonal ? new Map<string, string>() : undefined;
+    if (toolResultNotes) this.activeToolResultNotesByThread.set(threadId, toolResultNotes);
+    try {
+      while (true) {
+        throwIfCanceled(signal);
+        const step = await this.runStep(threadId, wakeId, {
+          reason: run.reason,
+          triggerMessageId: run.triggerMessageId,
+          firstStep: stepCount === 0,
+          signal,
+          onUsage: (inputTokens) => this.publishContextUsage(run, tokens, inputTokens),
+          cutRetry: cutStreak < OUTPUT_LIMIT_RETRIES,
+          failedRefs,
+          ...(lookupNudge ? { lookupNudge } : {}),
+          ...(toolResultNotes ? { toolResultNotes } : {})
+        });
+        throwIfCanceled(signal);
+        if (step.notCalled) { this.notCalledWakes.add(wakeId); break; }
+        stepCount += step.stepDelta ?? 1;
+        this.deps.agentStore.updateWakeStepCount(wakeId, stepCount);
+        cutStreak = step.cut ? cutStreak + 1 : 0;
+        if (step.stuck) { stuck = step.stuck; break; }
+        if (step.cutOff) { cutOff = true; break; }
+        if (step.done) break;
+      }
+      return { stepCount, stuck, cutOff };
+    } finally {
+      if (toolResultNotes && this.activeToolResultNotesByThread.get(threadId) === toolResultNotes) {
+        this.activeToolResultNotesByThread.delete(threadId);
+        if (toolResultNotes.size > 0) {
+          this.deps.cacheSeal?.noteEphemeralPrefixCleared?.(threadId);
+        }
+      }
     }
-    return { stepCount, stuck, cutOff };
   }
 
   private publishContextUsage(run: WakeRun, tokens: WakeTokens, inputTokens: number): void {
@@ -700,7 +815,7 @@ export class WakeScheduler {
       ? inputTokens
       : Math.max(tokens.max, inputTokens);
     this.deps.agentStore.updateWakeTokenUsage(run.wakeId, tokens.last, tokens.max);
-    const contextUsage = this.contextUsage(tokens.last);
+    const contextUsage = this.contextUsage(run.threadId, tokens.last);
     if (contextUsage) {
       this.deps.sse.emit(SSE_EVENTS.agentContextUsageUpdated, {
         threadId: run.threadId,
@@ -734,6 +849,7 @@ export class WakeScheduler {
 
   /** A turn that threw: stopped by the person, or failed. */
   private endFailedWake(run: WakeRun, err: unknown): void {
+    if (this.disposed || this.shutdownAbortedWakes.has(run.wakeId)) return;
     const { threadId, wakeId, scopeInfo } = run;
     if (err instanceof WakeCanceledError || run.signal.aborted) {
       this.endWake({
@@ -755,10 +871,7 @@ export class WakeScheduler {
   /** Forgets the wake, starts its post-wake hook, releases the thread, and
    *  starts what was queued behind it. Runs however the wake ended. */
   private releaseWake(threadId: string, wakeId: string, release: () => void): void {
-    const finalWake = this.deps.agentStore.getWakeById(wakeId);
-    const finalStatus = finalWake && finalWake.status !== "running"
-      ? finalWake.status as "finished" | "stuck" | "error" | "canceled"
-      : "error";
+    const shutdownAborted = this.shutdownAbortedWakes.delete(wakeId) || this.disposed;
     this.running.delete(wakeId);
     this.runtimeContext.end(wakeId);
     this.personSeqByWake.delete(wakeId);
@@ -766,6 +879,14 @@ export class WakeScheduler {
     const notCalled = this.notCalledWakes.delete(wakeId);
     const executedBy = this.lastExecutedByWake.get(wakeId);
     this.lastExecutedByWake.delete(wakeId);
+    if (shutdownAborted) {
+      release();
+      return;
+    }
+    const finalWake = this.deps.agentStore.getWakeById(wakeId);
+    const finalStatus = finalWake && finalWake.status !== "running"
+      ? finalWake.status as "finished" | "stuck" | "error" | "canceled"
+      : "error";
     let postWakeHookPromise: Promise<void> | null = null;
     if (this.deps.postWakeHook) {
       try {
@@ -802,6 +923,8 @@ export class WakeScheduler {
       /** Whether a reply cut off at the output token limit is gone on with. */
       cutRetry: boolean;
       failedRefs: Set<string>;
+      lookupNudge?: PersonalLookupNudgeTracker;
+      toolResultNotes?: Map<string, string>;
     }
   ): Promise<RanStep> {
     // Only this step's model request may set it (its pre-call hooks, such as
@@ -839,7 +962,27 @@ export class WakeScheduler {
       // so that if a later ACP candidate turns out to lack runtime image support
       // and no other candidate remains, the paused image-capable candidate is still tried.
       const skippedPausedCandidates: IndexedTurnCandidate[] = [];
+      const initialFallbackState = this.deps.agentStore.getThreadFallbackState(threadId);
+      const selectionVersionAtStart = this.deps.agentStore.threadModelSelectionVersion(threadId);
+      const routePrimaryRef = this.deps.routePrimaryRefForThread?.(threadId) ?? null;
+      const leadingCandidate = candidates[0] ?? null;
+      const leadingRef = leadingCandidate ? turnCandidateRef(leadingCandidate.candidate) : null;
+      const leadingKind = leadingCandidate?.candidate.kind ?? null;
+      let switchedFrom: { ref: string; kind: "acp" | "native"; reason: string; persisted?: boolean } | null = null;
+      let acpPersistedInStep = false;
+      let firstFailedNative: { ref: string; reason: string } | null = null;
+      const acpRetriedRefs = new Set<string>();
+      const loadFallbackRetriedRefs = new Set<string>();
+      const emittedSwitchNoticeRefs = new Set<string>();
+      const persistedAcpRefs = new Set<string>();
+      const carriedChecks = new Map<string, CheckTicket>();
+      const noteSwitchedFromLeading = (reason: string) => {
+        if (!switchedFrom && leadingRef && leadingKind) {
+          switchedFrom = { ref: leadingRef, kind: leadingKind, reason };
+        }
+      };
 
+      try {
       while (remaining.length > 0) {
         throwIfCanceled(opts.signal);
         // Re-read the transcript and re-evaluate image eligibility across the
@@ -849,13 +992,29 @@ export class WakeScheduler {
         //    silently omitting them when a later vision candidate exists.
         // 2. A paused compatible candidate is never skipped in favor of an
         //    unpaused but image-incompatible fallback.
-        const active = this.deps.agentStore.getActiveMessages(threadId);
-        const { eligible, promptHasImages } = filterEligibleTurnCandidates(remaining, active, {
+        let active = this.deps.agentStore.getActiveMessages(threadId);
+        const wakeRow = this.deps.agentStore.getWakeById(wakeId);
+        const activeWakeIds = [wakeId, ...(wakeRow?.metadata?.recovery?.wakeIds ?? [])];
+        const pendingInterleaved = this.deps.acpRunner?.getPendingInterleavedBoundary?.(threadId) ?? null;
+        const { eligible, promptHasImages, acpPromptHasImages } = filterEligibleTurnCandidates(remaining, active, {
           includeImages,
-          includeToolResultImages
+          includeToolResultImages,
+          acpTurnBoundary: {
+            triggerMessageId: wakeRow?.triggerMessageId ?? opts.triggerMessageId,
+            activeWakeIds,
+            ...(pendingInterleaved ?? {})
+          }
         });
         if (eligible.length === 0) {
           throw lastError ?? new Error("current agent model candidates do not support image input");
+        }
+        if (
+          (leadingKind === "acp" ? acpPromptHasImages : promptHasImages) &&
+          leadingRef &&
+          eligible[0] &&
+          turnCandidateRef(eligible[0].candidate) !== leadingRef
+        ) {
+          noteSwitchedFromLeading("no image support");
         }
 
         const segments = partitionTurnCandidates(eligible);
@@ -865,14 +1024,62 @@ export class WakeScheduler {
         const hasLaterSegment = segments.length > 1;
 
         if (seg.kind === "acp" && this.deps.acpRunner) {
-          const blockedUntil = isRefBlocked(seg.ref);
+          const carriedTicket = seg.ref ? (carriedChecks.get(seg.ref) ?? null) : null;
+          const isRetryingAcp = Boolean(seg.ref && acpRetriedRefs.has(seg.ref));
+          const blockedUntil = carriedTicket ? null : isRefBlocked(seg.ref);
           if (blockedUntil !== null && hasUnpausedAfter(segments, 0, isRefBlocked)) {
             pausedSkipped.push({ model: seg.ref!, until: new Date(blockedUntil).toISOString() });
             skippedPausedCandidates.push(eligible[0]!);
+            noteSwitchedFromLeading("model paused");
             remaining = nextRemaining;
             continue;
           }
-          const check = pauses && seg.ref ? pauses.begin(seg.ref) : null;
+          if (
+            this.deps.onBeforeFullReplay &&
+            (switchedFrom !== null || isRetryingAcp) &&
+            (this.deps.acpRunner.willReplayFullHistory?.(threadId, seg.target) ?? true)
+          ) {
+            if (await this.compactForFullReplayIfNeeded(threadId, wakeId, opts.signal, "acp")) {
+              active = this.deps.agentStore.getActiveMessages(threadId);
+            }
+          }
+          const hasMidTurnTools = hasCompletedToolCallsInCurrentTurn(active);
+          const continuationNote =
+            (switchedFrom !== null || isRetryingAcp) && hasMidTurnTools
+              ? MID_TURN_CONTINUATION_NOTE
+              : undefined;
+          const planned = this.planFallbackOutcome(threadId, initialFallbackState, {
+            toRef: seg.ref,
+            toKind: "acp",
+            switchedFrom,
+            routePrimaryRef
+          });
+          let noticeEmitted = Boolean(seg.ref && emittedSwitchNoticeRefs.has(seg.ref));
+          const emitPlannedNoticeOnce = planned.notice && !noticeEmitted
+            ? () => {
+                if (noticeEmitted) return;
+                noticeEmitted = true;
+                if (seg.ref) emittedSwitchNoticeRefs.add(seg.ref);
+                this.appendModelSwitchNotice(threadId, wakeId, planned.notice!);
+              }
+            : undefined;
+          let persistedThisAttempt = false;
+          const handleBeforeFirstPersist = () => {
+            persistedThisAttempt = true;
+            acpPersistedInStep = true;
+            if (seg.ref) persistedAcpRefs.add(seg.ref);
+            emitPlannedNoticeOnce?.();
+          };
+          if (carriedTicket && seg.ref) carriedChecks.delete(seg.ref);
+          let check: CheckTicket | null =
+            carriedTicket ?? (pauses && seg.ref ? pauses.begin(seg.ref) : null);
+          let checkSettled = false;
+          const settleCheck = (outcome: "succeeded" | "aborted" | "answered" | { error: unknown }) => {
+            if (checkSettled) return;
+            checkSettled = true;
+            if (pauses && seg.ref) pauses.end(seg.ref, check, outcome);
+            check = null;
+          };
           const attemptMetadata =
             seg.originalIndex > 0 || pausedSkipped.length > 0
               ? {
@@ -880,6 +1087,10 @@ export class WakeScheduler {
                   ...(pausedSkipped.length > 0 ? { pausedSkipped: [...pausedSkipped] } : {})
                 }
               : undefined;
+          const allowLoadFallbackRecheck = Boolean(
+            this.deps.onBeforeFullReplay && (!seg.ref || !loadFallbackRetriedRefs.has(seg.ref))
+          );
+          let loadFallback = false;
           sealPendingRestore = false;
           try {
             const result = await this.deps.acpRunner.runTurn({
@@ -888,8 +1099,12 @@ export class WakeScheduler {
               target: seg.target,
               signal: opts.signal,
               repeatFailures: this.repeatFailures,
+              ...(opts.lookupNudge ? { lookupNudge: opts.lookupNudge } : {}),
               ...(attemptMetadata ? { attemptMetadata } : {}),
               ...(promptHasImages ? { requireImageSupport: true } : {}),
+              ...(continuationNote ? { continuationNote } : {}),
+              ...(allowLoadFallbackRecheck ? { abortOnLoadFallback: true } : {}),
+              onBeforeFirstPersist: handleBeforeFirstPersist,
               onUsage: opts.onUsage,
               onModelStart: (t) => {
                 const running = this.running.get(wakeId);
@@ -902,27 +1117,166 @@ export class WakeScheduler {
                 this.deps.sse.emit(SSE_EVENTS.agentWakeModel, { threadId, wakeId, model: running.model });
               }
             });
-            if (pauses && seg.ref) pauses.end(seg.ref, check, "succeeded");
-            if (result.notCalled) {
-              this.deps.cacheSeal?.noteStepNotCalled(threadId);
-              return { done: true, notCalled: true, inputTokens: null, stuck: null };
+            if (result.sessionLoadFallback) {
+              loadFallback = true;
+              if (seg.ref) {
+                loadFallbackRetriedRefs.add(seg.ref);
+                if (check) carriedChecks.set(seg.ref, check);
+              }
+              checkSettled = true;
+              check = null;
+            } else {
+              settleCheck("succeeded");
+              if (result.notCalled) {
+                this.deps.cacheSeal?.noteStepNotCalled(threadId);
+                return { done: true, notCalled: true, inputTokens: null, stuck: null };
+              }
+              emitPlannedNoticeOnce?.();
+              if (result.acpCompaction) {
+                const extractedThroughSeq = result.acpCompaction.extractedThroughSeq;
+                try {
+                  this.deps.onAcpCompacted?.(threadId, extractedThroughSeq ?? 0);
+                } catch (hookErr) {
+                  console.warn(`[mandate] onAcpCompacted hook failed: ${errorMessage(hookErr)}`);
+                }
+                const providerLabel =
+                  this.deps.providerDisplayName?.(seg.target.providerName) ?? seg.target.providerName;
+                const notice: AcpCompactionNotice = {
+                  providerName: providerLabel,
+                  model: seg.target.model,
+                  ...(seg.target.acp?.preset ? { preset: seg.target.acp.preset } : {}),
+                  ...(result.acpCompaction.tokensBefore ? { tokensBefore: result.acpCompaction.tokensBefore } : {}),
+                  ...(result.acpCompaction.tokensAfter ? { tokensAfter: result.acpCompaction.tokensAfter } : {}),
+                  ...(extractedThroughSeq ? { extractedThroughSeq } : {})
+                };
+                const noticeMsg = this.deps.agentStore.appendMessage({
+                  threadId,
+                  role: "system",
+                  source: "acp-compaction",
+                  wakeId,
+                  content: {
+                    type: "text",
+                    text: formatAcpCompactionText(notice),
+                    metadata: acpCompactionMetadata(notice)
+                  }
+                });
+                this.deps.sse.emit(SSE_EVENTS.agentMessageAppended, { threadId, message: noticeMsg });
+              }
+              this.applyFallbackState(threadId, selectionVersionAtStart, planned);
+              this.lastExecutedByWake.set(wakeId, { kind: "acp", ref: seg.ref });
+              return {
+                done: true,
+                stepDelta: result.stepCount,
+                inputTokens: null,
+                stuck: result.stuck ?? null,
+                ...(result.cutOff ? { cut: true, cutOff: true } : {})
+              };
             }
-            this.lastExecutedByWake.set(wakeId, { kind: "acp", ref: seg.ref });
-            return {
-              done: true,
-              stepDelta: result.stepCount,
-              inputTokens: null,
-              stuck: result.stuck ?? null,
-              ...(result.cutOff ? { cut: true, cutOff: true } : {})
-            };
           } catch (err) {
-            const canceled = err instanceof WakeCanceledError || opts.signal.aborted;
+            const canceled = this.disposed || err instanceof WakeCanceledError || opts.signal.aborted;
             const normalizedErr = canceled ? err : normalizeAcpError(err);
-            if (pauses && seg.ref) pauses.end(seg.ref, check, canceled ? "aborted" : { error: normalizedErr });
-            if (canceled) throw err;
+            if (canceled) {
+              settleCheck("aborted");
+              throw err;
+            }
             lastError = normalizedErr;
-            if (hasLaterSegment && !isNonFallbackLlmError(normalizedErr)) {
+
+            // L1 deterministic non-fallback, image-capability, or non-quota timeout
+            // errors skip the L2 judge (timeouts already waited long and never retry in place).
+            const imageUnsupported = isAcpImageUnsupportedError(normalizedErr);
+            const nonFallback = isNonFallbackLlmError(normalizedErr);
+            const timedOut = isTimeoutLlmError(normalizedErr);
+            const skipJudgeForTimeout = timedOut && !isQuotaLlmError(normalizedErr);
+            const alreadyRetried = Boolean(seg.ref && acpRetriedRefs.has(seg.ref));
+            let verdict: FallbackJudgeVerdict | null = null;
+            if (
+              !imageUnsupported &&
+              !nonFallback &&
+              !skipJudgeForTimeout &&
+              this.deps.judgeAcpFallback &&
+              seg.ref &&
+              (hasLaterSegment || !alreadyRetried || Boolean(pauses))
+            ) {
+              try {
+                verdict = await this.deps.judgeAcpFallback({
+                  threadId,
+                  modelRef: seg.ref,
+                  providerName: this.deps.providerDisplayName?.(seg.target.providerName) ?? seg.target.providerName,
+                  ...(seg.target.acp?.preset ? { preset: seg.target.acp.preset } : {}),
+                  errorMessage: normalizedErr instanceof Error ? normalizedErr.message : String(normalizedErr ?? ""),
+                  alreadyRetried,
+                  hasFallbackCandidate: hasLaterSegment,
+                  persistedPartialProgress:
+                    persistedThisAttempt ||
+                    hasCompletedToolCallsInCurrentTurn(this.deps.agentStore.getActiveMessages(threadId)),
+                  signal: opts.signal
+                });
+              } catch (judgeErr) {
+                if (judgeErr instanceof WakeCanceledError || opts.signal.aborted) {
+                  settleCheck("aborted");
+                  throw new WakeCanceledError();
+                }
+                verdict = null;
+              }
+              if (opts.signal.aborted) {
+                settleCheck("aborted");
+                throw new WakeCanceledError();
+              }
+            }
+
+            if (verdict?.action === "retry_once" && seg.ref && !alreadyRetried && !timedOut) {
+              if (check) {
+                carriedChecks.set(seg.ref, check);
+                checkSettled = true;
+                check = null;
+              }
+              await sleepAbortable(this.deps.acpRetryBackoffMs ?? 1_500, opts.signal);
+              acpRetriedRefs.add(seg.ref);
+              this.deps.sse.emit(SSE_EVENTS.agentMessageDelta, {
+                threadId,
+                wakeId,
+                deltaText: "",
+                totalText: ""
+              });
+              sealPendingRestore = true;
+              continue;
+            }
+
+            const explicitPauseMs = verdict ? pauseDurationForVerdict(verdict) : null;
+            if (explicitPauseMs !== null && pauses && seg.ref) {
+              checkSettled = true;
+              check = null;
+              pauses.pause(seg.ref, {
+                durationMs: explicitPauseMs,
+                reason: verdict!.shortReason,
+                escalateOnFlap: verdict!.resetAfterSeconds === null,
+                kind: pauseKindForVerdict(verdict!, normalizedErr)
+              });
+            } else if (verdict?.category === "request_error" || verdict?.category === "provider_refusal") {
+              settleCheck("answered");
+            } else {
+              settleCheck({ error: normalizedErr });
+            }
+
+            if (verdict?.action === "stop") {
+              throw normalizedErr;
+            }
+
+            if (hasLaterSegment && !nonFallback) {
               if (seg.ref) opts.failedRefs.add(seg.ref);
+              const failReason = verdict?.shortReason || fallbackReasonLabel(normalizedErr);
+              // If this intermediate ACP attempt already persisted a switch
+              // notice or partial progress (including on an earlier retry)
+              // before failing, record the next handoff as coming from this
+              // ACP rather than an earlier leader.
+              const persistedAnyAttempt = Boolean(
+                persistedThisAttempt || (seg.ref && persistedAcpRefs.has(seg.ref))
+              );
+              if ((noticeEmitted || persistedAnyAttempt) && seg.ref) {
+                switchedFrom = { ref: seg.ref, kind: "acp", reason: failReason, persisted: true };
+              } else {
+                noteSwitchedFromLeading(failReason);
+              }
               // Clear any partial unpersisted text streamed by the failed ACP
               // attempt so the fallback candidate starts from an empty bubble.
               this.deps.sse.emit(SSE_EVENTS.agentMessageDelta, {
@@ -938,7 +1292,7 @@ export class WakeScheduler {
             if (
               !hasLaterSegment &&
               skippedPausedCandidates.length > 0 &&
-              isAcpImageUnsupportedError(normalizedErr)
+              imageUnsupported
             ) {
               // The only unpaused ACP fallback turned out not to support images at
               // runtime; fall back to the paused candidates that were skipped earlier.
@@ -952,6 +1306,20 @@ export class WakeScheduler {
               continue;
             }
             throw normalizedErr;
+          }
+          if (loadFallback) {
+            try {
+              await this.compactForFullReplayIfNeeded(threadId, wakeId, opts.signal, "acp");
+            } catch (err) {
+              if (seg.ref && carriedChecks.has(seg.ref)) {
+                const carried = carriedChecks.get(seg.ref)!;
+                carriedChecks.delete(seg.ref);
+                pauses?.end(seg.ref, carried, "aborted");
+              }
+              throw err;
+            }
+            sealPendingRestore = true;
+            continue;
           }
         }
 
@@ -984,8 +1352,20 @@ export class WakeScheduler {
             }
             skippedPausedCandidates.push(eligible[i]!);
           }
+          noteSwitchedFromLeading("model paused");
           remaining = nextRemaining;
           continue;
+        }
+
+        const firstUnblockedNative = seg.candidates.find((c) => isRefBlocked(wakeCandidateRef(c)) === null) ?? seg.candidates[0];
+        const firstNativeRef = firstUnblockedNative ? (wakeCandidateRef(firstUnblockedNative) ?? undefined) : undefined;
+        // Always check the native candidate's context budget on fallback steps:
+        // beforeModelCallHook checked the configured route (without failedRefs),
+        // which can have a larger window than the fallback native model.
+        if (switchedFrom !== null) {
+          if (await this.compactForFullReplayIfNeeded(threadId, wakeId, opts.signal, "native", firstNativeRef)) {
+            active = this.deps.agentStore.getActiveMessages(threadId);
+          }
         }
 
         const fitted = await this.images().prepare(active, { dataDir: this.deps.agentStore.dataDir() });
@@ -997,6 +1377,23 @@ export class WakeScheduler {
           candidates: seg.candidates
         };
         const initialSkipped = [...pausedSkipped];
+        const prevExecuted = this.lastExecutedByWake.get(wakeId);
+        // Only suppress the mid-turn handoff note for the exact native
+        // candidate that already ran the previous step of this wake with no
+        // intervening ACP work; any other native fallback candidate in the
+        // segment still receives the handoff instruction.
+        const nativeContinuationNote =
+          switchedFrom !== null && hasCompletedToolCallsInCurrentTurn(active)
+            ? MID_TURN_CONTINUATION_NOTE
+            : undefined;
+        const omitContinuationNoteForRef =
+          nativeContinuationNote && !acpPersistedInStep && prevExecuted?.kind === "native" && prevExecuted.ref
+            ? prevExecuted.ref
+            : undefined;
+        const nativeImageOverride =
+          promptHasImages && !includeImages
+            ? { includeImages: true, includeToolResultImages }
+            : undefined;
         let request: ReturnType<WakeScheduler["buildStepRequest"]>;
         try {
           request = stallWatch.run("step request", () =>
@@ -1005,7 +1402,11 @@ export class WakeScheduler {
                 const localIndex = seg.candidates.indexOf(candidate);
                 return localIndex >= 0 ? seg.originalIndices[localIndex]! : seg.originalIndices[0]!;
               },
-              initialSkipped
+              initialSkipped,
+              ...(nativeContinuationNote ? { continuationNote: nativeContinuationNote } : {}),
+              ...(omitContinuationNoteForRef ? { omitContinuationNoteForRef } : {}),
+              ...(nativeImageOverride ?? {}),
+              ...(opts.toolResultNotes ? { toolResultNotes: opts.toolResultNotes } : {})
             })
           );
         } catch (err) {
@@ -1014,8 +1415,14 @@ export class WakeScheduler {
           if (hasLaterSegment) {
             for (const c of seg.candidates) {
               const ref = wakeCandidateRef(c);
-              if (ref) opts.failedRefs.add(ref);
+              if (ref) {
+                opts.failedRefs.add(ref);
+                if (!firstFailedNative) {
+                  firstFailedNative = { ref, reason: errorMessage(err) || fallbackReasonLabel(err) };
+                }
+              }
             }
+            noteSwitchedFromLeading(fallbackReasonLabel(err));
             remaining = nextRemaining;
             continue;
           }
@@ -1057,16 +1464,66 @@ export class WakeScheduler {
             signal: opts.signal,
             // For the failure hint: the candidate whose request failed, when that
             // request carried images (the last failed attempt is the one thrown).
-            onAttemptFailed: (candidate) => {
+            onAttemptFailed: (candidate, err) => {
+              const ref = wakeCandidateRef(candidate);
+              if (!firstFailedNative && ref) {
+                firstFailedNative = { ref, reason: errorMessage(err) || fallbackReasonLabel(err) };
+              }
               if (promptContainsImageInput(request.messages)) this.imagePromptByWake.set(wakeId, candidate.meta?.model || "this model");
               else this.imagePromptByWake.delete(wakeId);
             },
             // The page shows the model a turn runs on now: told when it changes.
             onAttemptStart: (candidate) => this.noteModelInFlight(threadId, wakeId, candidate),
+            // Recheck compaction against each fallback candidate's configured
+            // context window so falling back from a large model to a smaller
+            // native model compacts and rebuilds the prompt instead of failing
+            // with context_length_exceeded.
+            beforeAttempt: async (candidate) => {
+              const targetModelRef = wakeCandidateRef(candidate) ?? undefined;
+              const compacted = await this.compactForFullReplayIfNeeded(
+                threadId,
+                wakeId,
+                opts.signal,
+                "native",
+                targetModelRef
+              );
+              if (!compacted) return null;
+              active = this.deps.agentStore.getActiveMessages(threadId);
+              const nextFitted = await this.images().prepare(active, { dataDir: this.deps.agentStore.dataDir() });
+              throwIfCanceled(opts.signal);
+              const rebuilt = this.stepPrompt(threadId, dispatcher, segLlm, active, nextFitted, {
+                stepMarks: true,
+                claimProbe: false,
+                ...(nativeContinuationNote ? { continuationNote: nativeContinuationNote } : {}),
+                ...(omitContinuationNoteForRef ? { omitContinuationNoteForRef } : {}),
+                ...(nativeImageOverride ?? {}),
+                ...(opts.toolResultNotes ? { toolResultNotes: opts.toolResultNotes } : {})
+              });
+              request.messages = rebuilt.messages;
+              request.messagesFor = rebuilt.messagesFor;
+              request.system = rebuilt.system;
+              request.cacheTtlFor = rebuilt.cacheTtlFor;
+              request.promptMaxSeq = rebuilt.promptMaxSeq;
+              request.callMetadata = {
+                ...request.callMetadata,
+                messageCount: rebuilt.messages.length,
+                promptMaxSeq: rebuilt.promptMaxSeq
+              };
+              return {
+                messages: rebuilt.messages,
+                messagesFor: rebuilt.messagesFor,
+                system: rebuilt.system,
+                metadata: request.callMetadata,
+                metadataFor: (c) => ({
+                  cacheTtl: c.meta?.provider === "anthropic" ? rebuilt.cacheTtlFor?.(c) ?? "1h" : undefined
+                })
+              };
+            },
             candidateIndices: requestCandidateIndices,
             initialSkipped,
             hasLaterSegment,
             hasUnpausedAfterSegment: hasUnpausedAfter(segments, 0, isRefBlocked),
+            suppressFallbackEvent: true,
             onCandidateSkipped: (skipped, candidate, localIndex) => {
               skippedRefsInSegment.add(skipped.model);
               pausedSkipped.push(skipped);
@@ -1086,6 +1543,7 @@ export class WakeScheduler {
               const ref = wakeCandidateRef(c);
               if (ref && !skippedRefsInSegment.has(ref)) opts.failedRefs.add(ref);
             }
+            noteSwitchedFromLeading(fallbackReasonLabel(err));
             this.deps.sse.emit(SSE_EVENTS.agentMessageDelta, {
               threadId,
               wakeId,
@@ -1107,9 +1565,31 @@ export class WakeScheduler {
         // reply that was reasoning only is not stored at all.
         const answered = collected.answeredBy ?? request.candidates[0];
         if (answered) {
+          const answeredRef = wakeCandidateRef(answered);
+          const planned = this.planFallbackOutcome(threadId, initialFallbackState, {
+            toRef: answeredRef,
+            toKind: "native",
+            switchedFrom,
+            routePrimaryRef
+          });
+          if (planned.notice) {
+            this.appendModelSwitchNotice(threadId, wakeId, planned.notice);
+          } else if (answeredRef && pauses) {
+            const origin = firstFailedNative ?? collected.fallbackFrom ?? null;
+            if (origin && origin.ref !== answeredRef) {
+              pauses.noteFallback({
+                fromRef: origin.ref,
+                toRef: answeredRef,
+                reason: origin.reason,
+                scopeType: "agent_thread",
+                scopeId: threadId
+              });
+            }
+          }
+          this.applyFallbackState(threadId, selectionVersionAtStart, planned);
           this.lastExecutedByWake.set(wakeId, {
             kind: "native",
-            ref: wakeCandidateRef(answered),
+            ref: answeredRef,
             candidateKey: sealKeyOf(answered)
           });
         }
@@ -1132,7 +1612,16 @@ export class WakeScheduler {
         if (inputTokens !== null) opts.onUsage?.(inputTokens);
 
         const stuck = collected.toolCalls.length === 0 ? null
-          : await this.runToolCalls(threadId, wakeId, dispatcher, collected.toolCalls, opts.signal, cutCallIds);
+          : await this.runToolCalls(
+              threadId,
+              wakeId,
+              dispatcher,
+              collected.toolCalls,
+              opts.signal,
+              cutCallIds,
+              opts.lookupNudge,
+              opts.toolResultNotes
+            );
         if (!cut) {
           return { done: collected.toolCalls.length === 0 && collected.endTurn !== false, inputTokens, stuck };
         }
@@ -1147,6 +1636,14 @@ export class WakeScheduler {
       }
 
       throw lastError ?? new Error("No available model candidates for wake step");
+      } finally {
+        if (pauses) {
+          for (const [ref, ticket] of carriedChecks) {
+            pauses.end(ref, ticket, "aborted");
+          }
+          carriedChecks.clear();
+        }
+      }
     } catch (err) {
       if (sealPendingRestore) this.deps.cacheSeal?.noteStepNotCalled(threadId);
       throw err;
@@ -1166,6 +1663,28 @@ export class WakeScheduler {
     }, threadId, failedRefs);
   }
 
+  /** Runs full-replay compaction outside any checked-out ACP process and
+   *  restores prompt runtime-context messages whenever history changed. */
+  private async compactForFullReplayIfNeeded(
+    threadId: string,
+    wakeId: string,
+    signal: AbortSignal,
+    targetKind: "acp" | "native",
+    targetModelRef?: string
+  ): Promise<boolean> {
+    if (!this.deps.onBeforeFullReplay) return false;
+    const changed = await this.deps.onBeforeFullReplay(threadId, wakeId, {
+      targetKind,
+      ...(targetModelRef ? { targetModelRef } : {})
+    });
+    throwIfCanceled(signal);
+    if (changed) {
+      await this.runtimeContext.ensurePromptContextMessages(threadId, wakeId);
+      throwIfCanceled(signal);
+    }
+    return changed;
+  }
+
   /** A step's work before its call: queued input, runtime context, the
    *  pre-call hooks (a compaction), and the ordered candidate chain. */
   private async prepareStep(
@@ -1179,7 +1698,7 @@ export class WakeScheduler {
     }
     throwIfCanceled(opts.signal);
     this.notePersonMessages(threadId, wakeId);
-    const dispatcher = this.deps.toolDispatcherForThread(threadId);
+    const dispatcher = this.runtimeContext.wrapToolDispatcher(threadId, this.deps.toolDispatcherForThread(threadId));
     await this.runtimeContext.ensurePromptContextMessages(threadId, wakeId);
     if (this.deps.beforeModelCallHook) {
       const hookResult = await this.deps.beforeModelCallHook(threadId, {
@@ -1220,9 +1739,26 @@ export class WakeScheduler {
     fallbackMeta?: {
       resolveCandidateIndex?: (candidate: WakeLlmCandidate) => number;
       initialSkipped?: ReadonlyArray<{ model: string; until: string }>;
+      continuationNote?: string;
+      omitContinuationNoteForRef?: string;
+      includeImages?: boolean;
+      includeToolResultImages?: boolean;
+      toolResultNotes?: ReadonlyMap<string, string>;
     }
   ) {
-    const prompt = this.stepPrompt(threadId, dispatcher, llm, active, fitted, { stepMarks: true, claimProbe: true });
+    const prompt = this.stepPrompt(threadId, dispatcher, llm, active, fitted, {
+      stepMarks: true,
+      claimProbe: true,
+      ...(fallbackMeta?.continuationNote ? { continuationNote: fallbackMeta.continuationNote } : {}),
+      ...(fallbackMeta?.omitContinuationNoteForRef
+        ? { omitContinuationNoteForRef: fallbackMeta.omitContinuationNoteForRef }
+        : {}),
+      ...(fallbackMeta?.includeImages !== undefined ? { includeImages: fallbackMeta.includeImages } : {}),
+      ...(fallbackMeta?.includeToolResultImages !== undefined
+        ? { includeToolResultImages: fallbackMeta.includeToolResultImages }
+        : {}),
+      ...(fallbackMeta?.toolResultNotes ? { toolResultNotes: fallbackMeta.toolResultNotes } : {})
+    });
     const { messages, candidates, promptMaxSeq } = prompt;
     // A wake that begins with nothing come in since the model's own last
     // reply (a sweep showing what was shown before, its context unchanged)
@@ -1271,13 +1807,201 @@ export class WakeScheduler {
 
   /** A step's prompt: the history as stored, the candidates that can take it,
    *  the system instruction and the tools. */
+  private formatModelLabel(ref: string): string {
+    const slash = ref.indexOf("/");
+    if (slash < 0) return ref;
+    const providerId = ref.slice(0, slash);
+    const providerName = this.deps.providerDisplayName?.(providerId) ?? providerId;
+    return `${providerName}/${ref.slice(slash + 1)}`;
+  }
+
+  private planFallbackOutcome(
+    threadId: string,
+    prev: ThreadFallbackState | null,
+    opts: {
+      toRef: string | null;
+      toKind: "acp" | "native";
+      switchedFrom: { ref: string; kind: "acp" | "native"; reason: string; persisted?: boolean } | null;
+      routePrimaryRef?: string | null;
+    }
+  ): { nextState: ThreadFallbackState | null; clearState?: boolean; notice: ModelSwitchNotice | null } {
+    const { toRef, toKind, switchedFrom, routePrimaryRef = null } = opts;
+    if (!toRef) {
+      return { nextState: null, notice: null };
+    }
+
+    if (switchedFrom && toRef !== switchedFrom.ref) {
+      // Pure API → API transitions stay on the stateless fast path.
+      if (switchedFrom.kind !== "acp" && toKind !== "acp") {
+        return { nextState: null, notice: null };
+      }
+      const releasingSticky =
+        toKind === "native" &&
+        Boolean(prev?.stickyModelRef && switchedFrom.ref === prev.stickyModelRef);
+      const preservedFromRef =
+        releasingSticky && routePrimaryRef && routePrimaryRef !== switchedFrom.ref
+          ? routePrimaryRef
+          : releasingSticky && prev?.stickyFromRef && prev.stickyFromRef !== switchedFrom.ref
+            ? prev.stickyFromRef
+            : switchedFrom.ref;
+      // Continuing an already-active temporary ACP → API bridge while skipped
+      // candidates (the bridged primary or an intermediate paused ACP promoted
+      // after failedRefs filtering) never persisted progress: do not spam
+      // duplicate notices or overwrite the original stickyFromRef. If an
+      // intermediate ACP actually ran and persisted progress before failing
+      // back to this native model, preserve its outgoing handoff notice.
+      if (
+        prev &&
+        !switchedFrom.persisted &&
+        prev.stickyModelRef !== toRef &&
+        prev.activeFallbackRef === toRef
+      ) {
+        if (releasingSticky) {
+          return {
+            nextState: {
+              stickyModelRef: null,
+              stickyFromRef: preservedFromRef,
+              activeFallbackRef: toRef
+            },
+            notice: null
+          };
+        }
+        return { nextState: null, notice: null };
+      }
+      // If a sticky ACP fallback itself fails over directly back to the
+      // route's actual ACP primary, unlock back to primary cleanly instead of
+      // sticky-locking the primary (multi-hop fallbacks to another non-primary
+      // ACP keep a sticky lock on that answering fallback).
+      if (
+        toKind === "acp" &&
+        prev?.stickyModelRef &&
+        switchedFrom.ref === prev.stickyModelRef &&
+        routePrimaryRef !== null &&
+        toRef === routePrimaryRef
+      ) {
+        return {
+          nextState: null,
+          clearState: true,
+          notice: {
+            fromRef: switchedFrom.ref,
+            toRef,
+            fromLabel: this.formatModelLabel(switchedFrom.ref),
+            toLabel: this.formatModelLabel(toRef),
+            fromKind: switchedFrom.kind,
+            toKind,
+            reason: switchedFrom.reason,
+            sticky: false,
+            returned: true
+          }
+        };
+      }
+      // Entering an ACP fallback sticky-locks the Default thread so it stays
+      // warm on that ACP session; entering a native API stays an unlocked
+      // temporary bridge governed by ModelPauses cooldowns. If an already
+      // sticky ACP fallback itself fails over to a native API, release its
+      // sticky lock so the next wake retries the route primary instead of
+      // repeatedly hitting the failing fallback.
+      const sticky = toKind === "acp";
+      return {
+        nextState: {
+          stickyModelRef: sticky ? toRef : releasingSticky ? null : (prev?.stickyModelRef ?? null),
+          stickyFromRef: preservedFromRef,
+          activeFallbackRef: toRef
+        },
+        notice: {
+          fromRef: switchedFrom.ref,
+          toRef,
+          fromLabel: this.formatModelLabel(switchedFrom.ref),
+          toLabel: this.formatModelLabel(toRef),
+          fromKind: switchedFrom.kind,
+          toKind,
+          reason: switchedFrom.reason,
+          sticky
+        }
+      };
+    }
+
+    // Returning from a temporary ACP → API bridge back to the recovered ACP
+    // primary (or the thread's sticky ACP primary).
+    if (
+      !switchedFrom &&
+      toKind === "acp" &&
+      prev &&
+      prev.activeFallbackRef &&
+      prev.activeFallbackRef !== toRef &&
+      (prev.stickyFromRef === toRef ||
+        (prev.stickyModelRef === null && routePrimaryRef !== null && toRef === routePrimaryRef))
+    ) {
+      const keepSticky = prev.stickyModelRef === toRef;
+      return {
+        nextState: keepSticky
+          ? { stickyModelRef: prev.stickyModelRef, stickyFromRef: null, activeFallbackRef: null }
+          : null,
+        clearState: !keepSticky,
+        notice: {
+          fromRef: prev.activeFallbackRef,
+          toRef,
+          fromLabel: this.formatModelLabel(prev.activeFallbackRef),
+          toLabel: this.formatModelLabel(toRef),
+          fromKind: "native",
+          toKind: "acp",
+          reason: "primary recovered",
+          sticky: false,
+          returned: true
+        }
+      };
+    }
+
+    return { nextState: null, notice: null };
+  }
+
+  private applyFallbackState(
+    threadId: string,
+    selectionVersionAtStart: number,
+    planned: { nextState: ThreadFallbackState | null; clearState?: boolean }
+  ): void {
+    if (!planned.nextState && !planned.clearState) return;
+    if (this.deps.agentStore.threadModelSelectionVersion(threadId) !== selectionVersionAtStart) return;
+    const prevSticky = this.deps.agentStore.getThreadFallbackState(threadId)?.stickyModelRef ?? null;
+    if (planned.clearState) {
+      this.deps.agentStore.clearThreadFallbackState(threadId);
+    } else if (planned.nextState) {
+      this.deps.agentStore.setThreadFallbackState(threadId, planned.nextState);
+    }
+    const nextSticky = planned.nextState?.stickyModelRef ?? null;
+    if (nextSticky !== prevSticky) {
+      this.deps.sse.emit(SSE_EVENTS.agentThreadModelChanged, { threadId });
+    }
+  }
+
+  private appendModelSwitchNotice(threadId: string, wakeId: string, notice: ModelSwitchNotice): void {
+    const text = formatModelSwitchText(notice);
+    const msg = this.deps.agentStore.appendMessage({
+      threadId,
+      role: "system",
+      source: "model-switch",
+      wakeId,
+      content: { type: "text", text, metadata: modelSwitchMetadata(notice) }
+    });
+    this.deps.sse.emit(SSE_EVENTS.agentMessageAppended, { threadId, message: msg });
+    this.deps.onModelSwitch?.({ threadId, wakeId, notice });
+  }
+
   private stepPrompt(
     threadId: string,
     dispatcher: ToolDispatcher,
     llm: ThreadLlm,
     active: AgentMessage[],
     fitted: FittedImages,
-    opts: { stepMarks: boolean; claimProbe?: boolean }
+    opts: {
+      stepMarks: boolean;
+      claimProbe?: boolean;
+      continuationNote?: string;
+      omitContinuationNoteForRef?: string;
+      includeImages?: boolean;
+      includeToolResultImages?: boolean;
+      toolResultNotes?: ReadonlyMap<string, string>;
+    }
   ): StepPrompt {
     return buildStepPrompt(this.deps, threadId, dispatcher, llm, active, fitted, opts);
   }
@@ -1345,7 +2069,9 @@ export class WakeScheduler {
     dispatcher: ToolDispatcher,
     toolCallsThisStep: ToolCallSpec[],
     signal: AbortSignal,
-    cutCallIds: ReadonlySet<string>
+    cutCallIds: ReadonlySet<string>,
+    lookupNudge?: PersonalLookupNudgeTracker,
+    toolResultNotes?: Map<string, string>
   ): Promise<string | null> {
     this.repeatFailures.beginStep(threadId);
     // The review reads the whole step at once, before any of it runs.
@@ -1353,6 +2079,7 @@ export class WakeScheduler {
       ? await this.deps.toolReview.reviewStep(threadId, wakeId, toolCallsThisStep.filter((call) => !cutCallIds.has(call.toolCallId)), signal)
       : new Map<string, string>();
     let stuck: string | null = null;
+    const threadScope = this.deps.agentStore.getThreadById(threadId)?.scope ?? null;
     for (let i = 0; i < toolCallsThisStep.length; i++) {
       const call = toolCallsThisStep[i]!;
       if (signal.aborted) {
@@ -1375,19 +2102,32 @@ export class WakeScheduler {
         // A stop reaches the call that runs, not only the ones after it.
         signal
       });
+      const softError = !dispatched.isError ? extractPureErrorObject(dispatched.result) : null;
+      const failed = Boolean(dispatched.isError || softError);
+      const failureMessage = dispatched.isError ? dispatched.error : softError?.error;
       // The repeat stop: the same call failing the same way. The third failure tells
       // the model at once; the fifth ends the wake after this step.
       const verdict = this.repeatFailures.record(threadId, {
         toolName: call.toolName,
         args: call.args,
-        isError: Boolean(dispatched.isError),
-        ...(dispatched.isError ? { error: dispatched.error } : {})
+        isError: failed,
+        ...(failed ? { error: failureMessage } : {})
       });
       // First, not last: a long error is cut for the model from its end.
-      const note = !dispatched.isError ? null : verdict.stop ? repeatStopText(verdict.count) : verdict.nudge ? REPEAT_NUDGE_TEXT : null;
-      const error = note ? `${note}\n\n${dispatched.error}` : dispatched.error;
-      if (verdict.stop && !stuck) stuck = `${call.toolName} failed ${verdict.count} times in a row: ${dispatched.error}`;
-      this.appendToolResult(threadId, wakeId, call, dispatched.isError ? { isError: true, error } : { result: dispatched.result });
+      const note = !failed ? null : verdict.stop ? repeatStopText(verdict.count) : verdict.nudge ? repeatNudgeText(threadScope) : null;
+      if (verdict.stop && !stuck) stuck = `${call.toolName} failed ${verdict.count} times in a row: ${failureMessage}`;
+      if (dispatched.isError) {
+        const error = note ? `${note}\n\n${dispatched.error}` : dispatched.error;
+        this.appendToolResult(threadId, wakeId, call, { isError: true, error });
+      } else if (softError && note) {
+        this.appendToolResult(threadId, wakeId, call, { result: { error: `${note}\n\n${softError.error}` } });
+      } else {
+        this.appendToolResult(threadId, wakeId, call, { result: dispatched.result });
+      }
+      const lookupNote = lookupNudge?.record(call) ?? null;
+      if (lookupNote && toolResultNotes) {
+        toolResultNotes.set(call.toolCallId, lookupNote);
+      }
       if (signal.aborted) {
         this.appendCanceledToolResults(threadId, wakeId, toolCallsThisStep.slice(i + 1));
         throw new WakeCanceledError();
@@ -1419,12 +2159,20 @@ export class WakeScheduler {
    *  compaction (a turn that compacts at a gate and fails or is stopped on
    *  the call after it), and no figure is the truth. */
   private contextUsageAtEnd(threadId: string): WakeContextUsage {
-    const budget = positiveNumberOrNull(resolveNumber(this.deps.contextBudgetTokens));
+    const budget = positiveNumberOrNull(
+      typeof this.deps.contextBudgetTokens === "function"
+        ? this.deps.contextBudgetTokens(threadId)
+        : this.deps.contextBudgetTokens
+    );
     return budget === null ? null : this.deps.agentStore.getContextUsage(threadId, budget);
   }
 
-  private contextUsage(inputTokens: number | null): WakeContextUsage {
-    const budget = positiveNumberOrNull(resolveNumber(this.deps.contextBudgetTokens));
+  private contextUsage(threadId: string, inputTokens: number | null): WakeContextUsage {
+    const budget = positiveNumberOrNull(
+      typeof this.deps.contextBudgetTokens === "function"
+        ? this.deps.contextBudgetTokens(threadId)
+        : this.deps.contextBudgetTokens
+    );
     if (budget === null) return null;
     return {
       inputTokens,
@@ -1434,10 +2182,11 @@ export class WakeScheduler {
   }
 
   /** A person's message that reaches a running wake between steps (queued,
-   *  then delivered by preStepHook) counts as a wake of their own would:
-   *  the streak of a repeated failing call starts over. Once per message —
-   *  the wake remembers the newest it has seen. */
-  private notePersonMessages(threadId: string, wakeId: string): void {
+   *  then delivered by preStepHook or mid-turn steer) counts as a wake of
+   *  their own would: the streak of a repeated failing call starts over, and
+   *  the wake is marked as answering the person. Once per message — the wake
+   *  remembers the newest it has seen. */
+  notePersonMessages(threadId: string, wakeId: string): void {
     const newest = this.deps.agentStore.latestPersonMessageSeq(threadId);
     if (newest <= (this.personSeqByWake.get(wakeId) ?? newest)) return;
     this.personSeqByWake.set(wakeId, newest);

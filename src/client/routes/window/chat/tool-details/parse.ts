@@ -50,16 +50,71 @@ export function bashArgs(args: unknown): BashArgs | null {
   return argsOfShape(args, { command: "string" }, { description: "string", cwd: "string", timeout: "number", run_in_background: "boolean" }) as BashArgs | null;
 }
 
-/** edit's parameters (see tools/edit-file.ts). */
-interface EditArgs {
-  path: string;
+/** One replacement entry inside an `edit` call. */
+export interface EditItemArgs {
   oldString: string;
   newString: string;
   replaceAll?: boolean | null;
 }
 
+/** edit's parameters (see tools/edit-file.ts): either a single top-level
+ *  replacement or a non-empty `edits[]` batch (never mixed). */
+export interface EditArgs {
+  path: string;
+  edits: EditItemArgs[];
+  isBatch: boolean;
+}
+
 export function editArgs(args: unknown): EditArgs | null {
-  return argsOfShape(args, { path: "string", oldString: "string", newString: "string" }, { replaceAll: "boolean" }) as EditArgs | null;
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null;
+  const record = args as Record<string, unknown>;
+  if ("edits" in record && record.edits !== null && record.edits !== undefined) {
+    if (!Array.isArray(record.edits)) return null;
+    if (record.edits.length > 0) {
+      if (typeof record.path !== "string") return null;
+      for (const [key, value] of Object.entries(record)) {
+        if (key === "path" || key === "edits") continue;
+        if ((key === "oldString" || key === "newString") && (value === null || value === undefined || value === "")) {
+          continue;
+        }
+        if (key === "replaceAll" && (value === null || value === undefined || value === false)) {
+          continue;
+        }
+        return null;
+      }
+      const edits: EditItemArgs[] = [];
+      for (const raw of record.edits) {
+        const parsed = argsOfShape(raw, { oldString: "string", newString: "string" }, { replaceAll: "boolean" }) as EditItemArgs | null;
+        if (!parsed) return null;
+        edits.push(parsed);
+      }
+      return { path: record.path, edits, isBatch: true };
+    }
+  }
+
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (key === "edits" && (value === null || value === undefined || (Array.isArray(value) && value.length === 0))) continue;
+    cleaned[key] = value;
+  }
+  const single = argsOfShape(cleaned, { path: "string", oldString: "string", newString: "string" }, { replaceAll: "boolean" }) as
+    | { path: string; oldString: string; newString: string; replaceAll?: boolean | null }
+    | null;
+  if (!single) return null;
+  if (Array.isArray(record.edits) && single.oldString.length === 0 && single.newString.length === 0 && single.replaceAll !== true) {
+    return null;
+  }
+  return {
+    path: single.path,
+    edits: [
+      {
+        oldString: single.oldString,
+        newString: single.newString,
+        ...(single.replaceAll !== undefined ? { replaceAll: single.replaceAll } : {})
+      }
+    ],
+    isBatch: false
+  };
 }
 
 /** Strip `action` and null/undefined sibling fields of the unified `panes`
@@ -144,7 +199,7 @@ export function monitorArgs(args: unknown): MonitorArgs | null {
  *  returns (tools/monitor.ts): each key known and of its kind, each value one
  *  the server sends. Anything else is null, for the generic view to show. */
 type CommandMonitorResult =
-  | { kind: "registered"; output: string; exitCode: number | null; stderr: string | null }
+  | { kind: "registered"; output: string; exitCode: number | null; stderr: string | null; every: string }
   | { kind: "satisfied"; output: string; stderr: string | null }
   | { kind: "refused"; error: string; output: string | null };
 
@@ -152,8 +207,9 @@ export function commandMonitorResult(value: unknown): CommandMonitorResult | nul
   const refused = argsOfShape(value, { error: "string" }, { output: "string" });
   if (refused) return { kind: "refused", error: refused.error as string, output: (refused.output as string | undefined) ?? null };
   // What the first run wrote to stderr, and the server's warning about it,
-  // come with the output when there is any.
-  const satisfied = argsOfShape(value, { status: "string", kind: "string", exitCode: "number", output: "string" }, { note: "string", stderr: "string", warning: "string" });
+  // come with the output when there is any; `everyAdjusted` says the interval
+  // asked for was run at the nearest allowed bound.
+  const satisfied = argsOfShape(value, { status: "string", kind: "string", exitCode: "number", output: "string" }, { note: "string", stderr: "string", warning: "string", everyAdjusted: "string" });
   if (satisfied) {
     // A check that held: the command exited 0.
     return satisfied.status === "already_satisfied" && satisfied.kind === "command" && satisfied.exitCode === 0
@@ -163,7 +219,7 @@ export function commandMonitorResult(value: unknown): CommandMonitorResult | nul
   const registered = argsOfShape(
     value,
     { status: "string", monitorId: "string", kind: "string", every: "string", wakeWhen: "string", timeoutAt: "string", output: "string" },
-    { nextRunAt: "string", exitCode: "number", stderr: "string", warning: "string" }
+    { nextRunAt: "string", exitCode: "number", stderr: "string", warning: "string", everyAdjusted: "string" }
   );
   if (!registered) return null;
   if (registered.status !== "registered" && registered.status !== "updated" && registered.status !== "already_registered") return null;
@@ -172,7 +228,9 @@ export function commandMonitorResult(value: unknown): CommandMonitorResult | nul
     kind: "registered",
     output: registered.output as string,
     exitCode: typeof registered.exitCode === "number" ? registered.exitCode : null,
-    stderr: (registered.stderr as string | undefined) ?? null
+    stderr: (registered.stderr as string | undefined) ?? null,
+    // The interval the monitor runs at, which may differ from the one asked for.
+    every: registered.every as string
   };
 }
 

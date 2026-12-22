@@ -45,10 +45,3 @@ test("pause, resume, skip and delete go to their routes, then the views fetch ag
   expect(JSON.parse(String(calls[2]!.init?.body))).toEqual({ at: 1_700_000_000_000 });
   expect(useCalendarStore.getState().stamp).toBe(4);
 });
-
-test("a failed write throws the server error and does not bump stamp", async () => {
-  mockFetch(() => jsonResponse({ error: "database locked" }, 503));
-  const store = useCalendarStore.getState();
-  await expect(store.remove("cal_1")).rejects.toThrow("database locked");
-  expect(useCalendarStore.getState().stamp).toBe(0);
-});

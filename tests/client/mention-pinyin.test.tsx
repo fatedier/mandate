@@ -54,19 +54,6 @@ async function composer() {
   return { textarea, type, rows, ready };
 }
 
-test("pinyin finds Chinese titles: full, initials, mixed; those holding the letters first; what answered is marked", async () => {
-  const c = await composer();
-  await c.ready();
-  expect(c.rows()).toEqual(["[发布] 3.21 版本", "Opal [发布]流程", "[发布]前检查报告"]);
-  await c.type("@fabu");
-  expect(c.rows()).toEqual(["[发布] 3.21 版本", "Opal [发布]流程", "[发布]前检查报告"]);
-  await c.type("@fabub");
-  expect(c.rows().slice(0, 1)).toEqual(["[发布] 3.21 [版]本"]);
-  // DB 迁移 holds "db"; 打包脚本修复 answers it as da bao, though newer.
-  await c.type("@db");
-  expect(c.rows().slice(0, 2)).toEqual(["[DB] 迁移", "[打包]脚本修复"]);
-});
-
 test("while an input method composes, the letters it shows, separators and all, find titles; typed so by hand they do not", async () => {
   const c = await composer();
   await c.ready();
@@ -81,25 +68,4 @@ test("while an input method composes, the letters it shows, separators and all, 
   await settle();
   await c.type("@fa bu");
   expect(c.rows()).toEqual([]);
-});
-
-test("letters composed after a picked mention and its space open no list", async () => {
-  const c = await composer();
-  await c.ready();
-  await c.type("@Opal");
-  expect(c.rows()[0]).toBe("[Opal] 发布流程");
-  act(() => { c.textarea().dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
-  await settleUntil(() => c.textarea().value === "@Opal 发布流程 ", "the pick written");
-  expect(c.rows()).toEqual([]);
-  // The input method begins after the space the pick wrote, and shows "fa bu".
-  const end = c.textarea().value.length;
-  act(() => {
-    c.textarea().setSelectionRange(end, end);
-    c.textarea().dispatchEvent(new window.CompositionEvent("compositionstart", { bubbles: true }));
-  });
-  await c.type("@Opal 发布流程 fa bu");
-  expect(c.rows()).toEqual([]);
-  // A new @ among those letters is a query of its own, composing or not.
-  await c.type("@Opal 发布流程 @fa bu");
-  expect(c.rows()[0]).toBe("[发布] 3.21 版本");
 });

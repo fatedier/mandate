@@ -19,30 +19,55 @@ export const GROK_CLAUDE_MCP_TOOL_PREFIX = `mcp__${MANDATE_MCP_SERVER_NAME}__`;
 
 /**
  * Environment variables merged into `grok agent` subprocesses to disable
- * inherited Claude/Cursor compatibility layers (MCPs, hooks, rules, skills,
- * agents), built-in memory, subagents, managed MCPs, workflows, backend search,
- * and auto-updates so every turn runs cleanly through Mandate's own tools.
+ * inherited Claude/Cursor/Codex compatibility layers (MCPs, hooks, rules,
+ * skills, agents, sessions), built-in memory, subagents, managed MCPs /
+ * gateway tools, workflows, backend search, feedback/recap/summary UI
+ * helpers, background refresh loops, and auto-updates so every turn runs
+ * cleanly through Mandate's own tools. Also raises Grok's local
+ * auto-compaction threshold to 95% (above Mandate's 90% ACP compaction cap)
+ * so Mandate compacts first while keeping a 5% mid-turn overflow buffer,
+ * and raises `GROK_MAX_MCP_OUTPUT_BYTES` above Mandate's inline MCP cap so
+ * Grok 2.0+ does not truncate MCP tool results at its 20 KB default into
+ * CLI-local files unreadable under Mandate's fail-closed `PreToolUse` gate.
  */
 export const GROK_ISOLATION_ENV: Readonly<Record<string, string>> = {
   GROK_CLAUDE_AGENTS_ENABLED: "0",
   GROK_CLAUDE_HOOKS_ENABLED: "0",
   GROK_CLAUDE_MCPS_ENABLED: "0",
   GROK_CLAUDE_RULES_ENABLED: "0",
+  GROK_CLAUDE_SESSIONS_ENABLED: "0",
   GROK_CLAUDE_SKILLS_ENABLED: "0",
+  GROK_CODEX_AGENTS_ENABLED: "0",
+  GROK_CODEX_HOOKS_ENABLED: "0",
+  GROK_CODEX_MCPS_ENABLED: "0",
+  GROK_CODEX_RULES_ENABLED: "0",
+  GROK_CODEX_SESSIONS_ENABLED: "0",
+  GROK_CODEX_SKILLS_ENABLED: "0",
   GROK_CURSOR_AGENTS_ENABLED: "0",
   GROK_CURSOR_HOOKS_ENABLED: "0",
   GROK_CURSOR_MCPS_ENABLED: "0",
+  GROK_CURSOR_PROJECT_POLICY: "0",
   GROK_CURSOR_RULES_ENABLED: "0",
+  GROK_CURSOR_SESSIONS_ENABLED: "0",
   GROK_CURSOR_SKILLS_ENABLED: "0",
   GROK_MEMORY: "0",
   GROK_SUBAGENTS: "0",
+  GROK_SUBAGENT_BUNDLE: "0",
   GROK_MANAGED_MCPS_ENABLED: "0",
+  GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED: "0",
   GROK_WORKFLOWS: "0",
   GROK_BACKEND_SEARCH: "0",
   GROK_ASK_USER_QUESTION: "0",
   GROK_ASK_LOCAL_READS: "0",
   GROK_CLOUD_AGENTS: "0",
-  GROK_DISABLE_AUTOUPDATER: "1"
+  GROK_SEND_FEEDBACK_TOOL: "0",
+  GROK_PLUGIN_REFRESH_ON_OPEN: "0",
+  GROK_MODEL_LIST_REFRESH: "0",
+  GROK_SESSION_RECAP: "0",
+  GROK_TURN_SUMMARY: "0",
+  GROK_DISABLE_AUTOUPDATER: "1",
+  GROK_AUTO_COMPACT_THRESHOLD_PERCENT: "95",
+  GROK_MAX_MCP_OUTPUT_BYTES: "524288"
 };
 
 /** Thrown when Grok CLI starts an ACP session without executing Mandate's policy hooks. */
@@ -70,9 +95,12 @@ export function isMandateGrokMcpToolName(toolName: unknown): boolean {
  * Permits ONLY:
  * 1. Direct calls to Mandate's MCP tools (`mandate__*` / `mcp__mandate__*`),
  * 2. `GetDynamicTools` schema discovery strictly scoped to `namespace === "mandate"`,
- * 3. `GetMcpTools` schema discovery strictly scoped to `server === "mandate"`, and
+ * 3. `GetMcpTools` schema discovery strictly scoped to `server === "mandate"`,
  * 4. `search_tool` read-only MCP schema discovery on Grok's native shell route
- *    (which returns metadata only; actual execution still passes through `PreToolUse`).
+ *    (which returns metadata only; actual execution still passes through `PreToolUse`), and
+ * 5. Inline `use_tool` invocations on Grok's native shell route strictly targeting
+ *    Mandate's MCP tools (`mandate__*` / `mcp__mandate__*`), explicitly denying
+ *    file-backed forms (`file`, `tool_input_file`) so local files cannot be read.
  *
  * Every built-in Grok tool (`Shell`, `Read`, `Write`, `Edit`, `Glob`, `Grep`,
  * `WebSearch`, `WebFetch`, `Task`, `Execute`, etc.) and every non-Mandate MCP
@@ -111,6 +139,26 @@ export function evaluateGrokHookInput(rawStdin: string): {
         : rec.tool_input && typeof rec.tool_input === "object" && !Array.isArray(rec.tool_input)
           ? (rec.tool_input as Record<string, unknown>)
           : null;
+
+    if (toolName === "use_tool") {
+      if (!input) return { allow: false, toolName };
+      // Deny file-backed `use_tool` variants (`file`, `tool_input_file`, `toolInputFile`)
+      // so the model cannot read arbitrary local files through the MCP wrapper.
+      if ("file" in input || "tool_input_file" in input || "toolInputFile" in input) {
+        return { allow: false, toolName };
+      }
+      const hasSnake = "tool_name" in input && input.tool_name !== undefined;
+      const hasCamel = "toolName" in input && input.toolName !== undefined;
+      if (hasSnake && typeof input.tool_name !== "string") return { allow: false, toolName };
+      if (hasCamel && typeof input.toolName !== "string") return { allow: false, toolName };
+      const snakeTarget = hasSnake ? (input.tool_name as string).trim() : "";
+      const camelTarget = hasCamel ? (input.toolName as string).trim() : "";
+      if (hasSnake && hasCamel && snakeTarget !== camelTarget) {
+        return { allow: false, toolName };
+      }
+      const target = snakeTarget || camelTarget;
+      return { allow: isMandateGrokMcpToolName(target), toolName };
+    }
 
     if (toolName === "GetDynamicTools") {
       const namespace = typeof input?.namespace === "string" ? input.namespace.trim() : "";

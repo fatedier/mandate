@@ -91,6 +91,29 @@ export class TaskBoardStore {
     return (this.db.prepare(`select * from task_board_entries where task_id = ? order by seq`).all(taskId) as RawEntry[]).map(entry);
   }
 
+  entriesByTaskIds(taskIds: readonly string[]): Map<string, EntryRow[]> {
+    const out = new Map<string, EntryRow[]>();
+    const uniqueIds = Array.from(new Set(taskIds));
+    if (uniqueIds.length === 0) return out;
+    for (let i = 0; i < uniqueIds.length; i += 500) {
+      const chunk = uniqueIds.slice(i, i + 500);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(`select * from task_board_entries where task_id in (${placeholders}) order by task_id, seq`)
+        .all(...chunk) as RawEntry[];
+      for (const raw of rows) {
+        const row = entry(raw);
+        let list = out.get(row.taskId);
+        if (!list) {
+          list = [];
+          out.set(row.taskId, list);
+        }
+        list.push(row);
+      }
+    }
+    return out;
+  }
+
   addEntry(input: Omit<EntryRow, "id" | "seq">): EntryRow {
     const next = (this.db.prepare(`select coalesce(max(seq), 0) + 1 as seq from task_board_entries where task_id = ?`).get(input.taskId) as { seq: number }).seq;
     const row: EntryRow = { ...input, id: newId("tke"), seq: next };
@@ -110,6 +133,28 @@ export class TaskBoardStore {
       .map((r) => ({ taskId: r.task_id, threadId: r.thread_id, linkedAt: r.linked_at }));
   }
 
+  linksByTaskIds(taskIds: readonly string[]): Map<string, LinkRow[]> {
+    const out = new Map<string, LinkRow[]>();
+    const uniqueIds = Array.from(new Set(taskIds));
+    if (uniqueIds.length === 0) return out;
+    for (let i = 0; i < uniqueIds.length; i += 500) {
+      const chunk = uniqueIds.slice(i, i + 500);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(`select task_id, thread_id, linked_at from task_board_threads where task_id in (${placeholders}) order by linked_at, rowid`)
+        .all(...chunk) as Array<{ task_id: string; thread_id: string; linked_at: string }>;
+      for (const r of rows) {
+        let list = out.get(r.task_id);
+        if (!list) {
+          list = [];
+          out.set(r.task_id, list);
+        }
+        list.push({ taskId: r.task_id, threadId: r.thread_id, linkedAt: r.linked_at });
+      }
+    }
+    return out;
+  }
+
   taskIdsOfThread(threadId: string): string[] {
     return (this.db.prepare(`select task_id from task_board_threads where thread_id = ? order by linked_at, rowid`).all(threadId) as Array<{ task_id: string }>).map((r) => r.task_id);
   }
@@ -126,6 +171,28 @@ export class TaskBoardStore {
   labels(taskId: string): LabelRow[] {
     return (this.db.prepare(`select name, by_actor from task_board_labels where task_id = ? order by added_at, rowid`).all(taskId) as Array<{ name: string; by_actor: string }>)
       .map((r) => ({ name: r.name, by: r.by_actor as TaskActor }));
+  }
+
+  labelsByTaskIds(taskIds: readonly string[]): Map<string, LabelRow[]> {
+    const out = new Map<string, LabelRow[]>();
+    const uniqueIds = Array.from(new Set(taskIds));
+    if (uniqueIds.length === 0) return out;
+    for (let i = 0; i < uniqueIds.length; i += 500) {
+      const chunk = uniqueIds.slice(i, i + 500);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(`select task_id, name, by_actor from task_board_labels where task_id in (${placeholders}) order by added_at, rowid`)
+        .all(...chunk) as Array<{ task_id: string; name: string; by_actor: string }>;
+      for (const r of rows) {
+        let list = out.get(r.task_id);
+        if (!list) {
+          list = [];
+          out.set(r.task_id, list);
+        }
+        list.push({ name: r.name, by: r.by_actor as TaskActor });
+      }
+    }
+    return out;
   }
 
   /** The spelling the board already has for a name, on any task. */

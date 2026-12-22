@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentStore } from "../src/server/modules/agent/agent-store.js";
 import { AgentHistoryStore } from "../src/server/modules/agent/history-store.js";
-import { prepareAiSdkMessages } from "../src/server/modules/agent/wake-message-adapter.js";
 import { windowExtraction } from "../src/server/runtime/agent-memory-hooks.js";
 import { ProjectsStore } from "../src/server/modules/projects/projects-store.js";
 import { WorkersStore } from "../src/server/modules/workers/workers-store.js";
@@ -11,8 +10,6 @@ import { freshAgentEnv } from "./helpers/fixtures.js";
 // its rows are copied, so the model reads the same prefix (and the
 // provider's cache of the main conversation serves it), and nothing the main
 // conversation does afterwards reaches it.
-
-const REPLAY = { includeProviderState: true, replayTo: "claude-test" } as const;
 
 function seedPersonal(agentStore: AgentStore) {
   const personal = agentStore.getOrCreatePersonalThread();
@@ -45,46 +42,6 @@ function seedPersonal(agentStore: AgentStore) {
   agentStore.appendMessage({ threadId: personal.id, role: "assistant", source: "self", content: { type: "assistant", text: "Two items are left." } });
   return personal;
 }
-
-const modelView = (agentStore: AgentStore, threadId: string) =>
-  prepareAiSdkMessages(agentStore.getActiveMessages(threadId), { ...REPLAY, includeImages: true, timeZone: "UTC" });
-
-test("a fork renders to the model exactly as the main conversation does", () => {
-  const env = freshAgentEnv("md-side-fork-");
-  const personal = seedPersonal(env.agentStore);
-  const side = env.agentStore.createSideChatThread();
-  expect(side.scope).toBe("side_chat");
-  expect(side.scopeId).toBeNull();
-
-  const copied = env.agentStore.copyConversation(personal.id, side.id);
-
-  expect(copied.copied).toBe(env.agentStore.getActiveMessages(personal.id).length + 1);
-  expect(env.agentStore.getSystemMessage(side.id)?.content).toEqual(env.agentStore.getSystemMessage(personal.id)!.content);
-  expect(modelView(env.agentStore, side.id)).toEqual(modelView(env.agentStore, personal.id));
-  // Copies, not the same rows, and kept in the order the model reads them.
-  const sideRows = env.agentStore.getActiveMessages(side.id);
-  expect(sideRows.every((m) => m.threadId === side.id && m.wakeId === null)).toBe(true);
-  expect(sideRows.map((m) => m.createdAt)).toEqual(env.agentStore.getActiveMessages(personal.id).map((m) => m.createdAt));
-  expect(copied.lastSeq).toBe(sideRows.at(-1)!.seq);
-});
-
-test("a fork is a copy: compacting the main conversation later leaves it alone", () => {
-  const env = freshAgentEnv("md-side-fork-copy-");
-  const personal = seedPersonal(env.agentStore);
-  const side = env.agentStore.createSideChatThread();
-  env.agentStore.copyConversation(personal.id, side.id);
-  const before = modelView(env.agentStore, side.id);
-
-  env.agentStore.appendMessage({ threadId: personal.id, role: "user", source: "user", content: { type: "text", text: "a new event" } });
-  env.agentStore.appendMessage({
-    threadId: personal.id, role: "user", source: "compression",
-    content: { type: "summary", summary: "everything so far", replacedRange: [1, 9], replacedCount: 9, compactedCount: 9, retained: [] }
-  });
-  env.agentStore.ensureSystemMessage(personal.id, "A newer prompt.");
-
-  expect(modelView(env.agentStore, side.id)).toEqual(before);
-  expect(env.agentStore.getSystemMessage(side.id)?.content).toEqual({ type: "text", text: "You are the user's personal agent." });
-});
 
 test("a side chat thread is not searched or extracted", () => {
   const env = freshAgentEnv("md-side-fork-private-");

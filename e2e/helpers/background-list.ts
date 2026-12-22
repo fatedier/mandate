@@ -25,12 +25,23 @@ export function listRows(list: Locator): Promise<ListRow[]> {
   })));
 }
 
-/** Buttons in the open sheet a finger cannot be sure of: under 44px either way. */
+/** Buttons in the open sheet a finger cannot be sure of: under 36px either way
+ *  (counting any positioned ::after touch area such as `.hit`). */
 export function smallTargets(list: Locator): Promise<string[]> {
   return list.locator("button").evaluateAll((buttons) => buttons.flatMap((button) => {
     const box = button.getBoundingClientRect();
     if (box.width === 0 && box.height === 0) return [];
-    if (Math.min(box.width, box.height) >= 44) return [];
-    return [`${button.getAttribute("aria-label") ?? button.textContent?.trim() ?? "button"} ${Math.round(box.width)}x${Math.round(box.height)}`];
+    let t = box.top, b = box.bottom, l = box.left, r = box.right;
+    const after = getComputedStyle(button, "::after");
+    if (after.content !== "none" && after.position === "absolute") {
+      const px = (v: string) => (Number.isFinite(parseFloat(v)) ? parseFloat(v) : 0);
+      t = Math.min(t, box.top + px(after.top));
+      b = Math.max(b, box.bottom - px(after.bottom));
+      l = Math.min(l, box.left + px(after.left));
+      r = Math.max(r, box.right - px(after.right));
+    }
+    const w = r - l, h = b - t;
+    if (Math.min(w, h) >= 35.5) return [];
+    return [`${button.getAttribute("aria-label") ?? button.textContent?.trim() ?? "button"} ${Math.round(w)}x${Math.round(h)}`];
   }));
 }

@@ -8,13 +8,13 @@ import type { ShellCommandRunner } from "../../platform/process/shell-command-ru
 import { createKeyedExclusion } from "../../platform/process/keyed-exclusion.js";
 import { SlotLimiter } from "../../platform/process/slot-limiter.js";
 import { formatAgentTime, localTimeZone } from "../../platform/time/agent-time.js";
-import type { DutyLevel, ScheduleActionError, ScheduleActionResponse, ScheduleDto, ScheduleRunDto, ScheduleRunOutcome } from "../../../shared/api/schedules.js";
+import type { DutyLevel, DutyWakesResponse, ScheduleActionError, ScheduleActionResponse, ScheduleDto, ScheduleRunDto, ScheduleRunOutcome } from "../../../shared/api/schedules.js";
 import { deliverWakeMessage, type WakeDeliveryDeps } from "../agent/wake-delivery.js";
 import { cutKeepingWhole } from "../agent/tool-output-spool.js";
 import { decideCheck, parseCheckOutput, SCHEDULE_LIMITS, type CheckItem, type CheckParse, type SeenItems } from "./check-contract.js";
 import { nextDue, ScheduleRefusal } from "./cron.js";
 import { joinPendingWakes, renderScheduleWake, scheduleNotes } from "./schedule-messages.js";
-import { scheduleDto } from "./schedule-dto.js";
+import { RECENT_OUTCOMES_LIMIT, scheduleDto } from "./schedule-dto.js";
 import type { ScheduleRow, ScheduleStore } from "./schedule-store.js";
 import { DEFAULT_RUNTIME_CONFIG } from "../../config/runtime-config.js";
 
@@ -137,6 +137,12 @@ interface PendingEntry {
   message: string | null;
   items: CheckItem[];
   context: string;
+  /** `agent_schedule_runs.id` rows carried by this outbox entry, linked to the
+   *  delivered trigger message / wake turn when the outbox drains. */
+  runIds?: number[];
+  /** Earliest `ranAt` of any folded pre-upgrade entry lacking `runIds`, kept
+   *  so delivery recovery still links the folded run. */
+  legacySinceRanAt?: string;
 }
 
 /** Wakes kept per schedule while its thread is busy; past this the oldest
@@ -284,9 +290,10 @@ export class ScheduleManager {
     return { status: "updated", schedule: this.dto(this.deps.store.get(id)!) };
   }
 
-  pause(target: { id: string } | { all: true }, reason: string): ScheduleDto[] {
+  pause(target: { id: string } | { all: true }, reason: string): ScheduleDto[] | { error: string } {
     const at = this.nowIso();
     const rows = "id" in target ? [this.deps.store.get(target.id)].filter((r): r is ScheduleRow => r !== null) : this.deps.store.all();
+    if ("id" in target && rows.length === 0) return { error: `no such schedule: ${target.id}` };
     const paused: ScheduleDto[] = [];
     for (const row of rows) {
       if (row.status === "active") {
@@ -302,6 +309,7 @@ export class ScheduleManager {
   resume(target: { id: string } | { all: true }): ScheduleDto[] | { error: string } {
     const at = this.nowIso();
     const rows = "id" in target ? [this.deps.store.get(target.id)].filter((r): r is ScheduleRow => r !== null) : this.deps.store.all();
+    if ("id" in target && rows.length === 0) return { error: `no such schedule: ${target.id}` };
     // A thread is never unarchived: its schedules would only pause again.
     if ("id" in target && rows[0] && this.threadGone(rows[0].threadId)) return { error: "its duty thread is archived" };
     const resumed: ScheduleDto[] = [];
@@ -499,6 +507,11 @@ export class ScheduleManager {
     }));
   }
 
+  recentWakes(limit = 100): DutyWakesResponse {
+    const clamped = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 100;
+    return this.deps.store.recentWakes(clamped, this.clock.now());
+  }
+
   /** The tick: start due checks up to the limit; one still running is skipped. */
   async runDue(): Promise<void> {
     if (this.disposed || this.deps.disabled) return;
@@ -549,7 +562,8 @@ export class ScheduleManager {
   }
 
   dto(row: ScheduleRow): ScheduleDto {
-    return scheduleDto(row, this.running.has(row.id));
+    const recent = this.deps.store.recentOutcomesFor([row.id], RECENT_OUTCOMES_LIMIT).get(row.id);
+    return scheduleDto(row, this.running.has(row.id), recent);
   }
 
   /** A check of the schedule is in flight now, scheduled or asked for. */
@@ -613,16 +627,17 @@ export class ScheduleManager {
       return { outcome, line };
     }
     const outcome: ScheduleRunOutcome = due ? "woke" : "manual_woke";
-    const entry: PendingEntry = {
-      key: randomUUID(), dueAt, ranAt: startIso, missed, message: parse.message, items: decided.newItems, context: parse.context
-    };
     this.deps.store.transaction(() => {
+      const runId = this.deps.store.recordRun({ ...run, outcome, line });
+      const entry: PendingEntry = {
+        key: randomUUID(), dueAt, ranAt: startIso, missed, message: parse.message, items: decided.newItems, context: parse.context,
+        runIds: [runId]
+      };
       const latest = this.deps.store.get(row.id) ?? current;
       this.deps.store.update(row.id, {
         ...ran, checkStateJson: state, seenItemsJson: JSON.stringify(decided.seen), consecutiveFailures: 0,
         lastOutcome: outcome, pendingWakeJson: JSON.stringify(withEntry(pendingEntries(latest), entry))
       }, { at: finishedIso });
-      this.deps.store.recordRun({ ...run, outcome, line });
     });
     this.changed(row.threadId);
     await this.deliverOutsideRelease(row.id, row.threadId);
@@ -793,6 +808,19 @@ export class ScheduleManager {
     const messageId = row.pendingMessageId;
     if (!messageId && entries.length === 0) return null;
     const delivered = new Set(entries.map((e) => e.key));
+    const deliveredRunIdSet = new Set<number>(entries.flatMap((e) => e.runIds ?? []));
+    const legacyRanAts: string[] = [];
+    for (const e of entries) {
+      if (!e.runIds?.length && e.ranAt) legacyRanAts.push(e.ranAt);
+      if (e.legacySinceRanAt) legacyRanAts.push(e.legacySinceRanAt);
+    }
+    if (legacyRanAts.length > 0) {
+      const earliestLegacyRanAt = legacyRanAts.sort()[0]!;
+      for (const rid of this.deps.store.findUnlinkedWakeRunIds(id, earliestLegacyRanAt)) {
+        deliveredRunIdSet.add(rid);
+      }
+    }
+    const deliveredRunIds = [...deliveredRunIdSet];
     const result = await deliverWakeMessage(this.deps, {
       threadId: row.threadId,
       reason: "schedule",
@@ -804,14 +832,30 @@ export class ScheduleManager {
         const at = this.nowIso();
         switch (settled.status) {
           case "woken":
-            this.deps.store.update(id, messageId ? { pendingMessageId: null } : { pendingWakeJson: this.leftAfter(id, delivered) }, { at });
+            this.deps.store.transaction(() => {
+              if (messageId) {
+                if (this.deps.store.linkWakeByTriggerMessage(messageId, settled.wakeId) === 0) {
+                  const recovered = this.deps.store.findLegacyPendingMessageRunIds(id, messageId);
+                  this.deps.store.linkWakeDelivery(recovered, { triggerMessageId: messageId, wakeId: settled.wakeId });
+                }
+                this.deps.store.update(id, { pendingMessageId: null }, { at });
+              } else {
+                this.deps.store.linkWakeDelivery(deliveredRunIds, { triggerMessageId: settled.messageId, wakeId: settled.wakeId });
+                this.deps.store.update(id, { pendingWakeJson: this.leftAfter(id, delivered) }, { at });
+              }
+            });
             return;
           case "gone":
           case "retired":
             this.deps.store.update(id, { pendingMessageId: null, pendingWakeJson: null }, { at });
             return;
           case "busy":
-            if (!messageId && settled.messageId) this.deps.store.update(id, { pendingMessageId: settled.messageId, pendingWakeJson: this.leftAfter(id, delivered) }, { at });
+            if (!messageId && settled.messageId) {
+              this.deps.store.transaction(() => {
+                this.deps.store.linkWakeDelivery(deliveredRunIds, { triggerMessageId: settled.messageId });
+                this.deps.store.update(id, { pendingMessageId: settled.messageId, pendingWakeJson: this.leftAfter(id, delivered) }, { at });
+              });
+            }
             return;
           case "abandoned":
             return;
@@ -975,7 +1019,19 @@ function withEntry(entries: readonly PendingEntry[], entry: PendingEntry): Pendi
   while (next.length > PENDING_MAX) {
     const [oldest, following] = next as [PendingEntry, PendingEntry];
     const ids = new Set(following.items.map((item) => item.id));
-    next.splice(0, 2, { ...following, items: [...oldest.items.filter((item) => !ids.has(item.id)), ...following.items] });
+    const mergedRunIds = [...(oldest.runIds ?? []), ...(following.runIds ?? [])];
+    const legacyCandidates = [
+      oldest.legacySinceRanAt,
+      following.legacySinceRanAt,
+      !oldest.runIds?.length ? oldest.ranAt : undefined
+    ].filter((v): v is string => Boolean(v));
+    const legacySinceRanAt = legacyCandidates.length > 0 ? legacyCandidates.sort()[0] : undefined;
+    next.splice(0, 2, {
+      ...following,
+      items: [...oldest.items.filter((item) => !ids.has(item.id)), ...following.items],
+      ...(mergedRunIds.length > 0 ? { runIds: mergedRunIds } : {}),
+      ...(legacySinceRanAt ? { legacySinceRanAt } : {})
+    });
   }
   return next;
 }

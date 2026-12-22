@@ -419,8 +419,8 @@ test("on a phone a tapped Copy says Copied where it stood, with no notice, and g
     await waitFor(copiedMark(page));
     const mark = (await copiedMark(page).boundingBox())!;
     expect([Math.abs(mark.x - button.x) < 1, Math.abs(mark.y - button.y) < 1]).toEqual([true, true]);
-    // From the third column of line-06.
-    expect((await page.evaluate(() => navigator.clipboard.readText())).startsWith("ne-06 some output")).toBe(true);
+    // Long-pressing inside "line" preserves the full word when dragged right.
+    expect((await page.evaluate(() => navigator.clipboard.readText())).startsWith("line-06 some output")).toBe(true);
     expect(await toasts(page).count()).toBe(0);
     await look(page, "terminal-copied-phone", { animations: "disabled" });
     await waitForCopiedToClear(page);

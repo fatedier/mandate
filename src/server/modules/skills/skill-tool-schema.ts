@@ -16,27 +16,27 @@ export const SKILL_TOOL_DESCRIPTIONS = {
 } as const;
 
 const REFERENCE_ENTRY = z.object({
-  path: z.string().min(1).describe("Reference filename under references/ (flat lowercase name like 'troubleshooting.md'; no slashes)."),
-  content: z.string().nullable().describe("Full reference text to create or overwrite, or null to delete this reference.")
+  path: z.string().min(1).describe("Flat lowercase filename under references/ (no slashes)."),
+  content: z.string().nullable().describe("Full reference text, or null to delete.")
 });
 
 const FIELDS = {
-  path: z.string().min(1).optional().describe("For read: filename inside the skill's references/ (e.g. 'troubleshooting.md'). Omit to load the skill body."),
-  revision: z.number().int().optional().describe("The revision you read with `skill` (`action: \"read\"`). Needed to change a skill you read."),
-  old_text: z.string().optional().describe("For patch: the passage to replace in the body, copied exactly as you read it. It must occur once."),
-  new_text: z.string().optional().describe("For patch: the replacement for `old_text`; empty deletes it."),
-  body: z.string().optional().describe("For create, rewrite, and merge: the skill's whole body text. For restore: a new body, only if it needs one."),
-  description: z.string().optional().describe("For create, and when the kind of work a skill covers changed: one sentence on the kind of work it is for."),
-  references: z.array(REFERENCE_ENTRY).optional().describe("For create, patch, rewrite, merge, and restore: on-demand reference files to upsert or remove (`content: null`). Unlisted references are kept."),
+  path: z.string().nullable().optional().describe("Read: filename in references/ (omit for skill body)."),
+  revision: z.number().int().nullable().optional().describe("Optional revision from `skill` (`read`) for stale-edit checking."),
+  old_text: z.string().nullable().optional().describe("Patch: exact single-occurrence passage to replace."),
+  new_text: z.string().nullable().optional().describe("Patch: replacement text (empty deletes)."),
+  body: z.string().nullable().optional().describe("Create/rewrite/merge (or optional restore): full skill body."),
+  description: z.string().nullable().optional().describe("Create (or optional on patch/rewrite/restore): one-sentence description."),
+  references: z.array(REFERENCE_ENTRY).nullable().optional().describe("Upsert/delete (`content: null`) on-demand reference files; unlisted kept."),
   absorbed: z.array(z.object({
-    name: z.string().min(1).describe("The skill's name, as in the skills list."),
-    revision: z.number().int().describe("The revision you read with `skill` (`action: \"read\"`).")
-  })).optional().describe("For merge: the skills merged into this one, each with the revision you read."),
-  to_revision: z.number().int().optional().describe("For revert: the revision to go back to. Leave out to undo the last change."),
-  scope: z.string().optional().describe("For create and move: global, or the project's name."),
-  reason: z.string().min(1).optional().describe("Required for write actions: one sentence saying why — what was wrong and how you know, what the work showed, or what the user asked."),
-  focus: z.string().min(1).optional().describe("For review: what to keep, in one sentence — the user's words when the user asked."),
-  thread: z.string().optional().describe("For review: the conversation where the work was done (title, worker name, or thread id). Default: this one.")
+    name: z.string().min(1).describe("Skill name."),
+    revision: z.number().int().describe("Revision from `read`.")
+  })).nullable().optional().describe("Merge: skills merged into this one."),
+  to_revision: z.number().int().nullable().optional().describe("Revert: target revision (omit to undo last change)."),
+  scope: z.string().nullable().optional().describe("Create/move: `global` or project name."),
+  reason: z.string().nullable().optional().describe("Required for writes: one-sentence reason."),
+  focus: z.string().nullable().optional().describe("Review: one-sentence focus (user's words when asked)."),
+  thread: z.string().nullable().optional().describe("Review: source thread (title, worker name, or id; default this one).")
 };
 type Field = keyof typeof FIELDS;
 
@@ -54,21 +54,56 @@ const USES: Record<SkillAction, readonly Field[]> = {
   review: ["focus", "thread"]
 };
 
+function describeForActions(field: Field, actions: readonly SkillAction[]): string | null {
+  const has = (a: SkillAction) => actions.includes(a);
+  if (field === "description") {
+    const optionalOn = (["patch", "rewrite", "merge", "restore"] as const).filter(has);
+    if (has("create")) {
+      return optionalOn.length > 0
+        ? `Create (or optional on ${optionalOn.join("/")}): one-sentence description.`
+        : "Create: one-sentence description.";
+    }
+    return `Optional updated one-sentence description (${optionalOn.join("/")}).`;
+  }
+  if (field === "body") {
+    const requiredOn = (["create", "rewrite", "merge"] as const).filter(has);
+    const suffix = has("restore") ? " (or optional restore)" : "";
+    const lead = requiredOn.map((a, i) => (i === 0 ? a[0]!.toUpperCase() + a.slice(1) : a)).join("/");
+    return `${lead}${suffix}: full skill body.`;
+  }
+  if (field === "scope") {
+    const scopeOn = (["create", "move"] as const).filter(has);
+    const lead = scopeOn.map((a, i) => (i === 0 ? a[0]!.toUpperCase() + a.slice(1) : a)).join("/");
+    return `${lead}: \`global\` or project name.`;
+  }
+  return null;
+}
+
 function buildSkillParams<const A extends readonly [SkillAction, ...SkillAction[]]>(
   actions: A,
-  options: { optionalName?: boolean } = {}
+  options: { optionalName?: boolean; nameDescription?: string } = {}
 ) {
   const used = new Set(actions.flatMap((action) => USES[action]));
+  const canCreate = (actions as readonly SkillAction[]).includes("create");
   const fields = Object.fromEntries(
     (Object.keys(FIELDS) as Field[])
       .filter((field) => used.has(field))
-      .map((field) => [field, FIELDS[field]])
+      .map((field) => {
+        const dynamicDesc = describeForActions(field, actions);
+        if (dynamicDesc) {
+          return [field, z.string().nullable().optional().describe(dynamicDesc)];
+        }
+        return [field, FIELDS[field]];
+      })
   );
   const nameField = options.optionalName
-    ? z.string().min(1).optional().describe(`The skill name from ${AVAILABLE_SKILLS_TAG}. Required for every action except \`review\`.`)
-    : z.string().min(1).describe(`The skill name from the skills list. For create: short lowercase name with hyphens.`);
+    ? z.string().nullable().optional().describe(options.nameDescription ?? `Skill name from ${AVAILABLE_SKILLS_TAG} (required except \`review\`).`)
+    : z.string().min(1).describe(
+        options.nameDescription ??
+        (canCreate ? "Skill name (short lowercase-hyphen name for create)." : `Skill name from ${AVAILABLE_SKILLS_TAG}.`)
+      );
   return z.object({
-    action: z.enum(actions).describe(`What to do: ${actions.join(", ")}.`),
+    action: z.enum(actions),
     name: nameField,
     ...(fields as Partial<typeof FIELDS>)
   });
@@ -78,23 +113,23 @@ function buildSkillParams<const A extends readonly [SkillAction, ...SkillAction[
 export const WORKER_SKILL_PARAMS = buildSkillParams(WORKER_SKILL_ACTIONS);
 export const AGENT_SKILL_PARAMS = buildSkillParams(AGENT_SKILL_ACTIONS, { optionalName: true });
 export const REVIEW_SKILL_PARAMS = buildSkillParams(REVIEW_SKILL_ACTIONS);
-export const TIDY_SKILL_PARAMS = buildSkillParams(TIDY_SKILL_ACTIONS);
+export const TIDY_SKILL_PARAMS = buildSkillParams(TIDY_SKILL_ACTIONS, { nameDescription: "Learned skill name." });
 
 /** Normalized shape every handler reads; fields omitted by a caller's schema are undefined. */
 export interface SkillToolArgs {
   action: SkillAction;
-  name?: string | undefined;
-  path?: string | undefined;
-  revision?: number | undefined;
-  old_text?: string | undefined;
-  new_text?: string | undefined;
-  body?: string | undefined;
-  description?: string | undefined;
-  references?: Array<{ path: string; content: string | null }> | undefined;
-  absorbed?: Array<{ name: string; revision: number }> | undefined;
-  to_revision?: number | undefined;
-  scope?: string | undefined;
-  reason?: string | undefined;
-  focus?: string | undefined;
-  thread?: string | undefined;
+  name?: string | null | undefined;
+  path?: string | null | undefined;
+  revision?: number | null | undefined;
+  old_text?: string | null | undefined;
+  new_text?: string | null | undefined;
+  body?: string | null | undefined;
+  description?: string | null | undefined;
+  references?: Array<{ path: string; content: string | null }> | null | undefined;
+  absorbed?: Array<{ name: string; revision: number }> | null | undefined;
+  to_revision?: number | null | undefined;
+  scope?: string | null | undefined;
+  reason?: string | null | undefined;
+  focus?: string | null | undefined;
+  thread?: string | null | undefined;
 }

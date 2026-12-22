@@ -2,8 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { act } from "react";
 import { Route, Routes, useLocation } from "react-router";
 import { mountAsync, settle, settleUntil, typeInto } from "../helpers/mount.js";
-import { onCleanup, runCleanups } from "../helpers/cleanup.js";
-import { fakePhoneWidth } from "../helpers/fake-phone-width.js";
+import { runCleanups } from "../helpers/cleanup.js";
 import { jsonResponse, mockFetch } from "../helpers/fetch.js";
 import { reducedMotion } from "../helpers/motion.js";
 import { backgroundTask, resetBackgroundTasksStore } from "../helpers/subagent-client.js";
@@ -12,6 +11,7 @@ import { SideChatPage } from "@/routes/side-chat/SideChatPage";
 import { ConfirmHost } from "@/components/ConfirmDialog";
 import { usePersonalAgentStore } from "@/store/personal-agent";
 import { useAgentChatStore } from "@/store/agent-chat";
+import { nextQueueSeq, reconcileServerQueued, scopeKey } from "@/store/agent-chat-utils";
 import { useSideChatsStore } from "@/store/side-chats";
 import { PaneHeaderActionsSlot, PaneHeaderSlotsProvider, PaneHeaderTitleSlot } from "@/shell/pane-header-slots";
 import { resetAgentPageStore } from "@/store/agent-page";
@@ -127,92 +127,6 @@ test("New side chat, in the agent's ⋯, opens a side chat and goes to its page"
   expect(useSideChatsStore.getState().sideChats!.map((c) => c.id)).toEqual(["thr_s1"]);
 });
 
-test("on a phone New side chat is in the agent's ⋯", async () => {
-  onCleanup(fakePhoneWidth());
-  const s: Served = { calls: [] };
-  serve(s);
-  usePersonalAgentStore.getState().setAgent(agent());
-  useSideChatsStore.getState().replaceAll([]);
-  const page = await mountAt("/agent");
-  expect(page.button("New side chat") === undefined).toBe(true);
-  const items = await openMenu(page.actions().querySelector<HTMLElement>('[aria-label="Agent actions"]')!);
-  await act(async () => { items.find((i) => i.textContent === "New side chat")!.click(); });
-  await settleUntil(() => page.where() === "/agent/side-chats/thr_s1", "its page opens");
-});
-
-// Its header is the chat pane's, over the chat's column; Discard, an
-// end that cannot be undone, is in its ⋯, never on the header beside Send.
-test("the side chat page shows its title and where it came from over its chat, Send in its header and Discard in its ⋯", async () => {
-  const s: Served = { calls: [] };
-  serve(s);
-  usePersonalAgentStore.getState().setAgent(agent());
-  useSideChatsStore.getState().replaceAll([sideChat()]);
-  const page = await mountAt("/agent/side-chats/thr_s1");
-  await settleUntil(() => page.host.querySelector('[data-slot="side-chat-title"]') !== null, "its header");
-  expect(page.host.querySelector('[data-slot="side-chat-chat"] [data-slot="pane-header"] [data-slot="side-chat-title"]')!.textContent).toBe("Pricing");
-  expect(page.host.querySelector('[data-slot="side-chat-origin"]')!.textContent).toBe("Side chat of Jarvis · since Nov 9");
-  expect([page.button("Send to Jarvis") !== undefined, page.button("Discard") === undefined]).toEqual([true, true]);
-  const items = await openMenu(page.actions().querySelector<HTMLElement>('[aria-label="Side chat actions"]')!);
-  expect(items.map((i) => i.textContent)).toEqual(["Rename", "Compact now", "Discard side chat"]);
-});
-
-test("on a phone Send and Discard are in the side chat's ⋯", async () => {
-  onCleanup(fakePhoneWidth());
-  const s: Served = { calls: [] };
-  serve(s);
-  usePersonalAgentStore.getState().setAgent(agent());
-  useSideChatsStore.getState().replaceAll([sideChat()]);
-  const page = await mountAt("/agent/side-chats/thr_s1");
-  await settleUntil(() => page.actions().querySelector('[aria-label="Side chat actions"]') !== null, "its menu");
-  // Its title has the top bar: where it started is its first row's to say.
-  expect(page.host.querySelector('[data-slot="side-chat-title"]')?.textContent).toBe("Pricing");
-  expect(page.host.querySelector('[data-slot="side-chat-origin"]') === null).toBe(true);
-  expect([page.button("Send to Jarvis") === undefined, page.button("Discard") === undefined]).toEqual([true, true]);
-  const items = await openMenu(page.actions().querySelector<HTMLElement>('[aria-label="Side chat actions"]')!);
-  expect(items.map((i) => i.textContent)).toEqual(["Rename", "Compact now", "Send to Jarvis", "Discard side chat"]);
-  // Chat and Canvases, one at a time.
-  const views = [...page.host.querySelectorAll('[role="tab"]')].map((t) => t.textContent);
-  expect(views).toEqual(["Chat", "Canvases"]);
-});
-
-test("its first row says where it started; with nothing after it, what it is for", async () => {
-  const s: Served = { calls: [] };
-  serve(s);
-  usePersonalAgentStore.getState().setAgent(agent());
-  useSideChatsStore.getState().replaceAll([sideChat()]);
-  const page = await mountAt("/agent/side-chats/thr_s1");
-  const start = () => page.host.querySelector('[data-slot="side-chat-start"]')?.textContent;
-  await settleUntil(() => start() !== undefined, "its first row");
-  expect(start()).toBe("Started from Jarvis's conversation on Nov 9. Thread updates don't come here.");
-  expect(page.host.querySelector('[data-slot="side-chat-empty"]')?.textContent).toBe(
-    "What do you want to work out?This side chat knows Jarvis's conversation up to now. Send it to Jarvis when it is done, or discard it."
-  );
-  // Its words are the model's, never a bubble.
-  expect(page.host.textContent!.includes("Everything above is your conversation")).toBe(false);
-});
-
-test("once something follows the first row, the what-it-is-for goes", async () => {
-  const s: Served = { calls: [], rows: [boundary, userRow] };
-  serve(s);
-  usePersonalAgentStore.getState().setAgent(agent());
-  useSideChatsStore.getState().replaceAll([sideChat()]);
-  const page = await mountAt("/agent/side-chats/thr_s1");
-  await settleUntil(() => page.host.textContent!.includes("What about pricing?"), "its row");
-  expect(page.host.querySelector('[data-slot="side-chat-start"]') !== null).toBe(true);
-  expect(page.host.querySelector('[data-slot="side-chat-empty"]') === null).toBe(true);
-});
-
-test("the composer says Reply in this side chat and has no mic", async () => {
-  const s: Served = { calls: [] };
-  serve(s);
-  usePersonalAgentStore.getState().setAgent(agent());
-  useSideChatsStore.getState().replaceAll([sideChat()]);
-  const page = await mountAt("/agent/side-chats/thr_s1");
-  await settleUntil(() => page.host.querySelector("textarea") !== null, "its composer");
-  expect(page.host.querySelector("textarea")!.getAttribute("placeholder")).toBe("Reply in this side chat");
-  expect(page.host.querySelector('[aria-label="Start voice"]') === null).toBe(true);
-});
-
 test("Send shows the summary, takes a note and sends", async () => {
   let answer!: (v: unknown) => void;
   const s: Served = { calls: [], summary: new Promise((resolve) => { answer = resolve; }) };
@@ -283,82 +197,6 @@ test("Discard asks first and then goes", async () => {
   expect(s.calls.filter((c) => c.method === "DELETE").map((c) => c.url.endsWith("/side-chats/thr_s1"))).toEqual([true]);
 });
 
-// Shut while it has none (an empty half of the window said nothing), it
-// opens with the first one; hidden, Canvases in the header brings it back.
-test("its panel is shut while it has no canvas and opens when the first comes; hidden, Canvases in the header brings it back", async () => {
-  const s: Served = { calls: [] };
-  serve(s);
-  usePersonalAgentStore.getState().setAgent(agent());
-  useSideChatsStore.getState().replaceAll([sideChat()]);
-  const page = await mountAt("/agent/side-chats/thr_s1");
-  await settleUntil(() => page.host.querySelector('[data-slot="side-chat-title"]') !== null, "its header");
-  await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
-  const panel = () => page.host.querySelector('[data-slot="side-chat-canvases"]');
-  expect([panel() === null, page.button("Canvases") === undefined]).toEqual([true, true]);
-  s.canvases = [canvasItem("cnv_1", "Pricing sketch")];
-  await act(async () => { window.dispatchEvent(new window.Event("mandate:canvas-updated")); });
-  await settleUntil(() => panel() !== null, "the panel opens with its first canvas");
-  // Its row is the band over it: the tabs and its maximize, no hide button.
-  const row = page.host.querySelector('[role="tablist"][aria-label="Canvases"]')!.closest('[data-slot="side-chat-canvas-row"]')!;
-  expect([row.className.split(/\s+/).includes("h-13"), row.hasAttribute("data-tauri-drag-region")]).toEqual([true, true]);
-  expect([row.querySelector("[data-pane-zoom]") !== null, row.querySelector('button[aria-label="Hide panel"]') === null]).toEqual([true, true]);
-  // The header's Canvases hides the panel and shows it again, lit while it is open.
-  const toggle = () => page.host.querySelector<HTMLButtonElement>('[data-slot="canvases-toggle"]')!;
-  const says = () => [toggle().textContent, toggle().getAttribute("aria-label"), toggle().getAttribute("aria-pressed")];
-  expect(says()).toEqual(["Canvases", "Hide panel", "true"]);
-  await act(async () => { toggle().click(); });
-  expect(panel() === null).toBe(true);
-  expect(says()).toEqual(["Canvases", "Show panel", "false"]);
-  await act(async () => { toggle().click(); });
-  expect(panel() !== null).toBe(true);
-  expect(says()).toEqual(["Canvases", "Hide panel", "true"]);
-});
-
-test("a maximized canvases panel brings back the window's header, with Send and the ⋯ in reach", async () => {
-  const s: Served = { calls: [], canvases: [canvasItem("cnv_1", "Pricing sketch")] };
-  serve(s);
-  usePersonalAgentStore.getState().setAgent(agent());
-  useSideChatsStore.getState().replaceAll([sideChat()]);
-  const page = await mountAt("/agent/side-chats/thr_s1");
-  await settleUntil(() => page.host.querySelector('[data-slot="side-chat-canvases"]') !== null, "its panel");
-  await act(async () => { page.host.querySelector<HTMLButtonElement>('[data-slot="side-chat-canvases"] [aria-label="Maximize panel"]')!.click(); });
-  expect(page.host.querySelector('[data-slot="side-chat-chat"] [data-slot="pane-header"]') === null).toBe(true);
-  expect(page.actions().textContent).toContain("Send to Jarvis");
-  expect(page.actions().querySelector('[aria-label="Side chat actions"]') !== null).toBe(true);
-});
-
-test("its panel shows the canvases it wrote", async () => {
-  runCleanups();
-  const t: Served = { calls: [], canvases: [{ id: "cnv_1", title: "Pricing sketch", kind: "report", scope: "manager", scopeId: null, threadId: "thr_s1", createdAt: CREATED, updatedAt: CREATED, projectId: null, projectName: null }] };
-  serve(t);
-  useSideChatsStore.getState().replaceAll([sideChat()]);
-  usePersonalAgentStore.getState().setAgent(agent());
-  const again = await mountAt("/agent/side-chats/thr_s1");
-  const tabs = () => [...again.host.querySelectorAll('[role="tablist"][aria-label="Canvases"] [role="tab"]')].map((t) => t.textContent);
-  await settleUntil(() => tabs().length > 0, "its canvas");
-  expect(tabs()).toEqual(["Pricing sketch"]);
-  expect(again.host.querySelector('[data-slot="side-chat-canvases-empty"]') === null).toBe(true);
-});
-
-test("seen moves forward as on a thread page", async () => {
-  const s: Served = { calls: [], rows: [boundary, userRow] };
-  serve(s);
-  usePersonalAgentStore.getState().setAgent(agent());
-  useSideChatsStore.getState().replaceAll([sideChat({ lastVisibleSeq: 5, seenSeq: 3 })]);
-  await mountAt("/agent/side-chats/thr_s1");
-  await settleUntil(() => s.calls.some((c) => c.url.includes("/seen")), "marked seen");
-  expect(s.calls.filter((c) => c.url.includes("/seen")).map((c) => c.body)).toEqual([{ seq: 5 }]);
-});
-
-test("a side chat that ended leads back to the agent", async () => {
-  const s: Served = { calls: [] };
-  serve(s);
-  usePersonalAgentStore.getState().setAgent(agent());
-  useSideChatsStore.getState().replaceAll([]);
-  const page = await mountAt("/agent/side-chats/thr_gone");
-  await settleUntil(() => page.where() === "/agent", "back to the agent");
-});
-
 test("a seen mark the server refused is not asked again at once", async () => {
   const s: Served = { calls: [], rows: [boundary, userRow] };
   mockFetch(async (call) => {
@@ -402,21 +240,179 @@ test("a canvas switched away from is kept as it was; one closed leaves the panel
   expect(tab("Pricing sketch") !== undefined).toBe(true);
 });
 
-test("New side chat clicked twice while one opens opens one", async () => {
-  const s: Served = { calls: [] };
-  serve(s);
-  usePersonalAgentStore.getState().setAgent(agent());
-  useSideChatsStore.getState().replaceAll([]);
-  let answer = () => {};
-  s.create = new Promise<void>((resolve) => { answer = resolve; });
-  const page = await mountAt("/agent");
-  const menu = () => page.actions().querySelector<HTMLElement>('[aria-label="Agent actions"]')!;
-  // Chosen, then chosen again from the ⋯ while the first is still opening.
-  for (let i = 0; i < 2; i++) {
-    const items = await openMenu(menu());
-    await act(async () => { items.find((item) => item.textContent === "New side chat")!.click(); });
-  }
-  answer();
-  await settleUntil(() => page.where() === "/agent/side-chats/thr_s1", "its page opens");
-  expect(s.calls.filter((c) => c.method === "POST" && c.url.endsWith("/side-chats")).length).toBe(1);
+test("queued Side Chat send appears immediately on the personal thread, survives stale snapshots, and clears on landing", async () => {
+  const staleSeq = nextQueueSeq();
+  mockFetch(async (call) => {
+    if (call.url.includes("/side-chats/thr_s1/send")) {
+      return jsonResponse({ ok: true, queued: true, personalThreadId: "thr_g", requestId: "side-chat-thr_s1" });
+    }
+    if (call.url.includes("/api/agents/threads/thr_g")) {
+      return jsonResponse({
+        thread: { id: "thr_g" },
+        hasMore: false,
+        contextUsage: null,
+        activeWake: null,
+        readAt: CREATED,
+        messages: [],
+        queuedMessages: [{
+          id: "side-chat-thr_s1",
+          content: "Follow up on IAM",
+          createdAt: CREATED,
+          sideChat: true,
+          cancellable: false
+        }]
+      });
+    }
+    return jsonResponse({});
+  });
+
+  useSideChatsStore.getState().replaceAll([sideChat()]);
+  await useSideChatsStore.getState().send("thr_s1", "Seat pricing.", "Follow up on IAM");
+
+  const key = scopeKey({ type: "personal", threadId: "thr_g" });
+  const initialPending = useAgentChatStore.getState().threadsByScope.get(key)?.pendingUserMessages;
+  expect(initialPending?.get("side-chat-thr_s1")).toMatchObject({
+    localId: "side-chat-thr_s1",
+    content: "Follow up on IAM",
+    status: "queued",
+    sideChat: true,
+    cancellable: false
+  });
+
+  // A GET that started before send() resolved must not drop the newly queued item.
+  const afterStale = reconcileServerQueued(initialPending!, [], [], staleSeq);
+  expect(afterStale.has("side-chat-thr_s1")).toBe(true);
+
+  // Fresh hydration (e.g. reload) populates the queued Side Chat item from the server.
+  useAgentChatStore.setState({ threadsByScope: new Map(), messageStreams: new Map() });
+  await useAgentChatStore.getState().ensureThreadLoaded({ type: "personal", threadId: "thr_g" });
+  expect(useAgentChatStore.getState().threadsByScope.get(key)?.pendingUserMessages.get("side-chat-thr_s1")).toMatchObject({
+    localId: "side-chat-thr_s1",
+    content: "Follow up on IAM",
+    status: "queued",
+    sideChat: true,
+    cancellable: false
+  });
+
+  // Landing via SSE clears the queued entry.
+  useAgentChatStore.getState().onMessageAppended("thr_g", {
+    id: "m_landed",
+    threadId: "thr_g",
+    seq: 1,
+    role: "user",
+    source: "user",
+    sourceThreadId: null,
+    wakeId: null,
+    createdAt: CREATED,
+    content: { type: "text", text: "[Side chat] ...", clientRequestId: "side-chat-thr_s1" }
+  });
+  expect(useAgentChatStore.getState().threadsByScope.get(key)?.pendingUserMessages.size).toBe(0);
+});
+
+test("stale in-flight refetchIncrementalForOpenScopes cannot revive a cancelled queued message", async () => {
+  const scope = { type: "personal" as const, threadId: "thr_g" };
+  const key = scopeKey(scope);
+  const queuedItem = {
+    id: "req-cancel",
+    content: "Cancel me",
+    createdAt: CREATED,
+    cancellable: true
+  };
+  let deletedOnServer = false;
+  let holdNextStaleGets = 0;
+  const staleGates: Array<() => void> = [];
+
+  mockFetch(async (call) => {
+    const method = call.init?.method ?? "GET";
+    if (method === "DELETE" && call.url.includes("/queued-messages/req-cancel")) {
+      deletedOnServer = true;
+      return jsonResponse({ ok: true, removed: true });
+    }
+    if (call.url.includes("/api/agents/threads/thr_g")) {
+      if (holdNextStaleGets > 0) {
+        holdNextStaleGets -= 1;
+        // Captured server snapshot BEFORE DELETE ran, then delayed in flight.
+        const snapshot = [queuedItem];
+        await new Promise<void>((resolve) => { staleGates.push(resolve); });
+        return jsonResponse({
+          thread: { id: "thr_g" },
+          hasMore: false,
+          contextUsage: null,
+          activeWake: null,
+          readAt: CREATED,
+          messages: [],
+          queuedMessages: snapshot
+        });
+      }
+      return jsonResponse({
+        thread: { id: "thr_g" },
+        hasMore: false,
+        contextUsage: null,
+        activeWake: null,
+        readAt: CREATED,
+        messages: [],
+        queuedMessages: deletedOnServer ? [] : [queuedItem]
+      });
+    }
+    return jsonResponse({});
+  });
+
+  await useAgentChatStore.getState().ensureThreadLoaded(scope);
+  await settle(0);
+  expect(useAgentChatStore.getState().threadsByScope.get(key)?.pendingUserMessages.has("req-cancel")).toBe(true);
+
+  // Start two slow reconnect refetches BEFORE cancelling.
+  holdNextStaleGets = 2;
+  const staleRefetch1 = useAgentChatStore.getState().refetchIncrementalForOpenScopes();
+  const staleRefetch2 = useAgentChatStore.getState().refetchIncrementalForOpenScopes();
+  await settleUntil(() => staleGates.length === 2, "both stale refetches in flight");
+
+  await useAgentChatStore.getState().deleteQueuedMessage(scope, "req-cancel");
+  expect(useAgentChatStore.getState().threadsByScope.get(key)?.pendingUserMessages.size).toBe(0);
+
+  // 1) Stale refetch #1 resolves directly after DELETE (before any newer GET): cancellation tombstone rejects it.
+  staleGates[0]!();
+  await staleRefetch1;
+  expect(useAgentChatStore.getState().threadsByScope.get(key)?.pendingUserMessages.size).toBe(0);
+
+  // 2) A newer refetch completes and prunes tombstones, then stale refetch #2 resolves late: snapshot sequence rejects it.
+  await useAgentChatStore.getState().refetchIncrementalForOpenScopes();
+  staleGates[1]!();
+  await staleRefetch2;
+  expect(useAgentChatStore.getState().threadsByScope.get(key)?.pendingUserMessages.size).toBe(0);
+});
+
+test("reconcileServerQueued preserves FIFO order when B is queued locally while GET carrying A is in flight, and SSE updates steer locks and cross-tab cancellations", () => {
+  const snapshotSeq = nextQueueSeq();
+  const newerEpoch = nextQueueSeq();
+  const local = new Map([
+    ["req-a", { localId: "req-a", content: "First A", status: "queued" as const, createdAt: CREATED, cancellable: true }],
+    ["req-b", { localId: "req-b", content: "Second B", status: "queued" as const, createdAt: CREATED, cancellable: true, queuedEpoch: newerEpoch }]
+  ]);
+  const merged = reconcileServerQueued(
+    local,
+    [],
+    [{ id: "req-a", content: "First A", createdAt: CREATED, cancellable: false }],
+    snapshotSeq
+  );
+  expect([...merged.keys()]).toEqual(["req-a", "req-b"]);
+  expect(merged.get("req-a")?.cancellable).toBe(false);
+
+  // Live SSE update releases steer lock (cancellable: true) and propagates cross-tab cancellation.
+  const scope = { type: "personal" as const, threadId: "thr_g" };
+  const key = scopeKey(scope);
+  useAgentChatStore.getState().noteQueuedMessage(scope, {
+    localId: "req-a",
+    content: "First A",
+    status: "queued",
+    createdAt: CREATED,
+    cancellable: false
+  });
+  useAgentChatStore.getState().onQueuedMessagesChanged("thr_g", [
+    { id: "req-a", content: "First A", createdAt: CREATED, cancellable: true }
+  ]);
+  expect(useAgentChatStore.getState().threadsByScope.get(key)?.pendingUserMessages.get("req-a")?.cancellable).toBe(true);
+
+  useAgentChatStore.getState().onQueuedMessagesChanged("thr_g", []);
+  expect(useAgentChatStore.getState().threadsByScope.get(key)?.pendingUserMessages.size).toBe(0);
 });

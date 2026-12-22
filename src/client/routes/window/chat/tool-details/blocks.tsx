@@ -48,7 +48,7 @@ export function DetailSection({ label, tone = "chrome", copyText, actions, slot,
  *  scroller's fade is a mask, and on the box it faded the box's own edge. */
 export function CodeBlock({ text }: { text: string }) {
   return (
-    <div className="max-w-full rounded-sm bg-code-bg text-foreground">
+    <div className="max-w-full rounded-sm border border-border-soft bg-code-bg text-foreground">
       <pre className="scroll-x-quiet whitespace-pre p-2 font-mono text-2xs">{text}</pre>
     </div>
   );
@@ -56,7 +56,7 @@ export function CodeBlock({ text }: { text: string }) {
 
 /** A sentence someone wrote, wrapped like one. */
 export function ProseBlock({ text }: { text: string }) {
-  return <div className="rounded-sm bg-code-bg p-2 text-xs text-foreground">{text}</div>;
+  return <div className="rounded-sm border border-border-soft bg-code-bg p-2 text-xs text-foreground">{text}</div>;
 }
 
 /** Writing a model passed as an argument — a summary, a note, a message — in
@@ -64,7 +64,7 @@ export function ProseBlock({ text }: { text: string }) {
  *  and the chat renders its own text the same way. */
 export function MarkdownBlock({ text, fromWeb = false }: { text: string; fromWeb?: boolean }) {
   return (
-    <div data-slot="tool-markdown" className="rounded-sm bg-code-bg p-2 text-foreground">
+    <div data-slot="tool-markdown" className="rounded-sm border border-border-soft bg-code-bg p-2 text-foreground">
       <MarkdownView text={text} small fromWeb={fromWeb} />
     </div>
   );
@@ -118,7 +118,7 @@ export function OutputBlock({ label, text, tone = "plain", layout }: {
         data-slot="tool-output"
         className={cn(
           "max-w-full rounded-sm text-2xs",
-          tone === "red" ? "bg-destructive/10 text-destructive" : "bg-code-bg text-foreground",
+          tone === "red" ? "bg-destructive/10 text-destructive" : "border border-border-soft bg-code-bg text-foreground",
           cap.boxClass
         )}
       >
@@ -137,7 +137,7 @@ export function PathLine({ path, note }: { path: string; note?: string }) {
   const folder = cut >= 0 ? path.slice(0, cut + 1) : "";
   const name = cut >= 0 ? path.slice(cut + 1) : path;
   return (
-    <div data-slot="tool-path" className="rounded-sm bg-code-bg p-2 font-mono text-2xs [overflow-wrap:anywhere]">
+    <div data-slot="tool-path" className="rounded-sm border border-border-soft bg-code-bg p-2 font-mono text-2xs [overflow-wrap:anywhere]">
       <span className="text-faint">
         <SlashBreaks text={folder} />
       </span>
@@ -158,7 +158,7 @@ const DIFF_SIGN = { " ": " ", "-": "−", "+": "+" } as const;
  *  scrolls sideways as a whole (inside the box, as CodeBlock's does). */
 export function DiffBlock({ lines }: { lines: DiffLine[] }) {
   return (
-    <div data-slot="tool-diff" className="max-w-full rounded-sm bg-code-bg py-1.5 font-mono text-2xs">
+    <div data-slot="tool-diff" className="max-w-full rounded-sm border border-border-soft bg-code-bg py-1.5 font-mono text-2xs">
       <div className="scroll-x-quiet">
       <div className="inline-flex min-w-full flex-col">
         {lines.map((line, index) => (
@@ -180,7 +180,7 @@ export function LineCounts({ changes, variant, className }: { changes: LineChang
   if (!changes) return null;
   if (variant === "pill") {
     return (
-      <span data-slot="line-counts" data-variant="pill" className="flex shrink-0 overflow-hidden whitespace-nowrap rounded-sm font-mono text-2xs">
+      <span data-slot="line-counts" data-variant="pill" className="flex shrink-0 overflow-hidden whitespace-nowrap rounded-xs font-mono text-2xs">
         <span className="bg-diff-add-fg/15 px-1.5 text-diff-add-fg">+{changes.added}</span>
         <span className="bg-diff-del-fg/15 px-1.5 text-diff-del-fg">−{changes.removed}</span>
       </span>

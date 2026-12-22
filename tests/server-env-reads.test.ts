@@ -10,9 +10,12 @@ import { sourceFiles } from "./helpers/source-files.js";
 const ALLOWED: Array<[use: string, why: string]> = [
   ["server.ts: reads MANDATE_DATA_DIR", "--data-dir says where config.json is"],
   ["platform/fs/data-dir.ts: reads MANDATE_DATA_DIR", "where config.json is"],
+  ["platform/os/external-opener.ts: reads DISPLAY", "detects whether a Linux X11 desktop session is available before spawning xdg-open"],
+  ["platform/os/external-opener.ts: reads WAYLAND_DISPLAY", "detects whether a Linux Wayland desktop session is available before spawning xdg-open"],
   ["platform/process/shell-snapshot.ts: reads SHELL", "the user's login shell, the system's, not a setting"],
   ["platform/process/shell-snapshot.ts: passes it whole", "a child's environment"],
   ["modules/acp/acp-protocol.ts: passes it whole", "a spawned ACP CLI child's environment"],
+  ["modules/acp/acp-client-manager.ts: passes it whole", "the spawned Droid CLI's environment, to find the session settings file it writes"],
   ["modules/acp/mcp-bridge.ts: reads MANDATE_MCP_TOKEN", "ephemeral per-session bearer token passed to the internal mcp-bridge child"]
 ];
 const SERVER = path.join(import.meta.dir, "..", "src", "server");

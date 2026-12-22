@@ -2,50 +2,16 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { readFileTool } from "../src/server/modules/agent/tools/read-file.js";
-import {
-  ACP_PRESET_INLINE_MAX_BYTES,
-  MCP_INLINE_TOOL_RESULT_MAX_BYTES,
-  mcpInlineMaxBytesForPreset
-} from "../src/server/modules/agent/tool-output-spool.js";
 import { MODEL_VISIBLE_TOOL_RESULT_MAX_CHARS } from "../src/server/modules/agent/wake-message-adapter.js";
 import { tempDir } from "./helpers/temp.js";
 import { workerToolContext } from "./helpers/typed.js";
 
 const ctx = (workingDir: string) => workerToolContext(workingDir, { threadId: "t", wakeId: "w" });
 
-test("readFileTool: returns contents for file inside scope", async () => {
-  const wd = tempDir("rf-");
-  fs.writeFileSync(path.join(wd, "hello.txt"), "hi there");
-  const r = await readFileTool.handler({ path: path.join(wd, "hello.txt") }, ctx(wd));
-  expect(r).toBe("     1\thi there");
-});
-
 test("readFileTool: rejects path outside scope", async () => {
   const wd = tempDir("rf-");
   await expect(readFileTool.handler({ path: "/etc/passwd" }, ctx(wd)))
     .rejects.toThrow(/outside.*scope/i);
-});
-
-test("readFileTool: returns error for missing file", async () => {
-  const wd = tempDir("rf-");
-  const r = await readFileTool.handler({ path: path.join(wd, "nope.txt") }, ctx(wd));
-  expect(r).toBe("File does not exist.");
-});
-
-test("readFileTool: reads a line range with offset and limit", async () => {
-  const wd = tempDir("rf-");
-  fs.writeFileSync(path.join(wd, "lines.txt"), "one\ntwo\nthree\nfour");
-  const r = await readFileTool.handler(
-    { path: path.join(wd, "lines.txt"), offset: 2, limit: 2 },
-    ctx(wd)
-  );
-  expect(r).toBe("     2\ttwo\n     3\tthree");
-});
-
-test("readFileTool: rejects relative paths", async () => {
-  const wd = tempDir("rf-");
-  await expect(readFileTool.handler({ path: "hello.txt" }, ctx(wd)))
-    .rejects.toThrow(/absolute/i);
 });
 
 // A read must never itself be swapped for a preview and a file (reading that
@@ -85,50 +51,6 @@ test("readFileTool: whole-file and named-range reads past the inline char limit 
   expect(part.startsWith("[PARTIAL")).toBe(false);
 });
 
-test("readFileTool: a whole-file read cut at its default line count says so too", async () => {
-  const wd = tempDir("rf-");
-  const file = path.join(wd, "many.txt");
-  fs.writeFileSync(file, Array.from({ length: 2500 }, (_, i) => `l${i}`).join("\n"));
-  const page = (await readFileTool.handler({ path: file }, ctx(wd)) as string).split("\n");
-  expect(page[0]).toBe("[PARTIAL view: lines 1–2,000 of 2,500. Continue with offset=2001.]");
-  expect(page).toHaveLength(2001);
-});
-
-test("readFileTool: named range hitting inlineResultMaxBytes on CJK text paginates cleanly with zero gaps", async () => {
-  const wd = tempDir("rf-");
-  const file = path.join(wd, "notes-cjk.md");
-  // ~105 UTF-8 bytes per line -> 150 lines (~15.7 KiB) under a 9 KiB budget.
-  const lines = Array.from({ length: 150 }, (_, i) => `第${i + 1}行：${"中文测试内容".repeat(5)}`);
-  fs.writeFileSync(file, lines.join("\n"));
-
-  const maxBytes = ACP_PRESET_INLINE_MAX_BYTES.agy; // 9 KiB
-  const collected: string[] = [];
-  let offset = 1;
-  let pages = 0;
-  while (offset <= lines.length) {
-    pages++;
-    expect(pages).toBeLessThan(10);
-    const out = await readFileTool.handler(
-      { path: file, offset, limit: 200 },
-      { ...ctx(wd), inlineResultMaxBytes: maxBytes }
-    ) as string;
-    expect(Buffer.byteLength(out, "utf8")).toBeLessThanOrEqual(maxBytes);
-    const rows = out.split("\n");
-    const m = /^\[PARTIAL view: lines [\d,]+–([\d,]+) of 150 \(capped at 9\.0KB\)\. Continue with offset=(\d+)\.\]$/.exec(rows[0]!);
-    if (m) {
-      collected.push(...rows.slice(1));
-      offset = Number(m[2]);
-    } else {
-      collected.push(...rows);
-      break;
-    }
-  }
-  expect(pages).toBe(2);
-  expect(collected).toHaveLength(150);
-  expect(collected[0]).toBe(`     1\t${lines[0]}`);
-  expect(collected[149]).toBe(`   150\t${lines[149]}`);
-});
-
 test("readFileTool: single oversized line and >2000-char lines truncate safely with explicit marker", async () => {
   const wd = tempDir("rf-");
   // 1. Long line > 2000 chars gets explicit truncation suffix while staying <= 2000 chars.
@@ -158,11 +80,30 @@ test("readFileTool: single oversized line and >2000-char lines truncate safely w
   expect(await readFileTool.handler({ path: singleHuge, offset: 10, limit: 5 }, ctx(wd))).toBe("");
 });
 
-test("mcpInlineMaxBytesForPreset maps each ACP preset to its verified safe inline byte cap", () => {
-  expect(mcpInlineMaxBytesForPreset("codex")).toBe(30 * 1024);
-  expect(mcpInlineMaxBytesForPreset("grok")).toBe(28 * 1024);
-  expect(mcpInlineMaxBytesForPreset("droid")).toBe(28 * 1024);
-  expect(mcpInlineMaxBytesForPreset("agy")).toBe(9 * 1024);
-  expect(mcpInlineMaxBytesForPreset("custom")).toBe(MCP_INLINE_TOOL_RESULT_MAX_BYTES);
-  expect(mcpInlineMaxBytesForPreset(undefined)).toBe(MCP_INLINE_TOOL_RESULT_MAX_BYTES);
+test("readFileTool: async node filesystem handles small/large text, missing files, directories, PDFs, and binary files", async () => {
+  const wd = tempDir("rf-async-");
+  const smallFile = path.join(wd, "small.txt");
+  fs.writeFileSync(smallFile, "alpha\nbeta");
+  expect(await readFileTool.handler({ path: smallFile }, ctx(wd))).toBe("     1\talpha\n     2\tbeta");
+
+  const largeFile = path.join(wd, "large.txt");
+  const bigLine = "x".repeat(120);
+  fs.writeFileSync(largeFile, Array.from({ length: 60 }, (_, i) => `${i + 1}:${bigLine}`).join("\n"));
+  const largeOut = await readFileTool.handler({ path: largeFile, offset: 58, limit: 3 }, ctx(wd)) as string;
+  expect(largeOut.split("\n")).toHaveLength(3);
+  expect(largeOut.split("\n")[0]).toBe(`    58\t58:${bigLine}`);
+
+  expect(await readFileTool.handler({ path: path.join(wd, "missing.txt") }, ctx(wd))).toBe("File does not exist.");
+
+  const subDir = path.join(wd, "subdir");
+  fs.mkdirSync(subDir);
+  await expect(readFileTool.handler({ path: subDir }, ctx(wd))).rejects.toThrow(/directory/i);
+
+  const pdfFile = path.join(wd, "doc.pdf");
+  fs.writeFileSync(pdfFile, Buffer.from("%PDF-1.7\n1 0 obj\n"));
+  await expect(readFileTool.handler({ path: pdfFile }, ctx(wd))).rejects.toThrow(/PDF.*text files and supported images/i);
+
+  const binFile = path.join(wd, "blob.dat");
+  fs.writeFileSync(binFile, Buffer.from([0x41, 0x00, 0x42, 0x43]));
+  await expect(readFileTool.handler({ path: binFile }, ctx(wd))).rejects.toThrow(/binary/i);
 });

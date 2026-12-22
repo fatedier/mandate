@@ -19,6 +19,8 @@ import {
 } from "../../platform/naming/names.js";
 import {
   type TmuxClient,
+  TmuxNotInstalledError,
+  probeTmux,
   tmuxKillSession,
   tmuxListSessions
 } from "../../platform/tmux/tmux.js";
@@ -60,16 +62,17 @@ export class ProjectService {
     workingDir: string;
   }): Promise<CreateProjectResult> {
     const name = input.name.trim();
-    const rawWorkingDir = input.workingDir.trim();
-
     if (!name) return { ok: false, status: 400, error: "name is required" };
-    if (!rawWorkingDir) return { ok: false, status: 400, error: "workingDir is required" };
-    const workingDir = expandLeadingTilde(rawWorkingDir, this.deps.homeDir);
 
-    const dir = ensureWorkingDir(workingDir);
+    const dir = validateWorkingDir(input.workingDir, this.deps.homeDir);
     if (!dir.ok) return dir;
+    const { workingDir } = dir;
 
     const tmuxClient = this.deps.tmuxClient;
+    const tmuxProbe = await probeTmux(tmuxClient);
+    if (tmuxProbe.notInstalled) {
+      return { ok: false, status: 503, error: new TmuxNotInstalledError().message };
+    }
     const { isGit, gitRemote } = await gitDetectRepository(workingDir, this.gitClient());
     const sessions = await tmuxListSessions(tmuxClient);
 
@@ -103,19 +106,21 @@ export class ProjectService {
     }
 
     // In the project's turn: a worker made in it at once rebuilds the same
-    // session, and one queued behind a failed session finds the project
-    // archived, not active.
+    // session, and one queued behind a failed session finds the project gone.
     const failure = await projectWork.run(id, async (): Promise<{ error: unknown } | null> => {
       try {
         await reconcileProject(this.deps.projects.getById(id)!, [], tmuxReconcileAdapter(tmuxClient));
         return null;
       } catch (error: unknown) {
-        this.deps.projects.archive(id);
+        this.deps.projects.delete(id);
         return { error };
       }
     });
     if (failure) {
       if (failure.error instanceof CommandDidNotAnswerError) throw failure.error;
+      if (failure.error instanceof TmuxNotInstalledError) {
+        return { ok: false, status: 503, error: failure.error.message };
+      }
       return {
         ok: false,
         status: 500,
@@ -142,15 +147,10 @@ export class ProjectService {
   private async changeWorkingDirAlone(input: { id: string; workingDir: string }): Promise<ChangeWorkingDirResult> {
     const project = this.deps.projects.getById(input.id);
     if (!project || project.archivedAt) return { ok: false, status: 404, error: "project not found" };
-    const raw = input.workingDir.trim();
-    if (!raw) return { ok: false, status: 400, error: "workingDir is required" };
-    const expanded = expandLeadingTilde(raw, this.deps.homeDir);
-    if (!path.isAbsolute(expanded)) return { ok: false, status: 400, error: "Give the directory as an absolute path." };
-    const workingDir = withoutTrailingSlash(expanded);
+    const dir = validateWorkingDir(input.workingDir, this.deps.homeDir);
+    if (!dir.ok) return dir;
+    const { workingDir } = dir;
     if (workingDir === withoutTrailingSlash(project.workingDir)) return { ok: true, project, from: project.workingDir, changed: false };
-    const kind = statKind(workingDir);
-    if (kind === "missing") return { ok: false, status: 400, error: "That directory does not exist." };
-    if (kind === "file") return { ok: false, status: 400, error: "That is a file, not a directory." };
 
     const git = this.gitClient();
     const { isGit, gitRemote } = await gitDetectRepository(workingDir, git);
@@ -241,22 +241,21 @@ export class ProjectService {
 
 }
 
-/** A new project's working directory: made when missing; refused when it
- *  cannot be made or is a file. */
-function ensureWorkingDir(dir: string): { ok: true } | { ok: false; status: 400; error: string } {
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(dir);
-  } catch {
-    try {
-      fs.mkdirSync(dir, { recursive: true });
-      stat = fs.statSync(dir);
-    } catch (err: unknown) {
-      return { ok: false, status: 400, error: `workingDir could not be created: ${errorMessage(err)}` };
-    }
-  }
-  if (!stat.isDirectory()) return { ok: false, status: 400, error: "workingDir is not a directory" };
-  return { ok: true };
+/** Validates a project working directory: must be an existing absolute
+ *  directory (after `~` expansion), never auto-created on typos. */
+function validateWorkingDir(
+  raw: string,
+  homeDir?: string
+): { ok: true; workingDir: string } | { ok: false; status: 400; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, status: 400, error: "workingDir is required" };
+  const expanded = expandLeadingTilde(trimmed, homeDir);
+  if (!path.isAbsolute(expanded)) return { ok: false, status: 400, error: "Give the directory as an absolute path." };
+  const workingDir = withoutTrailingSlash(expanded);
+  const kind = statKind(workingDir);
+  if (kind === "missing") return { ok: false, status: 400, error: "That directory does not exist." };
+  if (kind === "file") return { ok: false, status: 400, error: "That is a file, not a directory." };
+  return { ok: true, workingDir };
 }
 
 /** Expands a leading `~` or `~/` against the server's home directory so users

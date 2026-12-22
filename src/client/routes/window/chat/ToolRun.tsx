@@ -1,14 +1,14 @@
-import { memo, useContext, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
   AlarmClock,
   Bell,
+  Bookmark,
   BookOpen,
   Brain,
   CalendarClock,
   CalendarDays,
   ChevronLeft,
   ChevronRight,
-  ChevronUp,
   CircleAlert,
   CircleDashed,
   CircleDot,
@@ -22,9 +22,11 @@ import {
   Loader2,
   MessageSquareText,
   Pencil,
+  Plug,
   Presentation,
   Radar,
   Search,
+  Settings,
   SquareTerminal,
   StickyNote,
   Terminal,
@@ -34,11 +36,79 @@ import {
 } from "lucide-react";
 import { BottomSheet, BottomSheetClose, BottomSheetTitle } from "@/components/ui/bottom-sheet";
 import { Fold } from "@/components/Fold";
+import { LazyBoundary } from "@/components/LazyBoundary";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useSecondClock } from "@/hooks/useSecondClock";
 import { formatDateTimeTitle, formatDurationAttribute, formatElapsedClock } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { ToolCallDetails } from "./ToolCallDetails";
+import { ToolCallDetailsRendererContext } from "./tool-call-details-context";
+
+/** Fires when a lazy subtree inside <Suspense> finishes resolving and commits,
+ *  and again on unmount so callers can distinguish a synchronous cached mount
+ *  from a delayed chunk arrival. */
+function LazyRevealTrigger({ onMount, onUnmount }: { onMount: () => void; onUnmount?: () => void }) {
+  const onMountRef = useRef(onMount);
+  const onUnmountRef = useRef(onUnmount);
+  useLayoutEffect(() => {
+    onMountRef.current = onMount;
+    onUnmountRef.current = onUnmount;
+  });
+  useLayoutEffect(() => {
+    onMountRef.current();
+    return () => { onUnmountRef.current?.(); };
+  }, []);
+  return null;
+}
+
+/** Watches for user scroll/pointer/keyboard navigation while a lazy detail
+ *  chunk is loading so delayed content never yanks the reader back after they
+ *  moved away. */
+function watchForUserScrollCancel(
+  targets: readonly (EventTarget | null | undefined)[],
+  onCancel: () => void
+): () => void {
+  let active = true;
+  const cancel = () => {
+    if (!active) return;
+    active = false;
+    cleanup();
+    onCancel();
+  };
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (
+      event.key === "PageUp" ||
+      event.key === "PageDown" ||
+      event.key === "Home" ||
+      event.key === "End" ||
+      event.key === "ArrowUp" ||
+      event.key === "ArrowDown" ||
+      event.key === " "
+    ) {
+      cancel();
+    }
+  };
+  const unique = Array.from(new Set(targets.filter((target): target is EventTarget => Boolean(target))));
+  for (const target of unique) {
+    target.addEventListener("wheel", cancel, { passive: true });
+    target.addEventListener("pointerdown", cancel, { passive: true });
+    target.addEventListener("touchstart", cancel, { passive: true });
+  }
+  window.addEventListener("keydown", onKeyDown, { passive: true });
+  const cleanup = () => {
+    active = false;
+    for (const target of unique) {
+      target.removeEventListener("wheel", cancel);
+      target.removeEventListener("pointerdown", cancel);
+      target.removeEventListener("touchstart", cancel);
+    }
+    window.removeEventListener("keydown", onKeyDown);
+  };
+  return cleanup;
+}
+
+function findTranscriptScroller(el: HTMLElement | null): HTMLElement | null {
+  return el?.closest<HTMLElement>('[data-slot="transcript-column"]')?.parentElement ?? null;
+}
 import { imageSources, toolImageOf } from "./attachments";
 import { ImageTiles } from "./ImageTiles";
 import { LineCounts } from "./tool-details/blocks";
@@ -46,6 +116,12 @@ import { useNameLookup } from "./tool-details/names-context";
 import { toolKind, type ToolKind } from "./tool-kind";
 import { TaskChip } from "@/routes/task-board/TaskChip";
 import { RevealExpandedContext } from "./useTranscriptViewport";
+import {
+  createToolRunScrollCache,
+  ToolRunScrollCacheContext,
+  type SavedRunScroll,
+  type ToolRunScrollCache
+} from "./tool-run-scroll-context";
 import {
   bashExitNote,
   callNote,
@@ -55,7 +131,6 @@ import {
   rowElapsedMs,
   rowStatus,
   runFailedKey,
-  runFromKey,
   runOpenKey,
   slowDuration,
   type CallPhrase,
@@ -95,31 +170,54 @@ const KIND_ICON: Record<ToolKind, LucideIcon> = {
   notify: Bell,
   task: CircleDot,
   note: StickyNote,
+  bookmark: Bookmark,
   // As the sidebar's Calendar row draws it.
   calendar: CalendarDays,
   secret: KeyRound,
+  settings: Settings,
+  mcp: Plug,
   tool: Wrench
 };
 
 /** A call's mark in a list of calls: the kind of
  *  work, faint, when it succeeded (the usual case, so it carries no colour);
- *  red when it failed; a spinner while it runs. */
-function CallMark({ row, className }: { row: ToolRunRow; className?: string }) {
+ *  red when it failed; a spinner while it runs. With `node`, framed in a
+ *  subtle 20px timeline badge. */
+function CallMark({ row, className, node = false }: { row: ToolRunRow; className?: string; node?: boolean }) {
   const status = rowStatus(row);
   const kind = toolKind(row.call.toolName, row.call.args);
-  const size = cn("size-3.5 shrink-0", className);
+  const size = cn(node ? "size-3 shrink-0" : "size-3.5 shrink-0", className);
   const Kind = KIND_ICON[kind];
+  const glyph =
+    status === "running" ? (
+      <Loader2 aria-label="Running" className={cn(size, "animate-spin text-live")} />
+    ) : status === "error" ? (
+      <CircleAlert aria-label="Failed" className={cn(size, "text-destructive")} />
+    ) : status === "confirm" ? (
+      <CircleQuestionMark aria-label="Confirmation required" className={cn(size, "text-muted-foreground")} />
+    ) : status === "ok" ? (
+      <Kind aria-label="Completed" className={cn(size, "text-faint")} />
+    ) : (
+      <CircleDashed aria-label="No result" className={cn(size, "text-faint")} />
+    );
   return (
-    <span data-slot="call-status" data-status={status} data-kind={kind} className="flex shrink-0">
-      {status === "running" ? (
-        <Loader2 aria-label="Running" className={cn(size, "animate-spin text-muted-foreground")} />
-      ) : status === "error" ? (
-        <CircleAlert aria-label="Failed" className={cn(size, "text-destructive")} />
-      ) : status === "ok" ? (
-        <Kind aria-label="Completed" className={cn(size, "text-faint")} />
-      ) : (
-        <CircleDashed aria-label="No result" className={cn(size, "text-faint")} />
+    <span
+      data-slot="call-status"
+      data-status={status}
+      data-kind={kind}
+      className={cn(
+        "flex shrink-0 items-center justify-center",
+        node && "size-5 rounded-md border transition-colors",
+        node && (
+          status === "error"
+            ? "border-destructive/30 bg-destructive/10"
+            : status === "running"
+              ? "border-live/35 bg-live/10"
+              : "border-border-soft bg-muted/35 group-hover/call:border-border"
+        )
       )}
+    >
+      {glyph}
     </span>
   );
 }
@@ -128,7 +226,7 @@ function CallMark({ row, className }: { row: ToolRunRow; className?: string }) {
  *  against the row's wrapper, not the button, so it runs on past the call's
  *  details when they are open. */
 function CallConnector({ className }: { className: string }) {
-  return <span data-slot="call-connector" aria-hidden className={cn("pointer-events-none absolute w-px bg-faint/40", className)} />;
+  return <span data-slot="call-connector" aria-hidden className={cn("pointer-events-none absolute w-px bg-border-soft", className)} />;
 }
 
 /** The verb and what it acted on, a word-space apart whatever gap the row
@@ -149,7 +247,7 @@ function Phrase({ phrase, failed = false, inList = false }: { phrase: CallPhrase
             phrase.leadIsToolName && "font-mono text-2xs",
             // A failed call's verb turns red too, so it is found in a list by
             // more than the size of its icon.
-            failed ? "text-destructive" : inList && "text-foreground"
+            failed ? "font-medium text-destructive" : inList && "font-medium text-foreground"
           )}
         >
           {phrase.lead}
@@ -164,7 +262,7 @@ function Phrase({ phrase, failed = false, inList = false }: { phrase: CallPhrase
             // after the chip but ahead of the verb when metadata fills a narrow row.
             phrase.taskId && "max-w-20 shrink-[10] sm:max-w-28",
             phrase.detailIsCode && "font-mono text-2xs",
-            inList ? "text-faint" : phrase.detailIsCode && "text-foreground"
+            inList ? "text-muted-foreground" : phrase.detailIsCode && "text-foreground"
           )}
         >
           {phrase.detail}
@@ -257,46 +355,258 @@ function runMeta(summary: RunSummary): { failed: string } {
   return { failed: summary.failed > 0 ? `${summary.failed} failed` : "" };
 }
 
-/** A long run opens on its latest calls, in the order they ran, so what the
- *  agent did last sits next to what came after it; the earlier ones are a
- *  press away, this many more at a time. */
-const LATEST_SHOWN = 8;
-const EARLIER_STEP = 50;
-
-/** The call to mark a run open at, from `index` on: one with its answer, so
- *  it stays in the run (a call still on its way can turn out to have started
- *  a background task and leave the run for a line of its own, which would
- *  close the run under the reader); else the latest answered before it. */
-function markableFrom(rows: readonly ToolRunRow[], index: number): ToolRunRow {
-  const answered = rows.slice(index).find((row) => row.result) ?? rows.slice(0, index).findLast((row) => row.result);
-  return answered ?? rows[index]!;
+/** The call to hold a run's open mark on: the first call with its answer so
+ *  in-flight calls that later turn into background tasks and leave the run do
+ *  not close the run under the reader. */
+function markableCall(rows: readonly ToolRunRow[]): ToolRunRow {
+  return rows.find((row) => row.result) ?? rows[0]!;
 }
 
-/** Where an open run's list starts, from the call it was opened at (which
- *  stays where it is as calls come in, so what was shown stays shown): never
- *  later than its latest calls. Null when no call is the anchor. */
-function shownFrom(rows: readonly ToolRunRow[], isAnchor: (row: ToolRunRow) => boolean): number | null {
-  const anchored = rows.findIndex(isAnchor);
-  return anchored === -1 ? null : Math.min(anchored, Math.max(0, rows.length - LATEST_SHOWN));
+const MAX_SAVED_RUN_SCROLLS = 64;
+
+function rememberRunScroll(cache: ToolRunScrollCache, key: string, value: SavedRunScroll): void {
+  if (!cache.has(key) && cache.size >= MAX_SAVED_RUN_SCROLLS) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
 }
 
-/** The row over a long run's list: how many calls came before the ones
- *  shown, and how many of those failed; pressed, 50 more. */
-function EarlierCalls({ rows, onPress, className }: { rows: readonly ToolRunRow[]; onPress: () => void; className?: string }) {
-  const failed = rows.filter((row) => rowStatus(row) === "error").length;
+function captureVisibleCallAnchor(scroller: HTMLElement): { anchorCallId: string | null; anchorOffset: number } {
+  const scrollerRect = scroller.getBoundingClientRect();
+  if (scrollerRect.height <= 0) return { anchorCallId: null, anchorOffset: 0 };
+  const items = scroller.querySelectorAll<HTMLElement>("[data-call-id]");
+  for (const item of items) {
+    const r = item.getBoundingClientRect();
+    if (r.height > 0 && r.bottom > scrollerRect.top + 1) {
+      return { anchorCallId: item.dataset.callId ?? null, anchorOffset: r.top - scrollerRect.top };
+    }
+  }
+  return { anchorCallId: null, anchorOffset: 0 };
+}
+
+function findCallItemById(scroller: HTMLElement, callId: string): HTMLElement | null {
+  for (const item of scroller.querySelectorAll<HTMLElement>("[data-call-id]")) {
+    if (item.dataset.callId === callId) return item;
+  }
+  return null;
+}
+
+/** Bounded internal scroll container for an expanded multi-call run on desktop:
+ *  shows every call with smooth top/bottom scroll-fade edges, lands at the
+ *  bottom (latest calls) when opened or switched to all calls, follows newly
+ *  arriving live calls while pinned near the bottom (including after returning
+ *  from a hidden pane), restores call-relative reading position across
+ *  history-pagination remounts, and keeps its max height fixed so toggling
+ *  individual call details never jumps the outer transcript. */
+function ToolRunScrollList({
+  rows,
+  anchorKey,
+  modeKey,
+  scrollCache,
+  live,
+  open,
+  onToggle
+}: {
+  rows: readonly ToolRunRow[];
+  anchorKey: string;
+  modeKey: string;
+  scrollCache: ToolRunScrollCache;
+  live: boolean;
+  open: ReadonlySet<string>;
+  onToggle: (toolCallId: string, open: boolean) => void;
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const pinnedToBottomRef = useRef(true);
+  const pendingScrollToBottomRef = useRef(false);
+  const pendingRestoreRef = useRef<SavedRunScroll | null>(null);
+  const initialScrollRafRef = useRef(0);
+  const prevRowCountRef = useRef(rows.length);
+  const [fadeTop, setFadeTop] = useState(false);
+  const [fadeBottom, setFadeBottom] = useState(false);
+  const stateKey = `${anchorKey}:${modeKey}`;
+
+  const syncFades = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const top = el.scrollTop > 4;
+    const bottom = el.scrollHeight - el.scrollTop - el.clientHeight > 4;
+    setFadeTop((prev) => (prev === top ? prev : top));
+    setFadeBottom((prev) => (prev === bottom ? prev : bottom));
+  }, []);
+
+  const restoreSavedPosition = useCallback((saved: SavedRunScroll) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (el.clientHeight === 0) {
+      // Hidden (e.g. side pane maximized with display:none): defer until
+      // ResizeObserver sees a measurable box; still write scrollTop for
+      // non-layout test environments.
+      pendingRestoreRef.current = saved;
+      el.scrollTop = saved.scrollTop;
+      pinnedToBottomRef.current = false;
+      pendingScrollToBottomRef.current = false;
+      return;
+    }
+    pendingRestoreRef.current = null;
+    const scrollerRect = el.getBoundingClientRect();
+    const anchorEl = saved.anchorCallId && scrollerRect.height > 0
+      ? findCallItemById(el, saved.anchorCallId)
+      : null;
+    if (anchorEl) {
+      const r = anchorEl.getBoundingClientRect();
+      if (r.height > 0) {
+        el.scrollTop = Math.max(0, el.scrollTop + (r.top - scrollerRect.top) - saved.anchorOffset);
+      } else {
+        el.scrollTop = saved.scrollTop;
+      }
+    } else {
+      el.scrollTop = saved.scrollTop;
+    }
+    pinnedToBottomRef.current = false;
+    pendingScrollToBottomRef.current = false;
+    syncFades();
+  }, [syncFades]);
+
+  const scrollToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    pendingRestoreRef.current = null;
+    if (el.clientHeight === 0 && el.scrollHeight > 0) {
+      // Element is hidden (e.g. side pane maximized with display:none): defer
+      // bottom-follow until ResizeObserver sees a non-zero layout box again.
+      pendingScrollToBottomRef.current = true;
+      pinnedToBottomRef.current = true;
+      return;
+    }
+    if (el.clientHeight === 0) {
+      pendingScrollToBottomRef.current = true;
+    } else {
+      pendingScrollToBottomRef.current = false;
+    }
+    el.scrollTop = el.scrollHeight;
+    pinnedToBottomRef.current = true;
+    rememberRunScroll(scrollCache, stateKey, { scrollTop: el.scrollTop, pinnedToBottom: true, anchorCallId: null, anchorOffset: 0 });
+    syncFades();
+  }, [scrollCache, stateKey, syncFades]);
+
+  // On explicit open or mode switch (all <-> failed), land at the bottom so
+  // the latest tool calls are immediately visible. If the run was merely
+  // remounted while already open (e.g. older history prepended to its front),
+  // restore the reader's call-relative scroll position instead of jumping.
+  useLayoutEffect(() => {
+    const saved = scrollCache.get(stateKey);
+    if (saved && !saved.pinnedToBottom) {
+      restoreSavedPosition(saved);
+      initialScrollRafRef.current = requestAnimationFrame(() => {
+        initialScrollRafRef.current = 0;
+        if (!pinnedToBottomRef.current) restoreSavedPosition(saved);
+      });
+      return () => {
+        cancelAnimationFrame(initialScrollRafRef.current);
+        initialScrollRafRef.current = 0;
+      };
+    }
+    scrollToBottom();
+    initialScrollRafRef.current = requestAnimationFrame(() => {
+      initialScrollRafRef.current = 0;
+      if (pinnedToBottomRef.current) scrollToBottom();
+    });
+    return () => {
+      cancelAnimationFrame(initialScrollRafRef.current);
+      initialScrollRafRef.current = 0;
+    };
+  }, [scrollCache, stateKey, restoreSavedPosition, scrollToBottom]);
+
+  // Keep live runs pinned to the bottom as new calls stream in, unless the
+  // reader scrolled up to inspect earlier calls.
+  useLayoutEffect(() => {
+    const grew = rows.length > prevRowCountRef.current;
+    prevRowCountRef.current = rows.length;
+    if (grew && live && pinnedToBottomRef.current) {
+      scrollToBottom();
+    } else {
+      syncFades();
+    }
+  }, [rows.length, live, scrollToBottom, syncFades]);
+
+  // Keep fade gradients accurate when inner call details expand or collapse,
+  // and flush any deferred scroll restoration or bottom-follow once a hidden
+  // pane becomes visible again.
+  useEffect(() => {
+    const content = contentRef.current;
+    const scroller = scrollRef.current;
+    if (!content || !scroller || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (scroller.clientHeight > 0 && pendingRestoreRef.current) {
+        restoreSavedPosition(pendingRestoreRef.current);
+      } else if (scroller.clientHeight > 0 && pendingScrollToBottomRef.current && pinnedToBottomRef.current) {
+        scrollToBottom();
+      } else {
+        syncFades();
+      }
+    });
+    observer.observe(content);
+    observer.observe(scroller);
+    return () => observer.disconnect();
+  }, [restoreSavedPosition, scrollToBottom, syncFades]);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el || el.clientHeight === 0) return;
+    pendingRestoreRef.current = null;
+    const pinned = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+    pinnedToBottomRef.current = pinned;
+    if (!pinned) pendingScrollToBottomRef.current = false;
+    const anchor = pinned ? { anchorCallId: null, anchorOffset: 0 } : captureVisibleCallAnchor(el);
+    rememberRunScroll(scrollCache, stateKey, { scrollTop: el.scrollTop, pinnedToBottom: pinned, ...anchor });
+    if (!pinned && initialScrollRafRef.current) {
+      cancelAnimationFrame(initialScrollRafRef.current);
+      initialScrollRafRef.current = 0;
+    }
+    syncFades();
+  };
+
   return (
-    <button
-      type="button"
-      data-slot="tool-run-earlier"
-      onClick={onPress}
-      className={cn("flex w-fit max-w-full items-center gap-2 self-start rounded-sm bg-sel px-2 text-left text-xs text-muted-foreground transition-colors hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/60", className)}
+    <div
+      data-slot="tool-run-scroll-wrap"
+      data-fade-top={fadeTop || undefined}
+      data-fade-bottom={fadeBottom || undefined}
+      className="relative"
     >
-      <ChevronUp aria-hidden className="size-3.5 shrink-0" />
-      <span className="min-w-0 truncate">
-        <span className="text-foreground">{rows.length} earlier {rows.length === 1 ? "call" : "calls"}</span>
-        {failed > 0 && <span className="text-destructive">{` · ${failed} failed`}</span>}
-      </span>
-    </button>
+      <div
+        aria-hidden
+        className={cn(
+          "pointer-events-none absolute inset-x-0 top-0 z-10 h-6 bg-gradient-to-b from-panel via-panel/80 to-transparent transition-opacity duration-150",
+          fadeTop ? "opacity-100" : "opacity-0"
+        )}
+      />
+      <div
+        ref={scrollRef}
+        data-slot="tool-run-scroll"
+        onScroll={handleScroll}
+        className="max-h-[clamp(120px,calc(100dvh-260px),340px)] overflow-y-auto px-1.5 py-1.5"
+      >
+        <div ref={contentRef}>
+          <ToolCallRows
+            rows={rows}
+            open={open}
+            onToggle={onToggle}
+            className="ml-0"
+            containedScroll
+            scrollContainerRef={scrollRef}
+          />
+        </div>
+      </div>
+      <div
+        aria-hidden
+        className={cn(
+          "pointer-events-none absolute inset-x-0 bottom-0 z-10 h-6 bg-gradient-to-t from-panel via-panel/80 to-transparent transition-opacity duration-150",
+          fadeBottom ? "opacity-100" : "opacity-0"
+        )}
+      />
+    </div>
   );
 }
 
@@ -316,33 +626,62 @@ interface ToolRunProps {
 function ToolRunImpl({ rows, live = false, expandedIds, onExpandedChange }: ToolRunProps) {
   const isMobile = useIsMobile();
   const names = useNameLookup();
+  const renderToolCallDetails = useContext(ToolCallDetailsRendererContext);
   const revealExpanded = useContext(RevealExpandedContext);
+  const contextScrollCache = useContext(ToolRunScrollCacheContext);
+  const [localScrollCache] = useState(createToolRunScrollCache);
+  const scrollCache = contextScrollCache ?? localScrollCache;
   const runRef = useRef<HTMLDivElement>(null);
   const [localExpanded, setLocalExpanded] = useState<Set<string>>(() => new Set());
   const [sheetOpen, setSheetOpen] = useState(false);
   // The phone's sheet, opened by the red count: only the failed calls. (In
   // place, the marks say it: runFailedKey.)
   const [sheetFailedOnly, setSheetFailedOnly] = useState(false);
-  // Where the phone's sheet lists from, by position: a call still on its way
-  // there can leave the run (a background task), and the list keeps its
-  // place, as new calls come in under it.
-  const [sheetFrom, setSheetFrom] = useState(0);
   const open = expandedIds ?? localExpanded;
-  const expanded = !isMobile && rows.length > 0 && rows.some((row) => open.has(runOpenKey(row.call.toolCallId)));
+  const openAnchorRow = rows.find((row) => open.has(runOpenKey(row.call.toolCallId)));
+  const expanded = !isMobile && Boolean(openAnchorRow);
+  const openAnchorKey = openAnchorRow ? runOpenKey(openAnchorRow.call.toolCallId) : "";
   const single = rows.length === 1;
   const listingFailed = !single && rows.some((row) => open.has(runFailedKey(row.call.toolCallId)));
   // Reveal only on an explicit user open or mode switch (e.g. failed-only to
   // all calls), never when a viewport resize crosses back above the mobile
   // breakpoint with retained expansion marks.
   const pendingRevealRef = useRef(false);
+  const detailsCommittedRef = useRef(false);
+  const awaitingLazyDetailsRef = useRef<(() => void) | null>(null);
+  const clearAwaitingLazyDetails = useCallback(() => {
+    awaitingLazyDetailsRef.current?.();
+    awaitingLazyDetailsRef.current = null;
+  }, []);
+  useEffect(() => clearAwaitingLazyDetails, [clearAwaitingLazyDetails]);
+  const handleSingleDetailsMount = useCallback(() => {
+    detailsCommittedRef.current = true;
+    if (awaitingLazyDetailsRef.current) {
+      clearAwaitingLazyDetails();
+      if (runRef.current) revealExpanded?.(runRef.current);
+    }
+  }, [clearAwaitingLazyDetails, revealExpanded]);
+  const handleSingleDetailsUnmount = useCallback(() => {
+    detailsCommittedRef.current = false;
+  }, []);
   useLayoutEffect(() => {
     if (expanded && pendingRevealRef.current && runRef.current) {
       pendingRevealRef.current = false;
+      clearAwaitingLazyDetails();
       revealExpanded?.(runRef.current);
+      if (single && !detailsCommittedRef.current && revealExpanded) {
+        const outerScroller = findTranscriptScroller(runRef.current);
+        awaitingLazyDetailsRef.current = watchForUserScrollCancel([outerScroller ?? window], () => {
+          awaitingLazyDetailsRef.current = null;
+        });
+      }
     } else if (!expanded) {
       pendingRevealRef.current = false;
+      clearAwaitingLazyDetails();
+    } else if (!single) {
+      clearAwaitingLazyDetails();
     }
-  }, [expanded, listingFailed, revealExpanded]);
+  }, [expanded, listingFailed, revealExpanded, single, clearAwaitingLazyDetails]);
   const setOpen = (id: string, next: boolean) => {
     if (!expandedIds) {
       setLocalExpanded((current) => {
@@ -366,15 +705,6 @@ function ToolRunImpl({ rows, live = false, expandedIds, onExpandedChange }: Tool
   const failedControl = !single && summary.failed > 0;
   const failedRows = rows.filter((row) => rowStatus(row) === "error");
   const showingFailedOnly = failedControl && listingFailed;
-  // Where the list starts: its own mark, else the call it is held open at;
-  // and never past a call whose details are open (a run that lost calls on
-  // the way, background tasks, then grew would move its start past it).
-  const marked = shownFrom(rows, (row) => open.has(runFromKey(row.call.toolCallId)))
-    ?? shownFrom(rows, (row) => open.has(runOpenKey(row.call.toolCallId)))
-    ?? Math.max(0, rows.length - LATEST_SHOWN);
-  const firstOpenCall = rows.findIndex((row) => open.has(row.call.toolCallId));
-  const from = firstOpenCall === -1 ? marked : Math.min(marked, firstOpenCall);
-  const latestId = rows[Math.max(0, rows.length - LATEST_SHOWN)]!.call.toolCallId;
   const ownTime = single && !summary.running ? slowDuration(rowElapsedMs(rows[0]!)) : null;
   const count = runCount(summary, single, live);
   // The images its reads returned stay in sight, folded or not: a strip of
@@ -383,50 +713,55 @@ function ToolRunImpl({ rows, live = false, expandedIds, onExpandedChange }: Tool
     const image = row.result && !row.result.isError ? toolImageOf(row.result.result)?.image : null;
     return image ? [{ id: image.id, alt: image.displayPath || image.name || "Viewed image", ...imageSources(image) }] : [];
   });
-  // Closing takes every mark the run holds, its calls' included, so
-  // reopening it starts from the list of calls again.
-  const closeRun = () => {
+  const clearSavedScrolls = () => {
     for (const row of rows) {
-      const id = row.call.toolCallId;
-      for (const key of [runOpenKey(id), runFailedKey(id), runFromKey(id), id]) if (open.has(key)) setOpen(key, false);
+      const k = runOpenKey(row.call.toolCallId);
+      scrollCache.delete(`${k}:all`);
+      scrollCache.delete(`${k}:failed`);
     }
   };
-  // Opened with its list starting at `firstId`: held open at that call when
-  // it has its answer, else at the nearest one that has (markableFrom), with
-  // where the list starts marked apart; listing the failures, the mode goes
-  // with the open mark. The marks elsewhere in the run let go.
-  const markAt = (firstId: string, failed: boolean) => {
-    const first = rows.findIndex((row) => row.call.toolCallId === firstId);
-    const held = markableFrom(rows, Math.max(0, first)).call.toolCallId;
-    const wanted = new Set([runOpenKey(held), ...(failed ? [runFailedKey(held)] : []), ...(held !== firstId ? [runFromKey(firstId)] : [])]);
+  // Closing takes every mark the run holds, its calls' included, so
+  // reopening it starts cleanly at the latest calls again.
+  const closeRun = () => {
+    clearSavedScrolls();
+    for (const row of rows) {
+      const id = row.call.toolCallId;
+      for (const key of [runOpenKey(id), runFailedKey(id), id]) if (open.has(key)) setOpen(key, false);
+    }
+  };
+  // Held open on an answered call (or the first failed call when filtering
+  // failures) so in-flight calls that leave for background tasks do not close
+  // the run. Any older marks elsewhere in the run are cleared.
+  const markOpen = (failed: boolean) => {
+    clearSavedScrolls();
+    const held = (failed ? failedRows[0]! : markableCall(rows)).call.toolCallId;
+    const wanted = new Set([runOpenKey(held), ...(failed ? [runFailedKey(held)] : [])]);
     for (const key of wanted) setOpen(key, true);
     for (const row of rows) {
       const id = row.call.toolCallId;
-      for (const key of [runOpenKey(id), runFailedKey(id), runFromKey(id)]) if (!wanted.has(key) && open.has(key)) setOpen(key, false);
+      for (const key of [runOpenKey(id), runFailedKey(id)]) if (!wanted.has(key) && open.has(key)) setOpen(key, false);
     }
   };
-  // Opened at its latest calls (the mark of the first one shown), or by its
-  // red count at its failed ones; each control closes what it opened and
+  // Opened on all calls (scrolled to the latest at bottom), or by its red
+  // count on failed calls only; each control closes what it opened and
   // switches what the other opened.
   const openAs = (failed: boolean) => {
     if (isMobile) {
       setSheetFailedOnly(failed);
-      setSheetFrom(Math.max(0, rows.length - LATEST_SHOWN));
       setSheetOpen(true);
       return;
     }
     if (expanded && showingFailedOnly === failed) {
       pendingRevealRef.current = false;
+      clearAwaitingLazyDetails();
       closeRun();
       return;
     }
-    // Listing the failures, marked on the first one (it stays in the run).
     pendingRevealRef.current = true;
-    markAt(failed ? failedRows[0]!.call.toolCallId : latestId, failed);
+    clearAwaitingLazyDetails();
+    markOpen(failed);
   };
   const toggleRun = () => openAs(false);
-  // 50 more: the run is marked open at the first one shown now.
-  const showEarlier = () => markAt(rows[Math.max(0, from - EARLIER_STEP)]!.call.toolCallId, false);
 
   const failedText = meta.failed && `· ${meta.failed}`;
   const chevron = <ChevronRight className={cn("size-3 shrink-0 text-faint transition-transform", expanded && "rotate-90")} />;
@@ -456,7 +791,9 @@ function ToolRunImpl({ rows, live = false, expandedIds, onExpandedChange }: Tool
           data-slot="tool-run-count"
           className={cn(
             "shrink-0 whitespace-nowrap tabular-nums text-faint",
-            expanded ? "ml-auto pl-2" : count === "narrow" && "hidden @max-[34rem]:inline"
+            expanded
+              ? "ml-auto rounded-full border border-border-soft bg-background/60 px-2 py-0.5 text-[11px] font-normal leading-tight"
+              : count === "narrow" && "hidden @max-[34rem]:inline"
           )}
         >
           {expanded ? `${summary.count} calls` : `· ${summary.count} calls`}
@@ -465,17 +802,27 @@ function ToolRunImpl({ rows, live = false, expandedIds, onExpandedChange }: Tool
     </>
   );
 
+  const statusDot = expanded && !live && !summary.running && (
+    <span
+      aria-hidden
+      className={cn(
+        "size-1.5 shrink-0 rounded-full",
+        summary.failed > 0 ? "bg-destructive" : "bg-live/75"
+      )}
+    />
+  );
+
   return (
     <div ref={runRef} data-slot="tool-run" data-expanded={expanded || undefined} className="flex min-w-0 flex-col gap-0.5">
-      {/* Collapsed: one lightweight self-start line. Expanded on desktop: a
-          restrained rounded container whose header spans the full width so the
-          count and chevron line up vertically with the child call rows. Focus
-          ring wraps the whole header on keyboard focus, never on mouse click. */}
+      {/* Collapsed: one lightweight minimal text line. Expanded on desktop: a
+          refined trace card with a subtle tinted header, bounded internal
+          scroller (defaulting to the latest calls at bottom), and chevron
+          aligned vertically with the child call rows. */}
       <div
         data-slot="tool-run-box"
         className={cn(
-          "flex min-w-0 flex-col transition-[background-color,border-color]",
-          expanded && "rounded-lg border border-border-soft bg-panel/60"
+          "flex min-w-0 flex-col transition-[background-color,border-color,box-shadow]",
+          expanded && "overflow-hidden rounded-lg border border-border-soft bg-panel shadow-xs"
         )}
       >
         <div
@@ -483,7 +830,7 @@ function ToolRunImpl({ rows, live = false, expandedIds, onExpandedChange }: Tool
           className={cn(
             "flex min-w-0 items-center text-xs transition-colors has-[>[data-slot=tool-run-line]:focus-visible]:ring-2 has-[>[data-slot=tool-run-line]:focus-visible]:ring-ring/60",
             expanded
-              ? "min-h-8 w-full rounded-t-lg border-b border-border-soft text-foreground hover:bg-sel/70 has-[>[data-slot=tool-run-line]:focus-visible]:ring-inset"
+              ? "min-h-9 w-full rounded-t-lg border-b border-border-soft bg-muted/35 text-foreground hover:bg-muted/50 has-[>[data-slot=tool-run-line]:focus-visible]:ring-inset"
               : cn("-ml-1.5 min-h-7 max-w-full self-start rounded-md text-muted-foreground hover:bg-sel hover:text-foreground", isMobile && "pointer-coarse:min-h-11")
           )}
         >
@@ -496,10 +843,11 @@ function ToolRunImpl({ rows, live = false, expandedIds, onExpandedChange }: Tool
             className={cn(
               "flex min-w-0 items-center gap-1.5 text-left transition-colors focus:outline-none",
               expanded
-                ? "min-h-8 flex-1 rounded-tl-lg py-1 pl-2.5"
+                ? "min-h-9 flex-1 rounded-tl-lg py-1.5 pl-3 font-medium"
                 : cn("min-h-7 rounded-md py-0.5 pl-1.5", isMobile && "pointer-coarse:min-h-11")
             )}
           >
+            {statusDot}
             {lineBody}
             {meta.failed && !failedControl && (
               <span data-slot="tool-run-failed" className={cn("shrink-0 whitespace-nowrap text-destructive", expanded && single && "ml-auto pl-2")}>{failedText}</span>
@@ -523,11 +871,18 @@ function ToolRunImpl({ rows, live = false, expandedIds, onExpandedChange }: Tool
               aria-haspopup={isMobile ? "dialog" : undefined}
               onClick={() => openAs(true)}
               className={cn(
-                "flex shrink-0 items-center whitespace-nowrap rounded-sm text-destructive transition-colors hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
-                expanded ? "min-h-8 px-1.5 py-1" : cn("min-h-7 py-0.5 pl-1.5", isMobile && "pointer-coarse:ml-1 pointer-coarse:min-h-11 pointer-coarse:px-2")
+                "flex shrink-0 items-center whitespace-nowrap text-destructive transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
+                expanded
+                  ? cn(
+                      "ml-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium leading-tight",
+                      showingFailedOnly
+                        ? "bg-destructive/15 ring-1 ring-destructive/30"
+                        : "bg-destructive/10 hover:bg-destructive/15"
+                    )
+                  : cn("min-h-7 rounded-sm py-0.5 pl-1.5 hover:underline", isMobile && "pointer-coarse:ml-1 pointer-coarse:min-h-11 pointer-coarse:px-2")
               )}
             >
-              {failedText}
+              {expanded ? meta.failed : failedText}
             </button>
           )}
           <span
@@ -535,7 +890,7 @@ function ToolRunImpl({ rows, live = false, expandedIds, onExpandedChange }: Tool
             onClick={toggleRun}
             className={cn(
               "flex shrink-0 cursor-pointer items-center",
-              expanded ? "min-h-8 py-1 pl-1.5 pr-3" : cn("min-h-7 py-0.5 pl-1.5 pr-1.5", isMobile && "pointer-coarse:min-h-11")
+              expanded ? "min-h-9 py-1.5 pl-2 pr-3" : cn("min-h-7 py-0.5 pl-1.5 pr-1.5", isMobile && "pointer-coarse:min-h-11")
             )}
           >
             {chevron}
@@ -543,16 +898,20 @@ function ToolRunImpl({ rows, live = false, expandedIds, onExpandedChange }: Tool
         </div>
         <Fold open={expanded}>
           {single ? (
-            <ToolCallDetails row={rows[0]!} className="px-3 py-2.5" />
-          ) : showingFailedOnly ? (
-            <div className="p-1">
-              <ToolCallRows rows={failedRows} open={open} onToggle={setOpen} className="ml-0" />
-            </div>
+            <LazyBoundary resetKey={rows[0]!.call.toolCallId}>
+              {renderToolCallDetails({ row: rows[0]!, className: "px-3 py-2.5" })}
+              <LazyRevealTrigger onMount={handleSingleDetailsMount} onUnmount={handleSingleDetailsUnmount} />
+            </LazyBoundary>
           ) : (
-            <div className="flex flex-col gap-0.5 p-1">
-              {from > 0 && <EarlierCalls rows={rows.slice(0, from)} onPress={showEarlier} className="min-h-[30px]" />}
-              <ToolCallRows rows={from > 0 ? rows.slice(from) : rows} open={open} onToggle={setOpen} className="ml-0" />
-            </div>
+            <ToolRunScrollList
+              rows={showingFailedOnly ? failedRows : rows}
+              anchorKey={openAnchorKey}
+              modeKey={showingFailedOnly ? "failed" : "all"}
+              scrollCache={scrollCache}
+              live={live}
+              open={open}
+              onToggle={setOpen}
+            />
           )}
         </Fold>
       </div>
@@ -565,54 +924,169 @@ function ToolRunImpl({ rows, live = false, expandedIds, onExpandedChange }: Tool
           summary={summary}
           failedOnly={failedControl && sheetFailedOnly}
           onFailedOnlyChange={setSheetFailedOnly}
-          from={sheetFrom}
-          onFrom={setSheetFrom}
         />
       )}
     </div>
   );
 }
 
+/** Gently scrolls an inner scroller just enough to reveal a newly opened call's
+ *  detail panel without shifting the outer chat transcript or pushing the
+ *  call's header row above the inner scroller's top edge. Follows the fold
+ *  animation briefly and stops immediately on user scroll or pointer input. */
+function revealInsideContainer(scroller: HTMLElement, item: HTMLElement): () => void {
+  const step = () => {
+    const scrollerRect = scroller.getBoundingClientRect();
+    const itemRect = item.getBoundingClientRect();
+    if (scrollerRect.height <= 0) return;
+    const overflowBottom = itemRect.bottom - (scrollerRect.bottom - 6);
+    if (overflowBottom <= 0) return;
+    const maxBump = Math.max(0, itemRect.top - (scrollerRect.top + 6));
+    const delta = Math.min(overflowBottom, maxBump);
+    if (delta > 0) {
+      scroller.scrollTop += delta;
+    }
+  };
+  let raf = 0;
+  let stopped = false;
+  const startedAt = performance.now();
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    cancelAnimationFrame(raf);
+    scroller.removeEventListener("wheel", stop);
+    scroller.removeEventListener("pointerdown", stop);
+    scroller.removeEventListener("touchstart", stop);
+  };
+  scroller.addEventListener("wheel", stop, { passive: true, once: true });
+  scroller.addEventListener("pointerdown", stop, { passive: true, once: true });
+  scroller.addEventListener("touchstart", stop, { passive: true, once: true });
+  const loop = () => {
+    if (stopped) return;
+    step();
+    if (performance.now() - startedAt >= 260) {
+      stop();
+      return;
+    }
+    raf = requestAnimationFrame(loop);
+  };
+  raf = requestAnimationFrame(loop);
+  return stop;
+}
+
 /** Calls one under another, each opening its details in place: a run's body
  *  on a desktop, and a subagent's steps (TaskSteps). */
-export function ToolCallRows({ rows, open, onToggle, className = "ml-2.5" }: {
+export function ToolCallRows({
+  rows,
+  open,
+  onToggle,
+  className = "ml-2.5",
+  containedScroll = false,
+  scrollContainerRef
+}: {
   rows: readonly ToolRunRow[];
   /** The calls whose details are open, by call id. */
   open: ReadonlySet<string>;
   onToggle: (toolCallId: string, open: boolean) => void;
   className?: string;
+  /** True when rendered inside ToolRun's bounded internal scroller so opening
+   *  a single call's details never jumps the outer chat page. */
+  containedScroll?: boolean;
+  scrollContainerRef?: RefObject<HTMLDivElement | null>;
 }) {
   const names = useNameLookup();
+  const renderToolCallDetails = useContext(ToolCallDetailsRendererContext);
   const revealExpanded = useContext(RevealExpandedContext);
+  const stopInnerRevealRef = useRef<(() => void) | null>(null);
+  const outerRevealRafRef = useRef(0);
+  const pendingLazyRevealRef = useRef<{
+    id: string;
+    item: HTMLElement;
+    scroller: HTMLElement | null;
+    cardAlreadyOverflowing: boolean;
+    stopWatch: () => void;
+  } | null>(null);
+  const clearPendingLazyReveal = useCallback(() => {
+    pendingLazyRevealRef.current?.stopWatch();
+    pendingLazyRevealRef.current = null;
+  }, []);
+  const runReveal = useCallback((item: HTMLElement, scroller: HTMLElement | null, cardAlreadyOverflowing: boolean) => {
+    stopInnerRevealRef.current?.();
+    stopInnerRevealRef.current = null;
+    cancelAnimationFrame(outerRevealRafRef.current);
+    outerRevealRafRef.current = 0;
+    if (containedScroll && scroller) {
+      stopInnerRevealRef.current = revealInsideContainer(scroller, item);
+      if (!cardAlreadyOverflowing && revealExpanded) {
+        const cardBox = scroller.closest<HTMLElement>('[data-slot="tool-run"]') ?? item;
+        outerRevealRafRef.current = requestAnimationFrame(() => {
+          outerRevealRafRef.current = 0;
+          revealExpanded(cardBox);
+        });
+      }
+    } else if (revealExpanded) {
+      outerRevealRafRef.current = requestAnimationFrame(() => {
+        outerRevealRafRef.current = 0;
+        revealExpanded(item);
+      });
+    }
+  }, [containedScroll, revealExpanded]);
+  useEffect(() => {
+    const pending = pendingLazyRevealRef.current;
+    if (pending && !open.has(pending.id)) clearPendingLazyReveal();
+  }, [open, clearPendingLazyReveal]);
+  useEffect(() => () => {
+    stopInnerRevealRef.current?.();
+    cancelAnimationFrame(outerRevealRafRef.current);
+    clearPendingLazyReveal();
+  }, [clearPendingLazyReveal]);
   return (
-    <div data-slot="tool-run-calls" className={cn("flex flex-col", className)}>
+    <div data-slot="tool-run-calls" className={cn("flex flex-col gap-0.5", className)}>
       {rows.map((row, index) => {
         const id = row.call.toolCallId;
         const callOpen = open.has(id);
         const phrase = describeCall(row, names);
         return (
-          <div key={id} className="relative flex flex-col">
+          <div key={id} data-call-id={id} className="relative flex flex-col">
             <button
               type="button"
               data-slot="tool-call"
               aria-expanded={callOpen}
               onClick={(event) => {
                 const next = !callOpen;
+                const scroller = containedScroll ? (scrollContainerRef?.current ?? null) : null;
+                // A long card is already at its capped scroll height, so toggling
+                // details never grows its outer box; a short card's outer box may
+                // grow toward the viewport bottom and still needs outer reveal.
+                const cardAlreadyOverflowing = Boolean(
+                  scroller && scroller.scrollHeight > scroller.clientHeight + 1
+                );
                 onToggle(id, next);
-                if (next && revealExpanded) {
-                  const item = event.currentTarget.parentElement;
-                  if (item) requestAnimationFrame(() => revealExpanded(item));
-                }
+                clearPendingLazyReveal();
+                stopInnerRevealRef.current?.();
+                stopInnerRevealRef.current = null;
+                cancelAnimationFrame(outerRevealRafRef.current);
+                outerRevealRafRef.current = 0;
+                if (!next) return;
+                const item = event.currentTarget.parentElement;
+                if (!item) return;
+                const outerScroller = findTranscriptScroller(item);
+                const stopWatch = watchForUserScrollCancel([scroller, outerScroller ?? window], () => {
+                  pendingLazyRevealRef.current = null;
+                });
+                pendingLazyRevealRef.current = { id, item, scroller, cardAlreadyOverflowing, stopWatch };
+                runReveal(item, scroller, cardAlreadyOverflowing);
               }}
               className={cn(
-                "flex min-h-[30px] w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-sel focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-inset",
-                callOpen && "bg-sel"
+                "group/call flex min-h-[32px] w-full items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-nav-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-inset",
+                callOpen && "bg-sel hover:bg-sel"
               )}
             >
-              <CallMark row={row} />
-              {/* From 3px under this mark (centred 15px down a 30px row) to
-                  3px above the next one's. */}
-              {index < rows.length - 1 && <CallConnector className="-bottom-[5px] left-[15px] top-[25px]" />}
+              <CallMark row={row} node />
+              {/* Vertical trace rail centered through each 20px node badge (6px left pad + 10px center),
+                  positioned against the outer relative row wrapper so it runs past open details
+                  with symmetric 2px gaps above and below each badge. */}
+              {index < rows.length - 1 && <CallConnector className="-bottom-[6px] left-[15.5px] top-[28px]" />}
               <Phrase phrase={phrase} failed={rowStatus(row) === "error"} inList />
               <CallNote row={row} note={phrase.note} />
               <span className="ml-auto flex shrink-0 items-center gap-2">
@@ -621,7 +1095,19 @@ export function ToolCallRows({ rows, open, onToggle, className = "ml-2.5" }: {
                 <ChevronRight className={cn("size-3 shrink-0 text-faint transition-transform", callOpen && "rotate-90")} />
               </span>
             </button>
-            <Fold open={callOpen}><ToolCallDetails row={row} className="pb-2 pl-7 pr-2 pt-1.5" /></Fold>
+            <Fold open={callOpen}>
+              <LazyBoundary resetKey={id}>
+                {renderToolCallDetails({ row, className: "pb-2 pl-8 pr-2 pt-1.5" })}
+                <LazyRevealTrigger
+                  onMount={() => {
+                    const pending = pendingLazyRevealRef.current;
+                    if (!pending || pending.id !== id) return;
+                    clearPendingLazyReveal();
+                    runReveal(pending.item, pending.scroller, pending.cardAlreadyOverflowing);
+                  }}
+                />
+              </LazyBoundary>
+            </Fold>
           </div>
         );
       })}
@@ -646,12 +1132,12 @@ export function ToolCallSheetRows({ rows, onSelect }: {
               type="button"
               data-slot="tool-call"
               onClick={() => onSelect(row.call.toolCallId)}
-              className="flex min-h-[52px] w-full items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-muted-foreground transition-colors hover:bg-sel"
+              className="group/call flex min-h-[52px] w-full items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-muted-foreground transition-colors hover:bg-sel"
             >
-              <CallMark row={row} className="size-4" />
-              {/* From 3px under this mark (centred 26px down a 52px row) to
-                  3px above the next one's. */}
-              {index < rows.length - 1 && <CallConnector className="-bottom-[15px] left-[18px] top-[37px]" />}
+              <CallMark row={row} node className="size-3.5" />
+              {/* Centered through the 20px node badge (10px left pad + 10px center = 20px)
+                  with symmetric 2px gaps above and below each badge. */}
+              {index < rows.length - 1 && <CallConnector className="-bottom-[14px] left-[19.5px] top-[38px]" />}
               <Phrase phrase={phrase} failed={rowStatus(row) === "error"} inList />
               <CallNote row={row} note={phrase.note} />
               <span className="ml-auto flex shrink-0 items-center gap-2.5">
@@ -667,34 +1153,103 @@ export function ToolCallSheetRows({ rows, onSelect }: {
   );
 }
 
-/** A run's calls in its sheet, as its list in place: the latest ones under
- *  the row of earlier ones, or only the failed ones. */
-function SheetList({ rows, failedOnly, from: asked, onFrom, onSelect }: {
+/** A run's calls in its phone sheet: every call (or only the failed ones).
+ *  Long runs open expanded to full height so the body is scrollable and lands
+ *  at the latest calls on screen; returning from a call's details restores the
+ *  saved list scroll position, and incoming calls never override upward scroll. */
+function SheetList({ rows, failedOnly, full, restoreScrollTopRef, onSelect }: {
   rows: ToolRunRow[];
   failedOnly: boolean;
-  from: number;
-  onFrom: (index: number) => void;
+  full: boolean;
+  restoreScrollTopRef: RefObject<number | null>;
   onSelect: (toolCallId: string) => void;
 }) {
-  if (failedOnly) return <ToolCallSheetRows rows={rows.filter((row) => rowStatus(row) === "error")} onSelect={onSelect} />;
-  const from = Math.min(asked, Math.max(0, rows.length - LATEST_SHOWN));
+  const endRef = useRef<HTMLDivElement>(null);
+  const pinnedToBottomRef = useRef(true);
+  const prevRowCountRef = useRef(rows.length);
+
+  const findScroller = useCallback(() => {
+    const end = endRef.current;
+    if (!end) return null;
+    return end.closest<HTMLElement>('[data-slot="bottom-sheet-body"]') ?? end.parentElement;
+  }, []);
+
+  // Track whether the reader stays near the bottom of the sheet body so
+  // incoming calls never yank an upward-scrolled reader back down.
+  useEffect(() => {
+    const scroller = findScroller();
+    if (!scroller) return;
+    const onScroll = () => {
+      pinnedToBottomRef.current = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 24;
+    };
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    return () => scroller.removeEventListener("scroll", onScroll);
+  }, [failedOnly, full, findScroller]);
+
+  // Restore saved list position when returning from call details; otherwise on
+  // initial open or mode switch to all calls in a long run, land at the bottom
+  // once the sheet is at full height (scrollable and fully on screen).
+  useLayoutEffect(() => {
+    const saved = restoreScrollTopRef.current;
+    if (saved !== null) {
+      restoreScrollTopRef.current = null;
+      const restore = () => {
+        const scroller = findScroller();
+        if (!scroller) return;
+        scroller.scrollTop = saved;
+        pinnedToBottomRef.current = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 24;
+      };
+      restore();
+      const raf = requestAnimationFrame(restore);
+      return () => cancelAnimationFrame(raf);
+    }
+    if (failedOnly || !full || rows.length <= 8) return;
+    const scrollToEnd = () => {
+      const scroller = findScroller();
+      if (!scroller) return;
+      if (scroller.scrollHeight > scroller.clientHeight) {
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+      pinnedToBottomRef.current = true;
+    };
+    scrollToEnd();
+    const raf = requestAnimationFrame(() => {
+      if (pinnedToBottomRef.current) scrollToEnd();
+    });
+    return () => cancelAnimationFrame(raf);
+    // Intentionally excludes `rows.length`: appended calls are handled below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [failedOnly, full, findScroller, restoreScrollTopRef]);
+
+  // Follow newly arriving calls only when the reader is still pinned at bottom.
+  useLayoutEffect(() => {
+    const grew = rows.length > prevRowCountRef.current;
+    prevRowCountRef.current = rows.length;
+    if (!grew || failedOnly || !full || !pinnedToBottomRef.current) return;
+    const scroller = findScroller();
+    if (scroller && scroller.scrollHeight > scroller.clientHeight) {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+  }, [rows.length, failedOnly, full, findScroller]);
+
+  const listRows = failedOnly ? rows.filter((row) => rowStatus(row) === "error") : rows;
   return (
     <>
-      {from > 0 && (
-        <EarlierCalls
-          rows={rows.slice(0, from)}
-          onPress={() => onFrom(Math.max(0, from - EARLIER_STEP))}
-          className="mx-1 mb-1 min-h-11 px-2.5 text-sm"
-        />
-      )}
-      <ToolCallSheetRows rows={rows.slice(from)} onSelect={onSelect} />
+      <ToolCallSheetRows rows={listRows} onSelect={onSelect} />
+      <div ref={endRef} aria-hidden className="h-px shrink-0" />
     </>
   );
 }
 
-const STATUS_WORD = { running: "Running", error: "Failed", ok: "Completed", pending: "No result" } as const;
+const STATUS_WORD = {
+  running: "Running",
+  error: "Failed",
+  ok: "Completed",
+  pending: "No result",
+  confirm: "Needs confirmation"
+} as const;
 
-function ToolRunSheet({ open, onOpenChange, rows, summary, failedOnly, onFailedOnlyChange, from, onFrom }: {
+function ToolRunSheet({ open, onOpenChange, rows, summary, failedOnly, onFailedOnlyChange }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   rows: ToolRunRow[];
@@ -702,12 +1257,11 @@ function ToolRunSheet({ open, onOpenChange, rows, summary, failedOnly, onFailedO
   /** Opened by the run's red count: its failed calls only. */
   failedOnly: boolean;
   onFailedOnlyChange: (failedOnly: boolean) => void;
-  /** Where its list starts, by position, never later than its latest 8;
-   *  50 more moves it. */
-  from: number;
-  onFrom: (index: number) => void;
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const renderToolCallDetails = useContext(ToolCallDetailsRendererContext);
+  const savedListScrollTopRef = useRef<number | null>(null);
+  const detailsWrapRef = useRef<HTMLDivElement>(null);
   const single = rows.length === 1;
   const selected = single ? rows[0]! : (rows.find((row) => row.call.toolCallId === selectedId) ?? null);
   const status = selected ? rowStatus(selected) : null;
@@ -715,6 +1269,33 @@ function ToolRunSheet({ open, onOpenChange, rows, summary, failedOnly, onFailedO
   const failedCount = summary.failed;
   const canFilterFailed = !selected && failedCount > 0 && failedCount < summary.count;
   const filteringFailed = canFilterFailed && failedOnly;
+  const wantsFullOnOpen = !single && !filteringFailed && rows.length > 8;
+  const [sheetFull, setSheetFull] = useState(wantsFullOnOpen);
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) setSheetFull(wantsFullOnOpen);
+  }
+  useEffect(() => {
+    if (!open) savedListScrollTopRef.current = null;
+  }, [open]);
+
+  // Entering a call's details starts at the top of the shared sheet body so
+  // the command and description are never hidden below an inherited list scroll.
+  // Keyed on the selected call's id (not the row object) so incoming updates
+  // never reset scrollTop while the reader is scrolling through details.
+  const selectedCallId = selected?.call.toolCallId ?? null;
+  useLayoutEffect(() => {
+    if (!selectedCallId) return;
+    const body = detailsWrapRef.current?.closest<HTMLElement>('[data-slot="bottom-sheet-body"]');
+    if (body) body.scrollTop = 0;
+  }, [selectedCallId]);
+
+  const selectCallFromList = (toolCallId: string) => {
+    const body = document.querySelector<HTMLElement>('[data-slot="tool-sheet"] [data-slot="bottom-sheet-body"]');
+    if (body) savedListScrollTopRef.current = body.scrollTop;
+    setSelectedId(toolCallId);
+  };
   const sub = selected
     ? [STATUS_WORD[status!], bashExitNote(selected), callNote(selected), slowDuration(rowElapsedMs(selected))?.label].filter(Boolean).join(" · ")
     // The count is the title's; running and failures are what is left to say.
@@ -728,6 +1309,8 @@ function ToolRunSheet({ open, onOpenChange, rows, summary, failedOnly, onFailedO
         if (!next) setSelectedId(null);
         onOpenChange(next);
       }}
+      full={sheetFull}
+      onFullChange={setSheetFull}
       slot="tool-sheet"
       bodyClassName="px-2 pb-4"
       // Esc and the phone's Back step back as ‹ does: from a call's details
@@ -767,7 +1350,12 @@ function ToolRunSheet({ open, onOpenChange, rows, summary, failedOnly, onFailedO
               <button
                 type="button"
                 data-slot="tool-sheet-filter-toggle"
-                onClick={() => onFailedOnlyChange(!filteringFailed)}
+                onClick={() => {
+                  savedListScrollTopRef.current = null;
+                  const nextFailedOnly = !filteringFailed;
+                  onFailedOnlyChange(nextFailedOnly);
+                  if (!nextFailedOnly && rows.length > 8) setSheetFull(true);
+                }}
                 className="hit relative mt-0.5 inline-flex items-center rounded-xs px-1.5 text-2xs font-medium text-foreground underline decoration-border underline-offset-[3px] transition-colors hover:bg-sel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 pointer-coarse:min-h-7"
               >
                 {filteringFailed ? `Show all ${summary.count}` : "Show failed only"}
@@ -781,9 +1369,19 @@ function ToolRunSheet({ open, onOpenChange, rows, summary, failedOnly, onFailedO
       }
     >
       {selected ? (
-        <ToolCallDetails row={selected} className="px-2 pb-2" layout="sheet" />
+        <div ref={detailsWrapRef}>
+          <LazyBoundary resetKey={selected.call.toolCallId}>
+            {renderToolCallDetails({ row: selected, className: "px-2 pb-2", layout: "sheet" })}
+          </LazyBoundary>
+        </div>
       ) : (
-        <SheetList rows={rows} failedOnly={filteringFailed} from={from} onFrom={onFrom} onSelect={setSelectedId} />
+        <SheetList
+          rows={rows}
+          failedOnly={filteringFailed}
+          full={sheetFull}
+          restoreScrollTopRef={savedListScrollTopRef}
+          onSelect={selectCallFromList}
+        />
       )}
     </BottomSheet>
   );

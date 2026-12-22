@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "@/lib/api-paths";
 import { readJson } from "@/routes/settings/settings-api";
 import {
@@ -28,6 +28,10 @@ export function useSetupStatus(agentNamed: boolean) {
   const [error, setError] = useState<string | null>(null);
   const [firstRunSession, setFirstRunSession] = useState(readSetupSessionActive);
   const readSeq = useRef(0);
+  const agentNamedRef = useRef(agentNamed);
+  useLayoutEffect(() => {
+    agentNamedRef.current = agentNamed;
+  }, [agentNamed]);
 
   const applyLoaded = useCallback((raw: unknown): SetupStatusResponse | null => {
     if (!isSetupStatusResponse(raw)) {
@@ -40,12 +44,26 @@ export function useSetupStatus(agentNamed: boolean) {
     if (needsResume) {
       setFirstRunSession(true);
       writeSetupSessionActive(true);
-    } else if (raw.models.ready && agentNamed) {
+    } else if (raw.models.ready && agentNamedRef.current) {
       setFirstRunSession(false);
       writeSetupSessionActive(false);
     }
     return raw;
-  }, [agentNamed]);
+  }, []);
+
+  // Derive completion when `agentNamed` hydrates over SSE without re-fetching
+  // `/api/setup/status` a second time on cold load or calling setState in an effect.
+  const setupCompleted = Boolean(
+    status
+    && agentNamed
+    && status.models.ready
+    && !(status.firstRun || shouldResumePartialSetup(status, status.projects.count > 0))
+  );
+  const effectiveFirstRunSession = setupCompleted ? false : firstRunSession;
+
+  useEffect(() => {
+    if (setupCompleted) writeSetupSessionActive(false);
+  }, [setupCompleted]);
 
   const reload = useCallback(async (): Promise<SetupStatusResponse | null> => {
     const seq = ++readSeq.current;
@@ -95,7 +113,7 @@ export function useSetupStatus(agentNamed: boolean) {
     resolved,
     loading,
     error,
-    firstRunSession,
+    firstRunSession: effectiveFirstRunSession,
     setFirstRunSession,
     reload
   };

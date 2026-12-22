@@ -17,6 +17,7 @@ import type { ScheduleManager } from "../schedules/schedule-manager.js";
 import type { AgentSseEmitter } from "../sse/sse-events.js";
 import type { TaskBoardService } from "../task-board/task-board-service.js";
 import type { WorkersStore } from "../workers/workers-store.js";
+import type { SkillRegistry } from "../skills/skill-registry.js";
 import { threadWorkerRefs } from "./manager-threads.js";
 import type { ConversationScope } from "../../../shared/api/agents.js";
 
@@ -46,6 +47,7 @@ export interface AgentModuleRoutesDeps extends Pick<
   sse: AgentSseEmitter;
   config: Config;
   taskBoard?: Pick<TaskBoardService, "detail" | "threadsDeleting">;
+  skillRegistry?: Pick<SkillRegistry, "getEntry" | "learnedSource">;
   isThreadWorking?: (threadId: string) => boolean;
   threadProjects?: (threadId: string) => readonly string[];
   archivedThreadProjects?: (threadIds: readonly string[]) => ReadonlyMap<string, readonly string[]>;
@@ -66,14 +68,19 @@ export function mountAgentModuleRoutes(app: Hono, deps: AgentModuleRoutesDeps): 
     agentStore: deps.agentStore,
     canvases: deps.canvasStore,
     ...(deps.taskBoard ? { taskBoard: deps.taskBoard } : {}),
+    ...(deps.skillRegistry ? { skills: deps.skillRegistry } : {}),
+    workers: deps.workers,
     agentName: () => displayPersonalAgentName(deps.config.agent.personalAgentName),
     wakeScheduler: deps.wakeScheduler,
     compaction: deps.compaction,
     userMessageQueue: deps.userMessageQueue,
     sse: deps.sse,
     scopes: deps.scopes,
-    // Read at each request: saving the settings replaces the config in place.
-    contextBudgetTokens: () => deps.config.agent.compressionThresholdTokens,
+    // Read at each request: saving the settings replaces the config in place,
+    // and ACP threads cap their budget to their active model's window.
+    contextBudgetTokens: (threadId) =>
+      (threadId && deps.compaction?.contextBudgetTokensForThread?.(threadId)) ||
+      deps.config.agent.compressionThresholdTokens,
     managerThreads: deps.managerThreads,
     threadArchive: deps.threadArchive,
     backgroundTasks: deps.backgroundTasks,

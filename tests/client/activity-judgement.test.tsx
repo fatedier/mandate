@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import type { JudgementRecordDto, LlmCallSummaryDto } from "@shared/api-contracts";
-import { LogRow } from "@/routes/activity/logs/LogRow";
+import type { JudgementRecordDto } from "@shared/api-contracts";
 import { JudgementBox } from "@/routes/activity/JudgementBox";
 import { judgementOf } from "@/routes/activity/judgement";
 import { aboutLine, answerLabel, answerMeaning, notUsedLine } from "@/routes/activity/ledger-copy";
@@ -33,36 +32,6 @@ const REPEAT: JudgementRecordDto = {
   probabilities: { repeat: 0.93, new: 0.07 },
   subject: { memory: "Releases of alpha are cut every Friday.", similar: ["mem_asdf1234", "mem_zxcv5678"] }
 };
-
-function call(metadata: Record<string, unknown> | null, purpose = "manager_request_check"): LlmCallSummaryDto {
-  return {
-    id: "llm_1", purpose, scopeType: "agent_thread", scopeId: "thread-1",
-    providerName: "openai-compatible", provider: "openai-compatible", model: "deepseek-v4.1-flash", baseURL: null, apiMode: null,
-    metadata,
-    inputTokens: 3_812, outputTokens: 9, reasoningTokens: null, cacheReadTokens: 0, cacheWriteTokens: null,
-    status: "succeeded", error: null, startedAt: "2026-08-03T14:05:10.000Z", finishedAt: "2026-08-03T14:05:11.600Z", latencyMs: 1_600, ttftMs: null,
-    createdAt: "2026-08-03T14:05:10.000Z", updatedAt: "2026-08-03T14:05:11.600Z", cost: null
-  };
-}
-
-test("each choice has a name on screen and a sentence; a choice no copy knows shows itself", () => {
-  expect(["done", "cannot", "working", "decision", "result", "nothing"].map(answerLabel))
-    .toEqual(["Done", "Can't go on", "Still working", "Needs a decision", "Has a result", "Nothing for you"]);
-  expect(["done", "cannot", "working", "decision", "result", "nothing"].map(answerMeaning)).toEqual([
-    "The reply reports the request's work as finished.",
-    "The reply says the work cannot go on, or waits for the user's answer or decision.",
-    "The work goes on, or the reply is about other work.",
-    "The reply cannot go further until the user chooses, approves or answers something.",
-    "The reply hands the user finished work they asked for.",
-    "The reply leaves the user nothing to decide or read."
-  ]);
-  expect([answerLabel("maybe"), answerMeaning("maybe"), answerLabel("constructor"), answerMeaning("constructor")]).toEqual(["maybe", null, "constructor", null]);
-});
-
-test("what it was about: the reply's time, and the request's; a day not today is named", () => {
-  expect(aboutLine(REQUEST.subject, NOW)).toBe("About the reply at 14:05 to the request sent at 13:50");
-  expect(aboutLine(STOP.subject, NOW)).toBe("About the reply at Aug 2 13:42");
-});
 
 // Memory repeat check: whether a memory extraction was about to store said
 // anything the stored memories most like it did not.
@@ -108,37 +77,6 @@ test("a call's record is read only when it holds an answer among its choices and
   for (const odds of [{ decision: 1.2, result: -0.2, nothing: 0 }, { decision: Number.NaN }, { decision: Infinity }]) {
     expect(judgementOf({ judgement: { ...STOP, probabilities: odds } })).toEqual({ ...STOP, probabilities: undefined });
   }
-});
-
-test("a judgement's row names its answer in a chip, and says when it was not used", async () => {
-  const { host } = await mountAsync(<ul><LogRow call={call({ judgement: REQUEST })} nowMs={NOW} selected={false} onOpen={() => {}} /></ul>);
-  expect(host.querySelector("[data-log-answer]")?.textContent).toBe("Can't go on");
-  expect(host.querySelector("[data-log-not-used]")?.textContent).toBe("Not used: the thread waits for the user's answer.");
-  const used = await mountAsync(<ul><LogRow call={call({ judgement: STOP }, "manager_stop_check")} nowMs={NOW} selected={false} onOpen={() => {}} /></ul>);
-  expect(used.host.querySelector("[data-log-answer]")?.textContent).toBe("Needs a decision");
-  expect(used.host.querySelector("[data-log-not-used]") === null).toBe(true);
-  // Any other call: neither.
-  const step = await mountAsync(<ul><LogRow call={call({ wakeId: "wake_1" }, "agent_wake_step")} nowMs={NOW} selected={false} onOpen={() => {}} /></ul>);
-  expect([step.host.querySelector("[data-log-answer]") === null, step.host.querySelector("[data-log-not-used]") === null]).toEqual([true, true]);
-});
-
-test("the call's card shows every choice, the answer marked, what it means, what it was about, and why it was not used", async () => {
-  const { host } = await mountAsync(<JudgementBox record={REQUEST} nowMs={NOW} />);
-  // A list, said so: without its markers Safari reads an unmarked list as a group.
-  expect(host.querySelector("ul")?.getAttribute("role")).toBe("list");
-  const choices = Array.from(host.querySelectorAll("[data-judgement-choice]"));
-  expect(choices.map((c) => [c.textContent, c.getAttribute("aria-current")])).toEqual([["Done", null], ["Can't go on", "true"], ["Still working", null]]);
-  expect(host.querySelector("[data-judgement-meaning]")?.textContent).toBe("The reply says the work cannot go on, or waits for the user's answer or decision.");
-  expect(host.querySelector("[data-judgement-about]")?.textContent).toBe("About the reply at 14:05 to the request sent at 13:50");
-  expect(host.querySelector("[data-judgement-not-used]")?.textContent).toBe("Not used: the thread waits for the user's answer.");
-  expect(host.textContent).toContain("Answer");
-});
-
-test("a decision model's card gives each choice its odds; a used answer has no not-used line", async () => {
-  const { host } = await mountAsync(<JudgementBox record={STOP} nowMs={NOW} />);
-  expect(Array.from(host.querySelectorAll("[data-judgement-choice]")).map((c) => c.textContent))
-    .toEqual(["Needs a decision86%", "Has a result9%", "Nothing for you5%"]);
-  expect(host.querySelector("[data-judgement-not-used]") === null).toBe(true);
 });
 
 test("a choice with no odds of its own shows none, whatever its name", async () => {

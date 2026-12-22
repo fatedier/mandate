@@ -15,6 +15,21 @@ type AnnotatableCall = Pick<LlmCallSummaryDto,
 /** Sources whose amount is spend, as the summary counts it. */
 const SPEND_SOURCES = new Set(["reported", "your_price", "price_as", "list", "catalog"]);
 
+/** Pre-extracted per-call columns from `listLlmCallSummariesWithAnnotationPreload`
+ *  so `annotateCalls` avoids re-querying `llm_calls` and re-parsing `metadata_json`. */
+export interface CallAnnotationPreload {
+  providerName: string;
+  cacheWrite1hTokens: number | null;
+  cacheWrite5mTokens: number | null;
+  serviceTier: string | null;
+  costSource: string | null;
+  costMicros: number | null;
+  costRef: string | null;
+  threadScope: string | null;
+  wakeId: string | null;
+  wakeReason: string | null;
+}
+
 interface ExtraRow {
   id: string;
   provider_name: string;
@@ -65,9 +80,64 @@ interface Annotated {
   rates: RateSet | null;
 }
 
-function annotate(db: Database, calls: AnnotatableCall[], deps: LedgerDeps): Map<string, Annotated> {
-  const out = new Map<string, Annotated>();
-  if (!calls.length) return out;
+function loadExtras(
+  db: Database,
+  calls: AnnotatableCall[],
+  preloaded?: ReadonlyMap<string, CallAnnotationPreload>
+): { byId: Map<string, ExtraRow>; metas: Map<string, { threadScope: string | null; wakeId: string | null; wakeReason: string | null }> } {
+  const byId = new Map<string, ExtraRow>();
+  const metas = new Map<string, { threadScope: string | null; wakeId: string | null; wakeReason: string | null }>();
+  if (preloaded && calls.every((call) => preloaded.has(call.id))) {
+    const threadIds = [...new Set(calls.filter((c) => c.scopeType === "agent_thread" && c.scopeId).map((c) => c.scopeId))];
+    const threadById = new Map<string, {
+      thread_id: string;
+      thread_scope: string | null;
+      thread_title: string | null;
+      worker_id: string | null;
+      worker_name: string | null;
+      worker_owner: string | null;
+    }>();
+    if (threadIds.length > 0) {
+      const threadRows = db.prepare(`
+        select t.id thread_id, t.scope thread_scope, t.title thread_title,
+               wk.id worker_id, wk.name worker_name, wk.owner_thread_id worker_owner
+        from agent_threads t
+        left join workers wk on t.scope = 'worker' and wk.id = t.scope_id
+        where t.id in (select value from json_each(?))
+      `).all(JSON.stringify(threadIds)) as Array<{
+        thread_id: string;
+        thread_scope: string | null;
+        thread_title: string | null;
+        worker_id: string | null;
+        worker_name: string | null;
+        worker_owner: string | null;
+      }>;
+      for (const row of threadRows) threadById.set(row.thread_id, row);
+    }
+    for (const call of calls) {
+      const p = preloaded.get(call.id)!;
+      const thread = call.scopeType === "agent_thread" && call.scopeId ? threadById.get(call.scopeId) : undefined;
+      byId.set(call.id, {
+        id: call.id,
+        provider_name: p.providerName,
+        cache_write_1h_tokens: p.cacheWrite1hTokens,
+        cache_write_5m_tokens: p.cacheWrite5mTokens,
+        service_tier: p.serviceTier,
+        cost_source: p.costSource,
+        cost_micros: p.costMicros,
+        cost_ref: p.costRef,
+        thread_id: thread?.thread_id ?? null,
+        thread_scope: thread?.thread_scope ?? null,
+        thread_title: thread?.thread_title ?? null,
+        worker_id: thread?.worker_id ?? null,
+        worker_name: thread?.worker_name ?? null,
+        worker_owner: thread?.worker_owner ?? null,
+        meta: null
+      });
+      metas.set(call.id, { threadScope: p.threadScope, wakeId: p.wakeId, wakeReason: p.wakeReason });
+    }
+    return { byId, metas };
+  }
   const extras = db.prepare(`
     select l.id, coalesce(l.provider_id, l.provider_name) provider_name, l.cache_write_1h_tokens, l.cache_write_5m_tokens, l.service_tier, l.cost_source, l.cost_micros, l.cost_ref,
            t.id thread_id, t.scope thread_scope, t.title thread_title,
@@ -77,8 +147,22 @@ function annotate(db: Database, calls: AnnotatableCall[], deps: LedgerDeps): Map
     left join workers wk on t.scope = 'worker' and wk.id = t.scope_id
     where l.id in (select value from json_each(?))
   `).all(JSON.stringify(calls.map((c) => c.id))) as ExtraRow[];
-  const byId = new Map(extras.map((row) => [row.id, row]));
-  const metas = new Map(extras.map((row) => [row.id, readMeta(row.meta)]));
+  for (const row of extras) {
+    byId.set(row.id, row);
+    metas.set(row.id, readMeta(row.meta));
+  }
+  return { byId, metas };
+}
+
+function annotate(
+  db: Database,
+  calls: AnnotatableCall[],
+  deps: LedgerDeps,
+  preloaded?: ReadonlyMap<string, CallAnnotationPreload>
+): Map<string, Annotated> {
+  const out = new Map<string, Annotated>();
+  if (!calls.length) return out;
+  const { byId, metas } = loadExtras(db, calls, preloaded);
 
   for (const call of calls) {
     const extra = byId.get(call.id);
@@ -151,8 +235,13 @@ function linkFor(extra: ExtraRow): LlmCallLedgerDto["link"] {
 
 /** The calls with their role, thread, wake and cache verdict, judged as the
  *  summary judges them (one query for the page, one lookup per step). */
-export function annotateCalls<T extends AnnotatableCall>(db: Database, calls: T[], deps: LedgerDeps): T[] {
-  const annotated = annotate(db, calls, deps);
+export function annotateCalls<T extends AnnotatableCall>(
+  db: Database,
+  calls: T[],
+  deps: LedgerDeps,
+  preloaded?: ReadonlyMap<string, CallAnnotationPreload>
+): T[] {
+  const annotated = annotate(db, calls, deps, preloaded);
   return calls.map((call) => {
     const found = annotated.get(call.id);
     return found ? { ...call, ledger: found.ledger } : call;

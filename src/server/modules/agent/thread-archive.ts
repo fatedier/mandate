@@ -28,6 +28,10 @@ export interface ThreadArchiveInput {
    *  borrowed). */
   keepWorktrees?: boolean;
   keepBranches?: boolean;
+  /** Force-delete local branches for confirmed workers only when each branch
+   *  still points at its verified `{ branch, tip }` from the prior refusal
+   *  (never applies to unconfirmed workers or commits added after refusal). */
+  forceDeleteBranches?: Readonly<Record<string, { branch: string; tip: string }>>;
 }
 
 export interface ThreadArchiveDeps {
@@ -35,10 +39,11 @@ export interface ThreadArchiveDeps {
   workerStore: Pick<WorkersStore, "listActiveOwnedBy" | "getById">;
   /** One worker's check and archive (WorkerService). */
   workers: {
-    archiveCheck(id: string): Promise<{ findings: string[] } | null>;
-    archive(input: { id: string; by?: string; confirmed?: boolean; cleanup?: { removeWorktree?: boolean; deleteBranch?: boolean } }): Promise<
+    archiveCheck(id: string): Promise<{ findings: string[]; dirtyFiles?: number | null; unmergedCommits?: number | null; branch?: string | null; branchTip?: string } | null>;
+    archiveCheckWithTip?(id: string): Promise<{ findings: string[]; dirtyFiles?: number | null; unmergedCommits?: number | null; branch?: string | null; branchTip?: string } | null>;
+    archive(input: { id: string; by?: string; confirmed?: boolean; forceDeleteBranchIfAt?: { branch: string; tip: string }; cleanup?: { removeWorktree?: boolean; deleteBranch?: boolean } }): Promise<
       | { ok: true; worker: { projectId: string }; cleanupFailures?: ArchiveWorkerCleanupFailure[] }
-      | { ok: false; error: string; check?: { findings: string[] } }
+      | { ok: false; error: string; check?: { findings: string[]; dirtyFiles?: number | null; unmergedCommits?: number | null; branch?: string | null; branchTip?: string }; branchTip?: string }
     >;
   };
   wakes: {
@@ -79,7 +84,19 @@ export class ThreadArchive {
     const confirmed = new Set(input.confirmed ?? []);
     const checked = await Promise.all(workers
       .filter((worker) => !confirmed.has(worker.id))
-      .map(async (worker): Promise<WorkerFindings> => ({ ...worker, findings: (await this.deps.workers.archiveCheck(worker.id))?.findings ?? [] })));
+      .map(async (worker): Promise<WorkerFindings> => {
+        const check = this.deps.workers.archiveCheckWithTip
+          ? await this.deps.workers.archiveCheckWithTip(worker.id)
+          : await this.deps.workers.archiveCheck(worker.id);
+        return {
+          ...worker,
+          findings: check?.findings ?? [],
+          ...(check?.dirtyFiles !== undefined ? { dirtyFiles: check.dirtyFiles } : {}),
+          ...(check?.unmergedCommits !== undefined ? { unmergedCommits: check.unmergedCommits } : {}),
+          ...(check?.branch !== undefined ? { branch: check.branch } : {}),
+          ...(check?.branchTip !== undefined ? { branchTip: check.branchTip } : {})
+        };
+      }));
     const found = checked.filter((worker) => worker.findings.length > 0);
     // git answered while the server went on: another request may have
     // archived or deleted the thread meanwhile.
@@ -118,9 +135,28 @@ export class ThreadArchive {
         // been started since. One that fails outright (git not answering)
         // stops the archive like a refusal: workers have gone by now, and the
         // answer has to say which.
-        const result = await this.deps.workers.archive({ id: worker.id, by: thread.id, confirmed: confirmed.has(worker.id), cleanup })
-          .catch((error: unknown) => ({ ok: false as const, error: errorText(error), check: undefined }));
-        if (!result.ok) return refusal([{ ...worker, findings: result.check?.findings ?? [result.error] }], archived, cleanupFailures);
+        const forceDeleteBranchIfAt = !input.keepBranches && confirmed.has(worker.id)
+          ? input.forceDeleteBranches?.[worker.id]
+          : undefined;
+        const result = await this.deps.workers.archive({
+          id: worker.id,
+          by: thread.id,
+          confirmed: confirmed.has(worker.id),
+          ...(forceDeleteBranchIfAt ? { forceDeleteBranchIfAt } : {}),
+          cleanup
+        })
+          .catch((error: unknown) => ({ ok: false as const, error: errorText(error), check: undefined, branchTip: undefined }));
+        if (!result.ok) {
+          const tip = result.branchTip ?? result.check?.branchTip;
+          return refusal([{
+            ...worker,
+            findings: result.check?.findings ?? [result.error],
+            ...(result.check?.dirtyFiles !== undefined ? { dirtyFiles: result.check.dirtyFiles } : {}),
+            ...(result.check?.unmergedCommits !== undefined ? { unmergedCommits: result.check.unmergedCommits } : {}),
+            ...(result.check?.branch !== undefined ? { branch: result.check.branch } : {}),
+            ...(tip !== undefined ? { branchTip: tip } : {})
+          }], archived, cleanupFailures);
+        }
         this.deps.broadcast({ type: "workerArchived", data: { id: worker.id, projectId: result.worker.projectId } });
         archived.push(worker);
         cleanupFailures.push(...(result.cleanupFailures ?? []));

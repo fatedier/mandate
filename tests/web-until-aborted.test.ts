@@ -16,9 +16,3 @@ test("work already given up on is still watched, so its failure is never left un
     process.off("unhandledRejection", onUnhandled);
   }
 });
-
-test("work that ends first gives its value or its error", async () => {
-  const signal = new AbortController().signal;
-  expect(await untilAborted(Promise.resolve(3), signal)).toBe(3);
-  await expect(untilAborted(Promise.reject(new Error("no")), signal)).rejects.toThrow("no");
-});

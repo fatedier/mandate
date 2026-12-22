@@ -66,9 +66,9 @@ for (const [scrollbars, browser] of Object.entries(browsers).filter(([name]) => 
       } else {
         await page.goto(`${fixture.baseUrl}/threads/${THREAD_ID}`);
         await waitFor(page.getByPlaceholder("Message the manager…"));
-        // The header's Panel toggle says Hide panel while the panel is open.
-        await waitFor(page.locator('[data-slot="panel-toggle"]').first());
-        const hide = page.locator('[data-slot="panel-toggle"][aria-label="Hide panel"]');
+        // On wide desktop an open panel owns its own Hide panel button.
+        await waitFor(page.locator('[data-slot="panel-close"], [data-slot="panel-toggle"]').first());
+        const hide = page.locator('[data-slot="panel-close"][aria-label="Hide panel"], [data-slot="panel-toggle"][aria-label="Hide panel"]').first();
         if (await hide.count()) await hide.click();
         await waitFor(page.locator('[data-slot="panel-toggle"][aria-label="Show panel"]'));
       }
@@ -76,11 +76,11 @@ for (const [scrollbars, browser] of Object.entries(browsers).filter(([name]) => 
       await waitFor(page.locator(scope).locator('[data-slot="transcript-column"]'));
       const seen = await edges(page, scope);
       await look(page, `${label.replace(/[^a-z0-9]+/gi, "-")}-${scrollbars}`);
-      // The worker chat's history overflows, so a classic scrollbar is drawn
-      // and takes width: the case the shared gutter is for.
+      // The worker chat's history overflows; native vertical scrollbars are
+      // suppressed globally in favor of OverlayScrollbar, so the gutter is 0
+      // in both classic and overlay browser modes while edges stay aligned.
       if (worker) expect(seen.scrolls).toBe(true);
-      if (scrollbars === "classic") expect(seen.scrollbar).toBeGreaterThan(0);
-      if (scrollbars === "overlay") expect(seen.scrollbar).toBe(0);
+      expect(seen.scrollbar).toBe(0);
       // The column is capped (by the window's chat, by the panel's gutters),
       // not the whole box: otherwise the check is only that two full-width
       // boxes agree.
@@ -259,7 +259,7 @@ for (const width of [1440, 2000]) {
       expect(open.header!.height).toBe(52);
       await look(page, `header-panel-open-${width}`);
 
-      await page.locator('[data-slot="panel-toggle"][aria-label="Hide panel"]').click();
+      await page.locator('[data-slot="panel-close"][aria-label="Hide panel"]').click();
       await waitFor(page.locator(PANEL), { state: "detached" });
       await waitFor(page.locator('[data-slot="panel-toggle"][aria-label="Show panel"]'));
       const shut = await measure();

@@ -44,6 +44,8 @@ export interface ResponsivePopoverProps {
   /** Custom mobile sheet header (must include `<BottomSheetTitle>`); defaults to a visually hidden `<BottomSheetTitle>{title}</BottomSheetTitle>`. */
   sheetHeader?: ReactNode | ((ctx: ResponsivePopoverContext) => ReactNode);
   sheetBodyClassName?: string;
+  /** Size the mobile BottomSheet to its content up to 70dvh instead of snapping at half/full. */
+  sheetFitContent?: boolean;
   children: ReactNode | ((ctx: ResponsivePopoverContext) => ReactNode);
 }
 
@@ -70,6 +72,7 @@ export function ResponsivePopover({
   popoverFooter,
   sheetHeader,
   sheetBodyClassName,
+  sheetFitContent,
   children
 }: ResponsivePopoverProps) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
@@ -100,6 +103,7 @@ export function ResponsivePopover({
           onOpenChange={setOpen}
           returnFocus={opener}
           slot={sheetSlot ?? popoverSlot}
+          fitContent={sheetFitContent}
           header={sheetHeader !== undefined ? resolve(sheetHeader) : <BottomSheetTitle className="sr-only">{title}</BottomSheetTitle>}
           bodyClassName={sheetBodyClassName}
         >

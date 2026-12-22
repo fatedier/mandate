@@ -1,4 +1,5 @@
 import { isRecord } from "../../../shared/guards.js";
+import { SETTINGS_NUMBER_LIMITS } from "../../../shared/settings.js";
 import { usdPerMillion, type ModelRates, type RateSet } from "./rates.js";
 
 /** OpenRouter's public model list, every output type: its default lists only
@@ -11,14 +12,22 @@ export const OPENROUTER_API = "https://openrouter.ai/api/v1";
 
 export interface OpenRouterEntry {
   rates: ModelRates;
+  /** Context window in tokens (`context_length`), when listed. */
+  contextWindow?: number;
 }
 
 /** The part of OpenRouter's list Mandate prices with: each model by its id,
  *  its core rates (USD per 1M tokens). */
 export interface OpenRouterPrices {
   date: string;
+  /** Which trim made it; absent in a copy from before trims were numbered. */
+  format?: number;
   entries: Record<string, OpenRouterEntry>;
 }
+
+/** Raised when the trim keeps more of an entry, so a saved copy cut by an
+ *  older one is downloaded again in full rather than kept by a 304. */
+export const OPENROUTER_FORMAT = 2;
 
 const FIELDS: Record<string, keyof RateSet> = {
   prompt: "input",
@@ -32,6 +41,13 @@ const FIELDS: Record<string, keyof RateSet> = {
 function rate(value: unknown): number | undefined {
   const n = typeof value === "string" && value.trim() !== "" ? Number(value) : typeof value === "number" ? value : Number.NaN;
   return Number.isFinite(n) && n >= 0 ? usdPerMillion(n) : undefined;
+}
+
+function contextWindowOf(value: unknown): number | undefined {
+  const limits = SETTINGS_NUMBER_LIMITS.models.contextWindowTokens;
+  return typeof value === "number" && Number.isInteger(value) && value >= limits.min && value <= limits.max
+    ? value
+    : undefined;
 }
 
 /** OpenRouter's list trimmed to the models with an input and an output price,
@@ -48,9 +64,14 @@ export function trimOpenRouter(json: unknown, date: string): OpenRouterPrices {
       if (r !== undefined) base[key] = r;
     }
     if (base.input === undefined || base.output === undefined) continue;
-    entries[model.id] = { rates: { base: base as RateSet } };
+    const topProvider = isRecord(model.top_provider) ? model.top_provider : null;
+    const contextWindow = contextWindowOf(model.context_length ?? topProvider?.context_length);
+    entries[model.id] = {
+      rates: { base: base as RateSet },
+      ...(contextWindow !== undefined ? { contextWindow } : {})
+    };
   }
-  return { date, entries };
+  return { date, format: OPENROUTER_FORMAT, entries };
 }
 
 /** A model by its id, exactly. */

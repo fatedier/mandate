@@ -5,7 +5,7 @@ import { BottomSheet, BottomSheetTitle } from "@/components/ui/bottom-sheet";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { useIsMobile } from "@/hooks/useIsMobile";
-import { useSecondClock } from "@/hooks/useSecondClock";
+import { useNow } from "@/hooks/useNow";
 import { formatDateTimeTitle, formatElapsedClock } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useBackgroundTasksStore } from "@/store/background-tasks";
@@ -108,7 +108,7 @@ function TaskRows({ sections, onOpen, older, wholeDone, onShowDone }: {
   onShowDone: () => void;
 }) {
   // When a done task ended reads its day against now.
-  const now = useSecondClock();
+  const now = useNow();
   const { running, queued, done } = sections;
   const shownDone = wholeDone ? done : done.slice(0, DONE_FIRST_SHOWN);
   // Show older shows first what was read and is not shown, then reads on.

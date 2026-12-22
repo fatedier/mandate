@@ -35,7 +35,7 @@ function buildDismissTool(deps: WorkItemToolDeps): ToolDefinition<z.infer<typeof
   return {
     name: "dismiss_work_item",
     description:
-      "Clear the open questions in a worker's plan when they no longer need an answer " +
+      "Clear the open questions in a worker's plan via its work item `id` (not `workerId`) when they no longer need an answer " +
       "(answered another way, or no longer needed).",
     parameters: dismissParams,
     handler: async (input, ctx: ToolContext) => {

@@ -42,6 +42,7 @@ test("the phone drawer and its shade stay out of view once their slide out ends"
       }, true);
     });
     const width = Math.round((await drawer.boundingBox())!.width);
+    await drawer.locator('[data-slot="nav-more-toggle"]').tap();
     await drawer.locator('button[data-nav-to="/activity"]').first().tap();
     await page.waitForURL(`${fixture.baseUrl}/activity`);
     await waitFor(drawer, { state: "detached" });
@@ -57,7 +58,7 @@ test("the phone drawer and its shade stay out of view once their slide out ends"
 }, 20000);
 
 // ── Full screen ───────────────────────────────────────────────────────────
-// The phone's drawer carries a full-screen toggle beside its close button:
+// The phone's drawer carries a full-screen toggle in its footer beside Settings:
 // the browser's own full screen (a page may only ask for it from a tap), so
 // the address bar goes without installing anything. It follows the real
 // state, whichever way full screen ends (Android's back gesture, the page).
@@ -196,7 +197,7 @@ test("under a 40px cutout the top bar grows by it and keeps its controls inside 
   }
 }, 30_000);
 
-test("under a 40px cutout the drawer's title, full-screen toggle and close sit below it", async () => {
+test("under a 40px cutout the drawer's title, quick switcher and close sit below it", async () => {
   const { page, close } = await openWithInset(INSET);
   try {
     await page.getByRole("button", { name: "Open navigation" }).tap();
@@ -205,7 +206,7 @@ test("under a 40px cutout the drawer's title, full-screen toggle and close sit b
     await settle(page);
     const tops = await dialog.evaluate((el) => {
       const top = (selector: string) => Math.round(el.querySelector(selector)!.getBoundingClientRect().top);
-      return { title: top("h2"), toggle: top('[aria-label="Full screen"]'), close: top("button:has(> .sr-only)") };
+      return { title: top("h2"), search: top('[aria-label="Quick switcher"]'), close: top('[aria-label="Close"]') };
     });
     for (const [name, y] of Object.entries(tops)) expect({ name, belowCutout: y >= INSET }).toEqual({ name, belowCutout: true });
   } finally {

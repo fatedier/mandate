@@ -14,7 +14,7 @@ afterEach(() => { dispose?.(); dispose = null; env?.cleanup(); env = null; });
 // one thread notice that wakes it, its times in the zone it reads times in.
 test("the runtime tells the personal agent of the user's direct chat once it went quiet, waking it", async () => {
   env = freshStoresEnv("md-direct-chats-runtime-");
-  fs.writeFileSync(path.join(env.dir, "config.json"), configJson({ agent: { managerStopCheckEnabled: false } }));
+  fs.writeFileSync(path.join(env.dir, "config.json"), configJson({ agent: {} }));
   const runtime = testAgentRuntime(env, { timeZone: "Asia/Singapore" });
   dispose = () => runtime.dispose();
   const thread = env.agentStore.createManagerThread("Video migration");

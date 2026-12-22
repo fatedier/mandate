@@ -17,6 +17,7 @@ export function CanvasReferenceLink({ title, path }: CanvasReferenceLinkProps) {
     <button
       type="button"
       data-slot="published-canvas"
+      data-chat-prose="text"
       onClick={() => { if (canvasId) openCanvas(canvasId, path); }}
       className="group -ml-0.5 flex min-h-7 max-w-[min(100%,36rem)] min-w-0 items-center gap-1.5 self-start rounded-sm px-0.5 text-left text-sm text-muted-foreground transition hover:text-foreground pointer-coarse:min-h-9"
       aria-label={`Open canvas: ${title}`}

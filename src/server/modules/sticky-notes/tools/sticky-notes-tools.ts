@@ -8,10 +8,10 @@ import { renderStickyNoteLine, type StickyNoteTextClock } from "../sticky-notes-
 import { stickyNotesParams } from "./sticky-notes-tools-schema.js";
 
 const DESCRIPTION = [
-  "Sticky notes on the user's Notes page: what they must not miss or may want to come back to while you are not waiting on their answer. A note stays until the user marks it done or you remove it. Actions:",
-  "- add: a new note (title, body, kind, and the thread or task it is about). Returns its id.",
-  "- update: change an open note of yours; what you give replaces that field, and it shows as updated and new to the user again.",
-  "- remove: take an open note off when it no longer needs the user, with `reason`, which they see."
+  "Sticky notes on the user's Notes page for items they must not miss while you are not waiting on their answer. Actions:",
+  "- `add`: create note (`title`, `body`, `kind`, optional `threadId`/`taskId`); returns `noteId`.",
+  "- `update`: replace given fields on an open `noteId` (resurfaces as updated).",
+  "- `remove`: remove open `noteId` with user-visible `reason`."
 ].join("\n");
 
 const noSuchThread = (id: string) => `No such thread: ${id}.`;

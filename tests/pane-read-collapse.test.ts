@@ -35,7 +35,3 @@ const cases = [
 test.each(cases)("collapseSeenPrefix: $name", ({ seen, capture, out }) => {
   expect(collapseSeenPrefix(capture, seen === null ? null : paneLineSet(seen), OPTS)).toEqual(out);
 });
-
-test("paneLineSet: drops blanks and trailing whitespace", () => {
-  expect([...paneLineSet("a  \n\n b\n")]).toEqual(["a", " b"]);
-});

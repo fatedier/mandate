@@ -3,6 +3,7 @@ import { Check, ChevronDown, Search, Star, X } from "lucide-react";
 import type { ModelChoiceDto, ThreadModelDto } from "@shared/api-contracts";
 import { useApi } from "@/hooks/useApi";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { useScrollEdges } from "@/hooks/useScrollEdges";
 import { api } from "@/lib/api-paths";
 import { cn } from "@/lib/utils";
 import { BottomSheet, BottomSheetClose, BottomSheetTitle } from "@/components/ui/bottom-sheet";
@@ -10,10 +11,10 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { AcpQuotaMenuBadge, AcpQuotaPillText, AcpQuotaRailText, AcpQuotaToolbarPill } from "@/components/AcpQuota";
 import { ProviderMark } from "@/routes/settings/ProviderMark";
 import { ACP_QUOTA_AUTO_REFRESH_COOLDOWN_MS, useAcpQuotaStore } from "@/store/acp-quotas";
-import { useThreadModelsStore } from "@/store/thread-models";
+import { selectFreshThreadModel, useThreadModelsStore } from "@/store/thread-models";
 import { useWakeRuntimeStore } from "@/store/wake-runtime";
 import { usePinnedModels } from "./pinned-models";
-import { choiceName, defaultChoiceParts, modelLabelParts, ownSettingsLabel, pausedNote, selectToolbarFitLevel, sharedModelShortNames, shortModelName, type ToolbarFitLevel } from "./thread-model";
+import { choiceName, defaultChoiceParts, modelLabelParts, modelTooltip, ownSettingsLabel, pausedNote, selectToolbarFitLevel, sharedModelShortNames, shortModelName, shownModel, type ToolbarFitLevel } from "./thread-model";
 import { RunsAt, ThreadModelSettingsPanel, type ThreadModelSettingsChange } from "./ThreadModelSettings";
 
 const TITLE = "Model for this thread";
@@ -38,6 +39,70 @@ function groupKeyOf(group: ThreadModelGroupDto): string {
   return group.providerId ?? group.providerName;
 }
 
+function MobileProviderChips({
+  choices,
+  validTab,
+  pinnedCount,
+  onSelect
+}: {
+  choices: readonly ThreadModelGroupDto[];
+  validTab: string;
+  pinnedCount: number;
+  onSelect: (tab: string) => void;
+}) {
+  const { ref, more, onFocus } = useScrollEdges<HTMLDivElement>(`${validTab}:${choices.map(groupKeyOf).join(",")}`);
+  return (
+    <div
+      ref={ref}
+      data-slot="model-provider-chips"
+      data-more={more === "none" ? undefined : more}
+      onFocus={onFocus}
+      className="scroll-x-edges relative flex shrink-0 items-center gap-1.5 border-b border-border-soft px-3 py-2"
+    >
+      <button
+        type="button"
+        data-slot="model-provider-tab"
+        data-provider-tab={PINNED_TAB}
+        aria-pressed={validTab === PINNED_TAB}
+        onClick={() => onSelect(PINNED_TAB)}
+        className={cn(
+          "hit relative inline-flex h-8 min-w-9 shrink-0 items-center justify-center gap-1.5 rounded-full border px-3 text-xs whitespace-nowrap transition-colors",
+          validTab === PINNED_TAB
+            ? "border-border bg-sel font-medium text-foreground"
+            : "border-border-soft bg-panel text-muted-foreground"
+        )}
+      >
+        <Star className="size-3 text-amber-500" fill="currentColor" aria-hidden />
+        <span>Pinned</span>
+        <span className="text-2xs tabular-nums text-faint">{pinnedCount}</span>
+      </button>
+      {choices.map((group) => {
+        const gk = groupKeyOf(group);
+        const isSelectedTab = validTab === gk;
+        return (
+          <button
+            key={gk}
+            type="button"
+            data-slot="model-provider-tab"
+            data-provider-tab={gk}
+            aria-pressed={isSelectedTab}
+            onClick={() => onSelect(gk)}
+            className={cn(
+              "hit relative inline-flex h-8 min-w-9 shrink-0 items-center justify-center gap-1.5 rounded-full border px-3 text-xs whitespace-nowrap transition-colors",
+              isSelectedTab
+                ? "border-border bg-sel font-medium text-foreground"
+                : "border-border-soft bg-panel text-muted-foreground"
+            )}
+          >
+            <span>{group.providerName}</span>
+            {group.acpQuota ? <AcpQuotaRailText providerName={gk} /> : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 /** The thread's model, read from the server: again when the server says it
  *  changed, and on demand (a picker opening: Settings may have moved Default). */
 function useThreadModel(threadId: string) {
@@ -52,7 +117,10 @@ function useThreadModel(threadId: string) {
     const r = await request<{ model: ThreadModelDto }>("GET", api.agentThreadModel(threadId));
     if (r) useThreadModelsStore.getState().put(threadId, r.model, ticket);
   }, [request, threadId]);
-  useEffect(() => { void read(); }, [read, revision]);
+  useEffect(() => {
+    if (selectFreshThreadModel(useThreadModelsStore.getState(), threadId)) return;
+    void read();
+  }, [read, revision, threadId]);
   // A thread's writes go one at a time.
   const change = useCallback((changes: { model?: string | null } & ThreadModelSettingsChange) => useThreadModelsStore.getState().queueWrite(threadId, async () => {
     const ticket = useThreadModelsStore.getState().ticket(threadId);
@@ -97,7 +165,7 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
   // The model last asked for while its write is on its way: the rows still
   // check the one before, and a press on that one must not be taken as a
   // press on the picked model.
-  const asked = useRef<{ ref: string } | null>(null);
+  const asked = useRef<{ ref: string; explicitModel: boolean } | null>(null);
   const selectedRef = useCallback((node: HTMLElement | null) => {
     if (node) requestAnimationFrame(() => node.scrollIntoView?.({ block: "nearest" }));
   }, []);
@@ -107,7 +175,7 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
     [state]
   );
   const hasAcpQuota = Boolean(acpQuotaProviders && acpQuotaProviders.size > 0);
-  const activeModel = state ? (live ?? state.override ?? state.default) : null;
+  const activeModel = state ? shownModel(state, live) : null;
   const activeProviderId = activeModel ? (activeModel.providerId ?? activeModel.providerName) : "";
   const activeQuotaEntry = useAcpQuotaStore((s) => (activeProviderId ? s.byProvider[activeProviderId] : undefined));
   const showQuotaPill = Boolean(activeProviderId && acpQuotaProviders?.has(activeProviderId));
@@ -154,14 +222,40 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
     [flatModels, pinned]
   );
 
-  const onFallback = Boolean(state && live !== null && live.ref !== (state.override ?? state.default).ref);
+  const baseModel = state ? (state.stickyFallback ?? state.override ?? state.default) : null;
+  const onFallback = Boolean(state && activeModel && baseModel && activeModel.ref !== baseModel.ref);
+  // Self-heal when a timed pause expires while the thread stays idle (even if
+  // the client missed a pause-expiry SSE event or received an already-past deadline).
+  const retriedExpiredUntilRef = useRef<string | null>(null);
+  const activePauseUntil = (state?.pausedFallback ? baseModel?.pausedUntil : null) ?? state?.default.pausedUntil ?? null;
+  useEffect(() => {
+    if (!activePauseUntil) {
+      retriedExpiredUntilRef.current = null;
+      return;
+    }
+    const untilMs = Date.parse(activePauseUntil);
+    if (!Number.isFinite(untilMs)) return;
+    const rawDelayMs = untilMs - Date.now() + 50;
+    if (rawDelayMs > 2_147_000_000) return;
+    let delayMs = rawDelayMs;
+    if (delayMs <= 0) {
+      if (retriedExpiredUntilRef.current === activePauseUntil) return;
+      retriedExpiredUntilRef.current = activePauseUntil;
+      delayMs = 0;
+    }
+    const timer = window.setTimeout(() => { void read(); }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [activePauseUntil, read]);
   const shared = useMemo(() => (state ? sharedModelShortNames(state, live) : new Set<string>()), [state, live]);
   const parts = useMemo(
     () => (state ? modelLabelParts(state, live, shared) : { name: "", provider: null as string | null }),
     [state, live, shared]
   );
 
-  const quotaVersion = activeQuotaEntry?.fetchedAt ?? activeQuotaEntry?.status ?? "";
+  const quotaVersion =
+    activeQuotaEntry && activeQuotaEntry.status !== "unfetched"
+      ? activeQuotaEntry.fetchedAt
+      : activeQuotaEntry?.status ?? "";
 
   const measureFit = useCallback(() => {
     const slot = slotRef.current;
@@ -236,28 +330,31 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
 
   if (!state) return null;
 
-  const picked = state.override?.ref ?? "";
-  const pickedNow = () => asked.current?.ref ?? picked;
+  const picked = state.stickyFallback?.ref ?? state.override?.ref ?? "";
 
-  const ask = (changes: { model?: string | null } & ThreadModelSettingsChange) => {
+  const ask = (changes: { model?: string | null } & ThreadModelSettingsChange, explicitModel: boolean) => {
     if (changes.model === undefined) return void change(changes);
-    const mine = { ref: changes.model ?? "" };
+    const mine = { ref: changes.model ?? "", explicitModel };
     asked.current = mine;
     void change(changes).finally(() => { if (asked.current === mine) asked.current = null; });
   };
 
   const pickModel = (ref: string | null, closeAfter: boolean) => {
     const nextRef = ref ?? "";
-    if (pickedNow() !== nextRef) ask({ model: ref });
+    const alreadyManual = asked.current?.explicitModel
+      ? asked.current.ref === nextRef
+      : !state.stickyFallback && (state.override?.ref ?? "") === nextRef;
+    if (!alreadyManual) ask({ model: ref }, true);
     if (closeAfter) setModelOpen(false);
   };
 
   const changeSettings = (settings: ThreadModelSettingsChange) => {
-    ask({ model: pickedNow() || null, ...settings });
+    const model = asked.current !== null ? (asked.current.ref || null) : (state.override?.ref ?? null);
+    ask({ model, ...settings }, Boolean(asked.current?.explicitModel));
   };
 
   const activeGroupKey = (() => {
-    const targetRef = picked || state.default.ref;
+    const targetRef = picked || state.pausedFallback?.ref || state.default.ref;
     const hit = state.choices.find((g) => g.models.some((m) => m.ref === targetRef));
     return hit ? groupKeyOf(hit) : (state.choices[0] ? groupKeyOf(state.choices[0]) : PINNED_TAB);
   })();
@@ -271,11 +368,11 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
     setEffortOpen(false);
     setDockSettingsOnOpen(fitLevel >= 2);
     setQuery("");
-    const currentRef = picked || state.default.ref;
+    const currentRef = picked || state.pausedFallback?.ref || state.default.ref;
     const preferPinned = pinnedModels.length > 0 && (picked === "" || pinned.has(currentRef));
     setActiveTab(preferPinned ? PINNED_TAB : activeGroupKey);
     void read();
-    if (hasAcpQuota) void useAcpQuotaStore.getState().ensureLoaded();
+    if (hasAcpQuota) void useAcpQuotaStore.getState().refreshStale();
   };
 
   const openEffortPicker = (open: boolean) => {
@@ -319,7 +416,7 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
       type="button"
       data-slot="thread-model"
       aria-label={`${TITLE}: ${fullLabel}`}
-      title={(live ?? state.override ?? state.default).ref}
+      title={modelTooltip(activeModel!)}
       onClick={isMobile ? () => openModelPicker(true) : undefined}
       // Its touch area grows past it (hit), as the toolbar's other buttons'
       // do: a taller button would make the composer taller on a touch screen.
@@ -363,12 +460,6 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
   const handlePickerEscapeKeyDown = (event: KeyboardEvent) => {
     if (isComposingKey(event)) {
       event.preventDefault();
-      return;
-    }
-    if (query) {
-      event.preventDefault();
-      setQuery("");
-      searchInputRef.current?.focus();
     }
   };
 
@@ -412,7 +503,7 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
           role="menuitemradio"
           aria-checked={checked}
           tabIndex={options.touch ? (checked ? 0 : -1) : 0}
-          title={entry.model.ref}
+          title={modelTooltip(entry.model)}
           onClick={() => pickModel(entry.model.ref, !options.touch)}
           className={cn(
             "flex min-w-0 flex-1 items-center gap-2 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
@@ -448,8 +539,8 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
             togglePin(entry.model.ref);
           }}
           className={cn(
-            "mr-1 flex shrink-0 items-center justify-center rounded-md transition-opacity focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
-            options.touch ? "size-11" : "size-6 pointer-coarse:size-11",
+            "hit relative mr-1 flex shrink-0 items-center justify-center rounded-md transition-opacity focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+            options.touch ? "size-9" : "size-6 pointer-coarse:size-8",
             isPinned
               ? "text-amber-500 opacity-100 hover:bg-sel"
               : "text-faint opacity-0 hover:bg-sel hover:text-foreground group-hover:opacity-100 pointer-coarse:opacity-70"
@@ -463,13 +554,16 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
 
   const renderDefaultRow = (touch: boolean) => {
     const checked = picked === "";
+    const defaultTitle = !state.override && !state.stickyFallback && state.pausedFallback
+      ? modelTooltip(state.pausedFallback)
+      : modelTooltip(state.default);
     return (
       <button
         type="button"
         role="menuitemradio"
         aria-checked={checked}
         tabIndex={touch ? (checked ? 0 : -1) : 0}
-        title={state.default.ref}
+        title={defaultTitle}
         onClick={() => pickModel(null, !touch)}
         className={cn(
           "flex w-full min-w-0 items-center gap-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
@@ -554,11 +648,11 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
       {modelTriggerButton}
       {showEffortInBar ? (
         <>
-          <span aria-hidden className="mx-0.5 h-3.5 w-px shrink-0 bg-border" />
+          <span aria-hidden className="mx-0.5 h-3.5 w-px shrink-0 bg-border-soft" />
           {effortTriggerButton}
         </>
       ) : null}
-      {showQuotaPill ? <AcpQuotaToolbarPill providerName={activeProviderId} compact={compactQuota} /> : null}
+      {showQuotaPill ? <AcpQuotaToolbarPill providerName={activeProviderId} displayName={activeModel?.providerName} compact={compactQuota} /> : null}
     </>
   ) : (
     <>
@@ -574,7 +668,7 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
             event.preventDefault();
             searchInputRef.current?.focus();
           }}
-          className="flex max-h-[min(32rem,var(--radix-popover-content-available-height))] w-[min(28.5rem,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-xl border-border p-0 shadow-composer"
+          className="flex max-h-[min(32rem,var(--radix-popover-content-available-height))] w-[min(28.5rem,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-xl border-border-popover p-0 shadow-popover"
         >
           {searchBar}
           <div role="menu" aria-label={TITLE} onKeyDown={moveAmongChoices} className="flex min-h-0 flex-1 flex-col">
@@ -703,7 +797,7 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
 
       {showEffortInBar ? (
         <>
-          <span aria-hidden className="mx-0.5 h-3.5 w-px shrink-0 bg-border" />
+          <span aria-hidden className="mx-0.5 h-3.5 w-px shrink-0 bg-border-soft" />
           <Popover open={effortOpen && showEffortInBar} onOpenChange={openEffortPicker}>
             <PopoverTrigger asChild>{effortTriggerButton}</PopoverTrigger>
             <PopoverContent
@@ -717,7 +811,7 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
                   triggerRef.current?.focus();
                 }
               }}
-              className="w-[272px] rounded-xl border-border p-1.5 shadow-composer"
+              className="w-[272px] rounded-xl border-border-popover p-1.5 shadow-popover"
             >
               <ThreadModelSettingsPanel state={state} onChange={changeSettings} />
             </PopoverContent>
@@ -725,7 +819,7 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
         </>
       ) : null}
 
-      {showQuotaPill ? <AcpQuotaToolbarPill providerName={activeProviderId} compact={compactQuota} /> : null}
+      {showQuotaPill ? <AcpQuotaToolbarPill providerName={activeProviderId} displayName={activeModel?.providerName} compact={compactQuota} /> : null}
     </>
   );
 
@@ -798,51 +892,12 @@ export function ThreadModelControl({ threadId, wakeId }: { threadId: string; wak
             <div data-slot="model-picker-surface" className="flex min-h-0 flex-1 flex-col">
               {searchBar}
               {searchTokens.length === 0 && state.choices.length > 1 ? (
-                <div
-                  data-slot="model-provider-chips"
-                  className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border-soft px-3 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-                >
-                  <button
-                    type="button"
-                    data-slot="model-provider-tab"
-                    data-provider-tab={PINNED_TAB}
-                    aria-pressed={validTab === PINNED_TAB}
-                    onClick={() => setActiveTab(PINNED_TAB)}
-                    className={cn(
-                      "inline-flex h-8 min-w-11 pointer-coarse:h-11 shrink-0 items-center justify-center gap-1.5 rounded-full border px-3 text-xs whitespace-nowrap transition-colors",
-                      validTab === PINNED_TAB
-                        ? "border-border bg-sel font-medium text-foreground"
-                        : "border-border-soft bg-panel text-muted-foreground"
-                    )}
-                  >
-                    <Star className="size-3 text-amber-500" fill="currentColor" aria-hidden />
-                    <span>Pinned</span>
-                    <span className="text-2xs tabular-nums text-faint">{pinnedModels.length}</span>
-                  </button>
-                  {state.choices.map((group) => {
-                    const gk = groupKeyOf(group);
-                    const isSelectedTab = validTab === gk;
-                    return (
-                      <button
-                        key={gk}
-                        type="button"
-                        data-slot="model-provider-tab"
-                        data-provider-tab={gk}
-                        aria-pressed={isSelectedTab}
-                        onClick={() => setActiveTab(gk)}
-                        className={cn(
-                          "inline-flex h-8 min-w-11 pointer-coarse:h-11 shrink-0 items-center justify-center gap-1.5 rounded-full border px-3 text-xs whitespace-nowrap transition-colors",
-                          isSelectedTab
-                            ? "border-border bg-sel font-medium text-foreground"
-                            : "border-border-soft bg-panel text-muted-foreground"
-                        )}
-                      >
-                        <span>{group.providerName}</span>
-                        {group.acpQuota ? <AcpQuotaRailText providerName={gk} /> : null}
-                      </button>
-                    );
-                  })}
-                </div>
+                <MobileProviderChips
+                  choices={state.choices}
+                  validTab={validTab}
+                  pinnedCount={pinnedModels.length}
+                  onSelect={setActiveTab}
+                />
               ) : null}
 
               <div role="menu" aria-label={TITLE} onKeyDown={moveAmongChoices} className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-2 py-2">

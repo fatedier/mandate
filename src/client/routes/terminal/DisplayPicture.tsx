@@ -9,7 +9,7 @@ export function DisplayPicture({ display }: { display: TerminalDisplay }) {
   const clip = useId();
   const line = TERMINAL_THEME.blue;
   const screen = (x: number, y: number, w: number, h: number) => (
-    <rect x={x} y={y} width={w} height={h} rx={2.5} fill={TERMINAL_THEME.background} stroke="currentColor" strokeOpacity={0.4} />
+    <rect x={x} y={y} width={w} height={h} rx={2.5} fill="var(--terminal-bg)" stroke="currentColor" strokeOpacity={0.4} />
   );
   const lines = (x: number, y: number, w: number, n: number, gap: number, color = line) =>
     Array.from({ length: n }, (_, i) => <rect key={i} x={x} y={y + i * gap} width={i % 3 === 2 ? w * 0.6 : w} height={1.6} rx={0.8} fill={color} />);

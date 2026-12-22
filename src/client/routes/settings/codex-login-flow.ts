@@ -27,6 +27,11 @@ export interface CodexLoginSession {
   callbackError: string | null;
 }
 
+export interface CodexLoginAccountInfo {
+  email?: string;
+  accountId?: string;
+}
+
 export interface UseCodexLoginFlowResult {
   session: CodexLoginSession | null;
   startingOwnerKey: string | null;
@@ -36,7 +41,11 @@ export interface UseCodexLoginFlowResult {
     mode: CodexLoginMode;
     proxy?: string;
     onStarted?: (info: { mode: CodexLoginMode; opened: boolean }) => void;
-    onAuthenticated: (providerName: string, models: string[]) => Promise<void> | void;
+    onAuthenticated: (
+      providerName: string,
+      models: string[],
+      account?: CodexLoginAccountInfo
+    ) => Promise<void> | void;
     onFailed: (error: string) => void;
     onCancelled?: () => void;
   }) => Promise<void>;
@@ -56,7 +65,11 @@ interface ActiveLoginEntry {
   pollingStarted: boolean;
   submittingCallback: boolean;
   cancelling: boolean;
-  onAuthenticated: (providerName: string, models: string[]) => Promise<void> | void;
+  onAuthenticated: (
+    providerName: string,
+    models: string[],
+    account?: CodexLoginAccountInfo
+  ) => Promise<void> | void;
   onFailed: (error: string) => void;
   onCancelled?: () => void;
 }
@@ -104,7 +117,9 @@ export function useCodexLoginFlow(): UseCodexLoginFlowResult {
 
   const finishEntry = useCallback(async (
     entry: ActiveLoginEntry,
-    outcome: { kind: "authenticated"; models: string[] } | { kind: "failed"; error: string }
+    outcome:
+      | { kind: "authenticated"; models: string[]; account?: CodexLoginAccountInfo }
+      | { kind: "failed"; error: string }
   ) => {
     if (entry.settled) return;
     const isCurrent = activeRef.current === entry;
@@ -120,7 +135,7 @@ export function useCodexLoginFlow(): UseCodexLoginFlowResult {
     }
     if (outcome.kind === "authenticated") {
       try {
-        await entry.onAuthenticated(entry.providerName, outcome.models);
+        await entry.onAuthenticated(entry.providerName, outcome.models, outcome.account);
       } catch (err) {
         if (isCurrent && mountedRef.current) entry.onFailed(errorText(err));
       }
@@ -136,7 +151,11 @@ export function useCodexLoginFlow(): UseCodexLoginFlowResult {
       (status) => {
         if (!status) return;
         if (status.status === "authenticated") {
-          void finishEntry(entry, { kind: "authenticated", models: status.models ?? [] });
+          void finishEntry(entry, {
+            kind: "authenticated",
+            models: status.models ?? [],
+            account: { email: status.email, accountId: status.accountId }
+          });
         } else if (isCancelledStatus(status)) {
           dismissEntryCancelled(entry);
         } else if (status.status === "failed") {
@@ -170,7 +189,11 @@ export function useCodexLoginFlow(): UseCodexLoginFlowResult {
           return;
         }
         if (result.status?.status === "authenticated") {
-          void finishEntry(entry, { kind: "authenticated", models: result.status.models ?? [] });
+          void finishEntry(entry, {
+            kind: "authenticated",
+            models: result.status.models ?? [],
+            account: { email: result.status.email, accountId: result.status.accountId }
+          });
           return;
         }
         if (result.status?.status === "failed") {
@@ -298,7 +321,11 @@ export function useCodexLoginFlow(): UseCodexLoginFlowResult {
       entry.submittingCallback = false;
       if (entry.settled) return;
       if (result.status === "authenticated") {
-        await finishEntry(entry, { kind: "authenticated", models: result.models ?? [] });
+        await finishEntry(entry, {
+          kind: "authenticated",
+          models: result.models ?? [],
+          account: { email: result.email, accountId: result.accountId }
+        });
       } else if (isCancelledStatus(result)) {
         dismissEntryCancelled(entry);
       } else if (result.status === "failed") {
@@ -356,7 +383,11 @@ export function useCodexLoginFlow(): UseCodexLoginFlowResult {
         return;
       }
       if (result.status?.status === "authenticated") {
-        await finishEntry(entry, { kind: "authenticated", models: result.status.models ?? [] });
+        await finishEntry(entry, {
+          kind: "authenticated",
+          models: result.status.models ?? [],
+          account: { email: result.status.email, accountId: result.status.accountId }
+        });
         return;
       }
       if (result.status?.status === "failed") {

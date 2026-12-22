@@ -1,6 +1,8 @@
 import type { TaskBoardService } from "../task-board/task-board-service.js";
 import type { AgentScope, AgentStore, AgentThread, AgentWakeReason } from "./agent-store.js";
-import { resolveMentions } from "./mentions.js";
+import { resolveMentions, type MentionDeps } from "./mentions.js";
+import type { SkillRegistry } from "../skills/skill-registry.js";
+import type { WorkersStore } from "../workers/workers-store.js";
 import { readPageQuotes } from "../../../shared/page-quotes.js";
 import { normalizeThreadTitle, type ManagerThreadService } from "./manager-threads.js";
 import type { ThreadArchive } from "./thread-archive.js";
@@ -29,6 +31,10 @@ export interface AgentsApiDeps {
   canvases?: Pick<CanvasStore, "getById">;
   /** For a mention of a task: the task, carried into the message (without it, none is). */
   taskBoard?: Pick<TaskBoardService, "detail">;
+  /** For a mention of a skill: file and learned skills visible to the conversation. */
+  skills?: Pick<SkillRegistry, "getEntry" | "learnedSource">;
+  /** For validating project-scoped learned skill mentions in a worker conversation. */
+  workers?: Pick<WorkersStore, "getById">;
   /** The personal agent's name, as a task's comments name it. */
   agentName?: () => string;
   wakeScheduler: {
@@ -46,7 +52,7 @@ export interface AgentsApiDeps {
   userMessageQueue: Pick<
     AgentUserMessageQueue,
     "submitUserMessage" | "submitThreadUserMessage" | "removeQueuedMessage" | "skipQuestion"
-  >;
+  > & Partial<Pick<AgentUserMessageQueue, "listQueued">>;
   /** Optional SSE emitter — when provided, user messages are broadcast like
    *  assistant ones (so all connected clients see the message in seq order
    *  rather than only the sender's pending-messages). */
@@ -64,7 +70,7 @@ export interface AgentsApiDeps {
   /** Compression threshold used as the current agent context-budget
    *  denominator. A function reads it at each request, so a change saved in
    *  the settings shows at once, as the turns' own updates show it. */
-  contextBudgetTokens?: number | (() => number);
+  contextBudgetTokens?: number | ((threadId?: string) => number);
   /** Manager thread list/create/rename/archive/seen. Absent in embedders that
    *  do not serve threads; the thread routes then answer 404. */
   managerThreads?: ManagerThreadService;
@@ -91,6 +97,7 @@ export interface AgentsApiDeps {
   compaction?: {
     start: (threadId: string) => ManualCompactionOutcome;
     inFlight: (threadId: string) => boolean;
+    contextBudgetTokensForThread?: (threadId: string) => number;
   };
   /** A thread's background tasks (its subagents): listed newest first, and
    *  stopped by the user. Absent: no thread has any. */
@@ -121,12 +128,29 @@ export class AgentHttpService {
     return withDutyMarks(messages.map(toAgentClientMessage), this.deps.dutyReportsFor);
   }
 
+  private mentionDeps(): MentionDeps {
+    return {
+      agentStore: this.deps.agentStore,
+      ...(this.deps.canvases ? { canvases: this.deps.canvases } : {}),
+      ...(this.deps.taskBoard ? { taskBoard: this.deps.taskBoard } : {}),
+      ...(this.deps.skills ? { skills: this.deps.skills } : {}),
+      ...(this.deps.workers ? { workers: this.deps.workers } : {}),
+      ...(this.deps.agentName ? { agentName: this.deps.agentName } : {})
+    };
+  }
+
   postWorkerMessage(input: { workerId: string | null; body: unknown }): AgentHttpResult {
     const verifyError = this.verifyWorker(input.workerId);
     if (verifyError) return json({ error: verifyError }, 404);
     const threadId = this.deps.agentStore.getThreadByScope("worker", input.workerId)?.id ?? null;
     const parsed = this.parseMessageInput("worker", input.body, threadId);
     if ("error" in parsed) return json({ error: parsed.error }, 400);
+
+    const mentions = resolveMentions(
+      this.mentionDeps(),
+      { threadId, scope: "worker", scopeId: input.workerId! },
+      isRecord(input.body) ? input.body.mentions : undefined
+    );
 
     const result = this.deps.userMessageQueue.submitUserMessage({
       scope: "worker",
@@ -135,7 +159,8 @@ export class AgentHttpService {
       content: parsed.content,
       attachments: parsed.attachments,
       clientRequestId: parsed.clientRequestId,
-      control: continueControl(input.body)
+      control: continueControl(input.body),
+      mentions
     });
     return json({ ...result, wakeStartedAt: this.wakeStartedAt(result.wakeId) }, 202);
   }
@@ -161,12 +186,7 @@ export class AgentHttpService {
       clientRequestId: parsed.clientRequestId,
       answers: answers.answers,
       control,
-      mentions: resolveMentions({
-        agentStore: this.deps.agentStore,
-        ...(this.deps.canvases ? { canvases: this.deps.canvases } : {}),
-        ...(this.deps.taskBoard ? { taskBoard: this.deps.taskBoard } : {}),
-        ...(this.deps.agentName ? { agentName: this.deps.agentName } : {})
-      }, thread.id, isRecord(input.body) ? input.body.mentions : undefined),
+      mentions: resolveMentions(this.mentionDeps(), thread.id, isRecord(input.body) ? input.body.mentions : undefined),
       pageQuotes
     });
     return json({ ...result, wakeStartedAt: this.wakeStartedAt(result.wakeId) }, 202);
@@ -295,9 +315,17 @@ export class AgentHttpService {
       activeWake: this.activeWakeOf(thread.id),
       compacting: this.deps.compaction?.inFlight(thread.id) ?? false,
       ...this.monitorsOf(thread.id),
+      ...(before === undefined ? this.queuedOf(thread.id) : {}),
       ...(since !== undefined ? this.deletedOf(thread.id) : {}),
       readAt: new Date().toISOString()
     });
+  }
+
+  /** User messages waiting in this thread's busy queue. Only included on
+   *  latest-page and `?since=` reads so older history pages stay unchanged. */
+  private queuedOf(threadId: string): { queuedMessages?: ReturnType<AgentUserMessageQueue["listQueued"]> } {
+    const list = this.deps.userMessageQueue?.listQueued?.(threadId);
+    return list ? { queuedMessages: list } : {};
   }
 
   /** The messages deleted from a thread, for a read on from where a page
@@ -400,6 +428,7 @@ export class AgentHttpService {
         activeWake: this.activeWakeOf(thread.id),
         compacting: this.deps.compaction?.inFlight(thread.id) ?? false,
         ...this.monitorsOf(thread.id),
+        ...this.queuedOf(thread.id),
         ...this.deletedOf(thread.id),
         readAt: new Date().toISOString()
       });
@@ -419,6 +448,7 @@ export class AgentHttpService {
       activeWake: this.activeWakeOf(thread.id),
       compacting: this.deps.compaction?.inFlight(thread.id) ?? false,
       ...this.monitorsOf(thread.id),
+      ...(before === undefined ? this.queuedOf(thread.id) : {}),
       readAt: new Date().toISOString()
     });
   }
@@ -462,15 +492,17 @@ export class AgentHttpService {
     const hasContent = typeof record.content === "string" && record.content.trim().length > 0;
     const title = record.title === undefined ? null : normalizeThreadTitle(record.title);
     if (record.title !== undefined && !title) return json({ error: "title must be 1-80 characters on one line" }, 400);
+    if (record.longLived !== undefined && typeof record.longLived !== "boolean") return json({ error: "longLived must be a boolean" }, 400);
+    const longLived = record.longLived === true;
     const hasAttachments = Array.isArray(record.attachments) && record.attachments.length > 0;
     if (hasContent || hasAttachments) {
       const parsed = this.parseMessageInput("manager", body);
       if ("error" in parsed) return json({ error: parsed.error }, 400);
-      const created = threads.create(title);
+      const created = threads.create(title, { longLived });
       const sent = this.postThreadMessage({ threadId: created.id, body });
       return json({ thread: threads.dto(created.id), message: sent.body }, 201);
     }
-    return json({ thread: threads.create(title), message: null }, 201);
+    return json({ thread: threads.create(title, { longLived }), message: null }, 201);
   }
 
   patchManagerThread(threadId: string, body: unknown): AgentHttpResult | Promise<AgentHttpResult> {
@@ -479,11 +511,25 @@ export class AgentHttpService {
     if (!threads || !current || current.archivedAt) return json({ error: "thread not found" }, 404);
     if (!isRecord(body)) return json({ error: "invalid body" }, 400);
     if (body.archived === true) return this.archiveManagerThread(threadId, body);
-    if (body.title !== undefined) {
-      const result = threads.rename(threadId, body.title);
-      return "error" in result ? json(result, 400) : json({ thread: result });
+    if (body.title === undefined && body.longLived === undefined) {
+      return json({ error: "nothing to change: send title, longLived, or archived" }, 400);
     }
-    return json({ error: "nothing to change: send title or archived" }, 400);
+    if (body.title !== undefined && !normalizeThreadTitle(body.title)) {
+      return json({ error: "title must be 1-80 characters on one line" }, 400);
+    }
+    if (body.longLived !== undefined && typeof body.longLived !== "boolean") {
+      return json({ error: "longLived must be a boolean" }, 400);
+    }
+    let updated: ReturnType<ManagerThreadService["rename"]> = current;
+    if (body.title !== undefined) {
+      updated = threads.rename(threadId, body.title);
+      if ("error" in updated) return json(updated, 400);
+    }
+    if (body.longLived !== undefined) {
+      updated = threads.setLongLived(threadId, body.longLived);
+      if ("error" in updated) return json(updated, 400);
+    }
+    return json({ thread: updated });
   }
 
   listManagerThreadWorkers(threadId: string, archivedParam: string | undefined): AgentHttpResult {
@@ -593,7 +639,7 @@ export class AgentHttpService {
     const wake = this.deps.agentStore.getWakeById(wakeId);
     if (!wake) return json({ error: "wake not found" }, 404);
     if (wake.status !== "error") return json({ error: `only a failed wake can be retried; this one is ${wake.status}` }, 409);
-    const last = this.deps.agentStore.getMessagesPage(wake.threadId, { limit: 1 })[0];
+    const last = this.deps.agentStore.getLastTurnMessage(wake.threadId);
     if (last?.wakeId !== wake.id || last.content.type !== "wake_failure") {
       return json({ error: "the conversation has moved on since this turn failed" }, 409);
     }
@@ -671,7 +717,7 @@ export class AgentHttpService {
   }
 
   private contextUsageForThread(threadId: string) {
-    const budget = typeof this.deps.contextBudgetTokens === "function" ? this.deps.contextBudgetTokens() : this.deps.contextBudgetTokens;
+    const budget = typeof this.deps.contextBudgetTokens === "function" ? this.deps.contextBudgetTokens(threadId) : this.deps.contextBudgetTokens;
     if (!budget) return null;
     return this.deps.agentStore.getContextUsage(threadId, budget);
   }

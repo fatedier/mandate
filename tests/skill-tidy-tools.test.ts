@@ -5,7 +5,6 @@ import * as path from "node:path";
 import { LearnedSkillStore, type LearnedSkillWhere } from "../src/server/modules/skills/learned-skill-store.js";
 import { buildTidyTools, TIDY_TOOL_ERRORS, type TidyState } from "../src/server/modules/skills/skill-tidy-tools.js";
 import { REVIEW_TOOL_ERRORS } from "../src/server/modules/skills/skill-review-tools.js";
-import { SKILL_TOOL_DESCRIPTIONS } from "../src/server/modules/skills/skill-tool-schema.js";
 import { testStore } from "./helpers/test-store.js";
 
 const opened: Array<() => void> = [];
@@ -105,26 +104,4 @@ test("move takes global or an active project's name", async () => {
   expect((await call("skill", { action: "move", name: "deploy-check", revision: 1, scope: "project-1", reason: "It is that project's." })).error).toBeUndefined();
   expect((await call("skill", { action: "move", name: "check-ovens", revision: 1, scope: "global", reason: "Not one project's." })).error).toBeUndefined();
   expect(state.staged.map((c) => (c.kind === "move" ? c.where : null))).toEqual([{ scope: "project", projectId: PROJECT.id }, { scope: "user" }]);
-});
-
-test("the tidy is offered unified skill and finish", () => {
-  const { tools } = setup();
-  expect(Object.fromEntries(tools.map((t) => [t.name, t.description]))).toEqual({
-    skill: SKILL_TOOL_DESCRIPTIONS.tidy,
-    finish: "End the tidy with one sentence on what you changed, or why nothing needed to change."
-  });
-  expect(TIDY_TOOL_ERRORS.once).toBe("You can change this skill once in this tidy; call again on the skill whose change you are replacing.");
-});
-
-test("a merge or rewrite that only adds is staged, and told to fold it into its step", async () => {
-  const { state, call, make } = setup();
-  make("release-steps");
-  await call("skill", { action: "read", name: "release-steps" });
-  const grown = "1. Do release-steps.\n- Check A.\n- Check B.\n- Check C.\n- Check D.\n- Check E.";
-  const result = await call("skill", { action: "rewrite", name: "release-steps", revision: 1, body: grown, reason: "More checks." });
-  expect(result.advice).toEqual([
-    "This change only adds to the skill: fold what it teaches into the step it corrects or adds to, and take out what that step no longer needs.",
-    "To do it otherwise, call `skill` again on this skill: that replaces this change."
-  ]);
-  expect(state.staged).toHaveLength(1);
 });

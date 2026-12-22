@@ -79,7 +79,7 @@ const SECRET_PATH = new RegExp([
   "(^|\\/)id_(rsa|dsa|ecdsa|ed25519)",
   // Package, cluster, registry and agent CLI credentials.
   "(^|\\/)\\.git-credentials$", "(^|\\/)\\.npmrc$", "(^|\\/)\\.pypirc$", "(^|\\/)\\.kube(\\/|$)", "(^|\\/)\\.docker(\\/|$)",
-  "(^|\\/)gh\\/hosts\\.yml$", "(^|\\/)\\.codex\\/auth\\.json$", "(^|\\/)\\.claude\\/\\.credentials\\.json$"
+  "(^|\\/)gh\\/hosts\\.yml$", "(^|\\/)\\.codex\\/auth\\.json$", "(^|\\/)\\.claude\\/\\.credentials\\.json$", "(^|\\/)cindy-auth\\.json$"
 ].join("|"), "i");
 
 export async function checkReadOnlyBash(command: string, ctx: ReadOnlyContext): Promise<FastPathVerdict> {
@@ -351,7 +351,7 @@ const SECRET_NAMES = [
   ".env", ".env.local", ".env.development", ".env.production", ".env.staging", ".env.test", ".env.dev", ".env.prod",
   ".env-production", ".envrc", ".netrc", ".ssh", ".aws", ".gnupg", "environ",
   "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk",
-  ".git-credentials", ".npmrc", ".pypirc", ".kube", ".docker", "auth.json", ".credentials.json", "hosts.yml"
+  ".git-credentials", ".npmrc", ".pypirc", ".kube", ".docker", "auth.json", "cindy-auth.json", ".credentials.json", "hosts.yml"
 ];
 const ORDINARY_NAMES = ["README.md", "a", "index.ts", "package.json", "config.yml"];
 /** What makes an argument a pattern to bash, git pathspecs or rg globs. */

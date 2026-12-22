@@ -1,4 +1,4 @@
-import { arrayMove } from "@dnd-kit/sortable";
+import { arrayMove } from "@/lib/array-move";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 

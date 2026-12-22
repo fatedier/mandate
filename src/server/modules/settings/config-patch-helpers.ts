@@ -1,4 +1,10 @@
-import { MODEL_PROTOCOL_VALUES, SETTINGS_NUMBER_LIMITS, parseModelPriceSetting } from "../../../shared/settings.js";
+import {
+  MODEL_KIND_VALUES,
+  MODEL_PROTOCOL_VALUES,
+  SETTINGS_NUMBER_LIMITS,
+  isValidModelQuotaPausePercent,
+  parseModelPriceSetting
+} from "../../../shared/settings.js";
 import {
   isJsonObject,
   isValidProviderName,
@@ -97,7 +103,88 @@ export function setAgentModelSelectionArray(target: JsonObject, source: JsonObje
 }
 
 export function setProviderModels(target: JsonObject, source: JsonObject) {
-  patchKey(target, source, "models", providerModels);
+  const hasUpsert = Object.hasOwn(source, "upsertModels") && source.upsertModels !== undefined;
+  const hasRemove = Object.hasOwn(source, "removeModels") && source.removeModels !== undefined;
+  if (!hasUpsert && !hasRemove) {
+    patchKey(target, source, "models", providerModels);
+    return;
+  }
+  if (Object.hasOwn(source, "models") && source.models !== undefined) {
+    throw new Error("Pass either `models` (full replacement) or `upsertModels`/`removeModels` (incremental), not both.");
+  }
+  const existingModels = Array.isArray(target.models) ? target.models : [];
+  target.models = providerModels(mergeIncrementalProviderModels(existingModels, source.upsertModels, source.removeModels));
+}
+
+function mergeIncrementalProviderModels(
+  existingModels: readonly unknown[],
+  rawUpsert: unknown,
+  rawRemove: unknown
+): unknown[] {
+  const removeSet = new Set<string>();
+  if (rawRemove !== undefined) {
+    if (!Array.isArray(rawRemove)) {
+      throw new Error("removeModels must be an array of model id strings.");
+    }
+    for (const rawId of rawRemove) {
+      if (typeof rawId !== "string" || !rawId.trim()) {
+        throw new Error("removeModels entries must be non-empty model id strings.");
+      }
+      removeSet.add(rawId.trim());
+    }
+  }
+
+  const upsertList: Array<{ id: string; patch: JsonObject }> = [];
+  const upsertSeen = new Set<string>();
+  if (rawUpsert !== undefined) {
+    if (!Array.isArray(rawUpsert)) {
+      throw new Error("upsertModels must be an array of model objects.");
+    }
+    for (const entry of rawUpsert) {
+      if (!isJsonObject(entry)) {
+        throw new Error("upsertModels entries must be objects.");
+      }
+      const id = typeof entry.id === "string" ? entry.id.trim() : "";
+      if (!id) {
+        throw new Error("upsertModels[].id must be a non-empty string.");
+      }
+      if (upsertSeen.has(id)) {
+        throw new Error(`duplicate model id in upsertModels: ${id}`);
+      }
+      if (removeSet.has(id)) {
+        throw new Error(`model id "${id}" cannot appear in both upsertModels and removeModels.`);
+      }
+      upsertSeen.add(id);
+      upsertList.push({ id, patch: entry });
+    }
+  }
+
+  const merged: JsonObject[] = [];
+  const indexById = new Map<string, number>();
+  for (const item of existingModels) {
+    if (!isJsonObject(item)) continue;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    if (!id || removeSet.has(id)) continue;
+    merged.push(structuredClone(item));
+    indexById.set(id, merged.length - 1);
+  }
+
+  for (const { id, patch } of upsertList) {
+    const existingIdx = indexById.get(id);
+    if (existingIdx === undefined) {
+      merged.push({ ...structuredClone(patch), id });
+      indexById.set(id, merged.length - 1);
+      continue;
+    }
+    const target = { ...merged[existingIdx]! };
+    for (const [key, value] of Object.entries(patch)) {
+      if (key === "id" || value === undefined) continue;
+      target[key] = structuredClone(value);
+    }
+    merged[existingIdx] = target;
+  }
+
+  return merged;
 }
 
 function providerModels(value: unknown): JsonObject[] | undefined {
@@ -110,6 +197,14 @@ function providerModels(value: unknown): JsonObject[] | undefined {
     if (!id) throw new Error("models[].id must be a non-empty string");
     if (seen.has(id)) throw new Error(`duplicate model id: ${id}`);
     const input = normalizeModelInputs(entry.input);
+    if (
+      Object.hasOwn(entry, "enabled") &&
+      entry.enabled !== null &&
+      entry.enabled !== undefined &&
+      typeof entry.enabled !== "boolean"
+    ) {
+      throw new Error("models[].enabled must be a boolean");
+    }
     if (
       Object.hasOwn(entry, "supportsReasoning") &&
       entry.supportsReasoning !== null &&
@@ -124,32 +219,51 @@ function providerModels(value: unknown): JsonObject[] | undefined {
     ) {
       throw new Error("models[].protocol must be responses, chat or messages");
     }
-    if (Object.hasOwn(entry, "kind") && entry.kind !== null && entry.kind !== "decision") {
-      throw new Error("models[].kind must be decision");
-    }
-    const lifetime = entry.cacheLifetimeMinutes;
-    const lifetimeLimits = SETTINGS_NUMBER_LIMITS.models.cacheLifetimeMinutes;
     if (
-      lifetime !== undefined && lifetime !== null &&
-      !(typeof lifetime === "number" && Number.isInteger(lifetime) && lifetime >= lifetimeLimits.min && lifetime <= lifetimeLimits.max)
+      Object.hasOwn(entry, "kind") &&
+      entry.kind !== null &&
+      !(typeof entry.kind === "string" && (MODEL_KIND_VALUES as readonly string[]).includes(entry.kind))
     ) {
-      throw new Error(`models[].cacheLifetimeMinutes must be whole minutes from ${lifetimeLimits.min} to ${lifetimeLimits.max}`);
+      throw new Error("models[].kind must be decision or embedding");
+    }
+    const contextWindow = entry.contextWindowTokens;
+    const contextWindowLimits = SETTINGS_NUMBER_LIMITS.models.contextWindowTokens;
+    if (
+      contextWindow !== undefined && contextWindow !== null &&
+      !(typeof contextWindow === "number" && Number.isInteger(contextWindow) && contextWindow >= contextWindowLimits.min && contextWindow <= contextWindowLimits.max)
+    ) {
+      throw new Error(`models[].contextWindowTokens must be whole tokens from ${contextWindowLimits.min} to ${contextWindowLimits.max}`);
     }
     const price = Object.hasOwn(entry, "price") && entry.price !== null ? parseModelPriceSetting(entry.price) : null;
     if (price && !price.ok) {
       throw new Error("models[].price must be { as: \"litellm:<model>\" } or { as: \"models.dev:<provider>/<model>\" } or input and output prices, each a number of USD per 1M tokens, 0 or more");
     }
+    const quotaPauseBelow = entry.quotaPauseBelowPercent;
+    const quotaPauseLimits = SETTINGS_NUMBER_LIMITS.models.quotaPauseBelowPercent;
+    if (
+      quotaPauseBelow !== undefined &&
+      quotaPauseBelow !== null &&
+      !isValidModelQuotaPausePercent(quotaPauseBelow)
+    ) {
+      throw new Error(`models[].quotaPauseBelowPercent must be a whole number from 0 to ${quotaPauseLimits.max}`);
+    }
     models.push({
       id,
       input,
+      ...(entry.enabled === false ? { enabled: false } : {}),
       ...(typeof entry.supportsReasoning === "boolean"
         ? { supportsReasoning: entry.supportsReasoning }
         : {}),
-      // "responses" is the default, kept as nothing.
-      ...(entry.protocol === "chat" || entry.protocol === "messages" ? { protocol: entry.protocol } : {}),
-      ...(entry.kind === "decision" ? { kind: "decision" } : {}),
+      // Keep explicit protocol values here; dropUnsupportedModelFields strips
+      // "responses" on openai-compatible (its default) and removes protocol on
+      // non-chat models or providers that don't support protocol overrides.
+      ...(entry.protocol === "responses" || entry.protocol === "chat" || entry.protocol === "messages"
+        ? { protocol: entry.protocol }
+        : {}),
+      ...(entry.kind === "decision" || entry.kind === "embedding" ? { kind: entry.kind } : {}),
       ...(price?.ok ? { price: price.value as unknown as JsonObject } : {}),
-      ...(typeof lifetime === "number" ? { cacheLifetimeMinutes: lifetime } : {})
+      ...(typeof contextWindow === "number" ? { contextWindowTokens: contextWindow } : {}),
+      ...(typeof quotaPauseBelow === "number" ? { quotaPauseBelowPercent: quotaPauseBelow } : {})
     });
     seen.add(id);
   }

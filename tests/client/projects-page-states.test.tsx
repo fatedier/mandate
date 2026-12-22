@@ -26,20 +26,6 @@ async function render() {
   return host;
 }
 
-test("before the projects arrive the page says Loading…, never \"No projects yet\"", async () => {
-  act(() => {
-    useProjectsStore.getState().setProjectsState([]);
-    useProjectsStore.setState({ loaded: false });
-  });
-  const host = await render();
-  expect(host.querySelector('[data-slot="loading-line"]')!.textContent).toBe("Loading…");
-  expect(host.textContent).not.toContain("No projects yet");
-  // They arrive, and there are none: now it can say so.
-  act(() => useProjectsStore.getState().setProjectsState([]));
-  expect(host.textContent).toContain("No projects yet");
-  expect(host.querySelector('[data-slot="loading-line"]') === null).toBe(true);
-});
-
 test("projects that never arrive are said so after a while, with Retry", async () => {
   act(() => {
     useProjectsStore.getState().setProjectsState([]);

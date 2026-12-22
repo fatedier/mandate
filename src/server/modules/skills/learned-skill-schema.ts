@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { ensureSkillScopeActivityTracking } from "./skill-activity.js";
 
 /**
  * Learned skills: procedures agents keep for kinds of work that come back,
@@ -137,4 +138,5 @@ export function initializeLearnedSkillsSchema(db: Database): void {
     create index if not exists idx_skill_tidy_runs_started on skill_tidy_runs(started_at);
     create index if not exists idx_skill_tidy_runs_running on skill_tidy_runs(started_at) where status = 'running';
   `);
+  ensureSkillScopeActivityTracking(db);
 }

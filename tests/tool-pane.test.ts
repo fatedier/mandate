@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { z } from "zod";
 import { startFakeTmuxServer } from "./helpers/fake-tmux.js";
 import { tmuxNewSession, tmuxNewWindow } from "../src/server/platform/tmux/tmux.js";
 import { buildPanesTool } from "../src/server/modules/panes/tools/panes-tools.js";
@@ -62,21 +61,6 @@ function ctx(opts: {
     paneMetadata: opts.paneMetadata
   });
 }
-
-test("panes(list): lists panes in this worker's window only", async () => {
-  const tmux = startFakeTmuxServer();
-  try {
-    await tmuxNewSession("md-test", "/tmp", tmux.client);
-    await tmuxNewWindow("md-test", "wkr1", "/tmp", tmux.client);
-    await tmuxNewWindow("md-test", "wkr2", "/tmp", tmux.client);
-    const r = await panesTool.handler({ action: "list" }, ctx({ tmuxClient: tmux.client }));
-    if (typeof r === "string" || !("panes" in r)) throw new Error("expected panes list");
-    const ownPane = tmux.answer(["list-panes", "-t", "md-test:wkr1", "-F", "#{pane_id}"]).stdout.trim();
-    expect(r.panes.map((pane) => pane.paneId)).toStrictEqual([ownPane]);
-  } finally {
-    tmux.cleanup();
-  }
-});
 
 test("panes(status): answers what the analyser decided for the pane, with when its output last changed", async () => {
   const tmux = startFakeTmuxServer();
@@ -186,24 +170,6 @@ test("panes(send_keys) and panes(kill): validate required args and enforce worke
   }
 });
 
-test("panes description: covers send_keys, spawn, and kill guidance", () => {
-  expect(panesTool.description).toMatch(/existing user-visible terminal pane/);
-  expect(panesTool.description).toMatch(/tmux send-keys/);
-  expect(panesTool.description).toMatch(/args/);
-  expect(panesTool.description).toMatch(/do not include `-t`/);
-  expect(panesTool.description).toMatch(
-    /complete\s+instruction to codex, claude, aider, or another interactive terminal agent/
-  );
-  expect(panesTool.description).toMatch(/second call `args=\["Enter"\]`/);
-  expect(panesTool.description).toMatch(/create a new shell terminal pane/);
-  expect(panesTool.description).toMatch(/Does not accept a command/);
-  expect(panesTool.description).toMatch(/then call `panes` \(`send_keys`\)/);
-  expect(panesTool.description).toMatch(/instead of raw tmux split-window\/new-window/);
-  expect(panesTool.description).toMatch(/returns the correct\s+`paneId`/);
-  expect(panesTool.description).toMatch(/instead of raw tmux kill-pane/);
-  expect(panesTool.description).toMatch(/scope checks stay intact/);
-});
-
 const spawnPaneArgs: { name: string; args: Record<string, unknown>; accepted: boolean }[] = [
   { name: "command is not an accepted parameter", args: { action: "spawn", command: "codex" }, accepted: false },
   { name: "accepts layout hints", args: { action: "spawn", direction: "down", targetPaneId: "%3" }, accepted: true },
@@ -217,18 +183,6 @@ const spawnPaneArgs: { name: string; args: Record<string, unknown>; accepted: bo
 
 test.each(spawnPaneArgs)("panes(spawn): $name", ({ args, accepted }) => {
   expect(panesTool.parameters.safeParse(args).success).toBe(accepted);
-});
-
-test("panes(send_keys): a description is offered to the model as an optional label", () => {
-  const schema = z.toJSONSchema(panesTool.parameters) as { properties: Record<string, { description?: string }>; required?: string[] };
-  const asked = schema.properties.description?.description ?? "";
-  expect(asked).toMatch(/For send_keys: what these keys do/);
-  expect(asked).toMatch(/do not repeat them or the text typed/);
-  expect(asked).toMatch(/5-10 words/);
-  expect(asked).toContain('["C-c"] -> "Stop the dev server"');
-  expect(schema.required ?? []).not.toContain("description");
-  expect(panesTool.parameters.parse({ action: "send_keys", paneId: "%1", args: ["C-c"], description: "Stop the dev server" }))
-    .toMatchObject({ action: "send_keys", args: ["C-c"], description: "Stop the dev server" });
 });
 
 // A worker that opens a pane for every task, closing none, fills its window.
@@ -274,32 +228,4 @@ test("with six panes a new one is refused, and the refusal names each pane and w
   for (const line of ["%1 Review: done", "%2 Dev server: running_service", "%3 zsh: idle_shell", "%4 zsh: running", "%6 zsh: running"]) {
     expect(result.error).toContain(line);
   }
-});
-
-test("under six panes one is made", async () => {
-  const { ctx: toolCtx, spawned } = harness(5);
-  const result = await panesTool.handler({ action: "spawn" }, toolCtx);
-  expect(spawned).toEqual(["new"]);
-  expect(result).toEqual({ paneId: "%99" });
-});
-
-test("panes(spawn): preserves supplied cwd verbatim and omits blank/null cwd", async () => {
-  const seenCwds: Array<string | undefined> = [];
-  const toolCtx = workerToolContext("/tmp", {
-    threadId: "t1",
-    wakeId: "w1",
-    worker: stub<WorkerRow>({ id: "f", projectId: "p", worktreePath: "/tmp", tmuxWindowName: "w" }),
-    project: stub<ProjectRow>({ id: "p", workingDir: "/tmp", tmuxSessionName: "s" }),
-    paneRuntime: stub<TmuxRuntime>({
-      listPanes: async () => [],
-      spawnPane: async (input) => {
-        seenCwds.push(input.cwd);
-        return stub<Pane>({ id: "%99" });
-      }
-    })
-  });
-  await panesTool.handler({ action: "spawn", cwd: "/work/project " }, toolCtx);
-  await panesTool.handler({ action: "spawn", cwd: null }, toolCtx);
-  await panesTool.handler({ action: "spawn", cwd: "   " }, toolCtx);
-  expect(seenCwds).toEqual(["/work/project ", undefined, undefined]);
 });

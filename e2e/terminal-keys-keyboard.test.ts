@@ -85,8 +85,9 @@ test("on a desktop the terminal's keys sit under it and type into its pane", asy
     });
     await page.goto(`${fixture.baseUrl}${WORKER_PATH}/pane/%250`);
     await waitFor(page.locator(".xterm-screen"));
-    // A worker's terminal page has its options in its header on a desktop.
-    await page.getByRole("button", { name: "Show keys" }).click();
+    // A worker's terminal page keeps its options in the ⋯ menu, matching mobile and tab rows.
+    await page.getByRole("button", { name: "Terminal actions" }).click();
+    await page.getByRole("menuitem", { name: "Show keys" }).click();
     const tab = page.getByRole("button", { name: "Tab" });
     await waitFor(tab);
     const screen = (await page.locator(".xterm-screen").boundingBox())!;
@@ -95,8 +96,9 @@ test("on a desktop the terminal's keys sit under it and type into its pane", asy
     await tab.click();
     const typed = () => sent.map((m) => JSON.parse(m) as { type: string; data?: string }).filter((m) => m.type === "input").map((m) => m.data);
     expect(await waitUntil(() => (typed().includes("\t") ? typed() : null), { label: "the Tab key typed" })).toContain("\t");
-    // Hidden again from the same place.
-    await page.getByRole("button", { name: "Hide keys" }).click();
+    // Hidden again from the same menu.
+    await page.getByRole("button", { name: "Terminal actions" }).click();
+    await page.getByRole("menuitem", { name: "Hide keys" }).click();
     await waitFor(tab, { state: "detached" });
     expect(errors).toEqual([]);
   } finally {
@@ -121,7 +123,8 @@ async function desktopKeys(height: number, output: string) {
     await page.goto(`${fixture.baseUrl}${WORKER_PATH}/pane/%250`);
     const prompt = page.locator(".xterm-rows > div", { hasText: "user@mac zoom %" });
     await waitFor(prompt);
-    await page.getByRole("button", { name: "Show keys" }).click();
+    await page.getByRole("button", { name: "Terminal actions" }).click();
+    await page.getByRole("menuitem", { name: "Show keys" }).click();
     const escape = page.getByRole("button", { name: "Escape" });
     await waitFor(escape);
     const header = (await page.locator("header").last().boundingBox())!;
@@ -145,7 +148,8 @@ test("on a desktop a terminal taller than its room with the keys shown keeps its
     await promptInSight("the cursor's row on the last line between the header and the keys");
     // What is scrolled past is cut, under the header, never over it.
     expect(await page.evaluate((y) => document.elementFromPoint(720, y + 5)?.closest("header") !== null, header.y)).toBe(true);
-    await page.getByRole("button", { name: "Hide keys" }).click();
+    await page.getByRole("button", { name: "Terminal actions" }).click();
+    await page.getByRole("menuitem", { name: "Hide keys" }).click();
     const first = page.locator(".xterm-rows > div").first();
     await waitUntil(async () => ((await first.boundingBox())!.y >= header.y + header.height ? true : null), { label: "the screen's first row back in sight" });
   } finally {

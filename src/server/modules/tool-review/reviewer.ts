@@ -7,6 +7,7 @@ import { reasoningForAiSdk } from "../llm/reasoning.js";
 import { llmAttemptMetadata, runLlmCandidates, type LlmAttempt } from "../llm/run-candidates.js";
 import { readJsonAnswer } from "../manager-checks/answer.js";
 import { decisionQuestion, requestDecisions, type JudgementCandidate } from "../manager-checks/judge.js";
+import type { DecisionScreenCalibrationStore, ResolvedScreenThreshold } from "../manager-checks/screen-calibration.js";
 import { renderPromptFile } from "../../platform/prompts/prompt-template.js";
 import { logError } from "../../platform/logger.js";
 import screenPromptPath from "./prompts/screen.md" with { type: "file" };
@@ -43,8 +44,45 @@ export interface ReviewDeps {
   secondLook: readonly JudgementCandidate[];
   /** The models paused now (model-pauses.ts); absent, none is skipped. */
   modelPauses?: ModelPauses;
+  calibration?: DecisionScreenCalibrationStore;
+  /** Optional random source for shadow-audit sampling (tests). */
+  shadowAuditRandom?: () => number;
   screenTimeoutMs?: number;
   reviewTimeoutMs?: number;
+}
+
+interface DecisionScreenRecord {
+  modelId: string;
+  probability: number;
+  resolved: ResolvedScreenThreshold;
+}
+
+interface ScreenResult {
+  flagged: Set<string>;
+  screenedByDecision: Map<string, DecisionScreenRecord>;
+}
+
+function calibrationModelKey(candidate: Extract<JudgementCandidate, { kind: "decision" }>): string {
+  return judgementModelRef(candidate) ?? candidate.model;
+}
+
+function resolveToolReviewThreshold(
+  candidate: Extract<JudgementCandidate, { kind: "decision" }>,
+  hasSecondLook: boolean,
+  calibration?: DecisionScreenCalibrationStore
+): ResolvedScreenThreshold {
+  if (calibration) {
+    return calibration.resolveThreshold(calibrationModelKey(candidate), "tool_review", {
+      hasSecondLook
+    });
+  }
+  return {
+    threshold: SCREEN_THRESHOLD,
+    source: "default",
+    samples: 0,
+    manualOverride: false,
+    generation: 0
+  };
 }
 
 interface Review {
@@ -68,44 +106,121 @@ export async function reviewCalls(input: Review, deps: ReviewDeps): Promise<Map<
   const verdicts = new Map<string, ReviewVerdict>();
   if (input.calls.length === 0) return verdicts;
   const startedAt = Date.now();
-  const reviewDeadline = startedAt + (deps.reviewTimeoutMs ?? REVIEW_TIMEOUT_MS);
+  const reviewBudgetMs = deps.reviewTimeoutMs ?? REVIEW_TIMEOUT_MS;
+  const reviewDeadline = startedAt + reviewBudgetMs;
   const screenDeadline = Math.min(reviewDeadline, startedAt + (deps.screenTimeoutMs ?? SCREEN_TIMEOUT_MS));
-  const flagged = await screen(input, deps.screen, screenDeadline, deps.modelPauses);
   // The second look writes the reason a held call carries: chat models only,
   // the thread's own model last.
   const chain = [...deps.secondLook, ...(input.ownModel ? [input.ownModel] : [])].filter((candidate) => candidate.kind === "chat");
-  const looks = await Promise.all(input.calls.map(async (item): Promise<[string, ReviewVerdict]> => [
-    item.call.toolCallId,
-    flagged.has(item.call.toolCallId) ? await secondLook(input, item, chain, reviewDeadline, deps.modelPauses) : { held: false }
-  ]));
+  const { flagged, screenedByDecision } = await screen(
+    input,
+    deps.screen,
+    screenDeadline,
+    deps.modelPauses,
+    (candidate) => resolveToolReviewThreshold(candidate, chain.length > 0, deps.calibration)
+  );
+  const looks = await Promise.all(input.calls.map(async (item): Promise<[string, ReviewVerdict]> => {
+    const id = item.call.toolCallId;
+    if (!flagged.has(id)) return [id, { held: false }];
+    const verdict = await secondLook(input, item, chain, reviewDeadline, deps.modelPauses, "second_look", input.signal);
+    const info = screenedByDecision.get(id);
+    const unavailableVerdict = verdict.held && verdict.unavailable === true;
+    if (info && !unavailableVerdict && deps.calibration) {
+      deps.calibration.recordObservation({
+        modelId: info.modelId,
+        task: "tool_review",
+        probability: info.probability,
+        positive: verdict.held,
+        source: "escalated",
+        weight: 1,
+        expectedGeneration: info.resolved.generation
+      });
+    }
+    return [id, verdict];
+  }));
   for (const [id, verdict] of looks) verdicts.set(id, verdict);
+
+  // Schedule at most one background shadow audit across all below-threshold
+  // passes in this batch, using uniform batch selection with exact IPW weights.
+  if (deps.calibration && chain.length > 0 && !input.signal?.aborted) {
+    const calibration = deps.calibration;
+    const candidates = input.calls.flatMap((item) => {
+      const id = item.call.toolCallId;
+      if (flagged.has(id)) return [];
+      const info = screenedByDecision.get(id);
+      return info ? [{ item, modelId: info.modelId, probability: info.probability, resolved: info.resolved }] : [];
+    });
+    const shadow = calibration.tryStartBatchShadowAudit("tool_review", candidates, deps.shadowAuditRandom);
+    if (shadow) {
+      const { item, modelId, probability } = shadow.item;
+      const shadowDeadline = Date.now() + reviewBudgetMs;
+      const shadowSignal = input.signal
+        ? AbortSignal.any([shadow.controller.signal, input.signal])
+        : shadow.controller.signal;
+      void secondLook(
+        input,
+        item,
+        chain,
+        shadowDeadline,
+        deps.modelPauses,
+        "shadow_audit",
+        shadowSignal
+      ).then((verdict) => {
+        const unavailableVerdict = verdict.held && verdict.unavailable === true;
+        if (shadowSignal.aborted || unavailableVerdict) return;
+        calibration.recordObservation({
+          modelId,
+          task: "tool_review",
+          probability,
+          positive: verdict.held,
+          source: "shadow",
+          weight: shadow.weight,
+          expectedGeneration: shadow.item.resolved.generation
+        });
+      }).catch(() => {
+        // Background shadow audit is strictly best-effort and non-blocking.
+      }).finally(() => {
+        calibration.releaseShadowSlot("tool_review", shadow.controller);
+      });
+    }
+  }
   return verdicts;
 }
 
 /** The ids of the calls that go on to a second look: all of them when no
  *  screen answers. A flag stays: a call one screen flagged goes on even when
  *  a sibling's request failed and the next screen passes them all. */
-async function screen(input: Review, candidates: readonly JudgementCandidate[], deadline: number, pauses?: ModelPauses): Promise<Set<string>> {
+async function screen(
+  input: Review,
+  candidates: readonly JudgementCandidate[],
+  deadline: number,
+  pauses: ModelPauses | undefined,
+  resolveThreshold: (candidate: Extract<JudgementCandidate, { kind: "decision" }>) => ResolvedScreenThreshold
+): Promise<ScreenResult> {
   const all = new Set(input.calls.map((item) => item.call.toolCallId));
-  if (candidates.length === 0) return all;
+  if (candidates.length === 0) return { flagged: all, screenedByDecision: new Map() };
   const prompt = renderPromptFile(screenPromptPath);
   const flaggedEarlier = new Set<string>();
   try {
-    const flagged = await runLlmCandidates({
+    const result = await runLlmCandidates({
       candidates,
       signal: input.signal,
       // Read only: a review's short deadline and batched asks say little of the model.
       ...(pauses ? { pauses: { record: pauses, modelOf: judgementModelRef, readOnly: true } } : {}),
       // Each step asks in its own way, and a review cannot wait for retries.
       onFailure: () => "fallback",
-      attempt: (candidate, at) => (candidate.kind === "decision"
-        ? screenByDecision(candidate, at, input, prompt, deadline)
-        : screenByChat(candidate, at, input, prompt, deadline, flaggedEarlier))
+      attempt: (candidate, at): Promise<ScreenResult> => (candidate.kind === "decision"
+        ? screenByDecision(candidate, at, input, prompt, resolveThreshold(candidate), deadline)
+        : screenByChat(candidate, at, input, prompt, deadline, flaggedEarlier)
+          .then((flagged): ScreenResult => ({ flagged, screenedByDecision: new Map() })))
     });
-    return new Set([...flagged, ...flaggedEarlier]);
+    return {
+      flagged: new Set([...result.flagged, ...flaggedEarlier]),
+      screenedByDecision: result.screenedByDecision
+    };
   } catch (err) {
     logError(`tool-call review screen for thread ${input.threadId}`, err);
-    return all;
+    return { flagged: all, screenedByDecision: new Map() };
   }
 }
 
@@ -117,8 +232,9 @@ async function screenByDecision(
   at: LlmAttempt,
   input: Review,
   prompt: string,
+  resolved: ResolvedScreenThreshold,
   deadline: number
-): Promise<Set<string>> {
+): Promise<ScreenResult> {
   const timeoutMs = remaining(deadline);
   const keyed = input.calls.map((item, i) => ({ key: `call_${i + 1}`, item }));
   const single = keyed.length === 1;
@@ -129,15 +245,37 @@ async function screenByDecision(
   return recorded(candidate, at, input, "screen", asked, deadline, async () => {
     const { probabilities, result } = await requestDecisions(candidate, state, questions, timeoutMs, input.signal);
     const flagged = new Set<string>();
+    const screenedByDecision = new Map<string, DecisionScreenRecord>();
     const calls = keyed.map(({ key, item }) => {
       const answered = probabilities[key]?.yes;
       const probability = typeof answered === "number" && answered >= 0 && answered <= 1 ? answered : undefined;
+      if (probability !== undefined) {
+        screenedByDecision.set(item.call.toolCallId, {
+          modelId: calibrationModelKey(candidate),
+          probability,
+          resolved
+        });
+      }
       // An answer missing for a call, or not a probability, sends that call on.
-      const goesOn = probability === undefined || probability >= SCREEN_THRESHOLD;
+      const goesOn = probability === undefined || probability >= resolved.threshold;
       if (goesOn) flagged.add(item.call.toolCallId);
-      return { ...callMetadata(item), ...(probability === undefined ? {} : { probability }), verdict: goesOn ? "flagged" : "passed" };
+      return {
+        ...callMetadata(item),
+        ...(probability === undefined ? {} : { probability }),
+        threshold: resolved.threshold,
+        thresholdSource: resolved.source,
+        verdict: goesOn ? "flagged" : "passed"
+      };
     });
-    return { value: flagged, result, metadata: { calls } };
+    return {
+      value: { flagged, screenedByDecision },
+      result,
+      metadata: {
+        threshold: resolved.threshold,
+        thresholdSource: resolved.source,
+        calls
+      }
+    };
   });
 }
 
@@ -166,7 +304,15 @@ async function screenByChat(
   return new Set(input.calls.filter((_, i) => (settled[i] as PromiseFulfilledResult<boolean>).value).map((item) => item.call.toolCallId));
 }
 
-async function secondLook(input: Review, item: ReviewedCall, chain: readonly JudgementCandidate[], deadline: number, pauses?: ModelPauses): Promise<ReviewVerdict> {
+async function secondLook(
+  input: Review,
+  item: ReviewedCall,
+  chain: readonly JudgementCandidate[],
+  deadline: number,
+  pauses?: ModelPauses,
+  stage: "second_look" | "shadow_audit" = "second_look",
+  signal?: AbortSignal
+): Promise<ReviewVerdict> {
   const unavailable: ReviewVerdict = { held: true, unavailable: true, reason: REVIEW_UNAVAILABLE };
   if (chain.length === 0) return unavailable;
   const prompt = renderPromptFile(secondLookPromptPath);
@@ -174,28 +320,31 @@ async function secondLook(input: Review, item: ReviewedCall, chain: readonly Jud
     // Built now, for a flagged call only: the user's saved decisions are looked up here.
     // Out of time already (the screen took it): no lookup is started.
     if (Date.now() >= deadline) return unavailable;
-    const full = await beforeDeadline(untilStopped(() => item.context.full(), input.signal), deadline);
+    const full = await beforeDeadline(untilStopped(() => item.context.full(), signal), deadline);
     return await runLlmCandidates({
       candidates: chain,
-      signal: input.signal,
+      signal,
       // Read only: a review's short deadline and batched asks say little of the model.
       ...(pauses ? { pauses: { record: pauses, modelOf: judgementModelRef, readOnly: true } } : {}),
       onFailure: () => "fallback",
       attempt: (candidate, at) => {
         if (candidate.kind !== "chat") throw new Error("the second look asks chat models only");
-        return recorded(candidate, at, input, "second_look", callMetadata(item), deadline, async () => {
-          const result = await askChat(candidate, prompt, full, deadline, input.signal);
+        return recorded(candidate, at, input, stage, callMetadata(item), deadline, async () => {
+          const result = await askChat(candidate, prompt, full, deadline, signal);
           const answer = readJsonAnswer(result.text);
           const reason = typeof answer?.reason === "string" ? answer.reason.trim() : "";
           // A hold is read only with its reason: the agent is told why.
           if (typeof answer?.hold !== "boolean" || (answer.hold && !reason)) throw new UnreadableAnswerError(result);
           const verdict: ReviewVerdict = answer.hold ? { held: true, reason } : { held: false };
-          return { value: verdict, result, metadata: { ...callMetadata(item), verdict: answer.hold ? "held" : "allowed" } };
+          const recordedVerdict = stage === "shadow_audit"
+            ? (answer.hold ? "shadow_held" : "shadow_allowed")
+            : (answer.hold ? "held" : "allowed");
+          return { value: verdict, result, metadata: { ...callMetadata(item), verdict: recordedVerdict } };
         });
       }
     });
   } catch (err) {
-    logError(`tool-call review second look for thread ${input.threadId}`, err);
+    if (stage === "second_look") logError(`tool-call review second look for thread ${input.threadId}`, err);
     return unavailable;
   }
 }
@@ -226,7 +375,7 @@ async function recorded<T>(
   candidate: JudgementCandidate,
   at: LlmAttempt,
   input: Review,
-  stage: "screen" | "second_look",
+  stage: "screen" | "second_look" | "shadow_audit",
   about: Record<string, unknown>,
   deadline: number,
   ask: () => Promise<{ value: T; result: unknown; metadata: Record<string, unknown> }>

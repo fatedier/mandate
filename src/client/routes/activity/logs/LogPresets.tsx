@@ -2,9 +2,15 @@ import { useScrollEdges } from "@/hooks/useScrollEdges";
 import { cn } from "@/lib/utils";
 import { PRESETS, type PresetId } from "../ledger-copy";
 
-/** The log's presets, one at a time; they combine with the filters below. On
- *  a phone the line scrolls sideways rather than wrapping. */
-export function LogPresets({ selected, onSelect }: { selected: PresetId; onSelect: (preset: PresetId) => void }) {
+/** The log's presets in a compact segmented strip; they combine with the
+ *  filters from `+ Filter`. On narrow viewports the strip scrolls sideways. */
+export function LogPresets({
+  selected,
+  onSelect
+}: {
+  selected: PresetId;
+  onSelect: (preset: PresetId) => void;
+}) {
   const { ref, more, onFocus } = useScrollEdges<HTMLDivElement>(selected);
   return (
     <div
@@ -13,27 +19,30 @@ export function LogPresets({ selected, onSelect }: { selected: PresetId; onSelec
       aria-label="Show"
       data-more={more}
       onFocus={onFocus}
-      className="scroll-x-edges relative flex gap-1.5 overflow-x-auto px-3 pt-2 pb-1"
+      className="scroll-x-edges relative inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-lg border border-border-soft bg-background/70 p-0.5 pointer-coarse:gap-1"
     >
-      {PRESETS.map((preset) => (
-        <button
-          key={preset.id}
-          type="button"
-          data-log-preset
-          aria-pressed={preset.id === selected}
-          onClick={() => onSelect(preset.id)}
-          className={cn(
-            "hit relative inline-flex h-7 shrink-0 items-center rounded-full border px-3 text-2xs whitespace-nowrap transition-colors pointer-coarse:min-h-11",
-            preset.id === selected
-              ? preset.id === "expired"
-                ? "border-amber/40 bg-amber/10 font-semibold text-amber"
-                : "border-border bg-sel font-semibold text-foreground"
-              : "border-border-soft text-muted-foreground hover:text-foreground"
-          )}
-        >
-          {preset.label}
-        </button>
-      ))}
+      {PRESETS.map((preset) => {
+        const active = preset.id === selected;
+        return (
+          <button
+            key={preset.id}
+            type="button"
+            data-log-preset
+            aria-pressed={active}
+            onClick={() => onSelect(preset.id)}
+            className={cn(
+              "inline-flex h-7 shrink-0 items-center justify-center rounded-md border px-2.5 text-2xs font-medium whitespace-nowrap transition-colors pointer-coarse:min-h-10 pointer-coarse:px-3",
+              active
+                ? preset.id === "expired"
+                  ? "border-amber/35 bg-amber/10 text-amber shadow-2xs"
+                  : "border-border-soft bg-panel text-foreground shadow-2xs"
+                : "border-transparent text-muted-foreground hover:text-foreground"
+            )}
+          >
+            {preset.label}
+          </button>
+        );
+      })}
     </div>
   );
 }

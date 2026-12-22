@@ -20,10 +20,11 @@ import {
   QUESTIONS_TOOL, LEGACY_ASK_TOOL, LEGACY_WITHDRAW_TOOL, skippedOf, withoutQueuedAnswers,
   type AnsweredQuestion, type OpenQuestion, type QueuedAnswer, type QuestionRow
 } from "../../../shared/questions.js";
+import { CALL_TOOL_NAME } from "../../../shared/deferred-tools.js";
 import { newId } from "../../platform/ids.js";
 import type { ThreadLabelDto } from "../../../shared/api/agents.js";
 import { NOT_IDLE_SUMMARY } from "../../platform/db/activity-sql.js";
-import { QuestionIndex } from "./question-index.js";
+import { QuestionIndex, type PersistedQuestionState } from "./question-index.js";
 import { ActiveWindows, type ActiveWindowOptions, type ActiveWindowRead } from "./active-window.js";
 import { subagentTaskOf, type SubagentTaskMetadata } from "../../../shared/subagent-task.js";
 import { indexAgentHistoryMessage, markHistoryIndexIncomplete } from "./history-store.js";
@@ -36,7 +37,7 @@ import {
 } from "./message-image-blobs.js";
 import { stallWatch } from "../../platform/diagnostics/stall-watch.js";
 import { recoverInterruptedWakes } from "./wake-recovery.js";
-import { AgentThreadStore, type ThreadModelSettings } from "./agent-thread-store.js";
+import { AgentThreadStore, type ThreadFallbackState, type ThreadModelSettings } from "./agent-thread-store.js";
 import { AgentWakeStore } from "./agent-wake-store.js";
 import { AgentMailboxStore, type AgentMailboxItem } from "./agent-mailbox-store.js";
 
@@ -49,7 +50,23 @@ export type AgentThread = AgentThreadDto;
 export type AgentMessage = AgentMessageDto;
 export type AgentWake = AgentWakeDto;
 export type AgentContextUsage = AgentContextUsageDto;
-export type { AgentMailboxItem, ThreadModelSettings };
+export type { AgentMailboxItem, ThreadFallbackState, ThreadModelSettings };
+
+/** One persisted self-written runtime-context section baseline entry.
+ *  `body: null` and `hash: null` record that the wake cleared the section. */
+export interface RuntimeSectionBaselineEntry {
+  key: string;
+  heading: string;
+  body: string | null;
+  hash: string | null;
+}
+
+/** Per-thread self-write runtime-context baseline tied to the seq of the
+ *  latest `runtime-context` message it overlays. */
+export interface RuntimeSectionBaseline {
+  afterSeq: number;
+  sections: RuntimeSectionBaselineEntry[];
+}
 
 /** A wake's failure row, read through the failure-only index: a long clean
  *  wake has thousands of rows and none of them is a failure. Pinned with
@@ -68,6 +85,7 @@ export type {
   AgentRole,
   AgentMessageSource,
   AgentMessageContent,
+  WakeFailureContent,
   AgentMessageAttachment,
   AssistantContent,
   ToolCall
@@ -131,9 +149,28 @@ function toMessage(r: RawMessage): AgentMessage {
   };
 }
 
+function parsePersistedQuestionState(row: {
+  folded_seq: number;
+  message_version: number;
+  open_json: string;
+}): PersistedQuestionState | null {
+  try {
+    const parsed = JSON.parse(row.open_json) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    return {
+      foldedSeq: row.folded_seq,
+      messageVersion: row.message_version,
+      open: parsed as OpenQuestion[]
+    };
+  } catch {
+    return null;
+  }
+}
+
 export class AgentStore {
   private userStatement = new Set<(threadId: string, message: AgentMessage) => void>();
   private readonly questionIndex = new QuestionIndex(this);
+  private readonly visibleSeqCache = new Map<string, { lastSeq: number; version: number; lastVisibleSeq: number; lastSaidSeq: number }>();
   private queuedAnswers: (threadId: string) => QueuedAnswer[] = () => [];
 
   private readonly windows: ActiveWindows;
@@ -171,9 +208,30 @@ export class AgentStore {
     return this.threads.getThreadById(id);
   }
 
+  getThreadScope(id: string): AgentScope | null {
+    return this.threads.getThreadScope(id);
+  }
+
+  /** Drops in-memory caches for deleted threads so long-running processes stay bounded. */
+  forgetThreads(ids: readonly string[]): void {
+    this.threads.forgetThreads(ids);
+    this.questionIndex.forget(ids);
+    for (const id of ids) this.visibleSeqCache.delete(id);
+  }
+
   /** The model a thread was switched to (`provider/model`); null: its route's. */
   threadModelOverride(threadId: string): string | null {
     return this.threads.threadModelOverride(threadId);
+  }
+
+  /** Monotonic counter of manual thread model changes in this process. */
+  threadModelSelectionVersion(threadId: string): number {
+    return this.threads.threadModelSelectionVersion(threadId);
+  }
+
+  /** Increments the manual model selection version for a thread. */
+  bumpThreadModelSelectionVersion(threadId: string): void {
+    this.threads.bumpThreadModelSelectionVersion(threadId);
   }
 
   /** Sets or clears it; false when the thread is gone. */
@@ -189,6 +247,23 @@ export class AgentStore {
   /** Sets both; null clears back to the route's default. */
   setThreadModelSettings(threadId: string, settings: ThreadModelSettings): void {
     this.threads.setThreadModelSettings(threadId, settings);
+  }
+
+  getThreadFallbackState(threadId: string): ThreadFallbackState | null {
+    return this.threads.getThreadFallbackState(threadId);
+  }
+
+  setThreadFallbackState(threadId: string, state: ThreadFallbackState): void {
+    this.threads.setThreadFallbackState(threadId, state);
+  }
+
+  clearThreadFallbackState(threadId: string): void {
+    this.threads.clearThreadFallbackState(threadId);
+  }
+
+  /** Subagent child threads started by `parentThreadId`. */
+  listChildSubagentThreadIds(parentThreadId: string): string[] {
+    return this.threads.listChildSubagentThreadIds(parentThreadId);
   }
 
   /** The newest thread of a worker, archived or not: an archived
@@ -211,6 +286,13 @@ export class AgentStore {
   /** Returns the main (user-facing) thread for a scope+scopeId, or null. */
   getThreadByScope(scope: AgentScope, scopeId: string | null): AgentThread | null {
     return this.threads.getThreadByScope(scope, scopeId);
+  }
+
+  getThreadsByScopes(
+    scope: Exclude<AgentScope, "personal" | "manager">,
+    scopeIds: readonly string[]
+  ): Map<string, AgentThread> {
+    return this.threads.getThreadsByScopes(scope, scopeIds);
   }
 
   getOrCreateThread(scope: AgentScope, scopeId: string | null): AgentThread {
@@ -245,7 +327,7 @@ export class AgentStore {
 
   /** A title the server picks (a worker's or a project's name) is the
    *  manager's to rename; one the user asked for is not. */
-  createManagerThread(title: string | null = null, opts: { titleByUser?: boolean } = {}): AgentThread {
+  createManagerThread(title: string | null = null, opts: { titleByUser?: boolean; longLived?: boolean } = {}): AgentThread {
     return this.threads.createManagerThread(title, opts);
   }
 
@@ -277,7 +359,11 @@ export class AgentStore {
    * it). A summary's kept turns point at their copies. Wakes are not copied;
    * nor is anything indexed (a thread this is used for is not searched).
    */
-  copyConversation(fromThreadId: string, toThreadId: string): { copied: number; lastSeq: number } {
+  copyConversation(fromThreadId: string, toThreadId: string): {
+    copied: number;
+    lastSeq: number;
+    copiedSeqByOrigSeq: Map<number, number>;
+  } {
     const dataDir = this.dataDir();
     const copiedBlobs = new Set<string>();
     if (dataDir) {
@@ -303,6 +389,7 @@ export class AgentStore {
       // for its shortened copy, and the copied summary says so again.
       type Stored = { role: string; source: string; source_thread_id: string | null; content: string; created_at: string };
       const copies = new Map<string, string>();
+      const copiedSeqByOrigSeq = new Map<number, number>();
       let copied = 0;
       let seq = 0;
       const system = this.getSystemMessage(fromThreadId);
@@ -325,15 +412,31 @@ export class AgentStore {
         seq += 1;
         insert.run(id, toThreadId, seq, row.role, row.source, row.source_thread_id, withCopiedRetained(row.content, copies), row.created_at);
         copies.set(message.id, id);
+        copiedSeqByOrigSeq.set(message.seq, seq);
         copied += 1;
       }
-      return { copied, lastSeq: seq };
+      // Carry forward any persisted self-write runtime-context baseline with
+      // its `afterSeq` remapped to the copied window so forked side chats do
+      // not replay stale pre-write notes, tasks, or sticky notes.
+      const baseline = this.getRuntimeSectionBaseline(fromThreadId);
+      if (baseline) {
+        const mappedAfterSeq = copiedSeqByOrigSeq.get(baseline.afterSeq);
+        if (mappedAfterSeq !== undefined) {
+          this.saveRuntimeSectionBaseline(toThreadId, mappedAfterSeq, baseline.sections);
+        }
+      }
+      return { copied, lastSeq: seq, copiedSeqByOrigSeq };
     });
   }
 
   /** The user's title: it always wins, and from then on it stays. */
   setThreadTitle(id: string, title: string): void {
     this.threads.setThreadTitle(id, title);
+  }
+
+  /** Marks or unmarks an open manager thread as long-lived. */
+  setThreadLongLived(id: string, longLived: boolean): void {
+    this.threads.setThreadLongLived(id, longLived);
   }
 
   /** The agent names a thread, or renames it when its task changed: never
@@ -485,6 +588,16 @@ export class AgentStore {
     return row?.version ?? 0;
   }
 
+  messageVersions(threadIds: readonly string[]): Map<string, number> {
+    const result = new Map<string, number>();
+    if (threadIds.length === 0) return result;
+    const rows = this.db.prepare(
+      `select thread_id, version from agent_message_versions where thread_id in (select value from json_each(?))`
+    ).all(JSON.stringify([...new Set(threadIds)])) as Array<{ thread_id: string; version: number }>;
+    for (const row of rows) result.set(row.thread_id, row.version);
+    return result;
+  }
+
   /** A transaction is open on this connection: what is read now may be rolled back. */
   uncommitted(): boolean {
     return this.db.inTransaction;
@@ -494,6 +607,84 @@ export class AgentStore {
   lastSeq(threadId: string): number {
     const row = this.db.prepare(`select max(seq) as seq from agent_messages where thread_id = ?`).get(threadId) as { seq: number | null } | null;
     return row?.seq ?? 0;
+  }
+
+  lastSeqs(threadIds: readonly string[]): Map<string, number> {
+    const result = new Map<string, number>();
+    if (threadIds.length === 0) return result;
+    const rows = this.db.prepare(
+      `select ids.value as thread_id,
+              (select max(m.seq) from agent_messages m where m.thread_id = ids.value) as seq
+       from json_each(?) as ids`
+    ).all(JSON.stringify([...new Set(threadIds)])) as Array<{ thread_id: string; seq: number | null }>;
+    for (const row of rows) result.set(row.thread_id, row.seq ?? 0);
+    return result;
+  }
+
+  loadQuestionState(threadId: string): PersistedQuestionState | null {
+    const row = this.db.prepare(
+      `select folded_seq, message_version, open_json from agent_question_state where thread_id = ?`
+    ).get(threadId) as { folded_seq: number; message_version: number; open_json: string } | undefined;
+    if (!row) return null;
+    return parsePersistedQuestionState(row);
+  }
+
+  loadQuestionStates(threadIds: readonly string[]): Map<string, PersistedQuestionState> {
+    const result = new Map<string, PersistedQuestionState>();
+    if (threadIds.length === 0) return result;
+    const rows = this.db.prepare(
+      `select thread_id, folded_seq, message_version, open_json
+       from agent_question_state
+       where thread_id in (select value from json_each(?))`
+    ).all(JSON.stringify([...new Set(threadIds)])) as Array<{
+      thread_id: string;
+      folded_seq: number;
+      message_version: number;
+      open_json: string;
+    }>;
+    for (const row of rows) {
+      const parsed = parsePersistedQuestionState(row);
+      if (parsed) result.set(row.thread_id, parsed);
+    }
+    return result;
+  }
+
+  saveQuestionState(threadId: string, state: PersistedQuestionState): boolean {
+    return this.saveQuestionStates([[threadId, state]]);
+  }
+
+  /** Opportunistic nonblocking checkpoint write: drops `busy_timeout` to 0 for
+   *  the write attempt so an external SQLite writer never stalls status
+   *  snapshots or SSE connections; skipped writes retry on the next uncontended read. */
+  saveQuestionStates(entries: ReadonlyArray<readonly [string, PersistedQuestionState]>): boolean {
+    if (entries.length === 0) return true;
+    const prevRow = this.db.prepare("pragma busy_timeout").get() as { timeout?: number } | undefined;
+    const prevTimeout = typeof prevRow?.timeout === "number" ? prevRow.timeout : 5000;
+    try {
+      this.db.exec("pragma busy_timeout = 0");
+      this.db.transaction(() => {
+        const stmt = this.db.prepare(
+          `insert into agent_question_state (thread_id, folded_seq, message_version, open_json)
+           values (?, ?, ?, ?)
+           on conflict(thread_id) do update set
+             folded_seq = excluded.folded_seq,
+             message_version = excluded.message_version,
+             open_json = excluded.open_json`
+        );
+        for (const [threadId, state] of entries) {
+          stmt.run(threadId, state.foldedSeq, state.messageVersion, JSON.stringify(state.open));
+        }
+      }).immediate();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      try {
+        this.db.exec(`pragma busy_timeout = ${prevTimeout}`);
+      } catch {
+        // Ignore if connection was already closed.
+      }
+    }
   }
 
   /** The rows after `seq` that can open or close a question, oldest first:
@@ -508,7 +699,9 @@ export class AgentStore {
                                    or (source = 'question-skip' and json_type(content, '$.metadata.closedQuestions') = 'array')))
                or (role = 'tool' and (instr(content, '"${QUESTIONS_TOOL}"') > 0
                                       or instr(content, '"${LEGACY_ASK_TOOL}"') > 0
-                                      or instr(content, '"${LEGACY_WITHDRAW_TOOL}"') > 0)))
+                                      or instr(content, '"${LEGACY_WITHDRAW_TOOL}"') > 0
+                                      or (instr(content, '"${CALL_TOOL_NAME}"') > 0
+                                          and (instr(content, '"asked":true') > 0 or instr(content, '"withdrawn":true') > 0)))))
         order by seq asc`
     ).all(threadId, seq) as Array<{ seq: number; role: string; source: string; content: string; created_at: string }>;
     return rows.map((r) => ({
@@ -531,9 +724,31 @@ export class AgentStore {
    *  waits behind the conversation's running turn is read as it will be once
    *  it lands. */
   openQuestions(threadId: string): OpenQuestion[] {
+    const open = withoutQueuedAnswers(this.questionIndex.open(threadId), this.queuedAnswers(threadId));
+    if (open.length === 0) return open;
     const skipped = this.queuedSkips(threadId);
-    return withoutQueuedAnswers(this.questionIndex.open(threadId), this.queuedAnswers(threadId))
-      .filter((question) => !skipped.has(question.id));
+    return skipped.size === 0 ? open : open.filter((question) => !skipped.has(question.id));
+  }
+
+  /** Bulk version of `openQuestions` for status snapshots and thread lists. */
+  openQuestionsMany(threadIds: readonly string[]): Map<string, OpenQuestion[]> {
+    const rawByThread = this.questionIndex.openMany(threadIds);
+    const result = new Map<string, OpenQuestion[]>();
+    const needSkips: string[] = [];
+    for (const [threadId, raw] of rawByThread) {
+      const open = withoutQueuedAnswers(raw, this.queuedAnswers(threadId));
+      result.set(threadId, open);
+      if (open.length > 0) needSkips.push(threadId);
+    }
+    if (needSkips.length > 0) {
+      const skipsByThread = this.queuedSkipsMany(needSkips);
+      for (const threadId of needSkips) {
+        const skipped = skipsByThread.get(threadId);
+        if (!skipped || skipped.size === 0) continue;
+        result.set(threadId, result.get(threadId)!.filter((question) => !skipped.has(question.id)));
+      }
+    }
+    return result;
   }
 
   /** The questions skipped while the conversation's turn ran: the row that
@@ -544,6 +759,27 @@ export class AgentStore {
         where thread_id = ? and status = 'queued' and source = 'question-skip'`
     ).all(threadId) as Array<{ content: string }>;
     return new Set(rows.flatMap((row) => skippedOf({ role: "user", source: "question-skip", content: JSON.parse(row.content) as AgentMessageContent })));
+  }
+
+  private queuedSkipsMany(threadIds: readonly string[]): Map<string, Set<string>> {
+    const byThread = new Map<string, Set<string>>();
+    if (threadIds.length === 0) return byThread;
+    const rows = this.db.prepare(
+      `select thread_id, content from agent_mailbox
+        where thread_id in (select value from json_each(?))
+          and status = 'queued' and source = 'question-skip'`
+    ).all(JSON.stringify([...new Set(threadIds)])) as Array<{ thread_id: string; content: string }>;
+    for (const row of rows) {
+      const ids = skippedOf({ role: "user", source: "question-skip", content: JSON.parse(row.content) as AgentMessageContent });
+      if (ids.length === 0) continue;
+      let set = byThread.get(row.thread_id);
+      if (!set) {
+        set = new Set<string>();
+        byThread.set(row.thread_id, set);
+      }
+      for (const id of ids) set.add(id);
+    }
+    return byThread;
   }
 
   /** The questions open in a conversation's rows now that are not among
@@ -612,30 +848,52 @@ export class AgentStore {
    *  snapshot, and every write after another connection's commit (an agent
    *  running sqlite3) fails SQLITE_BUSY_SNAPSHOT. So it is finalized here. */
   lastVisibleSeq(threadId: string): number {
-    return this.newestReadSeq(threadId, true);
+    return this.lastVisibleAndSaidSeq(threadId).lastVisibleSeq;
   }
 
   /** Seq of the newest row of the conversation's own words to the user: as
    *  lastVisibleSeq, without the notices of other threads. What needs the
    *  user wakes the personal agent, and its reply is what tells them. */
   lastSaidSeq(threadId: string): number {
-    return this.newestReadSeq(threadId, false);
+    return this.lastVisibleAndSaidSeq(threadId).lastSaidSeq;
   }
 
-  private newestReadSeq(threadId: string, notices: boolean): number {
-    const statement = this.db.prepare(
-      `select seq, source, json_extract(content, '$.text') as text from agent_messages
-        where thread_id = ? and (${notices ? "source in ('worker-report', 'thread-notice')" : "source = 'worker-report'"} or role = 'assistant')
-        order by seq desc`
-    );
-    try {
-      for (const r of statement.iterate(threadId) as Iterable<{ seq: number; source: string; text: unknown }>) {
-        if (r.source === "worker-report" || (typeof r.text === "string" && r.text.trim())) return r.seq;
-      }
-      return 0;
-    } finally {
-      statement.finalize();
+  /** Computes `lastVisibleSeq` and `lastSaidSeq` in a single backward scan,
+   *  cached by `(lastSeq, messageVersion)` so repeated status broadcasts on
+   *  an unchanged thread do zero backward walks. */
+  lastVisibleAndSaidSeq(threadId: string): { lastVisibleSeq: number; lastSaidSeq: number } {
+    const lastSeq = this.lastSeq(threadId);
+    const version = this.messageVersion(threadId);
+    const cached = this.visibleSeqCache.get(threadId);
+    if (cached && cached.lastSeq === lastSeq && cached.version === version) {
+      return { lastVisibleSeq: cached.lastVisibleSeq, lastSaidSeq: cached.lastSaidSeq };
     }
+    let lastVisibleSeq = 0;
+    let lastSaidSeq = 0;
+    if (lastSeq > 0) {
+      const statement = this.db.prepare(
+        `select seq, source, json_extract(content, '$.text') as text from agent_messages
+          where thread_id = ? and (source in ('worker-report', 'thread-notice') or role = 'assistant')
+          order by seq desc`
+      );
+      try {
+        for (const r of statement.iterate(threadId) as Iterable<{ seq: number; source: string; text: unknown }>) {
+          const visible = r.source === "worker-report" || (typeof r.text === "string" && r.text.trim().length > 0);
+          if (!visible) continue;
+          if (lastVisibleSeq === 0) lastVisibleSeq = r.seq;
+          if (r.source !== "thread-notice") {
+            lastSaidSeq = r.seq;
+            break;
+          }
+        }
+      } finally {
+        statement.finalize();
+      }
+    }
+    if (!this.uncommitted()) {
+      this.visibleSeqCache.set(threadId, { lastSeq, version, lastVisibleSeq, lastSaidSeq });
+    }
+    return { lastVisibleSeq, lastSaidSeq };
   }
 
   /** How a wake's failure row says it ended (cut_off on a wake whose own
@@ -646,6 +904,30 @@ export class AgentStore {
     return status === "error" || status === "stuck" || status === "cut_off" ? status : null;
   }
 
+  /** Bulk version of `wakeFailureStatus` using `idx_agent_messages_wake_failure`. */
+  wakeFailureStatuses(wakeIds: readonly string[]): Map<string, WakeFailureContent["status"]> {
+    const result = new Map<string, WakeFailureContent["status"]>();
+    if (wakeIds.length === 0) return result;
+    const rows = this.db
+      .prepare(
+        `with latest as (
+           select ids.value as wake_id, (
+             select json_extract(m.content, '$.status')
+             from agent_messages m indexed by idx_agent_messages_wake_failure
+             where m.wake_id = ids.value and m.source = 'wake-failure'
+             order by m.seq desc limit 1
+           ) as status
+           from json_each(?) as ids
+         )
+         select wake_id, status from latest where status in ('error', 'stuck', 'cut_off')`
+      )
+      .all(JSON.stringify([...new Set(wakeIds)])) as Array<{ wake_id: string; status: WakeFailureContent["status"] }>;
+    for (const row of rows) {
+      result.set(row.wake_id, row.status);
+    }
+    return result;
+  }
+
   /** The thread's newest message's time; an idle compaction's summary is
    *  not activity (it moves no thread up the list). */
   lastActivityAt(threadId: string): string | null {
@@ -653,6 +935,27 @@ export class AgentStore {
       `select created_at from agent_messages where thread_id = ? and ${NOT_IDLE_SUMMARY} order by seq desc limit 1`
     ).get(threadId) as { created_at: string } | undefined;
     return r?.created_at ?? null;
+  }
+
+  /** Bulk version of `lastActivityAt` for a batch of threads. */
+  lastActivityAts(threadIds: readonly string[]): Map<string, string> {
+    const result = new Map<string, string>();
+    if (threadIds.length === 0) return result;
+    const rows = this.db
+      .prepare(
+        `select ids.value as thread_id, (
+           select m.created_at
+           from agent_messages m
+           where m.thread_id = ids.value and ${NOT_IDLE_SUMMARY}
+           order by m.seq desc limit 1
+         ) as created_at
+         from json_each(?) as ids`
+      )
+      .all(JSON.stringify([...new Set(threadIds)])) as Array<{ thread_id: string; created_at: string | null }>;
+    for (const row of rows) {
+      if (row.created_at !== null) result.set(row.thread_id, row.created_at);
+    }
+    return result;
   }
 
   /** When a worker in the project last had a message, archived workers too;
@@ -1047,6 +1350,45 @@ export class AgentStore {
     return out;
   }
 
+  getRuntimeSectionBaseline(threadId: string): RuntimeSectionBaseline | null {
+    const row = this.db.prepare(
+      `select after_seq, sections from agent_runtime_section_baselines where thread_id = ?`
+    ).get(threadId) as { after_seq: number; sections: string } | null;
+    if (!row || typeof row.after_seq !== "number") return null;
+    let parsed: unknown;
+    try { parsed = JSON.parse(row.sections); } catch { return null; }
+    if (!Array.isArray(parsed)) return null;
+    const sections: RuntimeSectionBaselineEntry[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.key !== "string" || typeof rec.heading !== "string") return null;
+      if (rec.body !== null && typeof rec.body !== "string") return null;
+      if (rec.hash !== null && typeof rec.hash !== "string") return null;
+      sections.push({ key: rec.key, heading: rec.heading, body: rec.body, hash: rec.hash });
+    }
+    return { afterSeq: row.after_seq, sections };
+  }
+
+  saveRuntimeSectionBaseline(
+    threadId: string,
+    afterSeq: number,
+    sections: readonly RuntimeSectionBaselineEntry[]
+  ): void {
+    this.db.prepare(
+      `insert into agent_runtime_section_baselines (thread_id, after_seq, sections, updated_at)
+       values (?, ?, ?, ?)
+       on conflict(thread_id) do update set
+         after_seq = excluded.after_seq,
+         sections = excluded.sections,
+         updated_at = excluded.updated_at`
+    ).run(threadId, afterSeq, JSON.stringify(sections), new Date().toISOString());
+  }
+
+  clearRuntimeSectionBaseline(threadId: string): void {
+    this.db.prepare(`delete from agent_runtime_section_baselines where thread_id = ?`).run(threadId);
+  }
+
   /** The newest reply with words a turn wrote in a thread, trimmed; null
    *  when it wrote none. Read by the turn's own rows (its wake's index),
    *  whatever the conversation's length. */
@@ -1222,6 +1564,33 @@ export class AgentStore {
     return rows.map(toMessage);
   }
 
+  /** Latest transcript row excluding non-turn system notices (`model-switch`,
+   *  `acp-compaction`), used to decide whether a failed wake is still the
+   *  conversation's last turn event. */
+  getLastTurnMessage(threadId: string): AgentMessage | null {
+    const row = this.db.prepare(
+      `select ${MESSAGE_COLUMNS}
+         from agent_messages m
+         left join agent_wakes w on w.id = m.wake_id
+         where m.thread_id = ?
+           and not (m.role = 'system' and m.source in ('model-switch', 'acp-compaction'))
+         order by m.seq desc, m.created_at desc, m.id desc
+         limit 1`
+    ).get(threadId) as RawMessage | undefined;
+    return row ? toMessage(row) : null;
+  }
+
+  /** Highest active message seq already handed to memory extraction by an
+   *  external ACP CLI compaction notice in `threadId`, or 0 when none exists. */
+  getLatestAcpCompactionExtractedSeq(threadId: string): number {
+    const row = this.db.prepare(
+      `select coalesce(max(cast(json_extract(content, '$.metadata.acpCompaction.extractedThroughSeq') as integer)), 0) as seq
+         from agent_messages indexed by idx_agent_messages_acp_compaction
+        where thread_id = ? and source = 'acp-compaction'`
+    ).get(threadId) as { seq: number | null } | undefined;
+    return typeof row?.seq === "number" && Number.isFinite(row.seq) && row.seq > 0 ? Math.floor(row.seq) : 0;
+  }
+
   /** A side chat's first own row (its boundary), after the conversation it
    *  was forked from; null for any other thread. */
   sideChatStartSeq(threadId: string): number | null {
@@ -1266,6 +1635,10 @@ export class AgentStore {
   /** The thread's newest wake — the one created last — whatever its status. */
   getLatestWakeForThread(threadId: string): AgentWake | null {
     return this.wakes.getLatestWakeForThread(threadId);
+  }
+
+  getLatestWakesForThreads(threadIds: readonly string[]): Map<string, AgentWake> {
+    return this.wakes.getLatestWakesForThreads(threadIds);
   }
 
   /** All running wakes joined with their thread's scope. Powers
@@ -1384,7 +1757,8 @@ function withCopiedRetained(content: string, copies: ReadonlyMap<string, string>
     const id = entry && typeof entry.id === "string" ? copies.get(entry.id) : undefined;
     return id ? [{ ...entry, id }] : [];
   });
-  return JSON.stringify({ ...parsed, retained });
+  const { lastCompletedTurnSeq: _parentSeq, wakeId: _parentWakeId, ...rest } = parsed;
+  return JSON.stringify({ ...rest, retained });
 }
 
 /** Whether a row is a reply that ended its turn: the model's, with no tool
@@ -1393,4 +1767,76 @@ function withCopiedRetained(content: string, copies: ReadonlyMap<string, string>
 export function endsItsTurn(message: AgentMessage): boolean {
   const content = message.content;
   return message.role === "assistant" && content.type === "assistant" && !content.toolCalls?.length && content.endTurn !== false;
+}
+
+export interface CurrentTurnBoundaryOptions {
+  triggerMessageId?: string | null;
+  minPendingSeq?: number | null;
+  minPendingSupersededAfterSeq?: number | null;
+  activeWakeIds?: readonly string[] | null;
+}
+
+/** Returns the index of the first message belonging to the current unaddressed
+ *  turn in an ordered active transcript. Both completed assistant replies
+ *  (`endsItsTurn`) and compaction summaries (`content.type === "summary"`) close
+ *  prior turns, while active in-wake compactions extend back to the first
+ *  unanswered non-runtime message after `summary.lastCompletedTurnSeq`. */
+export function findCurrentTurnStartIndex(
+  messages: readonly AgentMessage[],
+  opts: CurrentTurnBoundaryOptions = {},
+  isRuntimeMessage: (msg: AgentMessage) => boolean = (msg) => msg.source === "runtime-context"
+): number {
+  let lastTurnBoundaryIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]!;
+    if (endsItsTurn(msg) || msg.content.type === "summary") {
+      lastTurnBoundaryIdx = i;
+      break;
+    }
+  }
+  let currentTurnStartIndex = lastTurnBoundaryIdx === -1 ? 0 : lastTurnBoundaryIdx + 1;
+  const boundaryMsg = lastTurnBoundaryIdx !== -1 ? messages[lastTurnBoundaryIdx]! : null;
+  const boundaryContent = boundaryMsg?.content ?? null;
+  const isSummaryBoundary = boundaryContent?.type === "summary";
+  const sameWakeCompaction =
+    isSummaryBoundary &&
+    typeof boundaryContent.wakeId === "string" &&
+    Boolean(opts.activeWakeIds?.includes(boundaryContent.wakeId));
+  const triggerIdx = opts.triggerMessageId
+    ? messages.findIndex((msg) => msg.id === opts.triggerMessageId)
+    : -1;
+  const triggerBeforeBoundary = triggerIdx !== -1 && triggerIdx < currentTurnStartIndex;
+  if (triggerBeforeBoundary) {
+    currentTurnStartIndex = triggerIdx;
+  }
+  if (typeof opts.minPendingSeq === "number") {
+    const pendingIdx = messages.findIndex((msg) => msg.seq >= opts.minPendingSeq!);
+    const boundaryClosesPending =
+      boundaryMsg !== null &&
+      ((isSummaryBoundary && !sameWakeCompaction && !triggerBeforeBoundary) ||
+        (typeof opts.minPendingSupersededAfterSeq === "number" &&
+          (isSummaryBoundary
+            ? typeof boundaryContent.lastCompletedTurnSeq === "number" &&
+              Number.isFinite(boundaryContent.lastCompletedTurnSeq) &&
+              boundaryContent.lastCompletedTurnSeq > opts.minPendingSupersededAfterSeq
+            : boundaryMsg.seq > opts.minPendingSupersededAfterSeq)));
+    if (pendingIdx !== -1 && pendingIdx < currentTurnStartIndex && !boundaryClosesPending) {
+      currentTurnStartIndex = pendingIdx;
+    }
+  }
+  if (
+    isSummaryBoundary &&
+    (currentTurnStartIndex < lastTurnBoundaryIdx || sameWakeCompaction) &&
+    typeof boundaryContent.lastCompletedTurnSeq === "number" &&
+    Number.isFinite(boundaryContent.lastCompletedTurnSeq)
+  ) {
+    const boundarySeq = boundaryContent.lastCompletedTurnSeq;
+    const firstUnansweredIdx = messages.findIndex(
+      (msg, idx) => idx < lastTurnBoundaryIdx && !isRuntimeMessage(msg) && msg.seq > boundarySeq
+    );
+    if (firstUnansweredIdx !== -1 && firstUnansweredIdx < currentTurnStartIndex) {
+      currentTurnStartIndex = firstUnansweredIdx;
+    }
+  }
+  return currentTurnStartIndex;
 }

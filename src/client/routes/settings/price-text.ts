@@ -29,14 +29,3 @@ export const BILLING_OPTIONS: ReadonlyArray<{ value: ProviderBilling; label: str
   { value: "plan", label: "Subscription or plan" },
   { value: "free", label: "Free" }
 ];
-
-const LIST_NAMES = { litellm: "LiteLLM", modelsDev: "models.dev", openrouter: "OpenRouter" } as const;
-
-/** The Prices section's line on the data: its newest date and the lists in
- *  use, or that there is none yet. */
-export function priceDataLine(status: { litellmDate: string | null; modelsDevDate: string | null; openrouterDate?: string | null }): string {
-  const lists = (["litellm", "modelsDev", "openrouter"] as const).filter((list) => Boolean(status[`${list}Date`]));
-  if (!lists.length) return "No price data yet";
-  const newest = shortDay(lists.map((list) => status[`${list}Date`]!).sort().at(-1));
-  return `Price data from ${newest} (${lists.map((list) => LIST_NAMES[list]).join(", ")})`;
-}

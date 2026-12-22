@@ -23,11 +23,11 @@ export function LabelChip({ label, agentName, slot = "task-label", className, ch
     <span
       data-slot={slot}
       data-by={label.by}
-      title={auto ? `Automatic: its threads' workers ran in ${label.name}` : label.by === "agent" ? `Added by ${agentName}` : undefined}
+      title={auto ? `${label.name} — Automatic: its threads' workers ran in ${label.name}` : label.by === "agent" ? `${label.name} — Added by ${agentName}` : label.name}
       className={cn(LABEL_CHIP, auto ? "bg-[color-mix(in_oklab,var(--live)_14%,transparent)] text-live" : label.by === "agent" ? "bg-[color-mix(in_oklab,var(--status-review)_14%,transparent)] text-status-review" : "bg-sel text-muted-foreground", className)}
     >
       {auto && <Cog aria-hidden className="size-3 shrink-0" />}
-      <span className="truncate">{label.name}</span>
+      <span className="min-w-0 truncate">{label.name}</span>
       {label.by === "agent" && <Sparkles aria-hidden className="size-3 shrink-0" />}
       {children}
     </span>
@@ -74,17 +74,23 @@ export function LabelField({ labels, known, agentName, onAdd, onRemove, slot = "
   };
   return (
     <div data-slot={`${slot}-labels-field`} className="flex min-w-0 flex-col gap-1 py-1">
-      <div className="flex min-w-0 flex-wrap items-center gap-1">
+      <div className="flex min-w-0 flex-wrap items-center gap-1 pointer-coarse:gap-x-3 pointer-coarse:gap-y-2.5">
         {labels.map((label) => (
-          <LabelChip key={label.name} label={label} agentName={agentName} slot={`${slot}-label`}>
+          <LabelChip
+            key={label.name}
+            label={label}
+            agentName={agentName}
+            slot={`${slot}-label`}
+            className="pointer-coarse:h-8 pointer-coarse:gap-1.5 pointer-coarse:pl-3 pointer-coarse:pr-1 pointer-coarse:text-xs"
+          >
             {label.by !== "auto" && (
               <button
                 type="button"
                 aria-label={`Remove label ${label.name}`}
                 onClick={() => onRemove(label.name)}
-                className="hit relative -mr-1 rounded-full p-px opacity-70 hover:opacity-100"
+                className="relative -mr-1 inline-flex shrink-0 items-center justify-center rounded-full p-px opacity-70 hover:opacity-100 pointer-coarse:mr-0 pointer-coarse:size-7 pointer-coarse:p-0 pointer-coarse:hover:bg-background/60"
               >
-                <X aria-hidden className="size-3" />
+                <X aria-hidden className="size-3 pointer-coarse:size-3.5" />
               </button>
             )}
           </LabelChip>
@@ -97,7 +103,7 @@ export function LabelField({ labels, known, agentName, onAdd, onRemove, slot = "
           value={text}
           onChange={(event) => { setText(event.target.value); setTooLong(false); }}
           onKeyDown={onKeyDown}
-          className="h-6 min-w-24 flex-1 bg-transparent text-[13px] text-foreground outline-none placeholder:text-faint"
+          className="h-6 min-w-24 flex-1 bg-transparent text-[13px] text-foreground outline-none placeholder:text-faint pointer-coarse:h-8"
         />
       </div>
       {name && (suggestions.length > 0 || !exists) && (

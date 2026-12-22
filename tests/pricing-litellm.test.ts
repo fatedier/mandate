@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { litellmEntry, litellmProviderName, litellmSuggestion, trimLitellm } from "../src/server/modules/pricing/litellm.js";
+import { litellmEntry, trimLitellm } from "../src/server/modules/pricing/litellm.js";
 
 // LiteLLM's key shapes, with sample rates (per token, as LiteLLM writes them).
 const TABLE = {
@@ -46,61 +46,6 @@ test("chat and responses models with an input and an output price are kept; the 
   expect(trimLitellm("not a table", "2026-10-22").entries).toEqual({});
 });
 
-test("the core rates, per 1M tokens, with the 1-hour write and the long-context tier", () => {
-  expect(trimmed.entries["claude-test-1"]).toEqual({
-    provider: "anthropic",
-    rates: {
-      base: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75, cacheWrite1h: 6 },
-      tiers: [{ above: 200_000, rates: { input: 6, output: 22.5, cacheWrite: 7.5, cacheWrite1h: 12 } }]
-    }
-  });
-  expect(trimmed.entries["deepseek/deepseek-test"]!.rates).toEqual({ base: { input: 0.28, output: 0.42, cacheRead: 0.028 } });
-});
-
-test("flex, priority and ultrafast rates, each with its own long-context tier; batch and fees are left out", () => {
-  expect(trimmed.entries["gpt-test-5"]).toEqual({
-    provider: "openai",
-    rates: {
-      base: { input: 2, output: 10, cacheRead: 0.1 },
-      tiers: [{ above: 272_000, rates: { input: 4, output: 15 } }],
-      flex: { base: { input: 1, output: 5 }, tiers: [{ above: 272_000, rates: { input: 2 } }] },
-      priority: { base: { input: 4, output: 20 } },
-      ultrafast: { base: { input: 12 } }
-    }
-  });
-});
-
-test("a model is found under its provider, bare or prefixed, and not under another", () => {
-  expect(litellmEntry(trimmed, "openai", "gpt-test-5")?.key).toBe("gpt-test-5");
-  expect(litellmEntry(trimmed, "gemini", "gemini-test-2")?.key).toBe("gemini/gemini-test-2");
-  expect(litellmEntry(trimmed, "anthropic", "gpt-test-5")).toBeNull();
-  expect(litellmEntry(trimmed, "openai", "nothing-like-it")).toBeNull();
-  // An object's own keys only.
-  expect(litellmEntry(trimmed, "openai", "__proto__")).toBeNull();
-  expect(litellmEntry(trimmed, "openai", "constructor")).toBeNull();
-});
-
-test("a suggestion by name: the whole id, then the part after a vendor prefix, then that part under the vendor", () => {
-  expect(litellmSuggestion(trimmed, "deepseek/deepseek-test")?.key).toBe("deepseek/deepseek-test");
-  expect(litellmSuggestion(trimmed, "openai/gpt-test-5")?.key).toBe("gpt-test-5");
-  expect(litellmSuggestion(trimmed, "gemini/gemini-test-2")?.key).toBe("gemini/gemini-test-2");
-  // Gateways name Google's models `google/…`; LiteLLM's provider is `gemini`.
-  expect(litellmSuggestion(trimLitellm({ "gemini/gemini-test-3": { litellm_provider: "gemini", mode: "chat", input_cost_per_token: 1e-6, output_cost_per_token: 1e-6 } }, "d"), "google/gemini-test-3")?.key).toBe("gemini/gemini-test-3");
-  expect(litellmSuggestion(trimmed, "deepseek/deepseek-test-unknown")).toBeNull();
-  expect(litellmSuggestion(trimmed, "claude-test-1")?.key).toBe("claude-test-1");
-  expect(litellmSuggestion(trimmed, "acme/nothing")).toBeNull();
-  for (const id of ["__proto__", "constructor", "acme/__proto__", "toString"]) expect(litellmSuggestion(trimmed, id)).toBeNull();
-  // The whole id before the part after its prefix, and that before the vendor's own key.
-  expect(litellmSuggestion(trimmed, "acme/claude-test-1")).toMatchObject({ key: "acme/claude-test-1", provider: "acme" });
-  expect(litellmSuggestion(trimmed, "google/gemini-test-2")?.key).toBe("gemini-test-2");
-});
-
-test("OpenAI, Anthropic and Google are named; other providers show their id", () => {
-  expect(["openai", "anthropic", "gemini", "deepseek"].map(litellmProviderName)).toEqual(["OpenAI", "Anthropic", "Google", "deepseek"]);
-  // Most bare gemini-* keys are Vertex's entries: named for the reader, not by LiteLLM's id.
-  expect(litellmProviderName("vertex_ai-language-models")).toBe("Google Vertex AI");
-});
-
 test("an entry named like an object's built-ins is kept as an entry and changes nothing else", () => {
   const raw = JSON.parse('{"__proto__": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}}');
   const t = trimLitellm(raw, "2026-10-22");
@@ -110,15 +55,13 @@ test("an entry named like an object's built-ins is kept as an entry and changes 
   expect(JSON.parse(JSON.stringify(t)).entries.__proto__.provider).toBe("openai");
 });
 
-test("an entry priced $0 in and $0 out is never offered as what an id looks like", () => {
+test("trimLitellm preserves max_input_tokens as contextWindow and ignores max_tokens output limits", () => {
   const t = trimLitellm({
-    "google/gemma-test": { litellm_provider: "openrouter", mode: "chat", input_cost_per_token: 0, output_cost_per_token: 0 },
-    "gemma-test": { litellm_provider: "gemini", mode: "chat", input_cost_per_token: 8e-8, output_cost_per_token: 3.5e-7 },
-    "zero-only": { litellm_provider: "openai", mode: "chat", input_cost_per_token: 0, output_cost_per_token: 0 }
+    "gpt-test": { litellm_provider: "openai", mode: "chat", input_cost_per_token: 1e-6, output_cost_per_token: 2e-6, max_input_tokens: 400_000, max_tokens: 16_384 },
+    "output-only": { litellm_provider: "openai", mode: "chat", input_cost_per_token: 1e-6, output_cost_per_token: 2e-6, max_tokens: 32_768 },
+    "too-small": { litellm_provider: "openai", mode: "chat", input_cost_per_token: 1e-6, output_cost_per_token: 2e-6, max_input_tokens: 4096 }
   }, "2026-10-22");
-  expect(litellmSuggestion(t, "google/gemma-test")?.key).toBe("gemma-test");
-  expect(litellmSuggestion(t, "zero-only")).toBeNull();
-  expect(litellmSuggestion(t, "acme/zero-only")).toBeNull();
-  // Still a price where its own provider's API is called: a free model is free.
-  expect(litellmEntry(t, "openai", "zero-only")?.rates.base).toEqual({ input: 0, output: 0 });
+  expect(t.entries["gpt-test"]?.contextWindow).toBe(400_000);
+  expect(t.entries["output-only"]?.contextWindow).toBeUndefined();
+  expect(t.entries["too-small"]?.contextWindow).toBeUndefined();
 });

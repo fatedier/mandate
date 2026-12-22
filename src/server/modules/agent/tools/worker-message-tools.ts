@@ -31,7 +31,7 @@ export function buildWorkerMessageSendTool(deps: WorkerMessageToolDeps): ToolDef
   return {
     name: "message_worker",
     description:
-      "Send a message to a worker's main conversation: its work, questions, clarifications, added context, " +
+      "Send a message to a worker's main conversation (only workers owned by this manager thread): its work, questions, clarifications, added context, " +
       "feedback, or the next turn of an existing conversation.",
     parameters: sendParams,
     handler: async ({ workerId, message }, ctx) => {

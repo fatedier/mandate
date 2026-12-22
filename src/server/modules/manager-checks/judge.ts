@@ -13,6 +13,7 @@ import { llmAttemptMetadata, runLlmCandidates, type LlmAttempt } from "../llm/ru
 import { renderPromptFile } from "../../platform/prompts/prompt-template.js";
 import { createProxyFetch } from "../../platform/http/proxy-fetch.js";
 import { resolveBunProxyOption } from "../../platform/http/proxy-bridge.js";
+import { CINDY_PLACEHOLDER_API_KEY, CINDY_PLACEHOLDER_ORIGIN, createCindyGatewayFetch } from "../cindy/cindy-fetch.js";
 import { logError } from "../../platform/logger.js";
 import { readChatChoice } from "./answer.js";
 import type { JudgementNotUsed, JudgementRecordDto, JudgementSubjectDto } from "../../../shared/api/activity.js";
@@ -265,6 +266,20 @@ export function judgementCandidatesOf(
 ): JudgementCandidate[] {
   return chain.map((step): JudgementCandidate => {
     if (step.kind === "decision") {
+      if (step.providerType === "cindy") {
+        return {
+          kind: "decision",
+          baseURL: CINDY_PLACEHOLDER_ORIGIN,
+          apiKey: CINDY_PLACEHOLDER_API_KEY,
+          model: step.model,
+          recorder: recorderFor(step),
+          fetch: createCindyGatewayFetch({
+            providerName: step.providerName || "cindy",
+            modelId: step.model,
+            baseFetch: createProxyFetch(resolveBunProxyOption(step.proxy))
+          })
+        };
+      }
       return {
         kind: "decision",
         baseURL: step.baseURL,

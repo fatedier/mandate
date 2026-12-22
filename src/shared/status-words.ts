@@ -51,8 +51,10 @@ export const CONTEXT_WORD: Record<ThreadDot | "stopped", string> = {
   idle: "idle"
 };
 
-/** The sidebar's order: what wants the user first, then what is worth their
- *  look, then the rest by activity. */
+/** The sidebar's order: what needs action (failed or needs you) first, then the
+ *  rest by newest activity. Reading a thread clears its `decision`/`result`
+ *  mark without changing its rank, so clicking a thread never makes it jump
+ *  down the list. */
 export const SIDEBAR_RANK: Record<ThreadDot, number> = {
-  failed: 0, needs_you: 0, decision: 1, result: 1, working: 2, watching: 2, idle: 2
+  failed: 0, needs_you: 0, decision: 1, result: 1, working: 1, watching: 1, idle: 1
 };

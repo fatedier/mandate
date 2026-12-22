@@ -3,16 +3,19 @@ import type { AgentStore } from "./agent-store.js";
 import type { PlanStore } from "../plans/plan-store.js";
 import { oneLine, planBriefLine } from "../../../shared/plan-text.js";
 import { SWEEP_REASON } from "../../runtime/manager-sweep.js";
+import { renderRuntimeContextSections, type RuntimeContextSection } from "./wake-runtime-context.js";
 
 const ATTENTION_LIMIT = 30;
 const FYI_LIMIT = 20;
 /** How many stuck workers a sweep shows; the sweep counts only these as seen. */
 export const STALLED_LIMIT = 30;
 
-/** The manager's work-item wake context: what needs attention, what moved
- *  recently, and — on a sweep wake only — what stopped with nothing to wake
- *  it. Worker reports arrive as messages of their own, not here. */
-export function buildWorkItemWakeSection(
+/** The manager's work-item wake context as independent sections: what needs
+ *  attention, unanswered questions to the user, recent idle workers not already
+ *  in `## Active workers`, and — on a sweep wake only — stalled workers.
+ *  Empty sections (except an empty sweep, which tells the manager to call
+ *  `end_sweep`) are omitted. */
+export function buildWorkItemWakeSections(
   managerThreadId: string,
   workStore: WorkItemStore,
   agentStore: AgentStore,
@@ -22,18 +25,14 @@ export function buildWorkItemWakeSection(
   /** Whether a turn of the worker runs, as the worker index reads it. */
   workerRunning?: (workerId: string) => boolean,
   opts?: { duty?: boolean; indexedWorkerIds?: ReadonlySet<string> }
-): string {
-  /** A worker as its plan reads in one line; the title alone without a plan store. */
+): RuntimeContextSection[] {
   const brief = (it: Pick<WorkItem, "workerId" | "title" | "failedAt" | "failedKind">) => {
     const plan = planStore?.get(it.workerId);
     const failure = it.failedAt && it.failedKind ? { at: it.failedAt, kind: it.failedKind } : null;
     return { plan, line: plan ? planBriefLine(it.title, plan, failure, workerRunning?.(it.workerId) ?? false) : it.title };
   };
-  // Fetch slightly over the limit so we can report the accurate overflow count.
-  // For the attention section: use a large fetch to get exact overflow count
-  // (realistic cap: ~few hundred pending items at most).
-  // Only this thread's workers: another thread's are
-  // not this thread's to direct.
+
+  // Only this thread's workers: another thread's are not this thread's to direct.
   const owner = { ownerThreadId: managerThreadId };
   // An archived worker is out of its hands: its last failure is not one.
   const flagged = workStore.listAttention({ ...owner, unarchivedOnly: true, limit: ATTENTION_LIMIT + 1000 });
@@ -51,33 +50,30 @@ export function buildWorkItemWakeSection(
   const attentionOverflow = Math.max(0, attentionRaw.length - ATTENTION_LIMIT);
 
   // The sweep is computed first because it also decides what FYI must not
-  // repeat. A worker that stalled in the last 24h satisfies listIdle too, so
-  // without this it would be listed twice — once as needing action, and once
-  // under a heading that says no action is needed.
+  // repeat. A worker that stalled in the last 24h satisfies listIdle too.
   const runningWake = agentStore.getRunningWakeForThread(managerThreadId);
   const isSweep = runningWake?.reason === SWEEP_REASON
     || runningWake?.metadata?.recovery?.originalReason === SWEEP_REASON;
   const stalledAll = isSweep ? workStore.listStalled({ ...owner, limit: STALLED_LIMIT + 1000 }) : [];
   const stalledIds = new Set(stalledAll.map((it) => it.id));
 
-  // Nor what is under attention: a list headed "no action needed" never
-  // repeats one that needs it.
+  // Exclude items already under attention, sweep, or the active workers index
+  // so FYI never duplicates workers already shown above.
   const attentionIds = new Set(attentionRaw.map((it) => it.id));
   const fyiRaw = workStore
     .listIdle({ ...owner, limit: FYI_LIMIT + 1000 })
-    .filter((it) => !stalledIds.has(it.id) && !attentionIds.has(it.id));
+    .filter((it) =>
+      !stalledIds.has(it.id)
+      && !attentionIds.has(it.id)
+      && !opts?.indexedWorkerIds?.has(it.workerId)
+    );
   const fyiShown = fyiRaw.slice(0, FYI_LIMIT);
   const fyiOverflow = Math.max(0, fyiRaw.length - FYI_LIMIT);
 
-  const lines: string[] = [];
+  const sections: RuntimeContextSection[] = [];
 
-  // -----------------------------------------------------------------------
-  // Section 1: Attention items
-  // -----------------------------------------------------------------------
-  lines.push("--- OPEN WORK ITEMS NEEDING ATTENTION ---");
-  if (attentionShown.length === 0) {
-    lines.push("(none)");
-  } else {
+  if (attentionShown.length > 0) {
+    const lines: string[] = [];
     for (const it of attentionShown) {
       const { plan, line } = brief(it);
       const why = it.failedAt ? (it.failedKind === "stopped" ? "stopped" : "failed") : "open questions";
@@ -86,59 +82,34 @@ export function buildWorkItemWakeSection(
       if (plan && plan.openQuestions.length > 0) {
         lines.push("  Open questions:", ...plan.openQuestions.map((q) => `  - ${oneLine(q)}`));
       }
-      lines.push(`  Last activity: ${it.lastActivityAt}`);
     }
     if (attentionOverflow > 0) {
       lines.push(`... and ${attentionOverflow} more attention items not shown`);
     }
+    sections.push({ key: "attention", heading: "## Attention", body: lines.join("\n") });
   }
 
-  // -----------------------------------------------------------------------
-  // What this manager asked the user and has no answer to. A compaction can
-  // take the asking out of its context; this is how it still knows, and
-  // where it finds the id that takes a question back. Duty threads do not
-  // ask the user, so an empty section is omitted for them.
-  // -----------------------------------------------------------------------
   const questions = agentStore.openQuestions(managerThreadId);
-  if (!opts?.duty || questions.length > 0) {
-    lines.push("");
-    lines.push("--- YOUR QUESTIONS TO THE USER (NOT ANSWERED YET) ---");
-    if (questions.length === 0) lines.push("(none)");
-    else for (const q of questions) lines.push(`[${q.id}] ${oneLine(q.question)}`);
+  if (questions.length > 0) {
+    sections.push({
+      key: "open-questions",
+      heading: "## Your open questions",
+      body: questions.map((q) => `[${q.id}] ${oneLine(q.question)}`).join("\n")
+    });
   }
 
-  // -----------------------------------------------------------------------
-  // Section 2: FYI passive updates
-  // -----------------------------------------------------------------------
-  lines.push("");
-  lines.push("--- RECENT PASSIVE UPDATES (FYI, no action needed) ---");
-  if (fyiShown.length === 0) {
-    lines.push("(none in last 24h)");
-  } else {
-    for (const it of fyiShown) {
-      if (opts?.indexedWorkerIds?.has(it.workerId)) {
-        lines.push(`[${it.id} · ${it.projectId}/${it.workerId}] ${it.title} (details in Active workers above)`);
-      } else {
-        lines.push(`[${it.id} · ${it.projectId}/${it.workerId}] ${brief(it).line} (${it.lastActivityAt})`);
-      }
-    }
+  if (fyiShown.length > 0) {
+    const lines = fyiShown.map((it) => `[${it.id} · ${it.projectId}/${it.workerId}] ${brief(it).line}`);
     if (fyiOverflow > 0) {
       lines.push(`... and ${fyiOverflow} more passive items not shown`);
     }
+    sections.push({ key: "passive-updates", heading: "## Passive updates (FYI)", body: lines.join("\n") });
   }
 
-  // -----------------------------------------------------------------------
-  // Section 2b: The sweep — only on the wake the sweep timer asked for
-  // -----------------------------------------------------------------------
-  // Gated on the reason because every other wake has its own errand. A user
-  // message or a worker event arrives with something specific to do; handing
-  // it the whole standing list as well is how a list stops being read.
   if (isSweep) {
     const stalledShown = stalledAll.slice(0, STALLED_LIMIT);
     const stalledOverflow = Math.max(0, stalledAll.length - STALLED_LIMIT);
-
-    lines.push("");
-    lines.push("--- SWEEP: NOT DONE, AND NOTHING WILL WAKE THESE ---");
+    const lines: string[] = [];
     if (stalledShown.length === 0) {
       lines.push("(none)");
       lines.push(
@@ -155,16 +126,31 @@ export function buildWorkItemWakeSection(
       }
       lines.push(opts?.duty
         ? "  Action guidance: for each — push it forward with message_worker, " +
-          "or include it in your report if you cannot. " +
-          "When every one is handled and nothing is outstanding, call end_sweep. " +
-          "Otherwise you will be woken again to check."
+          "include it in your report if you cannot, or schedule an alarm (alarms schedule) " +
+          "to check back later. An unchanged stalled item will NOT trigger another sweep wake. " +
+          "When every one is handled and nothing is outstanding, call end_sweep."
         : "  Action guidance: for each — push it forward with message_worker, " +
-          "or put it to the user with questions (ask) if you cannot. " +
-          "When every one is handled and nothing is outstanding, call end_sweep. " +
-          "Otherwise do nothing and you will be woken again to check."
+          "put it to the user with questions (ask) if you cannot, or schedule an alarm (alarms schedule) " +
+          "to check back later. An unchanged stalled item will NOT trigger another sweep wake. " +
+          "When every one is handled and nothing is outstanding, call end_sweep."
       );
     }
+    sections.push({ key: "sweep", heading: "## Sweep (stalled)", body: lines.join("\n") });
   }
 
-  return lines.join("\n");
+  return sections;
+}
+
+/** Plain Markdown rendering of `buildWorkItemWakeSections` for callers/tests. */
+export function buildWorkItemWakeSection(
+  managerThreadId: string,
+  workStore: WorkItemStore,
+  agentStore: AgentStore,
+  planStore?: Pick<PlanStore, "get" | "askingWorkerIds">,
+  workerRunning?: (workerId: string) => boolean,
+  opts?: { duty?: boolean; indexedWorkerIds?: ReadonlySet<string> }
+): string {
+  return renderRuntimeContextSections(
+    buildWorkItemWakeSections(managerThreadId, workStore, agentStore, planStore, workerRunning, opts)
+  );
 }

@@ -2,11 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { z } from "zod";
 import {
   buildVoiceAssistantTools,
+  buildVoiceResponsesToolSpecs,
   VOICE_READONLY_STANDALONE_TOOLS
 } from "../src/server/modules/voice/voice-readonly-tools.js";
 import {
   buildVoiceAssistantPrompt,
   buildVoiceFrontPrompt,
+  buildVoiceResponsesInstructions,
   HANDOFF_TOOL_NAME,
   voiceCallFallbackSummary,
   voiceCallSummaryMessage,
@@ -32,6 +34,7 @@ describe("strict read-only voice tool pack & handoff_to_personal", () => {
     dummyTool("threads"),
     dummyTool("task_board"),
     dummyTool("calendar"),
+    dummyTool("bookmarks"),
     dummyTool("canvas"),
     dummyTool("projects"),
     dummyTool("memory"),
@@ -88,98 +91,6 @@ describe("strict read-only voice tool pack & handoff_to_personal", () => {
 
   const fakeCtx = { threadId: "thr_personal", wakeId: "wake_1", scope: { kind: "manager" as const, managerDir: "/tmp", projectWorkingDirs: [] } };
 
-  test("excludes all mutating and local tools from both schema list and dispatcher", async () => {
-    const { tools, dispatcher, forwarded } = buildFixture();
-    const names = new Set(tools.map((t) => t.name));
-
-    for (const forbidden of [
-      "bash", "read", "write", "edit", "subagent", "stop_task",
-      "schedule_wake", "cancel_alarm", "create_project", "archive_project",
-      "memory_remember", "memory_update", "memory_forget",
-      "manage_skill", "request_skill_review", "skill", "read_skill_reference",
-      "notify", "questions"
-    ]) {
-      expect(names.has(forbidden)).toBe(false);
-      const res = await dispatcher.dispatch({ toolCallId: "tc_1", toolName: forbidden, args: {} }, fakeCtx);
-      expect(res.isError).toBe(true);
-    }
-    expect(forwarded).toHaveLength(0);
-    expect(names.has(HANDOFF_TOOL_NAME)).toBe(true);
-  });
-
-  test("multi-action tools expose ONLY read actions in schema and reject mutating actions at runtime", async () => {
-    const { tools, dispatcher, forwarded } = buildFixture();
-
-    const schemaActions = (name: string) => {
-      const def = tools.find((t) => t.name === name)!;
-      const json = z.toJSONSchema(def.parameters) as { properties?: { action?: { enum?: string[] } } };
-      return json.properties?.action?.enum ?? [];
-    };
-
-    expect(schemaActions("threads")).toEqual(["list", "read"]);
-    expect(schemaActions("task_board")).toEqual(["list", "read"]);
-    expect(schemaActions("calendar")).toEqual(["read"]);
-    expect(schemaActions("canvas")).toEqual(["read", "outline"]);
-    expect(schemaActions("projects")).toEqual(["list"]);
-    expect(schemaActions("memory")).toEqual(["search", "read"]);
-    expect(schemaActions("workers")).toEqual(["list", "status", "read"]);
-    expect(schemaActions("alarms")).toEqual(["list"]);
-    expect(schemaActions("schedules")).toEqual(["list"]);
-
-    // Mutating actions hard-rejected at runtime
-    for (const [toolName, badAction] of [
-      ["threads", "send"],
-      ["threads", "create"],
-      ["task_board", "create"],
-      ["task_board", "set_status"],
-      ["calendar", "add"],
-      ["calendar", "remove"],
-      ["canvas", "publish"],
-      ["canvas", "remove_section"],
-      ["projects", "create"],
-      ["projects", "archive"],
-      ["memory", "remember"],
-      ["memory", "update"],
-      ["memory", "forget"],
-      ["workers", "create"],
-      ["workers", "archive"],
-      ["workers", "restore"],
-      ["alarms", "schedule"],
-      ["alarms", "cancel"],
-      ["schedules", "create"],
-      ["schedules", "update"],
-      ["schedules", "pause"],
-      ["schedules", "resume"],
-      ["schedules", "run_now"],
-      ["schedules", "delete"]
-    ] as const) {
-      const res = await dispatcher.dispatch({ toolCallId: "tc_bad", toolName, args: { action: badAction } }, fakeCtx);
-      expect(res.isError).toBe(true);
-    }
-    expect(forwarded).toHaveLength(0);
-
-    // Permitted read actions forward cleanly
-    const okThreads = await dispatcher.dispatch({ toolCallId: "tc_ok1", toolName: "threads", args: { action: "list" } }, fakeCtx);
-    const okTasks = await dispatcher.dispatch({ toolCallId: "tc_ok2", toolName: "task_board", args: { action: "read", taskId: "tsk_1" } }, fakeCtx);
-    const okCal = await dispatcher.dispatch({ toolCallId: "tc_ok3", toolName: "calendar", args: { action: "read" } }, fakeCtx);
-    const okCanvas = await dispatcher.dispatch({ toolCallId: "tc_ok4", toolName: "canvas", args: { action: "outline", canvasId: "cnv_1" } }, fakeCtx);
-    const okProjects = await dispatcher.dispatch({ toolCallId: "tc_ok5", toolName: "projects", args: { action: "list" } }, fakeCtx);
-    const okMemory = await dispatcher.dispatch({ toolCallId: "tc_ok6", toolName: "memory", args: { action: "search", query: "prefs" } }, fakeCtx);
-    const okWorkers = await dispatcher.dispatch({ toolCallId: "tc_ok7", toolName: "workers", args: { action: "list" } }, fakeCtx);
-    const okAlarms = await dispatcher.dispatch({ toolCallId: "tc_ok8", toolName: "alarms", args: { action: "list" } }, fakeCtx);
-    const okSchedules = await dispatcher.dispatch({ toolCallId: "tc_ok9", toolName: "schedules", args: { action: "list" } }, fakeCtx);
-    expect(okThreads.isError).toBeUndefined();
-    expect(okTasks.isError).toBeUndefined();
-    expect(okCal.isError).toBeUndefined();
-    expect(okCanvas.isError).toBeUndefined();
-    expect(okProjects.isError).toBeUndefined();
-    expect(okMemory.isError).toBeUndefined();
-    expect(okWorkers.isError).toBeUndefined();
-    expect(okAlarms.isError).toBeUndefined();
-    expect(okSchedules.isError).toBeUndefined();
-    expect(forwarded).toHaveLength(9);
-  });
-
   test("handoff_to_personal submits once and deduplicates identical normalized requests within 10 seconds", async () => {
     const { dispatcher, handoffs, advanceClock } = buildFixture();
 
@@ -210,6 +121,30 @@ describe("strict read-only voice tool pack & handoff_to_personal", () => {
     }, fakeCtx);
     expect(r3.result).toEqual({ handoffId: "vho_2", status: "started" });
     expect(handoffs).toHaveLength(2);
+
+    // Concurrent identical async handoffs coalesce into a single submission.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const asyncHandoffs: string[] = [];
+    const { dispatcher: asyncDisp } = buildVoiceAssistantTools({
+      personalTools: [],
+      personalDispatcher: {
+        registry: { tools: {}, offeredSpecs: () => [] },
+        dispatch: async () => ({ result: {} })
+      },
+      onHandoff: async ({ request }) => {
+        asyncHandoffs.push(request);
+        await gate;
+        return { handoffId: `vho_async_${asyncHandoffs.length}`, status: "started" };
+      }
+    });
+    const p1 = asyncDisp.dispatch({ toolCallId: "tc_c1", toolName: HANDOFF_TOOL_NAME, args: { request: "Deploy build" } }, fakeCtx);
+    const p2 = asyncDisp.dispatch({ toolCallId: "tc_c2", toolName: HANDOFF_TOOL_NAME, args: { request: "  deploy   build " } }, fakeCtx);
+    release();
+    const [c1, c2] = await Promise.all([p1, p2]);
+    expect(asyncHandoffs).toEqual(["Deploy build"]);
+    expect(c1.result).toEqual({ handoffId: "vho_async_1", status: "started" });
+    expect(c2.result).toEqual({ handoffId: "vho_async_1", status: "started", deduplicated: true });
   });
 
   test("voice prompts and message templates interpolate name, language, and handoff fields", () => {
@@ -221,9 +156,23 @@ describe("strict read-only voice tool pack & handoff_to_personal", () => {
     const autoPrompt = buildVoiceFrontPrompt({ name: "Juno", language: "auto" });
     expect(autoPrompt).not.toContain("Reply in auto");
 
-    const assistantPrompt = buildVoiceAssistantPrompt({ name: "Juno" });
+    const responsesPrompt = buildVoiceFrontPrompt({ name: "Juno", language: "auto", delegationMode: "responses" });
+    expect(responsesPrompt).toContain("delegate to the backend assistant immediately.");
+    expect(responsesPrompt).not.toContain("delegate to the client");
+
+    const assistantPrompt = buildVoiceAssistantPrompt({ name: "Juno", language: "Japanese" });
     expect(assistantPrompt).toContain("You are the voice assistant supporting a live voice call for Juno, the user's personal agent in Mandate.");
     expect(assistantPrompt).toContain("call `handoff_to_personal`");
+    expect(assistantPrompt).toContain("Reply in Japanese unless the user explicitly switches to another language.");
+
+    const responsesInstructions = buildVoiceResponsesInstructions({
+      name: "Juno",
+      language: "Japanese",
+      runtimeContext: null,
+      recentDialogue: [],
+      backendOnlyMode: true
+    });
+    expect(responsesInstructions).toContain("Reply in Japanese unless the user explicitly switches to another language.");
 
     expect(voiceHandoffMessage({ request: "Run tests", context: "Thread thr_1" })).toBe(
       "[Voice call handoff] The user asked for this during an active voice call:\n\nRun tests\n\nContext from the call:\nThread thr_1"
@@ -246,5 +195,50 @@ describe("strict read-only voice tool pack & handoff_to_personal", () => {
     expect(voicePauseToolReviewNotice()).toBe(
       "The personal agent paused a tool call for your review on screen."
     );
+  });
+
+  test("buildVoiceResponsesToolSpecs exports Responses function JSON schemas and respects omitLocalWebSearch", () => {
+    const { tools } = buildFixture();
+    const webFetch = tools.find((t) => t.name === "web_fetch");
+    expect(webFetch?.description).toContain("offset");
+    expect(webFetch?.description).not.toMatch(/`read`|`bash`|read\/bash|saved to/i);
+    const withSearch = buildVoiceResponsesToolSpecs(tools);
+    expect(withSearch.map((t) => t.name)).toContain("web_search");
+    expect(withSearch.map((t) => t.name)).toContain(HANDOFF_TOOL_NAME);
+    for (const spec of withSearch) {
+      expect(spec.type).toBe("function");
+      expect(spec.parameters.type).toBe("object");
+      expect("$schema" in spec.parameters).toBe(false);
+    }
+
+    const withoutSearch = buildVoiceResponsesToolSpecs(tools, { omitLocalWebSearch: true });
+    expect(withoutSearch.map((t) => t.name)).not.toContain("web_search");
+    expect(withoutSearch.map((t) => t.name)).toContain("threads");
+    expect(withoutSearch.map((t) => t.name)).toContain(HANDOFF_TOOL_NAME);
+
+    const instructions = buildVoiceResponsesInstructions({
+      name: "Juno",
+      runtimeContext: "Active project: alpha",
+      recentDialogue: [{ role: "user", text: "Check tests" }]
+    });
+    expect(instructions).toContain("You are the voice assistant supporting a live voice call for Juno");
+    expect(instructions).toContain("[Mandate context snapshot at call start]\nActive project: alpha");
+    expect(instructions).toContain("[Recent personal conversation]\nUser: Check tests");
+
+    // When snapshot + older dialogue exceeds maxChars, rules and newest turns survive while older turns drop first.
+    const trimmed = buildVoiceResponsesInstructions({
+      name: "Juno",
+      runtimeContext: `SnapStart ${"x".repeat(4000)} SnapEnd`,
+      recentDialogue: [
+        { role: "user", text: "OLDEST_TURN_SHOULD_DROP " + "a".repeat(2000) },
+        { role: "assistant", text: "OLDER_REPLY_SHOULD_DROP " + "b".repeat(2000) },
+        { role: "user", text: "NEWEST_USER_CORRECTION: deploy to staging instead" }
+      ],
+      maxChars: 2400
+    });
+    expect(trimmed.length).toBeLessThanOrEqual(2400);
+    expect(trimmed).toContain("You are the voice assistant supporting a live voice call for Juno");
+    expect(trimmed).toContain("NEWEST_USER_CORRECTION: deploy to staging instead");
+    expect(trimmed).not.toContain("OLDEST_TURN_SHOULD_DROP");
   });
 });

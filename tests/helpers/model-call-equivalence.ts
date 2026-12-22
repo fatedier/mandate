@@ -61,8 +61,8 @@ export const TOOLS: OfferedToolSpec[] = [{ name: "bash", description: "Run a com
 export const PATHS = (url: string): Array<[string, AgentProviderSnapshot]> => [
   ["anthropic messages", { provider: "anthropic", model: "claude-x", apiKey: "k", baseURL: `${url}/v1`, reasoningEffort: "high", supportsReasoning: true }],
   ["openai responses", { provider: "openai", model: "gpt-5.5", apiKey: "k", baseURL: `${url}/v1`, reasoningEffort: "medium", supportsReasoning: true }],
-  ["custom chat", { provider: "openai-compatible", providerType: "openai-compatible", providerName: "proxy", model: "m-chat", apiKey: "k", baseURL: `${url}/v1`, openaiModelApi: "chat", reasoningEffort: "provider-default" }],
-  ["open responses", { provider: "openai-compatible", providerType: "openai-compatible", providerName: "proxy", model: "vendor/model-r", apiKey: "k", baseURL: `${url}/v1`, reasoningEffort: "high", supportsReasoning: true }],
+  ["custom chat", { provider: "openai-compatible", providerType: "custom", providerName: "proxy", model: "m-chat", apiKey: "k", baseURL: `${url}/v1`, openaiModelApi: "chat", reasoningEffort: "provider-default" }],
+  ["open responses", { provider: "openai-compatible", providerType: "custom", providerName: "proxy", model: "vendor/model-r", apiKey: "k", baseURL: `${url}/v1`, reasoningEffort: "high", supportsReasoning: true }],
   ["google", { provider: "google", model: "gemini-x", apiKey: "k", baseURL: `${url}/v1beta`, reasoningEffort: "provider-default" }],
   ["kilo chat", { provider: "kilo", providerType: "kilo", model: "vendor/model-k", apiKey: "k", baseURL: `${url}/api`, organizationId: "org-1", reasoningEffort: "low" }],
   ["kilo messages", { provider: "anthropic", providerType: "kilo", model: "claude-x", apiKey: "k", baseURL: `${url}/api`, organizationId: "org-1", reasoningEffort: "high", supportsReasoning: true }]

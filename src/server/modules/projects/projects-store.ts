@@ -169,6 +169,16 @@ export class ProjectsStore {
     }).immediate();
   }
 
+  /** Removes a newly inserted project row whose initial tmux setup failed,
+   *  archiving any project memories that may have attached concurrently. */
+  delete(id: string): void {
+    const now = new Date().toISOString();
+    this.db.transaction(() => {
+      archiveProjectMemories(this.db, id, now);
+      this.db.prepare("delete from projects where id = ?").run(id);
+    }).immediate();
+  }
+
   takenTmuxSessionNames(): Set<string> {
     const rows = this.db.prepare(`
       select tmux_session_name from projects where archived_at is null

@@ -1,13 +1,20 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Check, ChevronRight, Copy } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Check, ChevronRight, Copy, WrapText } from "lucide-react";
 import { NavButton } from "@/components/NavButton";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { api } from "@/lib/api-paths";
 import { readJson } from "@/lib/api-json";
+import { formatDateTimeTitle, formatRelativeTime } from "@/lib/format";
 import { useCopyFeedback } from "@/hooks/useCopyFeedback";
 import { cn } from "@/lib/utils";
 import { errorMessageText, unwrapErrorReason } from "@shared/error-reason";
-import { formatCallDurationMs, formatShare } from "./activity-model";
+import {
+  cacheHitRate,
+  formatCallDurationMs,
+  formatShare,
+  formatTokenCount,
+  tokensPerSecond
+} from "./activity-model";
 import { buildCallDetailFields } from "./call-detail-fields";
 import { formatExactTokens, tokenBreakdown, type TokenGroup } from "./format";
 import { costDetail, costLabel, formatUsd } from "./money";
@@ -44,6 +51,7 @@ export function CallDetailPanel({ callId, onClose }: CallDetailPanelProps) {
   // The log no longer has it (retention prunes old calls).
   const [missing, setMissing] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const { copied: copiedId, copy: copyId } = useCopyFeedback();
 
   useEffect(() => {
     if (!callId) return;
@@ -85,14 +93,17 @@ export function CallDetailPanel({ callId, onClose }: CallDetailPanelProps) {
   const fields = useMemo(() => (detail ? buildCallDetailFields(detail) : []), [detail]);
   const judgement = useMemo(() => (detail ? judgementOf(detail.metadata) : null), [detail]);
   const tokens = useMemo(() => (detail ? tokenBreakdown(detail) : []), [detail]);
+  // Put `error` first when present so failed calls surface the raw error block
+  // immediately; `metadata` and `usage` stay collapsed by default to keep the
+  // drawer scannable.
   const sections = useMemo(
     () =>
       detail
         ? (
             [
+              ["error", detail.error],
               ["metadata", detail.metadata],
-              ["usage", detail.usage],
-              ["error", detail.error]
+              ["usage", detail.usage]
             ] as const
           ).filter(([, value]) => hasContent(value))
         : [],
@@ -105,6 +116,10 @@ export function CallDetailPanel({ callId, onClose }: CallDetailPanelProps) {
   // line. Two surfaces naming the same failure two different ways is worse
   // than either name on its own.
   const reason = detail?.error ? unwrapErrorReason(errorMessageText(detail.error)) : "";
+  const displayId = detail?.id ?? callId ?? "";
+  const primaryTitle = detail?.model || detail?.providerName || detail?.purpose || "LLM call";
+  const showPurposePill = Boolean(detail?.purpose && primaryTitle !== detail.purpose);
+  const hasSplitRows = (detail?.tokenSplit?.rows.length ?? 0) > 0;
 
   return (
     <Sheet
@@ -115,34 +130,84 @@ export function CallDetailPanel({ callId, onClose }: CallDetailPanelProps) {
     >
       <SheetContent
         data-call-detail
-        className="w-full gap-0 p-0 sm:max-w-[44rem]"
+        className="w-full gap-0 p-0 shadow-2xl sm:max-w-[44rem]"
         aria-describedby={undefined}
       >
-        <header className="flex flex-col gap-1 border-b border-border-soft px-5 py-4 pr-12">
+        <header className="flex flex-col gap-1 border-b border-border-soft px-5 py-3.5 pr-14">
           <div className="flex flex-wrap items-center gap-2">
-            <SheetTitle className="truncate text-sm leading-tight">
-              {detail?.purpose ?? "LLM call"}
+            <SheetTitle
+              className={cn(
+                "truncate text-sm leading-tight",
+                detail?.model && "font-mono"
+              )}
+            >
+              {primaryTitle}
             </SheetTitle>
-            {detail?.status && <StatusBadge status={detail.status} />}
-            {detail?.latencyMs != null && (
-              <span className="num text-2xs text-chrome">
-                {formatCallDurationMs(detail.latencyMs)}
+            {showPurposePill && (
+              <span className="max-w-full truncate rounded border border-border-soft bg-muted/40 px-1.5 py-0.5 text-2xs text-muted-foreground">
+                {detail?.purpose}
               </span>
             )}
+            {detail?.status && <StatusBadge status={detail.status} />}
           </div>
-          <p className="truncate font-mono text-xs text-muted-foreground">
-            {detail?.id ?? callId ?? ""}
-          </p>
+          {(displayId || detail?.providerName) && (
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-chrome">
+              {(detail?.providerName || (detail?.createdAt && readAt > 0)) && (
+                <div className="flex min-w-0 max-w-full items-center gap-1.5">
+                  {detail?.providerName && (
+                    <span className="min-w-0 max-w-[12rem] truncate" title={detail.providerName}>
+                      {detail.providerName}
+                    </span>
+                  )}
+                  {detail?.providerName && detail?.createdAt && readAt > 0 && (
+                    <span className="shrink-0 text-faint" aria-hidden>·</span>
+                  )}
+                  {detail?.createdAt && readAt > 0 && (
+                    <time
+                      className="shrink-0 whitespace-nowrap"
+                      dateTime={detail.createdAt}
+                      title={formatDateTimeTitle(detail.createdAt) || undefined}
+                    >
+                      {formatRelativeTime(detail.createdAt, readAt)}
+                    </time>
+                  )}
+                </div>
+              )}
+              {displayId && (
+                <div className="flex min-w-0 max-w-full items-center gap-1">
+                  <p className="min-w-0 truncate font-mono text-2xs text-faint" title={displayId}>
+                    {displayId}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void copyId(displayId)}
+                    title={copiedId ? "Copied call ID" : "Copy call ID"}
+                    aria-label={copiedId ? "Copied call ID" : "Copy call ID"}
+                    className={cn(
+                      "inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sel hover:text-foreground pointer-coarse:size-9",
+                      copiedId && "text-phase-done"
+                    )}
+                  >
+                    {copiedId ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </header>
-        <div className="min-h-0 flex-1 space-y-4 overflow-auto px-5 py-4">
+        <div className="min-h-0 flex-1 space-y-3.5 overflow-auto px-5 py-4">
           {loading ? (
             <LoadingLine />
           ) : missing ? (
             <StateMessage title="Call not found" action={<StateAction onClick={onClose}>Close</StateAction>}>
-              It's no longer in the log.
+              It&apos;s no longer in the log.
             </StateMessage>
           ) : error ? (
-            <StateMessage title="Couldn't load this call" detail={error} action={<StateAction onClick={() => setAttempt((n) => n + 1)}>Retry</StateAction>} />
+            <StateMessage
+              title="Couldn't load this call"
+              detail={error}
+              action={<StateAction onClick={() => setAttempt((n) => n + 1)}>Retry</StateAction>}
+            />
           ) : detail ? (
             <>
               {/* Above the payloads, because the reason a call is being opened
@@ -163,33 +228,31 @@ export function CallDetailPanel({ callId, onClose }: CallDetailPanelProps) {
               )}
               {detail.ledger?.verdict && <VerdictBox verdict={detail.ledger.verdict} model={detail.model} />}
               {judgement && <JudgementBox record={judgement} nowMs={readAt} />}
-              {(fields.length > 0 || tokens.length > 0) && (
+
+              <CallDetailKpiStrip detail={detail} readAt={readAt} />
+
+              {(fields.length > 0 || tokens.length > 0 || detail.cost || detail.ledger) && (
                 // Container queries, not `sm:`/`lg:`. The panel is a fixed
                 // 44rem, so viewport breakpoints made the same panel three
                 // narrow columns on a wide screen and two roomy ones on a
                 // small screen — the column count tracking the window behind
-                // it rather than its own width. The container is a wrapper:
-                // a container query asks an ancestor, never the element
-                // itself, so on the grid it never applied (one column).
-                // The card stays a container too: its own column rules ask the
-                // wrapper, and the token block keeps asking the card's content
-                // box, as it did.
+                // it rather than its own width.
                 <div className="@container">
                   <div
                     data-call-fields
-                    className="@container grid gap-x-6 gap-y-3 rounded-lg border border-border-soft bg-panel px-4 py-3 @min-[26rem]:grid-cols-2 @min-[40rem]:grid-cols-3"
+                    className="@container grid grid-cols-2 gap-x-5 gap-y-3 rounded-lg border border-border-soft bg-panel px-4 py-3 @min-[40rem]:grid-cols-3 @min-[40rem]:gap-x-6"
                   >
-                    <CostBlock detail={detail} />
                     <CallLedgerFields detail={detail} />
+                    <CostBlock detail={detail} />
+                    {!hasSplitRows && tokens.length > 0 && <TokenBlock groups={tokens} />}
                     {fields.map((field) => (
                       <Field key={field.label} label={field.label} value={field.value} mono={field.mono} />
                     ))}
-                    <TokenBlock groups={tokens} />
                   </div>
                 </div>
               )}
               {sections.map(([label, value]) => (
-                <JsonSection key={label} label={label} value={value} />
+                <JsonSection key={`${detail.id}:${label}`} label={label} value={value} />
               ))}
               {sections.length === 0 && fields.length === 0 && tokens.length === 0 && (
                 <div className="rounded-md border border-dashed border-border-soft px-3 py-6 text-center text-sm text-muted-foreground">
@@ -204,9 +267,87 @@ export function CallDetailPanel({ callId, onClose }: CallDetailPanelProps) {
   );
 }
 
-/** What the call cost and where that came from; for an Unpriced call, what
- *  its name looks like and where its price is set. Across the grid, as the
- *  token block is: its lines are sentences, not values. */
+function CallDetailKpiStrip({
+  detail,
+  readAt
+}: {
+  detail: ActivityCallDetail;
+  readAt: number;
+}) {
+  const failed = detail.status === "failed";
+  const amount = costLabel(detail.cost);
+  const cached = cacheHitRate(detail.inputTokens, detail.cacheReadTokens);
+  const rate = failed ? null : tokensPerSecond(detail.outputTokens, detail.latencyMs);
+  const hasTokens = detail.inputTokens != null || detail.outputTokens != null;
+
+  const costSub =
+    detail.cost?.source === "reported"
+      ? "Provider reported"
+      : detail.cost?.source === "unpriced"
+        ? "No model price"
+        : detail.cost?.source === "included"
+          ? "Subscription"
+          : detail.cost?.source === "free"
+            ? "Free tier"
+            : detail.cost && amount
+              ? "Estimated rate"
+              : "No cost data";
+
+  return (
+    <div className="@container">
+      <div
+        data-slot="call-detail-kpi"
+        className="num grid grid-cols-2 gap-2 @min-[32rem]:grid-cols-4"
+      >
+        <div className="flex min-w-0 flex-col gap-0.5 rounded-lg border border-border-soft bg-panel px-3 py-2">
+          <span className="label-micro text-chrome">Cost</span>
+          <span className="truncate text-sm font-semibold text-foreground">{amount || "—"}</span>
+          <span className="truncate text-2xs text-faint">{costSub}</span>
+        </div>
+        <div className="flex min-w-0 flex-col gap-0.5 rounded-lg border border-border-soft bg-panel px-3 py-2">
+          <span className="label-micro text-chrome">Tokens</span>
+          <span className="truncate text-sm font-semibold text-foreground">
+            {hasTokens
+              ? `${formatTokenCount(detail.inputTokens)} → ${formatTokenCount(detail.outputTokens)}`
+              : "—"}
+          </span>
+          <span className="truncate text-2xs text-faint">
+            {cached !== null
+              ? `${formatShare(cached)} cached`
+              : hasTokens
+                ? "Cache unreported"
+                : "No tokens"}
+          </span>
+        </div>
+        <div className="flex min-w-0 flex-col gap-0.5 rounded-lg border border-border-soft bg-panel px-3 py-2">
+          <span className="label-micro text-chrome">Latency</span>
+          <span className="truncate text-sm font-semibold text-foreground">
+            {detail.latencyMs != null ? formatCallDurationMs(detail.latencyMs) : "—"}
+          </span>
+          <span className="truncate text-2xs text-faint">
+            {detail.ttftMs != null ? `TTFT ${formatCallDurationMs(detail.ttftMs)}` : "No first token"}
+          </span>
+        </div>
+        <div className="flex min-w-0 flex-col gap-0.5 rounded-lg border border-border-soft bg-panel px-3 py-2">
+          <span className="label-micro text-chrome">Speed</span>
+          <span className="truncate text-sm font-semibold text-foreground">
+            {rate !== null ? `${rate.toFixed(1)} tok/s` : "—"}
+          </span>
+          <span className="truncate text-2xs text-faint">
+            {detail.reasoningTokens
+              ? `${formatExactTokens(detail.reasoningTokens)} reasoning`
+              : detail.createdAt && readAt > 0
+                ? formatRelativeTime(detail.createdAt, readAt)
+                : detail.status}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** What the call cost and its merged token breakdown; for an Unpriced call,
+ *  what its name looks like and where its price is set. */
 export function CostBlock({ detail }: { detail: ActivityCallDetail }) {
   const cost = detail.cost;
   if (!cost) return null;
@@ -219,19 +360,66 @@ export function CostBlock({ detail }: { detail: ActivityCallDetail }) {
   });
   if (!amount && !lines.length) return null;
   const split = detail.tokenSplit?.rows ?? [];
+  const totalInput = detail.inputTokens ?? 0;
+  const totalTokens = (detail.inputTokens ?? 0) + (detail.outputTokens ?? 0);
+  const cached = cacheHitRate(detail.inputTokens, detail.cacheReadTokens);
+
   return (
-    <div data-call-cost className="col-span-full min-w-0 space-y-0.5">
-      <div className="label-micro text-chrome">cost</div>
-      {amount && <div className="num text-xs text-foreground/85">{amount}</div>}
+    <div data-call-cost className="col-span-full min-w-0 space-y-1.5 border-b border-border-soft pb-3">
+      <div className="flex items-baseline justify-between gap-2">
+        <div className="label-micro text-chrome">
+          {split.length > 0 ? "Token & cost breakdown" : "cost"}
+        </div>
+        {amount && <div className="num text-xs font-medium text-foreground">{amount}</div>}
+      </div>
       {split.length > 0 && (
-        <div className="num grid max-w-sm grid-cols-[minmax(0,1fr)_6rem_5rem] gap-x-3 gap-y-0.5 pb-1 text-2xs">
-          {split.map((row) => (
-            <div key={row.kind} data-cost-split-row className="contents">
-              <span className="text-chrome">{SPLIT_LABELS[row.kind]}</span>
-              <span className="text-right text-muted-foreground">{row.tokens.toLocaleString("en-US")}</span>
-              <span className="text-right text-foreground/85">{row.micros < 100 ? "<$0.0001" : formatUsd(row.micros, true)}</span>
-            </div>
-          ))}
+        <div className="num overflow-x-auto rounded-md border border-border-soft/80 bg-background/40">
+          <table className="w-full border-collapse text-2xs">
+            <thead>
+              <tr className="border-b border-border-soft text-faint">
+                <th className="px-2.5 py-1 text-left font-medium">Type</th>
+                <th className="px-2.5 py-1 text-right font-medium">Tokens</th>
+                <th className="hidden px-2.5 py-1 text-right font-medium @min-[26rem]:table-cell">Note</th>
+                <th className="px-2.5 py-1 text-right font-medium">Cost</th>
+              </tr>
+            </thead>
+            <tbody>
+              {split.map((row) => {
+                const note =
+                  row.kind === "output"
+                    ? detail.reasoningTokens
+                      ? `${formatExactTokens(detail.reasoningTokens)} reasoning`
+                      : "—"
+                    : totalInput > 0
+                      ? `${formatShare((row.tokens / totalInput) * 100)} of in`
+                      : "—";
+                return (
+                  <tr key={row.kind} data-cost-split-row className="border-b border-border-soft/60 last:border-b-0">
+                    <td className="px-2.5 py-1 text-foreground/85">{SPLIT_LABELS[row.kind]}</td>
+                    <td className="px-2.5 py-1 text-right text-muted-foreground">
+                      {row.tokens.toLocaleString("en-US")}
+                    </td>
+                    <td className="hidden px-2.5 py-1 text-right text-faint @min-[26rem]:table-cell">
+                      {note}
+                    </td>
+                    <td className="px-2.5 py-1 text-right font-medium text-foreground/85">
+                      {row.micros < 100 ? "<$0.0001" : formatUsd(row.micros, true)}
+                    </td>
+                  </tr>
+                );
+              })}
+              {totalTokens > 0 && (
+                <tr className="border-t border-border-soft bg-muted/30 font-medium text-foreground">
+                  <td className="px-2.5 py-1">Total</td>
+                  <td className="px-2.5 py-1 text-right">{totalTokens.toLocaleString("en-US")}</td>
+                  <td className="hidden px-2.5 py-1 text-right font-normal text-faint @min-[26rem]:table-cell">
+                    {cached !== null ? `${formatShare(cached)} cache hit` : ""}
+                  </td>
+                  <td className="px-2.5 py-1 text-right">{amount || "—"}</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
         </div>
       )}
       {lines.map((line) => (
@@ -266,17 +454,26 @@ export function CallLedgerFields({ detail }: { detail: ActivityCallDetail }) {
         : threadHref(ledger.link.threadId);
   return (
     <>
-      {/* A call of no thread (the dream, an extraction) is named by its agent. */}
-      <Field label={ledger.inThread ? "thread" : "agent"} value={threadLine(ledger)} mono={false} />
-      {ledger.wakeKey && <Field label="woke for" value={wakeLabel(ledger.wakeKey)} mono={false} />}
-      {href && (
-        <div className="col-span-full">
-          <NavButton to={href} className="hit relative inline-flex items-center gap-0.5 text-2xs text-muted-foreground hover:text-foreground">
+      {/* Full-width context header so long thread titles do not truncate
+          beside an empty third column and the thread link stays aligned. */}
+      <div className="col-span-full flex min-w-0 items-start justify-between gap-3 border-b border-border-soft pb-2.5">
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="label-micro text-chrome">{ledger.inThread ? "thread" : "agent"}</div>
+          <div className="break-words text-xs leading-snug text-foreground/85" title={threadLine(ledger)}>
+            {threadLine(ledger)}
+          </div>
+        </div>
+        {href && (
+          <NavButton
+            to={href}
+            className="hit relative mt-2 inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap text-2xs text-muted-foreground hover:text-foreground pointer-coarse:min-h-10"
+          >
             Open the thread
             <ChevronRight className="size-3" aria-hidden />
           </NavButton>
-        </div>
-      )}
+        )}
+      </div>
+      {ledger.wakeKey && <Field label="woke for" value={wakeLabel(ledger.wakeKey)} mono={false} />}
     </>
   );
 }
@@ -295,16 +492,12 @@ function Field({ label, value, mono = true }: { label: string; value: string; mo
 
 /**
  * The token counts, as the two containments they are: cached is part of input,
- * reasoning is part of output.
- *
- * It spans the grid rather than taking a cell, because as one cell it was four
- * figures in a third of the panel and truncated on nearly every call — the reader
- * lost cache and reasoning entirely, which are the two the other two are
- * measured against.
+ * reasoning is part of output. Shown when a call has tokens without a detailed
+ * `tokenSplit` pricing breakdown.
  */
 export function TokenBlock({ groups }: { groups: TokenGroup[] }) {
   return (
-    <div className="col-span-full min-w-0 space-y-1">
+    <div className="col-span-full min-w-0 space-y-1 border-b border-border-soft pb-3">
       <div className="label-micro text-chrome">tokens</div>
       {groups.length === 0 ? (
         <div className="font-mono text-xs text-foreground/85">—</div>
@@ -344,13 +537,37 @@ function JsonSection({ label, value }: { label: string; value: unknown }) {
   const formatted = formatJson(value);
   const sizeLabel = describeSize(value, formatted);
   const lineCount = formatted.split("\n").length;
-  const shouldCollapse = lineCount > COLLAPSE_LINE_THRESHOLD;
+  // Error payloads open by default (unless unusually long); secondary raw
+  // metadata/usage payloads start collapsed so the drawer stays scannable.
+  const [sectionOpen, setSectionOpen] = useState(
+    () => isError && lineCount <= COLLAPSE_LINE_THRESHOLD
+  );
+  const detailsRef = useRef<HTMLDetailsElement>(null);
+  const [wrapped, setWrapped] = useState(
+    () => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(max-width: 640px)").matches
+  );
   const { copied, copy } = useCopyFeedback();
+
+  // Keep DOM `open` aligned with `sectionOpen` even if a DOM implementation
+  // (e.g. happy-dom) toggles `<details>` before delegated button handlers run.
+  const syncDetailsOpen = () => {
+    if (detailsRef.current && detailsRef.current.open !== sectionOpen) {
+      detailsRef.current.open = sectionOpen;
+    }
+  };
 
   const handleCopy = async (event: React.MouseEvent) => {
     event.preventDefault();
     event.stopPropagation();
+    syncDetailsOpen();
     await copy(formatted);
+  };
+
+  const handleToggleWrap = (event: React.MouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    syncDetailsOpen();
+    setWrapped((prev) => !prev);
   };
 
   return (
@@ -362,10 +579,19 @@ function JsonSection({ label, value }: { label: string; value: unknown }) {
     >
       {/* `group` on the <details>, which carries `open`: on the summary,
           group-open never matched and the chevron never turned. */}
-      <details open={!shouldCollapse} className="group">
+      <details
+        ref={detailsRef}
+        open={sectionOpen}
+        onToggle={syncDetailsOpen}
+        className="group"
+      >
         <summary
+          onClick={(event) => {
+            event.preventDefault();
+            setSectionOpen((prev) => !prev);
+          }}
           className={cn(
-            "flex cursor-pointer select-none items-center justify-between gap-2 px-4 py-2 outline-none [&::-webkit-details-marker]:hidden",
+            "flex cursor-pointer select-none items-center justify-between gap-2 px-4 py-2 outline-none pointer-coarse:py-2 [&::-webkit-details-marker]:hidden",
             isError ? "bg-destructive/5" : "bg-muted/30",
             "hover:bg-muted/45"
           )}
@@ -387,22 +613,42 @@ function JsonSection({ label, value }: { label: string; value: unknown }) {
               <span className="num font-mono text-2xs text-muted-foreground">{sizeLabel}</span>
             )}
           </div>
-          <button
-            type="button"
-            onClick={handleCopy}
-            title={copied ? "Copied" : "Copy JSON"}
-            className={cn(
-              "hit relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
-              copied && "text-phase-done"
-            )}
-          >
-            {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-            <span className="sr-only">{copied ? "Copied" : "Copy JSON"}</span>
-          </button>
+          <div className="flex shrink-0 items-center gap-1 pointer-coarse:gap-2">
+            <button
+              type="button"
+              aria-pressed={wrapped}
+              onClick={handleToggleWrap}
+              title={wrapped ? "Disable line wrapping" : "Wrap long lines"}
+              aria-label={wrapped ? "Disable line wrapping" : "Wrap long lines"}
+              className={cn(
+                "inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-colors pointer-coarse:size-9",
+                wrapped
+                  ? "bg-sel text-foreground"
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
+              )}
+            >
+              <WrapText className="h-3.5 w-3.5" aria-hidden />
+            </button>
+            <button
+              type="button"
+              onClick={handleCopy}
+              title={copied ? "Copied" : "Copy JSON"}
+              aria-label={copied ? "Copied" : "Copy JSON"}
+              className={cn(
+                "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground pointer-coarse:size-9",
+                copied && "text-phase-done"
+              )}
+            >
+              {copied ? <Check className="h-3.5 w-3.5" aria-hidden /> : <Copy className="h-3.5 w-3.5" aria-hidden />}
+            </button>
+          </div>
         </summary>
-        {/* Never wraps: a wrapped payload reflows every time the panel is
-            resized, and the line a reader was on moves. */}
-        <pre className="overflow-x-auto px-4 py-3 text-xs leading-relaxed">
+        <pre
+          className={cn(
+            "scrollbar-drag max-h-[26rem] overflow-auto px-4 py-3 text-xs leading-relaxed",
+            wrapped && "whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+          )}
+        >
           <code>{highlightJson(formatted)}</code>
         </pre>
       </details>

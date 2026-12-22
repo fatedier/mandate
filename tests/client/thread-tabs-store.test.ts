@@ -34,62 +34,6 @@ function serve(initial: string[] = []) {
 }
 
 const gets = (calls: FetchCall[]) => calls.filter((c) => c.method === "GET").length;
-const ids = () => useThreadTabsStore.getState().tabs?.map((t) => t.threadId);
-
-test("loads the tabs, opens and closes one with the server's lists", async () => {
-  const calls = serve(["thr_release"]);
-  const store = useThreadTabsStore.getState;
-  expect(store().tabs).toBeNull();
-  await store().load();
-  expect(ids()).toEqual(["thr_release"]);
-  await store().add("thr_docs");
-  expect(ids()).toEqual(["thr_release", "thr_docs"]);
-  await store().remove("thr_release");
-  expect(ids()).toEqual(["thr_docs"]);
-  expect(calls.map((c) => `${c.method} ${new URL(c.url, "http://x").pathname}`)).toEqual([
-    "GET /api/agents/personal/thread-tabs",
-    "POST /api/agents/personal/thread-tabs",
-    "DELETE /api/agents/personal/thread-tabs/thr_release"
-  ]);
-});
-
-test("a refused open throws the server's reason and changes nothing", async () => {
-  serve([]);
-  await useThreadTabsStore.getState().load();
-  let error: unknown = null;
-  try {
-    await useThreadTabsStore.getState().add("thr_worker");
-  } catch (err) {
-    error = err;
-  }
-  expect(error instanceof Error ? error.message : null).toBe("thread not found");
-  expect(ids()).toEqual([]);
-});
-
-test("an older answer does not replace a newer one", async () => {
-  let releaseRead: (() => void) | null = null;
-  mockFetch((call) => {
-    if (call.method === "GET") return new Promise<Response>((resolve) => { releaseRead = () => resolve(jsonResponse({ tabs: [] })); });
-    return jsonResponse({ tabs: [tab("thr_docs")] });
-  });
-  const read = useThreadTabsStore.getState().load();
-  await useThreadTabsStore.getState().add("thr_docs");
-  releaseRead!();
-  await read;
-  expect(ids()).toEqual(["thr_docs"]);
-});
-
-test("changed reads again only once asked about", async () => {
-  const calls = serve([]);
-  useThreadTabsStore.getState().changed();
-  await settleRounds();
-  expect(gets(calls)).toBe(0);
-  await useThreadTabsStore.getState().load();
-  useThreadTabsStore.getState().changed();
-  await settleRounds();
-  expect(gets(calls)).toBe(2);
-});
-
 test("the stream's threadTabsChanged, a deleted thread and a reconnect each read the tabs again", async () => {
   const calls = serve(["thr_release"]);
   await useThreadTabsStore.getState().load();

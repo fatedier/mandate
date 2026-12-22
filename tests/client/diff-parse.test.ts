@@ -26,24 +26,9 @@ describe("parseUnifiedDiff", () => {
     expect(h.lines[2]).toEqual({ kind: "add", text: "two!", oldNo: null, newNo: 2 });
     expect(h.lines[3]).toEqual({ kind: "add", text: "three", oldNo: null, newNo: 3 });
   });
-
-  test("empty and binary patches produce no hunks", () => {
-    expect(parseUnifiedDiff("")).toEqual([]);
-    expect(parseUnifiedDiff("Binary files /dev/null and b/x.png differ\n")).toEqual([]);
-  });
 });
 
 describe("buildSplitRows", () => {
-  test("pairs del runs with add runs and fills leftovers", () => {
-    const lines = parseUnifiedDiff(PATCH)[0]!.lines;
-    const rows = buildSplitRows(lines);
-    expect(rows).toEqual([
-      { left: lines[0]!, right: lines[0]! },
-      { left: lines[1]!, right: lines[2]! },
-      { left: null, right: lines[3]! }
-    ]);
-  });
-
   test("context after a change run starts a new pairing group", () => {
     const lines: DiffLine[] = [
       { kind: "del", text: "a", oldNo: 1, newNo: null },

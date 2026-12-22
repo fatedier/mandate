@@ -1,6 +1,4 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import path from "node:path";
-import { Database } from "bun:sqlite";
 import { pageOverflow } from "./helpers/page-overflow.js";
 import { openLane } from "./helpers/routing.js";
 import { startServer, type RunningServer } from "./helpers/server.js";
@@ -56,13 +54,14 @@ test("the settings search lines up with the cards below it", async () => {
       const card = page.locator('[data-slot="settings-section"] [data-slot="section-panel"]').first();
       await waitFor(card);
       const [s, c] = [(await search.boundingBox())!, (await card.boundingBox())!];
-      // The gutter is real in this browser, so the edges could differ.
-      const gutter = await card.evaluate((el) => {
+      // Native vertical scrollbars are suppressed in favor of OverlayScrollbar
+      // (zero layout gutter), and the search box stays flush with the cards.
+      const scroller = await card.evaluate((el) => {
         let node = el.parentElement;
         while (node && node.scrollHeight <= node.clientHeight) node = node.parentElement;
-        return node ? node.offsetWidth - node.clientWidth : 0;
+        return node ? { scrolls: true, gutter: node.offsetWidth - node.clientWidth } : { scrolls: false, gutter: -1 };
       });
-      expect(gutter).toBeGreaterThan(0);
+      expect(scroller).toEqual({ scrolls: true, gutter: 0 });
       expect([Math.round(s.x), Math.round(s.x + s.width)]).toEqual([Math.round(c.x), Math.round(c.x + c.width)]);
     } finally {
       await page.close();
@@ -122,14 +121,14 @@ test("adding models: declared text-only starts off and says so, a button puts th
     await page.goto(`${server.baseUrl}/settings?tab=providers`);
     await page.locator('[data-provider-row="openai"]').click();
     await page.getByRole("button", { name: "Add models" }).click();
-    const adding = page.getByRole("dialog");
+    const adding = page.locator('[data-slot="add-models-panel"]');
     await adding.locator("[data-catalog-item='deepseek/deepseek-v4-pro'] input[type=checkbox]").check();
     await adding.locator("[data-catalog-item='plain-model'] input[type=checkbox]").check();
     await adding.getByRole("button", { name: "Add 2 models" }).click();
     await waitFor(adding, { state: "detached" });
 
-    await page.locator("[data-model-row='deepseek/deepseek-v4-pro'] button").first().click();
-    const edit = page.getByRole("dialog");
+    await page.locator("[data-model-row='deepseek/deepseek-v4-pro'] button[aria-expanded]").click();
+    const edit = page.locator('[data-slot="model-editor"]');
     const image = edit.getByRole("switch", { name: "Image input" });
     const reasoning = edit.getByRole("switch", { name: "Reasoning" });
     expect([await image.getAttribute("aria-checked"), await reasoning.getAttribute("aria-checked")]).toEqual(["false", "true"]);
@@ -143,8 +142,8 @@ test("adding models: declared text-only starts off and says so, a button puts th
     await edit.getByRole("button", { name: "Cancel" }).click();
     await waitFor(edit, { state: "detached" });
 
-    await page.locator("[data-model-row='plain-model'] button").first().click();
-    const plain = page.getByRole("dialog");
+    await page.locator("[data-model-row='plain-model'] button[aria-expanded]").click();
+    const plain = page.locator('[data-slot="model-editor"]');
     expect([
       await plain.getByRole("switch", { name: "Image input" }).getAttribute("aria-checked"),
       await plain.getByRole("switch", { name: "Reasoning" }).getAttribute("aria-checked")
@@ -164,50 +163,26 @@ test("adding models: declared text-only starts off and says so, a button puts th
   }
 }, 30_000);
 
-// On a phone a section's description was cut to one line, and Routing's
-// lost the half that matters. It goes under the title and wraps there; the
-// switch stays on the title's line.
-test("on a phone each routing row shows its summary whole under its name, and an opened lane's description wraps whole, its switches beside or under it", async () => {
+// On a phone Routing opens as a clean 6-row overview list (no downward folds),
+// and tapping Workers drills into its detail page without overflow.
+test("on a phone Routing shows the 6 overview rows and drilling into Workers fits without overflow", async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   try {
     await page.goto(`${server.baseUrl}/settings?tab=routing`);
-    const rows = page.locator('[data-route] [data-slot="section-header"]');
-    await waitFor(page.locator('[data-route="toolReviewSecondLook"] [data-slot="section-summary"]'));
-    const seen = await rows.evaluateAll((nodes) => nodes.map((header) => {
-      const title = header.querySelector('[data-slot="section-title"]')!.getBoundingClientRect();
-      const summary = header.querySelector<HTMLElement>('[data-slot="section-summary"]')!;
-      const box = summary.getBoundingClientRect();
-      return {
-        route: header.closest("[data-route]")!.getAttribute("data-route"),
-        under: box.top >= title.bottom - 0.5,
-        inside: box.right <= header.getBoundingClientRect().right + 0.5,
-        // Each model's pill (and its inner truncatable spans): one cut short would not widen the summary.
-        whole: [
-          summary,
-          ...summary.querySelectorAll<HTMLElement>('[data-slot="summary-step"] > span:first-child'),
-          ...summary.querySelectorAll<HTMLElement>('[data-slot="summary-step"] > span:first-child > span')
-        ].every((el) => el.scrollWidth <= el.clientWidth + 1),
-        pills: summary.querySelectorAll('[data-slot="summary-step"]').length
-      };
-    }));
-    expect(seen.map((s) => s.route)).toEqual([
-      "default", "personal", "voiceAssistant", "manager", "worker", "subagent", "page", "dream", "skillReview", "extraction",
-      "decisions", "managerRequestCheck", "managerStopCheck", "memoryRepeatCheck", "toolReviewScreen", "toolReviewSecondLook"
+    const items = page.locator("[data-routing-item]");
+    await waitFor(page.locator('[data-routing-item="embeddings"]'));
+    expect(await items.evaluateAll((nodes) => nodes.map((el) => el.getAttribute("data-routing-item")))).toEqual([
+      "default",
+      "worker",
+      "dream",
+      "fast",
+      "judgements",
+      "embeddings"
     ]);
-    for (const s of seen) expect([s.route, s.under, s.inside, s.whole]).toEqual([s.route, true, true, true]);
-    // Some rows show chains, so the pills are measured at all.
-    expect(seen.some((s) => s.pills > 0)).toBe(true);
-    await openLane(page, "worker");
-    const lane = page.locator('[data-route="worker"]');
-    const description = lane.locator('[data-slot="lane-description"]');
-    expect(await description.textContent()).toBe("The agent inside each worker, with its compaction.");
-    const layout = await lane.evaluate((root) => {
-      const text = root.querySelector<HTMLElement>('[data-slot="lane-description"]')!;
-      const sw = root.querySelector('[role="switch"][aria-label="Own route for workers"]')!.getBoundingClientRect();
-      const box = text.getBoundingClientRect();
-      return { whole: text.scrollWidth <= text.clientWidth + 1, inside: box.right <= root.getBoundingClientRect().right + 0.5, switchBelowOrBeside: sw.top >= box.top - 0.5 };
-    });
-    expect(layout).toEqual({ whole: true, inside: true, switchBelowOrBeside: true });
+    expect(await pageOverflow(page)).toEqual([]);
+    await openLane(page, "worker", "tap");
+    await waitFor(page.locator('[data-route="worker"] [data-slot="route-follows"]'));
+    await waitFor(page.locator('[data-slot="routing-back-bar"]'));
     expect(await pageOverflow(page)).toEqual([]);
   } finally {
     await page.close();
@@ -286,36 +261,27 @@ test("tabbing into a token count and typing replaces it", async () => {
   }
 }, 30_000);
 
-// Settings › Storage: the chat history limit is shown in GB, saved to SQLite
-// app_settings in bytes, and read back the same way.
-test("Storage shows the chat history limit, saves a new one to SQLite, and shows it again", async () => {
+// Settings › Storage: shows database size and manual cleanup without exposing
+// the chat history limit field, while retention defaults to 2 GiB in config.
+test("Storage shows Database cleanup without a chat history limit field and defaults retention to 2 GiB", async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   try {
     await page.goto(`${server.baseUrl}/settings`);
-    const field = page.locator("#chat-history-limit");
-    await waitFor(field);
-    const section = page.locator('[data-slot="settings-section"]', { has: field });
-    await look(section, "chat-limit");
-    expect(await field.inputValue()).toBe("1");
-    await field.fill("2.5");
-    await section.getByRole("button", { name: "Save" }).click();
-    const deadline = Date.now() + 10_000;
-    let bytes: unknown = null;
-    while (Date.now() < deadline) {
-      const db = new Database(path.join(server.dataDir, "mandate.db"), { readonly: true });
-      try {
-        const row = db.prepare("select value_json from app_settings where section = 'retention'").get() as { value_json: string } | null;
-        bytes = row ? (JSON.parse(row.value_json) as { chatMaxTableBytes?: unknown }).chatMaxTableBytes ?? null : null;
-      } finally {
-        db.close();
-      }
-      if (bytes !== null) break;
-      await Bun.sleep(100);
-    }
-    expect(bytes).toBe(2.5 * 1024 ** 3);
-    await page.reload();
-    await waitFor(page.locator("#chat-history-limit"));
-    expect(await page.locator("#chat-history-limit").inputValue()).toBe("2.5");
+    const row = page.locator("#setting-storage-cleanup");
+    await waitFor(row);
+    const section = page.locator('[data-slot="settings-section"]', { has: row });
+    await waitFor(section.getByText(/\d+ MB stored\./));
+    await look(section, "storage");
+    expect(await page.locator("#chat-history-limit").count()).toBe(0);
+    expect(await section.getByRole("button", { name: "Save" }).count()).toBe(0);
+    const cleanBtn = section.getByRole("button", { name: "Clean up now" });
+    await cleanBtn.click();
+    await waitFor(section.getByRole("button", { name: "Clean up now" }));
+    await waitFor(section.getByText(/\d+ MB stored\./));
+    const res = await fetch(`${server.baseUrl}/api/settings/config`);
+    expect(res.ok).toBe(true);
+    const cfg = await res.json() as { retention?: { chatMaxTableBytes?: number } };
+    expect(cfg.retention?.chatMaxTableBytes).toBe(2 * 1024 ** 3);
   } finally {
     await page.close();
   }
@@ -351,30 +317,36 @@ test("Voice saves Custom URL, standalone key, and Direct proxy, then verifies Ch
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   try {
     await page.goto(`${server.baseUrl}/settings?tab=voice`);
-    const connSection = page.locator('[data-slot="settings-section"]', {
+    const openAiRow = page.locator('[data-voice-provider-row="openai"]');
+    await waitFor(openAiRow);
+    await openAiRow.click();
+
+    const detailPage = page.locator('[data-voice-provider-page="openai"]');
+    await waitFor(detailPage);
+    const connSection = detailPage.locator('[data-slot="settings-section"]', {
       has: page.locator('[data-setting-anchor="voice-endpoint"]')
     });
     await waitFor(connSection);
 
     // No Provider row, and OpenAI default hides WebSocket URL and Deployment.
-    expect(await page.locator('[data-setting-anchor="voice-provider"]').count()).toBe(0);
-    expect(await page.locator('[data-setting-anchor="voice-base-url"]').count()).toBe(0);
-    expect(await page.locator('[data-setting-anchor="voice-deployment"]').count()).toBe(0);
+    expect(await detailPage.locator('[data-setting-anchor="voice-provider"]').count()).toBe(0);
+    expect(await detailPage.locator('[data-setting-anchor="voice-base-url"]').count()).toBe(0);
+    expect(await detailPage.locator('[data-setting-anchor="voice-deployment"]').count()).toBe(0);
 
     // Switch to Custom URL, enter local mock WS endpoint, model, standalone key, and Direct proxy.
     await connSection.getByRole("radio", { name: "Custom URL endpoint" }).click();
     const urlInput = connSection.getByLabel("Voice WebSocket URL");
     await waitFor(urlInput);
     await urlInput.fill(`ws://127.0.0.1:${mockLive.port}/v1/live/sessions`);
-    await connSection.getByLabel("Voice model").fill("openai/gpt-live-1");
+    await detailPage.getByLabel("Voice model").fill("openai/gpt-live-1");
     await connSection.getByLabel("API key").fill("sk-voice-e2e");
     await connSection.getByLabel("Voice proxy mode").click();
     await page.getByRole("option", { name: "Direct (no proxy)" }).click();
 
-    await connSection.getByRole("button", { name: "Save", exact: true }).click();
+    await detailPage.getByRole("button", { name: "Save", exact: true }).click();
     await waitFor(connSection.getByRole("button", { name: "Check connection" }));
 
-    // Reload and confirm settings persisted in SQLite.
+    // Reload and confirm subpage URL and settings persisted in SQLite.
     await page.reload();
     await waitFor(page.locator('[data-setting-anchor="voice-base-url"]'));
     expect(await page.getByLabel("Voice WebSocket URL").inputValue()).toBe(`ws://127.0.0.1:${mockLive.port}/v1/live/sessions`);

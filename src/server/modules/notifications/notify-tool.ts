@@ -36,7 +36,7 @@ export function buildNotifyTool(deps: {
   };
   return {
     name: "notify",
-    description: "Tell the user something now, outside this conversation, on the channels they set up (a desktop notification, their phone). Unless you name channels, Mandate chooses from where the user is right now: nothing while they are already looking at it, their computer while they are at it, their phone when they are away or leave it unseen for a few minutes. On the computer, another call about the same thread or worker replaces the earlier notice; on the phone, each call is a new message.",
+    description: "Send an out-of-band notification via configured channels (desktop/phone). Omit `channels` for automatic routing by user presence (none if already viewing, desktop if active, phone if away/unseen). Desktop notices for the same thread/worker replace earlier ones.",
     parameters: params,
     handler: async (args) => {
       let matter: MatterRef;

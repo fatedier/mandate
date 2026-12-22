@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Terminal } from "@xterm/xterm";
+import { Terminal, type IMarker } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import "@xterm/xterm/css/xterm.css";
@@ -28,13 +28,25 @@ import { createTerminalFrameWriter, createTerminalWriteQueue } from "./terminal/
 import { connectTerminal, type TerminalConnection, type TerminalConnectionStatus } from "./terminal/terminal-reconnect";
 import { attachTerminalScrollHandlers } from "./terminal/terminal-scroll-handlers";
 import { createProgramTracker } from "./terminal/terminal-scroll-routing";
-import { TERMINAL_THEME } from "./terminal/terminal-theme";
+import {
+  TERMINAL_WORD_SEPARATOR,
+  applySemanticLevel,
+  clearSelectionEvictionGuard,
+  computeTerminalSemanticLevels,
+  type SemanticSelectionLevel
+} from "./terminal/terminal-smart-selection";
+import { isDocumentDarkTheme, terminalThemeForMode } from "./terminal/terminal-theme";
 
 type TerminalStatus = TerminalConnectionStatus;
 
 export interface TerminalSelectionRange {
   start: { x: number; y: number };
   end: { x: number; y: number };
+}
+
+export interface TerminalPasteAnchor {
+  col: number;
+  row: number;
 }
 
 interface UseTerminalSessionResult {
@@ -46,7 +58,14 @@ interface UseTerminalSessionResult {
   scrolledBack: boolean;
   hasSelection: boolean;
   selectionPosition: TerminalSelectionRange | null;
+  /** Buffer cell targeted by a stationary blank-space long-press on touch devices, or null. */
+  pasteAnchor: TerminalPasteAnchor | null;
+  clearPasteAnchor: () => void;
+  /** Label of the next semantic expansion level (e.g. "Path", "Line", "Paragraph"), or null. */
+  nextExpandLabel: string | null;
+  expandSelection: () => void;
   sendInput: (data: string) => void;
+  pasteText: (text: string) => boolean;
   sendResize: (geometry: TerminalGeometry) => void;
   /** Its window fitted to it at `geometry` (`auto`: until a terminal on the
    *  window is used after it; `ifHeld`: only update auto/dormant state on an
@@ -86,6 +105,9 @@ interface UseTerminalSessionOptions {
   /** False while the terminal is kept hidden behind another tab: pauses
    *  cursor blink so hidden xterm instances do not run idle paint timers. */
   shown?: boolean;
+  /** When true, a stationary touch long-press on blank terminal space opens
+   *  the Paste popover instead of selecting an empty cell. */
+  allowBlankPaste?: boolean;
   /** The pid the page knows the pane by: the server refuses the socket when
    *  the id now names another pane, and the session reads "closed". */
   expectPid?: number | null;
@@ -112,6 +134,7 @@ export function useTerminalSession(
   const requestAutoRef = useRef(options.requestAuto);
   const onActivityRef = useRef(options.onActivity);
   const onControlRef = useRef(options.onControl);
+  const allowBlankPasteRef = useRef(Boolean(options.allowBlankPaste));
   const shown = options.shown ?? true;
   const shownRef = useRef(shown);
   useLayoutEffect(() => {
@@ -130,6 +153,37 @@ export function useTerminalSession(
   const [scrolledBack, setScrolledBack] = useState(false);
   const [hasSelection, setHasSelection] = useState(false);
   const [selectionPosition, setSelectionPosition] = useState<TerminalSelectionRange | null>(null);
+  const [pasteAnchor, setPasteAnchor] = useState<TerminalPasteAnchor | null>(null);
+  const [semanticSelection, setSemanticSelection] = useState<{
+    levels: SemanticSelectionLevel[];
+    index: number;
+    anchor: { col: number; row: number };
+    cols: number;
+    syncPrimarySelection: boolean;
+  } | null>(null);
+  const semanticRef = useRef<{
+    levels: SemanticSelectionLevel[];
+    index: number;
+    anchor: { col: number; row: number };
+    cols: number;
+    syncPrimarySelection: boolean;
+  } | null>(null);
+  const semanticMarkerRef = useRef<IMarker | null>(null);
+  const applyingSemanticRef = useRef(false);
+
+  const disposeSemanticMarker = useCallback(() => {
+    const marker = semanticMarkerRef.current;
+    semanticMarkerRef.current = null;
+    if (marker && !marker.isDisposed) marker.dispose();
+  }, []);
+
+  const clearSemanticSelection = useCallback(() => {
+    disposeSemanticMarker();
+    if (semanticRef.current !== null) {
+      semanticRef.current = null;
+      setSemanticSelection(null);
+    }
+  }, [disposeSemanticMarker]);
 
   useEffect(() => {
     transformInputRef.current = options.transformInput;
@@ -150,6 +204,12 @@ export function useTerminalSession(
   useEffect(() => {
     onControlRef.current = options.onControl;
   }, [options.onControl]);
+
+  useEffect(() => {
+    const enabled = Boolean(options.allowBlankPaste);
+    allowBlankPasteRef.current = enabled;
+    if (!enabled) setPasteAnchor(null);
+  }, [options.allowBlankPaste]);
 
   useEffect(() => {
     programTracker.setSnapshot(program);
@@ -177,9 +237,14 @@ export function useTerminalSession(
     setScrolledBack(Boolean(buffer && buffer.viewportY < buffer.baseY));
   }, []);
 
+  const clearPasteAnchor = useCallback(() => {
+    setPasteAnchor(null);
+  }, []);
+
   /** Typed from outside the terminal (the keys bar): using it too. */
   const sendInput = useCallback((data: string) => {
     if (!data) return;
+    setPasteAnchor(null);
     onActivityRef.current?.();
     sendRef.current?.({ type: "input", data });
   }, []);
@@ -225,10 +290,106 @@ export function useTerminalSession(
   }, [updateScrolledBack]);
 
   const clearSelection = useCallback(() => {
+    clearSemanticSelection();
     terminalRef.current?.clearSelection();
     setHasSelection(false);
     setSelectionPosition(null);
-  }, []);
+  }, [clearSemanticSelection]);
+
+  const pasteText = useCallback((text: string): boolean => {
+    const terminal = terminalRef.current;
+    if (!text || !terminal || !socketOpenRef.current()) return false;
+    setPasteAnchor(null);
+    clearSelection();
+    onActivityRef.current?.();
+    terminal.paste(text);
+    return true;
+  }, [clearSelection]);
+
+  const applySemanticSelection = useCallback((
+    levels: SemanticSelectionLevel[],
+    index: number,
+    anchor: { col: number; row: number },
+    syncPrimarySelection: boolean
+  ) => {
+    const terminal = terminalRef.current;
+    const level = levels[index];
+    if (!terminal || !level) return;
+    disposeSemanticMarker();
+    applyingSemanticRef.current = true;
+    try {
+      applySemanticLevel(terminal, level, { syncPrimarySelection });
+    } finally {
+      applyingSemanticRef.current = false;
+    }
+    const active = terminal.buffer?.active;
+    if (
+      typeof terminal.registerMarker === "function" &&
+      typeof active?.baseY === "number" &&
+      typeof active?.cursorY === "number"
+    ) {
+      semanticMarkerRef.current = terminal.registerMarker(anchor.row - (active.baseY + active.cursorY)) ?? null;
+    }
+    const next = { levels, index, anchor, cols: terminal.cols, syncPrimarySelection };
+    semanticRef.current = next;
+    setSemanticSelection(next);
+  }, [disposeSemanticMarker]);
+
+  const expandSelection = useCallback(() => {
+    const terminal = terminalRef.current;
+    const current = semanticRef.current;
+    if (!terminal || !current || current.index + 1 >= current.levels.length) return;
+    const livePos = terminal.getSelectionPosition();
+    if (!livePos || terminal.cols !== current.cols) {
+      clearSemanticSelection();
+      return;
+    }
+    // Rebase against the anchor marker so scrollback trimming never expands stale rows;
+    // if the anchor or selected start was evicted, simply dismiss the expand button.
+    const activeLevel = current.levels[current.index]!;
+    const marker = semanticMarkerRef.current;
+    let rebasedAnchorRow: number;
+    if (marker) {
+      if (marker.isDisposed || marker.line < 0) {
+        clearSemanticSelection();
+        return;
+      }
+      rebasedAnchorRow = marker.line;
+    } else {
+      rebasedAnchorRow = current.anchor.row + (livePos.start.y - activeLevel.row);
+    }
+    const trimDelta = rebasedAnchorRow - current.anchor.row;
+    if (
+      activeLevel.row + trimDelta < 0 ||
+      rebasedAnchorRow < 0 ||
+      rebasedAnchorRow >= terminal.buffer.active.length
+    ) {
+      clearSemanticSelection();
+      return;
+    }
+    const rebasedAnchor = { col: current.anchor.col, row: rebasedAnchorRow };
+    const freshLevels = computeTerminalSemanticLevels(terminal, rebasedAnchor.col, rebasedAnchor.row);
+    const cols = terminal.cols;
+    const liveStart = livePos.start.y * cols + livePos.start.x;
+    const liveEnd = livePos.end.y * cols + livePos.end.x;
+    const exactIdx = freshLevels.findIndex((lv) => {
+      const s = lv.row * cols + lv.col;
+      return s === liveStart && s + lv.length === liveEnd;
+    });
+    const nextIdx =
+      exactIdx >= 0 && exactIdx + 1 < freshLevels.length
+        ? exactIdx + 1
+        : freshLevels.findIndex((lv) => {
+            const s = lv.row * cols + lv.col;
+            const e = s + lv.length;
+            return s <= liveStart && e >= liveEnd && lv.length > liveEnd - liveStart;
+          });
+    if (nextIdx < 0) {
+      clearSemanticSelection();
+      return;
+    }
+    applySemanticSelection(freshLevels, nextIdx, rebasedAnchor, current.syncPrimarySelection);
+  }, [applySemanticSelection, clearSemanticSelection]);
 
   const copySelection = useCallback(async (options?: { restoreFocus?: boolean }): Promise<string | null> => {
     const text = terminalRef.current?.getSelection() ?? "";
@@ -250,6 +411,8 @@ export function useTerminalSession(
     setScrolledBack(false);
     setHasSelection(false);
     setSelectionPosition(null);
+    setPasteAnchor(null);
+    clearSemanticSelection();
     const container = containerRef.current;
     if (!paneId || !container) return undefined;
     container.replaceChildren();
@@ -277,7 +440,8 @@ export function useTerminalSession(
       // replies and live output stay scrollable on mobile without making the
       // initial capture fetch huge history.
       scrollback: Math.max(TERMINAL_DESKTOP_HISTORY_ROWS, initialHistoryRows, initialGeometry.rows),
-      theme: TERMINAL_THEME
+      theme: terminalThemeForMode(isDocumentDarkTheme()),
+      wordSeparator: TERMINAL_WORD_SEPARATOR
     });
     const fitAddon = new FitAddon();
     const unicode11Addon = new Unicode11Addon();
@@ -287,6 +451,13 @@ export function useTerminalSession(
     terminal.open(container);
     terminalRef.current = terminal;
     fitAddonRef.current = fitAddon;
+    let themeObserver: MutationObserver | null = null;
+    if (typeof MutationObserver !== "undefined" && typeof document !== "undefined") {
+      themeObserver = new MutationObserver(() => {
+        terminal.options.theme = terminalThemeForMode(isDocumentDarkTheme());
+      });
+      themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    }
 
     // Once xterm is actually mounted, FitAddon can measure the real cell
     // height. Use that geometry for the initial Web fit request; the earlier
@@ -323,21 +494,32 @@ export function useTerminalSession(
       send(shownRef.current ? { type: "input", data: outgoing } : { type: "input", data: outgoing, passive: true });
     });
     const scrollDisposable = terminal.onScroll(() => {
+      setPasteAnchor(null);
       updateScrolledBack(terminal);
     });
     const writeDisposable = terminal.onWriteParsed(() => {
       updateScrolledBack(terminal);
     });
     const selectionDisposable = terminal.onSelectionChange(() => {
+      if (!applyingSemanticRef.current && semanticRef.current !== null) {
+        clearSemanticSelection();
+      }
       const position = terminal.getSelectionPosition() ?? null;
+      if (position) setPasteAnchor(null);
       setHasSelection(Boolean(position));
       setSelectionPosition(position);
+    });
+    const resizeDisposable = terminal.onResize(() => {
+      setPasteAnchor(null);
+      clearSemanticSelection();
     });
 
     // A program that just took the whole screen is often not in any snapshot
     // yet (the poll runs every few seconds), and where a scroll goes depends
     // on which program it is: ask for the pane's program now.
     const bufferDisposable = terminal.buffer.onBufferChange((buffer) => {
+      setPasteAnchor(null);
+      clearSemanticSelection();
       if (buffer.type !== "alternate") {
         programTracker.leaveAlternate();
         return;
@@ -353,6 +535,9 @@ export function useTerminalSession(
     // A wheel fires many times a second: once a second is enough to say so.
     let wheeledAt = 0;
     const used = (event: Event) => {
+      if (event.type === "keydown" || event.type === "input" || event.type === "paste") {
+        setPasteAnchor(null);
+      }
       if (event.type === "wheel") {
         if (event.timeStamp - wheeledAt < 1000) return;
         wheeledAt = event.timeStamp;
@@ -364,7 +549,11 @@ export function useTerminalSession(
 
     const detachScrollHandlers = attachTerminalScrollHandlers(container, terminal, {
       sendInput: (data) => send({ type: "input", data }),
-      readsWheel: () => programTracker.readsWheel()
+      readsWheel: () => programTracker.readsWheel(),
+      onSelectSemantic: applySemanticSelection,
+      shouldPasteOnBlankLongPress: () => allowBlankPasteRef.current,
+      onBlankLongPress: (anchor) => setPasteAnchor(anchor),
+      onDismissBlankPaste: () => setPasteAnchor(null)
     });
 
     // Shared by every socket, so a replacement's reset and capture wait for any
@@ -498,7 +687,10 @@ export function useTerminalSession(
       scrollDisposable.dispose();
       writeDisposable.dispose();
       selectionDisposable.dispose();
+      resizeDisposable.dispose();
       bufferDisposable.dispose();
+      disposeSemanticMarker();
+      clearSelectionEvictionGuard(terminal);
       detachScrollHandlers();
       for (const type of USED_BY) container.removeEventListener(type, used, { capture: true });
       window.removeEventListener("mandate:sse-open", reconnectNow);
@@ -507,6 +699,7 @@ export function useTerminalSession(
       socketOpenRef.current = () => false;
       connection?.dispose();
       currentSocket = null;
+      themeObserver?.disconnect();
       terminal.dispose();
       terminalRef.current = null;
       fitAddonRef.current = null;
@@ -517,6 +710,11 @@ export function useTerminalSession(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pane?.paneId, options.expectPid, updateScrolledBack]);
 
+  const nextExpandLabel =
+    semanticSelection && semanticSelection.index + 1 < semanticSelection.levels.length
+      ? semanticSelection.levels[semanticSelection.index + 1]!.label
+      : null;
+
   return {
     containerRef,
     terminalRef,
@@ -526,7 +724,12 @@ export function useTerminalSession(
     scrolledBack,
     hasSelection,
     selectionPosition,
+    pasteAnchor,
+    clearPasteAnchor,
+    nextExpandLabel,
+    expandSelection,
     sendInput,
+    pasteText,
     sendResize,
     sendFit,
     sendRefresh,

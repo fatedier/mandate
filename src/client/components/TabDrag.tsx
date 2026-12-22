@@ -25,7 +25,7 @@ export interface TabDragProps {
 interface DragTab { id: string; order?: string }
 
 /** No announcements or instructions: there is no keyboard drag (Space and
- *  Enter open a tab; ⋯'s Move left / Move right are the way without one). */
+ *  Enter open a tab; reordering is done by mouse or touch drag). */
 const QUIET = {
   announcements: { onDragStart: () => undefined, onDragMove: () => undefined, onDragOver: () => undefined, onDragEnd: () => undefined, onDragCancel: () => undefined },
   screenReaderInstructions: { draggable: "" }

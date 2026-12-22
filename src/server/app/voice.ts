@@ -13,8 +13,10 @@ import { displayPersonalAgentName } from "../../shared/personal-agent-name.js";
 import type { VoiceCallStore } from "../modules/voice/voice-call-store.js";
 import { VoiceCallOrchestrator } from "../modules/voice/voice-call-orchestrator.js";
 import { writeVoiceCallArchive } from "../modules/voice/voice-transcript-archive.js";
-import { OpenAiLiveProvider } from "../modules/voice/openai-live-provider.js";
-import { buildVoiceAssistantTools } from "../modules/voice/voice-readonly-tools.js";
+import { DEFAULT_OPENAI_LIVE_URL } from "../modules/voice/openai-live-provider.js";
+import { createVoiceLiveProvider } from "../modules/voice/voice-provider-factory.js";
+import { resolveQwenLiveWsUrl } from "../../shared/settings.js";
+import { buildVoiceAssistantTools, buildVoiceResponsesToolSpecs } from "../modules/voice/voice-readonly-tools.js";
 import {
   createVoiceAssistantStepCompleter,
   VoiceAssistantRunner
@@ -22,6 +24,7 @@ import {
 import {
   buildVoiceAssistantPrompt,
   buildVoiceFrontPrompt,
+  buildVoiceResponsesInstructions,
   formatVoiceDuration,
   voiceCallFallbackSummary,
   voiceCallSummaryMessage,
@@ -29,6 +32,11 @@ import {
 } from "../modules/voice/voice-texts.js";
 import { collectVoicePreloadItems } from "../modules/voice/voice-session-messages.js";
 import type { ModelPauses } from "../modules/llm/model-pauses.js";
+import { AgentLlmCallRecorder } from "../modules/activity/llm-call-recorder.js";
+import type { LlmCallWriteStore } from "../modules/activity/llm-call-store.js";
+import { isRecord } from "../../shared/guards.js";
+
+const DEFAULT_VOICE_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 
 /** Activation-scoped three-layer voice call factory. */
 export function createVoiceCallFactory(input: {
@@ -39,6 +47,7 @@ export function createVoiceCallFactory(input: {
   sse: AgentSseEmitter;
   waiting: () => readonly WaitingEntryDto[];
   modelPauses?: ModelPauses;
+  llmCallStore?: LlmCallWriteStore;
   archiveDir?: string;
   timeZone?: string;
   onCallCreated?: (call: VoiceCallOrchestrator) => void;
@@ -80,7 +89,7 @@ export function createVoiceCallFactory(input: {
     });
 
     const assistantRunner = new VoiceAssistantRunner({
-      systemPrompt: buildVoiceAssistantPrompt({ name: agentName }),
+      systemPrompt: buildVoiceAssistantPrompt({ name: agentName, language: voiceCfg.language }),
       tools: assistantTools.tools,
       dispatcher: assistantTools.dispatcher,
       buildToolContext: (signal) => ({
@@ -96,14 +105,16 @@ export function createVoiceCallFactory(input: {
       })
     });
 
-    // Seed Layer 2 once at call start with compact Personal agent runtime context + recent dialogue.
-    const recentDialogue = collectVoicePreloadItems(agentStore, thread.id, voiceCfg.contextMessageCount);
+    // Seed Layer 2 once at call start with compact Personal agent runtime context + auto-budgeted recent dialogue.
+    const recentDialogue = collectVoicePreloadItems(agentStore, thread.id);
     const seedPromise = Promise.resolve(personalScope.buildRuntimeContext?.(thread.id) ?? null)
       .then((runtimeContext) => {
         assistantRunner.seed({ runtimeContext, recentDialogue });
+        return runtimeContext;
       })
       .catch(() => {
         assistantRunner.seed({ runtimeContext: null, recentDialogue });
+        return null;
       });
 
     const isTrackedHandoffWake = (wakeId: string): boolean => {
@@ -133,13 +144,22 @@ export function createVoiceCallFactory(input: {
     });
 
     const voiceProxy = resolveBunProxyOption(voiceCfg.proxy);
-    const liveProvider = new OpenAiLiveProvider({
-      baseURL: voiceCfg.baseURL || undefined,
-      deployment: voiceCfg.deployment || undefined,
-      isAzure: voiceCfg.endpoint === "azure",
+    const liveProvider = createVoiceLiveProvider(voiceCfg, {
       ...(voiceProxy !== undefined ? { proxy: voiceProxy } : {})
     });
-    const frontPrompt = buildVoiceFrontPrompt({ name: agentName, language: voiceCfg.language });
+    const isQwen = voiceCfg.provider === "qwen";
+    const isServerDelegation = voiceCfg.delegationMode === "responses" && Boolean(voiceCfg.delegationModel.trim());
+    const frontPrompt = buildVoiceFrontPrompt({
+      name: agentName,
+      language: voiceCfg.language,
+      delegationMode: isServerDelegation ? "responses" : "client",
+      foregroundToolsMode: isQwen && isServerDelegation,
+      webSearch: voiceCfg.delegationWebSearch
+    });
+    const serverToolSpecs = isServerDelegation
+      ? buildVoiceResponsesToolSpecs(assistantTools.tools, { omitLocalWebSearch: voiceCfg.delegationWebSearch })
+      : [];
+    const MAX_SERVER_TOOL_OUTPUT_CHARS = 24_000;
 
     const orchestrator = new VoiceCallOrchestrator({
       activationId,
@@ -151,10 +171,13 @@ export function createVoiceCallFactory(input: {
       timeZone: input.timeZone ?? localTimeZone(),
       model: voiceCfg.model,
       voice: voiceCfg.voice,
-      idleTimeoutMs: voiceCfg.idleTimeoutMs,
+      idleTimeoutMs: DEFAULT_VOICE_IDLE_TIMEOUT_MS,
       maxSessionMs: voiceCfg.maxSessionMs,
-      openFront: (events, replayTurns, signal) =>
-        liveProvider.startSession(
+      delegationMode: isServerDelegation ? "responses" : "client",
+      delegationModel: isServerDelegation ? voiceCfg.delegationModel.trim() : undefined,
+      openFront: async (events, replayTurns, signal) => {
+        const runtimeContext = isServerDelegation ? await seedPromise : null;
+        return liveProvider.startSession(
           {
             providerName: voiceCfg.providerName,
             providerType: voiceCfg.providerType,
@@ -162,11 +185,109 @@ export function createVoiceCallFactory(input: {
             model: voiceCfg.model,
             voice: voiceCfg.voice,
             language: voiceCfg.language,
-            systemPrompt: frontPrompt
+            systemPrompt: frontPrompt,
+            delegation: isServerDelegation
+              ? {
+                  type: "responses",
+                  model: voiceCfg.delegationModel.trim(),
+                  instructions: buildVoiceResponsesInstructions({
+                    name: agentName,
+                    language: voiceCfg.language,
+                    runtimeContext,
+                    recentDialogue,
+                    backendOnlyMode: isQwen,
+                    webSearch: voiceCfg.delegationWebSearch
+                  }),
+                  reasoningEffort: voiceCfg.delegationReasoningEffort,
+                  webSearch: voiceCfg.delegationWebSearch,
+                  tools: serverToolSpecs
+                }
+              : { type: "client" }
           },
           events,
           { replayTurns, signal }
-        ),
+        );
+      },
+      executeServerToolCall: isServerDelegation
+        ? async (call, signal) => {
+            let parsedArgs: Record<string, unknown> = {};
+            const raw = call.argumentsJson.trim();
+            if (raw) {
+              let parsed: unknown;
+              try {
+                parsed = JSON.parse(raw);
+              } catch {
+                return { ok: false, output: JSON.stringify({ error: `Invalid JSON arguments for ${call.name}` }) };
+              }
+              if (!isRecord(parsed)) {
+                return { ok: false, output: JSON.stringify({ error: `Arguments for ${call.name} must be a JSON object` }) };
+              }
+              parsedArgs = parsed;
+            }
+            const dispatched = await assistantTools.dispatcher.dispatch(
+              { toolCallId: call.callId, toolName: call.name, args: parsedArgs },
+              {
+                threadId: thread.id,
+                wakeId: orchestratorRef?.callId ?? "voice_assistant",
+                scope: personalScope.buildToolScope(thread.id),
+                signal
+              }
+            );
+            const rawOut = dispatched.isError
+              ? JSON.stringify({ error: dispatched.error ?? `${call.name} failed` })
+              : typeof dispatched.result === "string"
+                ? dispatched.result
+                : JSON.stringify(dispatched.result ?? { ok: true });
+            const output = rawOut.length > MAX_SERVER_TOOL_OUTPUT_CHARS
+              ? `${rawOut.slice(0, MAX_SERVER_TOOL_OUTPUT_CHARS - 20)}… [truncated]`
+              : rawOut;
+            return { ok: !dispatched.isError, output };
+          }
+        : undefined,
+      onServerDelegationUsage: isServerDelegation && input.llmCallStore
+        ? (usage) => {
+            const isQwen = voiceCfg.provider === "qwen";
+            const recorder = new AgentLlmCallRecorder({
+              store: input.llmCallStore ?? null,
+              provider: isQwen ? "qwen" : voiceCfg.endpoint === "azure" ? "azure" : "openai",
+              providerName: isQwen ? "voice-qwen" : voiceCfg.endpoint === "azure" ? "voice-azure" : "voice-openai",
+              providerType: isQwen ? "qwen" : "openai",
+              api: "responses",
+              model: usage.model || voiceCfg.delegationModel.trim(),
+              baseURL: isQwen
+                ? (resolveQwenLiveWsUrl(voiceCfg) || voiceCfg.baseURL || "")
+                : (voiceCfg.baseURL || DEFAULT_OPENAI_LIVE_URL),
+              apiMode: "responses"
+            });
+            const callId = recorder.startCall({
+              purpose: "voice_assistant",
+              scopeType: "agent_thread",
+              scopeId: thread.id,
+              metadata: {
+                delegationMode: "responses",
+                delegationId: usage.delegationId,
+                ...(usage.responseId ? { responseId: usage.responseId } : {}),
+                ...(usage.webSearchRequests > 0 ? { webSearchRequests: usage.webSearchRequests } : {})
+              }
+            });
+            recorder.finishCall(callId, {
+              status: usage.status === "completed" ? "succeeded" : "failed",
+              ...(usage.serviceTier ? { result: { facts: { serviceTier: usage.serviceTier } } } : {}),
+              usage: {
+                inputTokens: usage.inputTokens,
+                outputTokens: usage.outputTokens,
+                totalTokens: usage.totalTokens,
+                inputTokenDetails: {
+                  cacheReadTokens: usage.cachedInputTokens,
+                  cacheWriteTokens: usage.cacheWriteTokens
+                },
+                outputTokenDetails: {
+                  reasoningTokens: usage.reasoningTokens
+                }
+              }
+            });
+          }
+        : undefined,
       handleDelegation: async (delegationInput) => {
         await seedPromise;
         return assistantRunner.handleDelegation(delegationInput);

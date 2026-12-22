@@ -166,3 +166,50 @@ test("a second server on a running one's data directory and port leaves before i
     first.cleanup();
   }
 }, 60_000);
+
+test("CLI help hides internal commands and a port conflict on a brand-new data dir leaves no directory behind", async () => {
+  const rootHelp = Bun.spawn([BINARY, "--help"], { stdout: "pipe", stderr: "pipe" });
+  expect(await rootHelp.exited).toBe(0);
+  const rootOut = await new Response(rootHelp.stdout).text();
+  expect(rootOut).toContain("serve");
+  expect(rootOut).not.toContain("mcp-bridge");
+  expect(rootOut).not.toContain("acp-droid-gate");
+  expect(rootOut).not.toContain("acp-grok-gate");
+
+  const serveHelp = Bun.spawn([BINARY, "serve", "--help"], { stdout: "pipe", stderr: "pipe" });
+  expect(await serveHelp.exited).toBe(0);
+  const serveOut = await new Response(serveHelp.stdout).text();
+  expect(serveOut).toContain("--open");
+  expect(serveOut).not.toContain("Agent provider + API key live in");
+
+  // Port taken before a brand-new data directory exists: exits 1 without creating the directory.
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "md-e2e-bind-fresh-"));
+  const freshDataDir = path.join(parent, "brand-new-data");
+  const holder = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+  const server = Bun.spawn([BINARY, "serve", "--port", String(holder.port)], {
+    env: { ...process.env, MANDATE_DATA_DIR: freshDataDir },
+    stdout: "pipe",
+    stderr: "pipe"
+  });
+  try {
+    expect(await server.exited).toBe(1);
+    expect(fs.existsSync(freshDataDir)).toBe(false);
+  } finally {
+    server.kill("SIGKILL");
+    await server.exited;
+    holder.stop(true);
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+
+  // First-run startup prints the local URL and concise setup guidance (no fake Voice status).
+  const firstRun = await startServer({ configured: false, label: "server-bind-firstrun" });
+  try {
+    const startupLog = fs.readFileSync(firstRun.logFile, "utf8");
+    expect(startupLog).toContain(`Mandate listening on ${firstRun.baseUrl}`);
+    expect(startupLog).toContain(`Open ${firstRun.baseUrl} in your browser to connect a model and finish setup.`);
+    expect(startupLog).not.toContain("Voice: openai/gpt-live-1");
+    expect(startupLog).not.toContain("Agent manager: disabled");
+  } finally {
+    firstRun.cleanup();
+  }
+}, 45_000);

@@ -48,8 +48,8 @@ function SubagentResultCardImpl({ result }: { result: SubagentResultMetadata }) 
         state={[kind, outcome, duration].filter(Boolean).join(" · ")}
         body={(
           <>
-            {reason && <p data-slot="subagent-result-error" className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{reason}</p>}
-            {reply && <div data-slot="subagent-result-reply" className={cn(reason && "mt-2")}><MarkdownView text={reply} dense /></div>}
+            {reason && <p data-slot="subagent-result-error" data-chat-prose="text" className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{reason}</p>}
+            {reply && <div data-slot="subagent-result-reply" className={cn(reason && "mt-2")}><MarkdownView text={reply} dense chatProse /></div>}
           </>
         )}
         trigger={(props) => (

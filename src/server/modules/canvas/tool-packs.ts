@@ -73,6 +73,7 @@ function buildCanvasTool(deps: CanvasDeps, agentScope: AgentScope): ToolDefiniti
         case "outline":
           return outlineCanvas(deps, canvasId, ctx);
         case "remove_section": {
+          if (input.index === 0) return { error: "remove_section index is 1-based (run outline for valid indices)" };
           const index = fieldGiven(input.index) ? input.index! : null;
           if (index === null || typeof input.expectLabel !== "string") return { error: "remove_section needs index and expectLabel" };
           return removeSection(deps, canvasId, index, input.expectLabel, ctx);
@@ -102,15 +103,15 @@ function misplacedField(input: CanvasParams): string | null {
   return null;
 }
 
-function fieldGiven(value: string | number | undefined): boolean {
+function fieldGiven(value: string | number | null | undefined): boolean {
   if (typeof value === "string") return value.trim() !== "";
   if (typeof value === "number") return value !== 0;
   return false;
 }
 
-/** A model fills a field it has no value for with "": that is no value. */
-function given(value: string | undefined): string | undefined {
-  return value !== undefined && value.trim() !== "" ? value : undefined;
+/** A model fills a field it has no value for with "" or null: that is no value. */
+function given(value: string | null | undefined): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
 function createCanvas(deps: CanvasDeps, input: CanvasParams, ctx: ToolContext): CanvasToolResult {
@@ -226,8 +227,8 @@ async function publishCanvas(deps: CanvasDeps, canvasId: string, ctx: ToolContex
 async function outlineCanvas(deps: CanvasDeps, canvasId: string, ctx: ToolContext): Promise<unknown> {
   const existing = deps.canvasStore.getById(canvasId);
   if (!existing) return { error: "canvas not found" };
-  if (!canEditCanvas(existing, ctx, deps.agentStore)) {
-    return { error: "canvas is not editable from this agent scope" };
+  if (!canReadCanvas(existing, ctx, deps.agentStore)) {
+    return { error: "canvas is not visible from this agent scope" };
   }
   if (existing.kind === "design") return { error: DESIGN_OUTLINE_REFUSAL };
   const source = deps.canvasStore.readSource(canvasId);

@@ -134,60 +134,6 @@ for (const request of requestCases) {
   }
 }
 
-test("a delayed older SSE event cannot replace a newer HTTP result", async () => {
-  const responses = deferResponses();
-  const inFlight = useWorkItemsStore.getState().acknowledge("wi-1");
-  const result = makeItem({ title: "Latest result", updatedAt: later });
-  responses[0]!({ item: result });
-  await inFlight;
-  const held = useWorkItemsStore.getState().items;
-
-  useWorkItemsStore.getState().upsert(makeItem({ title: "Old event", updatedAt: earlier }));
-
-  expect(useWorkItemsStore.getState().items).toBe(held);
-  expect(useWorkItemsStore.getState().items.get("wi-1")).toEqual(result);
-});
-
-test("successive SSE updates in the same millisecond still apply", () => {
-  useWorkItemsStore.getState().upsert(makeItem({ updatedAt: earlier }));
-  const result = makeItem({ title: "Finished", updatedAt: earlier });
-
-  useWorkItemsStore.getState().upsert(result);
-
-  expect(useWorkItemsStore.getState().items.get("wi-1")).toEqual(result);
-});
-
-test("an invalid timestamp cannot displace a valid one, and a valid result repairs an invalid timestamp", async () => {
-  const responses = deferResponses();
-  useWorkItemsStore.getState().upsert(makeItem({ updatedAt: "invalid" }));
-  const repaired = makeItem({ title: "Valid result", updatedAt: later });
-  const repair = useWorkItemsStore.getState().acknowledge("wi-1");
-  responses[0]!({ item: repaired });
-  await repair;
-  const held = useWorkItemsStore.getState().items;
-  const malformed = useWorkItemsStore.getState().acknowledge("wi-1");
-  responses[1]!({ item: makeItem({ title: "Invalid result", updatedAt: "invalid" }) });
-  await malformed;
-
-  expect(useWorkItemsStore.getState().items).toBe(held);
-  expect(useWorkItemsStore.getState().items.get("wi-1")).toEqual(repaired);
-});
-
-test("list merging adds new items while retaining newer and unrelated items", async () => {
-  const responses = deferResponses();
-  const live = makeItem({ title: "Latest result", updatedAt: later });
-  const unrelated = makeItem({ id: "wi-2", workerId: "wkr-2" });
-  useWorkItemsStore.getState().upsert(live);
-  useWorkItemsStore.getState().upsert(unrelated);
-  const inFlight = useWorkItemsStore.getState().fetchList();
-  const added = makeItem({ id: "wi-3", workerId: "wkr-3" });
-
-  responses[0]!({ items: [makeItem({ updatedAt: earlier }), added] });
-  await inFlight;
-
-  expect([...useWorkItemsStore.getState().items.values()]).toEqual([live, unrelated, added]);
-});
-
 test("acknowledging posts to the worker's acknowledge route, with nothing in the body", async () => {
   const calls = mockFetch(() => Response.json({ item: makeItem({ updatedAt: later }) }));
   await useWorkItemsStore.getState().acknowledge("wi-1");

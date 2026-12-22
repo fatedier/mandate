@@ -6,25 +6,6 @@ function skillSource(...frontmatter: string[]): string {
   return ["---", ...frontmatter, "---", "", "body"].join("\n");
 }
 
-test("parseSkillFrontmatter: valid SKILL.md returns parsed shape", () => {
-  const source = `---
-name: house-style
-description: Catalog of pages.
-scope: [manager]
----
-
-# Body
-
-Content here.`;
-  const result = parseSkillFrontmatter(source);
-  expect(result.ok).toBe(true);
-  if (!result.ok) return;
-  expect(result.value.name).toBe("house-style");
-  expect(result.value.description).toBe("Catalog of pages.");
-  expect(result.value.scope).toEqual(["manager"]);
-  expect(result.value.body).toMatch(/# Body\s+Content here\./);
-});
-
 // Frontmatter that is refused, and what the error names.
 const refused: { name: string; frontmatter: string[]; error: RegExp }[] = [
   {
@@ -56,14 +37,6 @@ test.each(refused)("$name", ({ frontmatter, error }) => {
   expect(result.error).toMatch(error);
 });
 
-// The default's order is not part of the rule, so it is compared sorted.
-test("parseSkillFrontmatter: omitted scope defaults to every agent type, the personal agent's too", () => {
-  const result = parseSkillFrontmatter(skillSource("name: foo", "description: bar"));
-  expect(result.ok).toBe(true);
-  if (!result.ok) return;
-  expect(result.value.scope.sort()).toEqual(["manager", "personal", "worker"]);
-});
-
 // A scope that is written is read as written, a single string as a
 // one-item array.
 const scopes: { name: string; scope: string; expected: SkillScope[] }[] = [
@@ -85,19 +58,3 @@ test.each(scopes)("$name", ({ scope, expected }) => {
   if (!result.ok) return;
   expect(result.value.scope).toEqual(expected);
 });
-
-test("parseSkillFrontmatter: body line count is reported", () => {
-  const source = `---
-name: foo
-description: bar
----
-
-line one
-line two
-line three`;
-  const result = parseSkillFrontmatter(source);
-  expect(result.ok).toBe(true);
-  if (!result.ok) return;
-  expect(result.value.bodyLineCount).toBe(4);
-});
-

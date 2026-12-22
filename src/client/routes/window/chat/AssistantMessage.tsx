@@ -2,15 +2,16 @@ import { memo } from "react";
 import { CheckCircle2, CircleSlash, Send } from "lucide-react";
 import type { AgentMessage } from "@/store/agent-chat";
 import { AskLine } from "./AskLine";
-import { askOpenKey, askState, type QuestionMarks } from "./ask-lines";
+import { askedBy, askOpenKey, askState, type QuestionMarks } from "./ask-lines";
 import { CanvasReferenceLink } from "./CanvasReferenceLink";
 import { MarkdownView } from "@/components/MarkdownView";
 import { ToolRun } from "./ToolRun";
-import type { ToolResultSpec } from "./tool-run-summary";
+import { runFailedKey, runOpenKey, type ToolCallSpec, type ToolResultSpec } from "./tool-run-summary";
 import { VoiceMarkerHeader } from "./VoiceMarkerHeader";
 import { StartedTaskLines } from "./SubagentLine";
+import { endedOpenKey, peekOpenKey } from "./subagent-lines";
 import { SecretAskLine } from "./SecretAskLine";
-import type { SecretRequestState } from "@shared/secrets";
+import { secretAskedOf, type SecretRequestState } from "@shared/secrets";
 import { HandoffCard } from "@/routes/personal/HandoffCard";
 import { cn } from "@/lib/utils";
 import { NO_REPORT, prepareAssistantDisplay } from "./assistant-display";
@@ -47,6 +48,92 @@ interface AssistantMessageProps {
   /** A duty thread's reply: whether it went to the personal agent as the report
    *  ("sent"), or was kept back with NO_REPORT; `to` names who. */
   dutyMark?: { outcome: "sent" | "no_report"; to: string };
+}
+
+function sameRunTail(a?: readonly AgentMessage[], b?: readonly AgentMessage[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameToolResult(a: ToolResultSpec | undefined, b: ToolResultSpec | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.result === b.result && a.isError === b.isError && a.error === b.error && a.createdAt === b.createdAt;
+}
+
+function sameExpandedKey(a: ReadonlySet<string> | undefined, b: ReadonlySet<string> | undefined, key: string): boolean {
+  return (a?.has(key) ?? false) === (b?.has(key) ?? false);
+}
+
+/** Compares only the slices of global transcript maps/sets (`toolResultsByCallId`,
+ *  `expandedToolIds`, `activeToolCallId`, `callsShownElsewhere`, `questions`,
+ *  `secretStates`) that belong to this row's own tool calls so historical
+ *  assistant replies skip re-rendering when later turns arrive or other folds toggle. */
+function areAssistantPropsEqual(prev: AssistantMessageProps, next: AssistantMessageProps): boolean {
+  if (
+    prev.message !== next.message ||
+    !sameRunTail(prev.runTail, next.runTail) ||
+    prev.liveRun !== next.liveRun ||
+    prev.onToolExpandedChange !== next.onToolExpandedChange ||
+    prev.closing !== next.closing ||
+    prev.voiceMarker !== next.voiceMarker ||
+    prev.ephemeral !== next.ephemeral ||
+    prev.dutyMark?.outcome !== next.dutyMark?.outcome ||
+    prev.dutyMark?.to !== next.dutyMark?.to ||
+    (prev.expandedToolIds === undefined) !== (next.expandedToolIds === undefined)
+  ) {
+    return false;
+  }
+
+  const steps = next.runTail && next.runTail.length > 0 ? [next.message, ...next.runTail] : [next.message];
+  for (const step of steps) {
+    if (step.content.type !== "assistant") continue;
+    const calls = step.content.toolCalls as ToolCallSpec[] | undefined;
+    if (!calls || calls.length === 0) continue;
+    for (const call of calls) {
+      const id = call.toolCallId;
+      if ((prev.activeToolCallId === id) !== (next.activeToolCallId === id)) return false;
+      if ((prev.callsShownElsewhere?.has(id) ?? false) !== (next.callsShownElsewhere?.has(id) ?? false)) return false;
+      const prevRes = prev.toolResultsByCallId.get(id);
+      const nextRes = next.toolResultsByCallId.get(id);
+      if (!sameToolResult(prevRes, nextRes)) return false;
+      if (prev.expandedToolIds !== next.expandedToolIds) {
+        if (
+          !sameExpandedKey(prev.expandedToolIds, next.expandedToolIds, id) ||
+          !sameExpandedKey(prev.expandedToolIds, next.expandedToolIds, runOpenKey(id)) ||
+          !sameExpandedKey(prev.expandedToolIds, next.expandedToolIds, runFailedKey(id)) ||
+          !sameExpandedKey(prev.expandedToolIds, next.expandedToolIds, peekOpenKey(id)) ||
+          !sameExpandedKey(prev.expandedToolIds, next.expandedToolIds, endedOpenKey(id))
+        ) {
+          return false;
+        }
+      }
+      const question = askedBy(call, nextRes ?? null);
+      if (question) {
+        if (
+          askState(question.id, prev.questions) !== askState(question.id, next.questions) ||
+          prev.questions?.answers?.get(question.id) !== next.questions?.answers?.get(question.id) ||
+          !sameExpandedKey(prev.expandedToolIds, next.expandedToolIds, askOpenKey(question.id))
+        ) {
+          return false;
+        }
+      }
+      if (nextRes) {
+        const secret = secretAskedOf(
+          { type: "tool_result", toolCallId: id, toolName: call.toolName, result: nextRes.result, isError: nextRes.isError },
+          nextRes.createdAt ?? ""
+        );
+        if (secret && (prev.secretStates?.get(secret.requestId) ?? "open") !== (next.secretStates?.get(secret.requestId) ?? "open")) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
 }
 
 export const AssistantMessage = memo(function AssistantMessage({
@@ -89,9 +176,9 @@ export const AssistantMessage = memo(function AssistantMessage({
         // Voice told the user something Mandate reported.
         <div data-slot="spoken-update" className="border-l-2 border-live pl-2.5">
           <span className="block text-2xs font-semibold text-live">Spoken update</span>
-          <MarkdownView text={text} />
+          <MarkdownView text={text} chatProse />
         </div>
-      ) : <MarkdownView text={text} />)}
+      ) : <MarkdownView text={text} chatProse />)}
       {/* Above the run: its line stays last, next to what the turn is doing now. */}
       {subagents.length > 0 && (
         <StartedTaskLines threadId={message.threadId} lines={subagents} expandedIds={expandedToolIds} onExpandedChange={onToolExpandedChange} />
@@ -155,4 +242,4 @@ export const AssistantMessage = memo(function AssistantMessage({
       )}
     </div>
   );
-});
+}, areAssistantPropsEqual);

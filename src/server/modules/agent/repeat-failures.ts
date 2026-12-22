@@ -1,3 +1,6 @@
+import { DESCRIBE_TOOLS_NAME, unwrapDeferredToolCall } from "../../../shared/deferred-tools.js";
+import type { AgentScope } from "../../../shared/api/agents.js";
+
 /**
  * The repeat stop: the same tool failing the same way, over and
  * over. Counts consecutive failures of one call per thread — tool, arguments
@@ -12,7 +15,26 @@ const REPEAT_STOP_AT = 5;
 
 export const REPEAT_NUDGE_TEXT =
   "[Mandate] This exact call has failed 3 times in a row with the same error. Change your approach; " +
-  "if you are waiting for something to become ready, schedule a wake instead of retrying now.";
+  "if you are waiting for something to become ready, register a `monitor` (or schedule an `alarms` wake) instead of retrying now.";
+
+export const REPEAT_NUDGE_NO_WAKE_TEXT =
+  "[Mandate] This exact call has failed 3 times in a row with the same error. " +
+  "Change your approach or report what is blocking you instead of retrying now.";
+
+export function repeatNudgeText(scope?: AgentScope | null): string {
+  return scope === "subagent" || scope === "side_chat" ? REPEAT_NUDGE_NO_WAKE_TEXT : REPEAT_NUDGE_TEXT;
+}
+
+/** Recognizes tools that signal refusal via a single-key `{ error: string }` result
+ *  rather than throwing, so identical failure loops are still caught. */
+export function extractPureErrorObject(result: unknown): { error: string } | null {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return null;
+  const keys = Object.keys(result);
+  if (keys.length !== 1 || keys[0] !== "error") return null;
+  const err = (result as { error?: unknown }).error;
+  if (typeof err !== "string" || err.trim().length === 0) return null;
+  return { error: err };
+}
 
 /** What the model reads with the failure that stops its turn: why the turn
  *  ends there, and what to do when it is next woken (by a person, or, where a
@@ -27,7 +49,7 @@ export function repeatStopText(count: number): string {
  *  Changing this set changes which loops are caught. */
 const BOOKKEEPING_TOOLS: ReadonlySet<string> = new Set([
   "alarms", "update_plan", "memory",
-  "skill", "chat_history"
+  "skill", "chat_history", DESCRIBE_TOOLS_NAME
 ]);
 
 export interface ToolOutcome {
@@ -78,12 +100,13 @@ export class RepeatFailureTracker {
     this.stepKeys.set(threadId, new Set());
   }
 
-  record(threadId: string, outcome: ToolOutcome): RepeatVerdict {
-    if (!outcome.isError) {
-      if (!BOOKKEEPING_TOOLS.has(outcome.toolName)) this.streaks.delete(threadId);
+  record(threadId: string, rawOutcome: ToolOutcome): RepeatVerdict {
+    const effective = unwrapDeferredToolCall(rawOutcome);
+    if (!rawOutcome.isError) {
+      if (!BOOKKEEPING_TOOLS.has(effective.toolName)) this.streaks.delete(threadId);
       return NONE;
     }
-    const key = failureKey(outcome.toolName, outcome.args, outcome.error ?? "");
+    const key = failureKey(effective.toolName, effective.args, rawOutcome.error ?? "");
     const seen = this.stepKeys.get(threadId) ?? new Set<string>();
     this.stepKeys.set(threadId, seen);
     const streak = this.streaks.get(threadId);

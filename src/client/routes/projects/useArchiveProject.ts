@@ -33,7 +33,7 @@ export function useArchiveProject() {
     if (hasTmuxSession) {
       killTmux = await confirmAction({
         title: "Also kill the tmux session?",
-        description: "Pick \"Kill tmux\" to terminate it. \"Keep running\" leaves the tmux session alive — the project row will still be archived either way.",
+        description: "The project will be archived either way.",
         confirmLabel: "Kill tmux",
         cancelLabel: "Keep running"
       });

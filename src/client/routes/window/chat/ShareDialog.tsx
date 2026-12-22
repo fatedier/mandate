@@ -1,9 +1,10 @@
 import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { X } from "lucide-react";
 import { toast } from "sonner";
 import { PillTabs } from "@/components/PillTabs";
 import { InlineError, LoadingLine } from "@/components/ViewState";
-import { BottomSheet, BottomSheetTitle } from "@/components/ui/bottom-sheet";
+import { BottomSheet, BottomSheetClose, BottomSheetTitle } from "@/components/ui/bottom-sheet";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { useIsMobile } from "@/hooks/useIsMobile";
@@ -136,7 +137,18 @@ export function ShareDialog({ items, onClose, onDone }: { items: readonly ShareI
           onOpenChange={onOpenChange}
           fullOnly
           bodyClassName="flex flex-col"
-          header={<div className="flex items-center gap-3 px-4 pb-2"><BottomSheetTitle>Share</BottomSheetTitle>{formats}</div>}
+          header={
+            <div className="flex items-center gap-3 px-4 pb-2">
+              <BottomSheetTitle>Share</BottomSheetTitle>
+              {formats}
+              <BottomSheetClose
+                aria-label="Close"
+                className="hit relative -mr-1.5 ml-auto flex size-8 shrink-0 items-center justify-center rounded-md text-chrome transition-colors hover:bg-sel hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+              >
+                <X className="size-4" aria-hidden />
+              </BottomSheetClose>
+            </div>
+          }
         >
           {content}
         </BottomSheet>

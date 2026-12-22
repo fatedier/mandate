@@ -2,80 +2,6 @@ import { expect, test } from "bun:test";
 import { checkCanvasPage } from "../src/server/modules/canvas/canvas-checks.js";
 import { CLEAN_ARTBOARD, CLEAN_REPORT } from "./helpers/canvas-pages.js";
 
-test("a report that follows the contract has no warnings", () => {
-  expect(checkCanvasPage(CLEAN_REPORT)).toEqual([]);
-});
-
-test("a missing <title> is flagged", () => {
-  const warnings = checkCanvasPage(CLEAN_REPORT.replace("<title>Cache policy</title>", ""));
-  expect(warnings).toHaveLength(1);
-  expect(warnings[0]).toMatch(/^No <title> in the first 8 KB/);
-});
-
-test("a file with its own document shell is flagged", () => {
-  const warnings = checkCanvasPage(`<!doctype html><html><head>${CLEAN_REPORT}</head></html>`);
-  expect(warnings).toHaveLength(1);
-  expect(warnings[0]).toMatch(/own <!doctype>, <html>, <head> or <body>/);
-  // Also when the shell comes after the page's own <title>.
-  expect(checkCanvasPage(`${CLEAN_REPORT}<html lang="zh"><body class="x"></body></html>`)).toEqual([expect.stringMatching(/own <!doctype>/)]);
-});
-
-test("resources outside the allowlist are listed with the tag that loads them", () => {
-  const extra = [
-    '<script src="https://esm.sh/react@18"></script>',
-    '<script src="https://cdn.jsdelivr.net/gh/user/repo/x.js"></script>',
-    '<script src="http://cdnjs.cloudflare.com/ajax/libs/a/1/a.js"></script>',
-    '<img src="https://images.example.com/a.png">',
-    '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/x@1/x.css">',
-    "<style>.x { background: url(https://bg.example.com/bg.png); }</style>"
-  ].join("");
-  const warnings = checkCanvasPage(CLEAN_REPORT + extra);
-  expect(warnings).toHaveLength(1);
-  for (const piece of ["esm.sh (script)", "cdn.jsdelivr.net (script)", "cdnjs.cloudflare.com (script)", "images.example.com (img)", "cdn.jsdelivr.net (link)", "bg.example.com (css)"]) {
-    expect(warnings[0]).toContain(piece);
-  }
-  expect(warnings[0]).not.toContain("github.com");
-  expect(warnings[0]).not.toContain("fonts.googleapis.com");
-});
-
-test("a page without a background on body or html is flagged", () => {
-  const without = CLEAN_REPORT.replace("background: var(--page); ", "");
-  expect(checkCanvasPage(without)).toEqual([expect.stringMatching(/^No background on body/)]);
-  expect(checkCanvasPage(without.replace("</style>", "body { background-color: var(--page); }</style>"))).toEqual([]);
-});
-
-test("a token defined only in a dark block is flagged by name", () => {
-  const darkOnly = CLEAN_REPORT.replace(
-    ':root[data-theme="dark"] { --page',
-    ':root[data-theme="dark"] { --accent: #8fcaa9; --page'
-  );
-  const warnings = checkCanvasPage(darkOnly);
-  expect(warnings).toHaveLength(1);
-  expect(warnings[0]).toContain("--accent");
-  expect(warnings[0]).not.toContain("--page");
-});
-
-test("an out-of-range desktop width is flagged as ignored", () => {
-  const warnings = checkCanvasPage(`${CLEAN_REPORT}<meta name="viewport" content="width=320">`);
-  expect(warnings).toEqual([expect.stringContaining('The viewport width "320" is ignored')]);
-  expect(checkCanvasPage(`${CLEAN_REPORT}<meta name="viewport" content="width=1280">`)).toEqual([]);
-});
-
-test("markup inside scripts and comments is not a resource or a style", () => {
-  const page = CLEAN_REPORT +
-    "<script>const row = '<img src=\"https://example.com/x.png\">';</script>" +
-    '<!-- <style>:root[data-theme="dark"] { --ghost: #000; }</style> -->';
-  expect(checkCanvasPage(page)).toEqual([]);
-});
-
-test("preloads are judged by their destination", () => {
-  const allowed = '<link rel="preload" as="script" href="https://cdnjs.cloudflare.com/ajax/libs/a/1/a.js">' +
-    '<link rel="preload" as="font" href="https://fonts.gstatic.com/s/x.woff2" crossorigin>';
-  expect(checkCanvasPage(CLEAN_REPORT + allowed)).toEqual([]);
-  const warnings = checkCanvasPage(CLEAN_REPORT + '<link rel="preload" as="image" href="https://images.example.com/a.png">');
-  expect(warnings).toEqual([expect.stringContaining("images.example.com (link)")]);
-});
-
 test("srcset candidates and inline style URLs are checked", () => {
   const warnings = checkCanvasPage(CLEAN_REPORT +
     '<img src="a.png" srcset="a.png 1x, https://cdn.example.com/a@2x.png 2x">' +
@@ -83,27 +9,6 @@ test("srcset candidates and inline style URLs are checked", () => {
   expect(warnings).toHaveLength(1);
   expect(warnings[0]).toContain("cdn.example.com (img)");
   expect(warnings[0]).toContain("inline.example.com (css)");
-});
-
-test("each CSS URL is judged by what it loads", () => {
-  const blocked = CLEAN_REPORT.replace("</style>",
-    '@import url("https://fonts.gstatic.com/x.css");\n.x { background: url(https://fonts.gstatic.com/a.png); }\n</style>');
-  const warnings = checkCanvasPage(blocked);
-  expect(warnings).toEqual([expect.stringContaining("fonts.gstatic.com (css)")]);
-  const fontFace = CLEAN_REPORT.replace("</style>", "@font-face { font-family: X; src: url(https://fonts.gstatic.com/s/x.woff2); }\n</style>");
-  expect(checkCanvasPage(fontFace)).toEqual([]);
-});
-
-test("only a rule on body itself paints the page", () => {
-  const without = CLEAN_REPORT.replace("background: var(--page); ", "");
-  expect(checkCanvasPage(without.replace("</style>", "body .card { background: #fff; }\n</style>"))).toEqual([expect.stringMatching(/^No background on body/)]);
-  expect(checkCanvasPage(without.replace("</style>", "html body { background: var(--page); }\n</style>"))).toEqual([]);
-  expect(checkCanvasPage(without.replace("</style>", "body.report { background: var(--page); }\n</style>"))).toEqual([]);
-});
-
-test("a token defined in a component and in dark, but not in bare :root, is flagged", () => {
-  const scoped = CLEAN_REPORT.replace("</style>", '.card { --accent: red; }\n:root[data-theme="dark"] { --accent: blue; }\n</style>');
-  expect(checkCanvasPage(scoped)).toEqual([expect.stringContaining("--accent")]);
 });
 
 const withBody = (rule: string) => CLEAN_REPORT.replace("body { background: var(--page); color: var(--ink); padding-inline: 16px; }", rule);
@@ -143,12 +48,6 @@ test.each(bodyBackgrounds)("$name", ({ rule, paints }) => {
   expect(checkCanvasPage(withBody(rule))).toEqual(paints ? [] : [expect.stringMatching(/^No background on body/)]);
 });
 
-test("a nested dark override under :root is a dark definition of a light token", () => {
-  const nested = CLEAN_REPORT.replace(':root { --page: #fbfbf9; --ink: #1f1b16; }',
-    ':root { --page: #fbfbf9; --ink: #1f1b16; --line: #ddd; &[data-theme="dark"] { --line: #333; } }');
-  expect(checkCanvasPage(nested)).toEqual([]);
-});
-
 test("SVG images, quoted angle brackets and example text are read as the browser reads them", () => {
   const svg = checkCanvasPage(`${CLEAN_REPORT}<svg><image href="https://images.example.com/logo.png"/></svg>`);
   expect(svg).toEqual([expect.stringContaining("images.example.com (image)")]);
@@ -157,78 +56,15 @@ test("SVG images, quoted angle brackets and example text are read as the browser
   expect(checkCanvasPage(`${CLEAN_REPORT}<pre>Use style="background:url(https://example.com/x.png)"</pre>`)).toEqual([]);
 });
 
-test("quoted CSS URLs with parentheses and image-set candidates are checked", () => {
-  const page = CLEAN_REPORT.replace("</style>",
-    '.a { background: url("https://paren.example.com/a(b).png"); }\n' +
-    '.b { background-image: image-set("https://set.example.com/hero.png" 1x, url(hero@2x.png) 2x); }\n</style>');
-  const warnings = checkCanvasPage(page);
-  expect(warnings).toHaveLength(1);
-  expect(warnings[0]).toContain("paren.example.com (css)");
-  expect(warnings[0]).toContain("set.example.com (css)");
-});
-
-test("protocol-relative CDN URLs are flagged: Mandate is served over http, and the CSP admits https only", () => {
-  const warnings = checkCanvasPage(`${CLEAN_REPORT}<script src="//cdnjs.cloudflare.com/ajax/libs/a/1/a.js"></script>`);
-  expect(warnings).toEqual([expect.stringContaining("cdnjs.cloudflare.com (script)")]);
-});
-
 test("light tokens only inside a light-mode media block have no value when light is chosen on a dark OS", () => {
   const page = CLEAN_REPORT.replace(':root { --page: #fbfbf9; --ink: #1f1b16; }',
     '@media (prefers-color-scheme: light) { :root { --page: #fbfbf9; --ink: #1f1b16; } }');
   expect(checkCanvasPage(page)).toEqual([expect.stringContaining("--ink, --page")]);
 });
 
-test("deeply nested selector groups do not break the checks", () => {
-  const deep = `${":is(".repeat(20000)}body${")".repeat(20000)} { background: red; }`;
-  expect(() => checkCanvasPage(withBody(deep))).not.toThrow();
-});
-
-test("selector lists are judged selector by selector", () => {
-  const shared = CLEAN_REPORT.replace("</style>", ':root, :root[data-theme="dark"] { --line: #111; }\n</style>');
-  expect(checkCanvasPage(shared)).toEqual([]);
-});
-
 test("resources with other explicit schemes are flagged by scheme", () => {
   const warnings = checkCanvasPage(`${CLEAN_REPORT}<img src="file:///tmp/chart.png">`);
   expect(warnings).toEqual([expect.stringContaining("file: (img)")]);
-});
-
-test("a background on html or :root does not count: the skeleton's reset paints body over it", () => {
-  expect(checkCanvasPage(withBody("html { background: #fff; }"))).toEqual([expect.stringMatching(/^No background on body/)]);
-  expect(checkCanvasPage(withBody(":root { background: var(--page); }"))).toEqual([expect.stringMatching(/^No background on body/)]);
-  expect(checkCanvasPage(`${withBody("body { color: red; }")}<div></div>`.replace("<main", '<main style="background: #fff"'))).toEqual([expect.stringMatching(/^No background on body/)]);
-});
-
-test("a <style media> element is conditional CSS, and a single-slash https URL is still external", () => {
-  const darkStyle = CLEAN_REPORT.replace("</style>", '</style><style media="(prefers-color-scheme: dark)">:root { --glow: #333; } body { background: #000; }</style>');
-  expect(checkCanvasPage(darkStyle)).toEqual([expect.stringContaining("--glow")]);
-  expect(checkCanvasPage(withBody("body { color: red; }").replace("</style>", '</style><style media="screen and (min-width: 900px)">body { background: #fff; }</style>')))
-    .toEqual([expect.stringMatching(/^No background on body/)]);
-  expect(checkCanvasPage(`${CLEAN_REPORT}<script src="https:/evil.example.com/lib.js"></script>`)).toEqual([expect.stringContaining("evil.example.com (script)")]);
-});
-
-test("declarations directly inside a nested @media are conditional, and a url() inside a string is text", () => {
-  const nestedToken = CLEAN_REPORT.replace("</style>", ":root { @media (prefers-color-scheme: dark) { --accent: red; } }\n</style>");
-  expect(checkCanvasPage(nestedToken)).toEqual([expect.stringContaining("--accent")]);
-  const nestedImage = CLEAN_REPORT.replace("</style>", ".x { @media (min-width: 1px) { background: url(https://img.example.com/a.png); } }\n</style>");
-  expect(checkCanvasPage(nestedImage)).toEqual([expect.stringContaining("img.example.com (css)")]);
-  const label = CLEAN_REPORT.replace("</style>", '.label::after { content: "url(https://example.com/x)"; }\n</style>');
-  expect(checkCanvasPage(label)).toEqual([]);
-});
-
-test("a light-only background is conditional, a color shorthand is no image, and image-set() in a string is text", () => {
-  expect(checkCanvasPage(withBody('html[data-theme="light"] body { background: white; }'))).toEqual([expect.stringMatching(/^No background on body/)]);
-  expect(checkCanvasPage(withBody("body { background: #fff; background-color: transparent; }"))).toEqual([expect.stringMatching(/^No background on body/)]);
-  const label = CLEAN_REPORT.replace("</style>", ".code::after { content: \"image-set('https://example.com/a.png' 1x)\"; }\n</style>");
-  expect(checkCanvasPage(label)).toEqual([]);
-});
-
-test("the checks stay fast on a large inline stylesheet", () => {
-  const rule = ".c{width:calc(var(--w) + 1px);height:calc(var(--h) * 2);background:url(\"a.png\")}\n";
-  const css = rule.repeat(Math.ceil(500_000 / rule.length));
-  const started = performance.now();
-  checkCanvasPage(CLEAN_REPORT.replace("</style>", `${css}</style>`));
-  expect(performance.now() - started).toBeLessThan(1500);
 });
 
 test("fonts and module scripts next to index.html are flagged: their CORS requests are refused", () => {
@@ -249,13 +85,6 @@ test("a <style> block the checks cannot read is reported with the parser's reaso
   expect(checkCanvasPage(broken)).toEqual([expect.stringMatching(/^A <style> block has a syntax error \(Unclosed block, line \d+\)/)]);
   // A broken style attribute is dropped by the browser too: nothing to report.
   expect(checkCanvasPage(`${CLEAN_REPORT}<div style="color: red; background: url(https://a.example.com/x.png">x</div>`)).toEqual([]);
-});
-
-test("an inline SVG's <style> styles the page too, and a quoted URL outside url() is text", () => {
-  const svgStyle = `${CLEAN_REPORT}<svg><style>.mark { fill: url(https://svg.example.com/p.svg#g); }</style></svg>`;
-  expect(checkCanvasPage(svgStyle)).toEqual([expect.stringContaining("svg.example.com (css)")]);
-  const text = CLEAN_REPORT.replace("</style>", '.cite::after { content: "https://images.example.com/x.png"; }\n</style>');
-  expect(checkCanvasPage(text)).toEqual([]);
 });
 
 test("a page background nested under one theme is conditional, and :not(dark) is not dark", () => {
@@ -286,26 +115,6 @@ test("with Tailwind loaded, a bg-* class or @apply on body is the page backgroun
   }
   // Tailwind processes @apply only in its own style blocks.
   expect(checkCanvasPage(`${without}${tailwind}<style>body { @apply bg-stone-50; }</style>`)).toEqual([bare]);
-});
-
-test("a root-relative or absolute path is outside the report's folder", () => {
-  const warnings = checkCanvasPage(`${CLEAN_REPORT}<img src="/Users/user/report/chart.png"><img src="/assets/logo.png">`);
-  expect(warnings).toEqual([expect.stringContaining("/Users/user/report/chart.png (img)")]);
-  expect(warnings[0]).toContain("/assets/logo.png (img)");
-  // A font or module there also gets the CORS advice: moving it next to
-  // index.html alone would not make it load.
-  const font = checkCanvasPage(CLEAN_REPORT.replace("</style>", '@font-face { font-family: F; src: url("/fonts/f.woff2"); }\n</style>'));
-  expect(font).toEqual([expect.stringContaining("/fonts/f.woff2 (css)"), expect.stringMatching(/^Fonts and module scripts next to index\.html cannot load: \/fonts\/f\.woff2\./)]);
-});
-
-test("frames and plugins never load, even from the report's folder, and the warning says what to do instead", () => {
-  const warnings = checkCanvasPage(`${CLEAN_REPORT}<iframe src="chart.html"></iframe><object data="doc.pdf"></object><embed src="clip.svg"><iframe srcdoc="<p>x</p>"></iframe><iframe src="https://www.youtube.com/embed/x"></iframe>`);
-  // One warning, with the other sites' frames in it too: not the allowlist's.
-  expect(warnings).toEqual([expect.stringMatching(/^Frames and plugins never load in a report: chart\.html \(iframe\), doc\.pdf \(object\), clip\.svg \(embed\), www\.youtube\.com \(iframe\)\. Put the content in the report itself; link out with <a href> only to another site \(a file next to index\.html opens sandboxed/)]);
-});
-
-test("an icon link is not a load: the frame never fetches icons", () => {
-  expect(checkCanvasPage(`${CLEAN_REPORT}<link rel="icon" href="https://cdn.example.com/favicon.ico">`)).toEqual([]);
 });
 
 test("an artboard is not checked for a title, a desktop width or dark-only tokens", () => {

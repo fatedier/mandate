@@ -40,6 +40,9 @@ export function createManagerRequestCheck(deps: {
   judge?: typeof judgeManagerRequest;
   /** The models paused now (model-pauses.ts); absent, none is skipped. */
   modelPauses?: ModelPauses;
+  /** Skip judging replies that explicitly opt out of reporting (e.g. a duty
+   *  thread's NO_REPORT progress note while background work continues). */
+  ignoreReply?: (threadId: string, replyText: string) => boolean;
 }) {
   const judge: typeof judgeManagerRequest = deps.judge
     ?? ((candidates, input, opts = {}) => judgeManagerRequest(candidates, input, deps.modelPauses ? { ...opts, modelPauses: deps.modelPauses } : opts));
@@ -111,6 +114,7 @@ export function createManagerRequestCheck(deps: {
         // stopped: that turn's release judges it.
         if (latest.wakeId && deps.agentStore.getWakeById(latest.wakeId)?.status === "running") return;
         const reply = { seq: latest.seq, text: latest.content.text ?? "", at: latest.createdAt };
+        if (deps.ignoreReply?.(threadId, reply.text)) return;
         const rows = deps.handoffs.openRequestWaits(threadId)
           .filter((row) => row.messageSeq !== null && reply.seq > row.messageSeq && !judged.has(`${row.id}:${reply.seq}`));
         if (rows.length === 0) return;

@@ -1,9 +1,3 @@
-## Worker initial context
-
-This baseline describes durable scope and capability context for this worker
-thread. It is injected when the active prompt context starts and again after
-compression removes the previous baseline.
-
 ## Project identity
 
 - name: {{projectName}}

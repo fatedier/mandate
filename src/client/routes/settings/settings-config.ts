@@ -50,6 +50,10 @@ export type SectionFooterState = {
    *  card's save is in flight and the pane serializes its writes. */
   disabled?: boolean;
   onSave: () => void;
+  /** What Save says when it does more than save ("Save & check"). */
+  saveLabel?: string;
+  /** Drops the edits not saved yet; no Discard button without it. */
+  onDiscard?: () => void;
 };
 
 export type SaveUnitState<T> = {

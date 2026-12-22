@@ -7,7 +7,7 @@ import { useNavigate } from "react-router";
 import { History, Loader2, PanelTop, Quote } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { PaneZoomButton } from "@/components/PaneZoomButton";
+import { PaneCloseButton, PaneZoomButton } from "@/components/PaneZoomButton";
 import { LoadingLine } from "@/components/ViewState";
 import { formatClockMinutes } from "@/lib/format";
 import { scopeKey, useAgentChatStore } from "@/store/agent-chat";
@@ -24,6 +24,8 @@ import { UpdatesMenu } from "./UpdatesMenu";
 import { PanelTabRow } from "@/components/PanelTabRow";
 import { TerminalControlsSlot, TerminalControlsSlotProvider } from "@/routes/terminal/terminal-controls-slot";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { useReconnecting } from "@/hooks/useReconnecting";
+import { ConnectionIndicator } from "@/shell/ConnectionIndicator";
 import { CALENDAR_TAB, canvasIdOfTab, canvasTabId, filePathOfTab, NOTES_TAB, orderedIds, orderedTabs, PANEL_TAB_ORDER, replyIdOfTab, replyTabId, taskIdOfTab, taskTabId, TASKS_TAB, terminalOfTab, threadIdOfTab, threadTabId } from "@/lib/panel-tabs";
 import { fileLineDetails } from "@/lib/panel-tab-engine";
 import { usePanelTabOrder } from "@/hooks/usePanelTabOrder";
@@ -305,10 +307,19 @@ export function AgentPagePane({ name, threadId }: { name: string; threadId: stri
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [quoting]);
-  const zoom = !narrow && <PaneZoomButton kind="page" zoomed={maximized} onClick={() => ui().setMaximized(!maximized)} />;
+  const reconnecting = useReconnecting();
+  const paneControls = !narrow && (
+    <>
+      {maximized && reconnecting && (
+        <span className="flex shrink-0 items-center pr-1"><ConnectionIndicator /></span>
+      )}
+      <PaneZoomButton kind="page" zoomed={maximized} onClick={() => ui().setMaximized(!maximized)} />
+      <PaneCloseButton onClick={() => { ui().setOpen(false); ui().setMaximized(false); }} />
+    </>
+  );
   const said = (
     <>
-      {latest && <span className="num min-w-0 truncate text-xs text-faint">· updated {formatClockMinutes(latest.createdAt)}</span>}
+      {latest && <span className="num min-w-0 truncate text-xs text-faint">Updated {formatClockMinutes(latest.createdAt)}</span>}
       {updating && (
         <span data-slot="page-updating" className="flex shrink-0 items-center gap-1 text-xs text-live">
           <Loader2 aria-hidden className="size-3 animate-spin" />
@@ -319,7 +330,7 @@ export function AgentPagePane({ name, threadId }: { name: string; threadId: stri
         <Popover>
           <PopoverTrigger asChild>
             <button type="button" data-slot="page-failed" title={failedShown ?? undefined} className="hit relative shrink-0 text-xs text-destructive">
-              · Update failed
+              {latest ? "· Update failed" : "Update failed"}
             </button>
           </PopoverTrigger>
           <PopoverContent align="start" className="w-[min(300px,calc(100vw-2rem))] text-xs leading-relaxed">
@@ -378,6 +389,7 @@ export function AgentPagePane({ name, threadId }: { name: string; threadId: stri
       {/* On a phone too: its + opens Tasks or a thread beside the agent from
           the start. A phone's row has no tools: the bar's Chat goes back. */}
       <PanelTabRow
+        pinFirst={false}
         first={{ label: "Page", icon: <PanelTop aria-hidden className="size-3.5 shrink-0" /> }}
         tabs={rowTabs.map((tab) => ({
           ...tab,
@@ -388,12 +400,18 @@ export function AgentPagePane({ name, threadId }: { name: string; threadId: stri
         }))}
         active={active === "page" ? "first" : active}
         onSelect={(id) => ui().setActive(id === "first" ? "page" : id)}
-        tools={phone ? null : <><TerminalControlsSlot />{zoom}</>}
+        tools={phone ? null : <><TerminalControlsSlot />{paneControls}</>}
         after={<AddThreadMenu name={name} />}
         reopen={closed.menu}
+        onCloseMany={(ids) => {
+          for (const id of ids) {
+            closed.remember(id);
+            rowTabs.find((tab) => tab.id === id)?.onClose?.();
+          }
+        }}
         ariaLabel="Page tabs"
         onReorder={reorder}
-        moveMenu
+        contextMenu
       />
       {/* The panel's body, under its row: the place the terminals kept behind
           the tab shown sit in, at its size. */}
@@ -401,13 +419,11 @@ export function AgentPagePane({ name, threadId }: { name: string; threadId: stri
       {/* Kept while a canvas tab shows: its frame and what was typed in it
           stay as they were. */}
       <div data-slot="agent-page-body" className={cn("min-h-0 flex-1 flex-col", active === "page" ? "flex" : "hidden")}>
-        {/* Its title, when it was updated and how its writer is doing, its
-            sources: under the tab row (as a canvas tab's bar). The row says
-            Page already, so the bar comes only with something of its own to
-            say. */}
-        {(latest || updating || failed || newer || sources.length > 0 || updates.length > 0 || canQuote) && <div data-slot="page-toolbar" className="flex min-h-11 shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-border-soft py-1.5 pl-3 pr-2 pointer-coarse:gap-x-3 pointer-coarse:gap-y-4">
+        {/* Updated time, writer status, and sources under the tab row. The tab
+            row already says Page, so this compact bar only carries metadata and
+            actions when there is something to show. */}
+        {(latest || updating || failed || newer || sources.length > 0 || updates.length > 0 || canQuote) && <div data-slot="page-toolbar" className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-border-soft py-1 pl-3 pr-2 pointer-coarse:min-h-11 pointer-coarse:gap-x-3 pointer-coarse:gap-y-4">
           <div className="flex flex-1 items-center gap-2 pointer-coarse:gap-3">
-            <span className="shrink-0 text-sm font-semibold text-foreground">Page</span>
             {said}
           </div>
           <div data-slot="page-toolbar-actions" className="ml-auto flex flex-wrap items-center justify-end gap-2 pointer-coarse:gap-x-3 pointer-coarse:gap-y-4">{actions}</div>
@@ -470,7 +486,7 @@ export function AgentPagePane({ name, threadId }: { name: string; threadId: stri
       })}
       {taskTabs.activeTask && (
         <LazyBoundary resetKey={taskTabs.activeTask}>
-          <TaskTabView key={taskTabs.activeTask} taskId={taskTabs.activeTask} onClose={() => closeOwn(taskTabId(taskTabs.activeTask!))} />
+          <TaskTabView key={taskTabs.activeTask} taskId={taskTabs.activeTask} onClose={() => closeRemembered(taskTabId(taskTabs.activeTask!))} />
         </LazyBoundary>
       )}
       {/* Only the one shown: a conversation drawn is live, and comes back at its latest. */}

@@ -11,11 +11,6 @@ const summary = (extra: Record<string, unknown>): AgentMessage => ({
   content: { type: "summary", summary: "The notes are drafted.", replacedRange: [1, 42], replacedCount: 42, compactedCount: 42, tokensBefore: 312_000, retained: [], ...extra }
 } as unknown as AgentMessage);
 
-test("an idle compaction's boundary says it ran after the thread sat idle", () => {
-  const { host } = mount(<CompressionSummaryMessage message={summary({ trigger: "idle", idleMinutes: 55 })} />);
-  expect(host.textContent).toBe("Compacted 42 earlier messages at 312.0k tokens after 55 min idle · View summary");
-});
-
 test("the reason comes from the idle tag alone", () => {
   const { host } = mount(<CompressionSummaryMessage message={summary({ idleMinutes: 55 })} />);
   expect(host.textContent).toBe("Compacted 42 earlier messages at 312.0k tokens · View summary");

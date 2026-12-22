@@ -97,3 +97,18 @@ test("a failed wake with no recovery behind it starts the chain", async () => {
     recovery: { wakeIds: [wake.id], originalReason: "user", originalTriggerMessageId: ask.id }
   }]]);
 });
+
+test("switching models after a failed wake leaves the failed wake retryable", async () => {
+  const calls: WakeCall[] = [];
+  const s = scene("md-failed-api-switch-", (...args) => { calls.push(args); return "wake_retry"; });
+  const thread = s.agentStore.createManagerThread("t");
+  const { wake } = failedTurn(s.agentStore, thread.id);
+  s.agentStore.appendMessage({
+    threadId: thread.id,
+    role: "system",
+    source: "model-switch",
+    content: { type: "text", text: "Returned to Droid/opus (manual)" }
+  });
+  expect((await postJson(s.app, `/api/agents/wakes/${wake.id}/retry`, {})).status).toBe(200);
+  expect(calls).toHaveLength(1);
+});

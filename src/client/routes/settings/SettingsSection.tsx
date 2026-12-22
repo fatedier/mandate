@@ -83,7 +83,7 @@ export function SettingsSection({
   // A search lands on the row, not the section: the flash tints the
   // background of what it lands on, and the panel's fill covers the section's.
   const collapseRow = collapse ? (
-    <div id={anchor ? `setting-${anchor}` : undefined} data-slot="section-header" className="flex min-h-11 scroll-mt-4 items-center gap-2 px-3.5">
+    <div id={anchor ? `setting-${anchor}` : undefined} data-slot="section-header" className="flex min-h-11 scroll-mt-4 items-center gap-2 px-3.5 transition-colors hover:bg-sel">
       {/* A heading element is not valid inside a button; keep the same look. */}
       <button
         type="button"
@@ -130,6 +130,7 @@ export function SettingsSection({
           data-slot="section-panel"
           className={cn(
             "overflow-hidden rounded-lg border border-border-soft bg-panel transition-colors",
+            collapse?.open && !footer?.dirty && "border-border",
             footer?.dirty && "border-status-review/45"
           )}
         >
@@ -161,6 +162,7 @@ export function SectionFooterBar({ footer, className }: { footer: SectionFooterS
         // 45px on a touch screen: the panel clips, and Save's 44px
         // touch area sits at its bottom.
         "flex min-h-10 items-center gap-3 px-3.5 py-1.5 pointer-coarse:min-h-[45px]",
+        footer.dirty && !footer.error && "bg-status-review/[0.04]",
         className
       )}
     >
@@ -183,8 +185,13 @@ export function SectionFooterBar({ footer, className }: { footer: SectionFooterS
           Saved
         </span>
       ) : null}
+      {footer.onDiscard && footer.dirty ? (
+        <Button variant="ghost" size="xs" disabled={footer.saving} onClick={footer.onDiscard}>
+          Discard
+        </Button>
+      ) : null}
       <Button size="xs" disabled={footer.saving || footer.disabled} onClick={footer.onSave}>
-        {footer.saving ? "Saving…" : "Save"}
+        {footer.saving ? "Saving…" : (footer.saveLabel ?? "Save")}
       </Button>
     </div>
   );

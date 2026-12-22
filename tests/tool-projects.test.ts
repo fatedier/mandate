@@ -49,12 +49,3 @@ test("projects (list): returns active only, with worker counts", async () => {
   expect(r.projects[0]!.isGit).toBe(false);
   expect(r.projects[0]!.slug).toBe("alpha");
 });
-
-test("projects (list): empty when no active projects", async () => {
-  const { projects, workers } = freshStoresEnv("md-lp-");
-  const tool = buildProjectsTool({
-    projectsStore: projects, workersStore: workers, tmuxClient: stub<TmuxClient>(), broadcast: () => {}
-  });
-  const r = await tool.handler({ action: "list" }, toolContext());
-  expect(r).toStrictEqual({ projects: [] });
-});

@@ -83,7 +83,7 @@ function UserMessageImpl({ text, attachments = [], status, error, onRetry, voice
       <div
         data-slot="user-bubble"
         className={cn(
-          "max-w-[78%] rounded-[16px_16px_4px_16px] bg-user-bubble px-3.5 py-2.5 text-foreground",
+          "max-w-[78%] rounded-[16px_16px_4px_16px] bg-user-bubble shadow-[inset_0_0_0_1px_var(--border-soft)] dark:shadow-none px-3.5 py-2.5 text-foreground",
           isQueued && "border border-dashed border-border",
           ephemeral && "opacity-70",
           isFailed && "border border-destructive"
@@ -109,7 +109,7 @@ function UserMessageImpl({ text, attachments = [], status, error, onRetry, voice
           />
         )}
         {text && (
-          <div data-slot="bubble-text" className={cn("text-sm leading-[1.6] whitespace-pre-wrap break-words", foldKey && !foldOpen && "line-clamp-8")}>
+          <div data-slot="bubble-text" data-chat-prose="text" className={cn("text-sm leading-[1.6] whitespace-pre-wrap break-words", foldKey && !foldOpen && "line-clamp-8")}>
             {mentions && mentions.length > 0
               ? splitMentions(text, mentions).map((part, i) => typeof part === "string" ? part : <MentionTag key={i} mention={part} />)
               : text}
@@ -184,11 +184,12 @@ function QuoteLine({ slot, text, onJump }: { slot: string; text: string; onJump?
   // The clamp sits on the words, not the frame: a button does not take the
   // box a line clamp needs.
   const words = <span data-slot={`${slot}-text`} className="line-clamp-2">{text}</span>;
-  if (!onJump) return <div data-slot={slot} title={text} className={frame}>{words}</div>;
+  if (!onJump) return <div data-slot={slot} data-chat-prose="quote" title={text} className={frame}>{words}</div>;
   return (
     <button
       type="button"
       data-slot={slot}
+      data-chat-prose="quote"
       title={text}
       onClick={onJump}
       // Only the right corners round (for the focus ring): rounding the left

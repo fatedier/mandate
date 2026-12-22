@@ -32,6 +32,8 @@ export interface AgentThreadDto {
   title: string | null;
   /** Manager threads only: last message seq the user has seen. */
   seenSeq: number;
+  /** Manager threads only: marked as long-lived (kept open across tasks). */
+  longLived?: boolean;
 }
 
 export interface AgentWakeMetadata {
@@ -242,8 +244,13 @@ export type ModelChoiceDto = ModelRefDto & ModelRunsAtDto;
 export interface ThreadModelDto {
   /** What its route runs on first: what Default means. */
   default: ModelChoiceDto;
+  /** Next unpaused route fallback that will actually run when the leading
+   *  Default (or sticky fallback) model is currently paused. */
+  pausedFallback?: ModelRefDto | null;
   /** The model it was switched to; null: Default. */
   override: ModelRefDto | null;
+  /** Automatic fallback model sticky-locked on this thread, if any. */
+  stickyFallback?: ModelRefDto | null;
   /** The chat models Settings lists, by provider, both in Settings' order. */
   choices: Array<{ providerId?: string; providerName: string; acpQuota?: boolean; models: ModelChoiceDto[] }>;
   /** The thread's own effort and tier for the model it runs first; null:
@@ -374,6 +381,20 @@ export interface AgentPendingMonitorsResponse {
   revision: AgentMonitorsRevision;
 }
 
+export interface AgentQueuedMessageDto {
+  /** Client request ID (or stable server fallback key) matching `clientRequestId` when landed. */
+  id: string;
+  content: string;
+  createdAt: string;
+  attachmentCount?: number;
+  answers?: Array<{ id: string; question: string }>;
+  pageQuotes?: Array<{ path: string; text: string }>;
+  /** True when this queued item originated from Side Chat "Send to <agent>". */
+  sideChat?: true;
+  /** False when the item cannot be cancelled via DELETE queued-messages (e.g. archived side-chat handoff or in-flight steer). */
+  cancellable: boolean;
+}
+
 export type AgentThreadResponse =
   | {
       thread: AgentThreadDto | null;
@@ -386,12 +407,14 @@ export type AgentThreadResponse =
       /** The revision `monitors` is current as of; agentMonitorsChanged
        *  carries the same kind, so the later of the two is newer. */
       monitorsRevision?: AgentMonitorsRevision;
-      /** Whether a compaction started by hand is in flight (it runs with no
-       *  wake, so activeWake does not say). */
+      /** User messages currently waiting in the thread's busy queue. Present
+       *  on latest-page and `?since=` reads; omitted on older `?before=` pages. */
+      queuedMessages?: AgentQueuedMessageDto[];
+      /** Whether any compaction (manual, idle, or wake-gated) is in flight on the thread. */
       compacting?: boolean;
       /** When the server read the thread: a wake that began before then and
-       *  is not activeWake had finished by then; so had a compaction, when
-       *  nothing holds the thread. */
+       *  is not activeWake had finished by then; so had a compaction when
+       *  `compacting` is false. */
       readAt?: string;
       /** On a read on from where the page was (?since=): the ids of the
        *  thread's messages a person deleted, which the page may still hold.
@@ -463,6 +486,8 @@ export interface ManagerThreadDto {
   archivedAt: string | null;
   /** Its schedules and level while it is on duty; null for any other thread. */
   duty: DutySummaryDto | null;
+  /** Marked as long-lived: kept open across tasks and skipped by routine agent cleanup. */
+  longLived: boolean;
   /** Its labels, in the order they were put on. */
   labels: ThreadLabelDto[];
   /** The projects its workers ran in, by name: active and archived workers,
@@ -480,7 +505,17 @@ export type ManagerThreadResponse = { thread: ManagerThreadDto } | ApiErrorRespo
 export interface WorkerRefDto { id: string; name: string }
 
 /** A worker a thread's archive stopped at, and what was found in it. */
-export interface WorkerFindingsDto extends WorkerRefDto { findings: string[] }
+export interface WorkerFindingsDto extends WorkerRefDto {
+  findings: string[];
+  /** Uncommitted/untracked file count in the worker's own worktree when known. */
+  dirtyFiles?: number | null;
+  /** Commits not proven merged into the checked base ref when known. */
+  unmergedCommits?: number | null;
+  /** Resolved local branch name when checked. */
+  branch?: string | null;
+  /** Resolved local branch tip commit SHA when the branch existed locally. */
+  branchTip?: string;
+}
 
 /** The choices sent with a thread's archive (PATCH `archived: true`): the
  *  thread goes together with its workers. */

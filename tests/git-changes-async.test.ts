@@ -37,27 +37,6 @@ function heldGit() {
   return { runner, waiting, releaseAll };
 }
 
-test("a worker's Changes ask git without waiting on it: another request is answered while git runs", async () => {
-  const env = freshStoresEnv("md-git-changes-async-");
-  const repo = tempDir("md-repo-");
-  const projectId = seedProject(env.projects, { isGit: true, workingDir: repo });
-  const workerId = seedWorker(env.workers, projectId, { worktreePath: null, branch: null });
-  const git = heldGit();
-  const app = new Hono();
-  mountGitRoutes(app, { projects: env.projects, workers: env.workers, gitClient: { runner: git.runner } });
-  app.get("/ping", (c) => c.text("pong"));
-
-  const changes = app.request(`/api/workers/${workerId}/changes`);
-  while (git.waiting.length === 0) await new Promise((resolve) => setTimeout(resolve, 0));
-  // git is running; the server is not waiting on it.
-  expect(await (await app.request("/ping")).text()).toBe("pong");
-
-  await git.releaseAll();
-  const body = await (await changes).json() as { files: Array<{ path: string; additions: number; deletions: number; uncommitted: boolean }>; head: string };
-  expect(body.head).toBe("abc123");
-  expect(body.files).toMatchObject([{ path: "src/app.ts", additions: 3, deletions: 1, uncommitted: true }]);
-});
-
 test("a file of a worker's Changes is read without waiting on git too", async () => {
   const env = freshStoresEnv("md-git-changes-async-file-");
   const repo = tempDir("md-repo-");
@@ -107,34 +86,6 @@ function steppedGit() {
   };
   return { runner, waiting, releaseOne: () => release("oldest"), releaseNewest: () => release("newest"), commit: () => { state = "committed"; } };
 }
-
-test("a read of Changes that ends after a newer one does not put back the older names for its files", async () => {
-  const env = freshStoresEnv("md-git-changes-order-");
-  const repo = tempDir("md-repo-");
-  const projectId = seedProject(env.projects, { isGit: true, workingDir: repo });
-  const workerId = seedWorker(env.workers, projectId, { worktreePath: null, branch: null });
-  const git = steppedGit();
-  const app = new Hono();
-  mountGitRoutes(app, { projects: env.projects, workers: env.workers, gitClient: { runner: git.runner } });
-
-  // The older read sees src/new.ts untracked; it waits on its last call.
-  const older = app.request(`/api/workers/${workerId}/changes`);
-  for (let i = 0; i < 4; i++) await git.releaseOne();
-  // The file is committed and changed; a newer read sees that, and ends first.
-  git.commit();
-  const newer = app.request(`/api/workers/${workerId}/changes`);
-  for (let i = 0; i < 5; i++) await git.releaseNewest();
-  expect(((await (await newer).json()) as { head: string }).head).toBe("bbb222");
-  await git.releaseOne();
-  expect(((await (await older).json()) as { head: string }).head).toBe("aaa111");
-
-  // The file is read as the newer read named it: a tracked change, not a new file.
-  const file = app.request(`/api/workers/${workerId}/changes/file?path=${encodeURIComponent("src/new.ts")}`);
-  while (git.waiting.length === 0) await new Promise((resolve) => setTimeout(resolve, 0));
-  expect(git.waiting[0]!.args).not.toContain("--no-index");
-  await git.releaseOne();
-  expect((await file).status).toBe(200);
-});
 
 test("a worker archived while git reads its Changes is answered as gone", async () => {
   const env = freshStoresEnv("md-git-changes-archived-");

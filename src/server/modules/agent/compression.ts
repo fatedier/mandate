@@ -1,5 +1,5 @@
 import type { AgentMessageContent } from "../../../shared/agent-message-types.js";
-import type { AgentStore, AgentMessage } from "./agent-store.js";
+import { endsItsTurn, type AgentStore, type AgentMessage } from "./agent-store.js";
 import { limitToolText } from "./tool-result-format.js";
 import { prepareAiSdkMessages } from "./wake-message-adapter.js";
 import { isModelOnlySource } from "../../../shared/agent-message-types.js";
@@ -14,6 +14,12 @@ interface CompressionGateTokenSignal {
   previousInputTokens?: number | null;
   /** Max agent_messages.seq included in that previous wake-step prompt. */
   previousPromptMaxSeq?: number | null;
+  /** When true, also evaluate the active SQLite transcript estimate alongside
+   *  `previousInputTokens + newMessages` and gate on whichever is higher (used
+   *  when an external ACP CLI silently compacted or a cold session may replay
+   *  the full transcript, without suppressing an already over-budget measured
+   *  projection). */
+  alsoCheckActiveEstimate?: boolean;
 }
 
 type CompressionGateEstimateStrategy =
@@ -53,6 +59,9 @@ interface CompressionDeps {
   measuredTokens?: number;
   /** An idle compaction's tag, written on its summary (idle compaction). */
   summaryTag?: { trigger: "idle"; idleMinutes: number };
+  /** Active wake ID when compaction runs during a wake (`beforeModelCallHook`
+   *  or `compactBeforeFullReplay`); absent for idle and manual compactions. */
+  wakeId?: string;
 }
 
 interface CompressionRunResult {
@@ -266,6 +275,32 @@ export async function runCompression(deps: CompressionDeps, threadId: string): P
   // source:"compression" as metadata so the UI can render it distinctly
   // and so the wake-loop can wrap the summary text with a prefix when
   // building the LLM prompt.
+  // Highest seq of a completed assistant reply (`endsItsTurn`) or prior summary
+  // in the pre-compaction window. When compaction repeats inside the same
+  // active wake (or its recovery chain), carry forward the prior summary's
+  // `lastCompletedTurnSeq` so earlier unanswered messages in the current batch
+  // stay pending; idle and manual compactions always close at the boundary seq.
+  const lastCompletedBoundary = active.findLast(
+    (message) => endsItsTurn(message) || message.content.type === "summary"
+  );
+  const currentWake = deps.wakeId ? deps.agentStore.getWakeById?.(deps.wakeId) : null;
+  const activeWakeIds = deps.wakeId
+    ? [deps.wakeId, ...(currentWake?.metadata?.recovery?.wakeIds ?? [])]
+    : [];
+  const priorSummaryContent =
+    lastCompletedBoundary?.content.type === "summary" ? lastCompletedBoundary.content : null;
+  const sameWakePriorSummary =
+    priorSummaryContent !== null &&
+    typeof priorSummaryContent.wakeId === "string" &&
+    activeWakeIds.includes(priorSummaryContent.wakeId);
+  const lastCompletedTurnSeq =
+    lastCompletedBoundary === undefined
+      ? 0
+      : sameWakePriorSummary &&
+          typeof priorSummaryContent.lastCompletedTurnSeq === "number" &&
+          Number.isFinite(priorSummaryContent.lastCompletedTurnSeq)
+        ? priorSummaryContent.lastCompletedTurnSeq
+        : lastCompletedBoundary.seq;
   const content: Extract<AgentMessageContent, { type: "summary" }> = {
     type: "summary",
     summary: summaryText,
@@ -273,6 +308,8 @@ export async function runCompression(deps: CompressionDeps, threadId: string): P
     replacedCount,
     compactedCount,
     retained: buildRetainedEntries(selection.retainedUserMessages, retentionBudget),
+    lastCompletedTurnSeq,
+    ...(deps.wakeId ? { wakeId: deps.wakeId } : {}),
     ...(deps.measuredTokens ? { tokensBefore: deps.measuredTokens } : {}),
     ...(deps.summaryTag ?? {})
   };
@@ -424,6 +461,20 @@ function estimateCompressionGateTokens(
   const newMessages = messages.filter((message) => message.seq > previousPromptMaxSeq);
   const newMessageTokens = estimateMessagesTokens(newMessages);
   const projectedTokens = previousInputTokens + newMessageTokens;
+  if (tokenSignal.alsoCheckActiveEstimate) {
+    const estimatedActiveTokens = estimatedActive();
+    if (estimatedActiveTokens > projectedTokens) {
+      return {
+        triggerTokens: estimatedActiveTokens,
+        strategy: "active_message_estimate",
+        estimatedActiveTokens,
+        previousInputTokens,
+        previousPromptMaxSeq,
+        newMessageTokens,
+        projectedTokens
+      };
+    }
+  }
   return {
     triggerTokens: projectedTokens,
     strategy: "previous_input_plus_new_messages",

@@ -30,12 +30,22 @@ function blockText(node: MdNode): string {
   return (node.children ?? []).map((cell) => wordsOf(cell).trim()).filter(Boolean).join(CELL_JOIN);
 }
 
+const TEXT_CACHE_MAX = 256;
+const TEXT_CACHE_MAX_LEN = 4096;
+const textCache = new Map<string, string>();
+
 /** The words a piece of markdown says, with none of its marks: bold, code
  *  and links keep their text, a heading or a list item its line, and blocks
  *  a line break between them (a question and the list under it do not run
  *  together; on one line it reads as a space). Empty for markup that says
  *  nothing (a bare fence, a rule). */
 export function markdownToText(markdown: string): string {
+  if (!markdown) return "";
+  const cacheable = markdown.length <= TEXT_CACHE_MAX_LEN;
+  if (cacheable) {
+    const hit = textCache.get(markdown);
+    if (hit !== undefined) return hit;
+  }
   const lines: string[] = [];
   const read = (node: MdNode) => {
     if (LEAF_BLOCKS.has(node.type)) {
@@ -47,5 +57,13 @@ export function markdownToText(markdown: string): string {
     for (const child of node.children ?? []) read(child);
   };
   read(parser.parse(markdown) as MdNode);
-  return lines.join("\n");
+  const result = lines.join("\n");
+  if (cacheable) {
+    if (textCache.size >= TEXT_CACHE_MAX) {
+      const oldest = textCache.keys().next().value;
+      if (oldest !== undefined) textCache.delete(oldest);
+    }
+    textCache.set(markdown, result);
+  }
+  return result;
 }

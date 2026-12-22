@@ -17,7 +17,7 @@ test("candidateImageSupport reads each model's image input from its provider's l
       default: { model: "main/gpt-5.5", modelFallbacks: [{ model: "backup/vision-1" }] },
       providers: {
         main: { type: "openai", apiKey: "main-key", models: [{ id: "gpt-5.5", input: ["text"] }] },
-        backup: { type: "openai-compatible", apiKey: "backup-key", baseURL: "https://backup.example/v1", models: [{ id: "vision-1", input: ["text", "image"] }] }
+        backup: { type: "custom", apiKey: "backup-key", baseURL: "https://backup.example/v1", models: [{ id: "vision-1", input: ["text", "image"] }] }
       }
     },
     agent: {}

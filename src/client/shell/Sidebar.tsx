@@ -1,16 +1,31 @@
-import { useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useLocation } from "react-router";
-import { ArrowLeft, PanelLeft, PanelLeftClose } from "lucide-react";
+import {
+  ArrowLeft,
+  Bell,
+  Cpu,
+  GitFork,
+  Globe,
+  KeyRound,
+  Mic,
+  PanelLeft,
+  PanelLeftClose,
+  Plug,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  type LucideIcon
+} from "lucide-react";
 import { NavButton } from "@/components/NavButton";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
-import { navMain, navSystem, navSettings, type NavItem } from "@/shell/nav-config";
+import { navSettings, type NavItem } from "@/shell/nav-config";
 import { NavItemRow } from "@/shell/NavItemRow";
-import { OnDutyNavRow } from "@/shell/OnDutyNavRow";
-import { TasksNavRow } from "@/shell/TasksNavRow";
-import { NotesNavRow } from "@/shell/NotesNavRow";
-import { CalendarNavRow } from "@/shell/CalendarNavRow";
 import { PersonalAgentRow } from "@/shell/PersonalAgentRow";
+import { SidebarNavItems } from "@/shell/SidebarNavItems";
+import { CustomizeSidebarHost } from "@/shell/CustomizeSidebarHost";
+import { quickSwitcherShortcutLabel } from "@/shell/quick-switcher-items";
+import { useQuickSwitcherStore } from "@/store/quick-switcher";
 import { FullscreenToggle } from "@/shell/FullscreenToggle";
 import { ThreadsNavSection } from "@/shell/ThreadsNavSection";
 import { OnDutyNavSection } from "@/shell/OnDutyNavSection";
@@ -21,9 +36,10 @@ import {
   SIDEBAR_WIDTH_DEFAULT
 } from "@/store/ui";
 import { cn } from "@/lib/utils";
+import { NO_NATIVE_CALLOUT_CLASS } from "@/lib/touch-callout-guard";
 import { TitlebarStrip } from "@/shell/TitlebarStrip";
 import { getSectionUrl, isInSection } from "@/lib/section-memory";
-import { SETTINGS_NAV_GROUPS, sectionFromParam } from "@/routes/settings/settings-nav";
+import { SETTINGS_NAV_GROUPS, sectionFromParam, type SettingsSectionId } from "@/routes/settings/settings-nav";
 import { useSettingsSearchStore } from "@/store/settings-search";
 import { VoiceDock } from "@/routes/voice/VoiceDock";
 import { ComposerMention } from "@/routes/window/chat/composer-mention-target";
@@ -44,15 +60,29 @@ export function Sidebar() {
   const settingsSection = sectionFromParam(new URLSearchParams(search).get("tab"));
   // While Settings' search shows its matches, which span sections, none is current.
   const settingsSearching = useSettingsSearchStore((s) => s.query.trim() !== "");
-  const dragStateRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const asideRef = useRef<HTMLElement>(null);
+  const dragStateRef = useRef<{ startX: number; startWidth: number; currentWidth: number } | null>(null);
   // State, not a ref: the width transition has to be off while dragging or the
   // panel lags 200ms behind the pointer, and turning it off needs a render.
   const [dragging, setDragging] = useState(false);
+  const [customizeOpen, setCustomizeOpen] = useState(false);
+  const navRef = useRef<HTMLElement>(null);
+  const resolveCustomizeFocusTarget = () =>
+    navRef.current?.querySelector<HTMLElement>('[data-slot="nav-more-toggle"]') ??
+    navRef.current?.querySelector<HTMLElement>('[data-slot="personal-agent"]') ??
+    null;
+
+  useEffect(() => () => {
+    if (!dragStateRef.current) return;
+    dragStateRef.current = null;
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+  }, []);
 
   const onResizeStart = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     e.preventDefault();
-    dragStateRef.current = { startX: e.clientX, startWidth: sidebarWidth };
+    dragStateRef.current = { startX: e.clientX, startWidth: sidebarWidth, currentWidth: sidebarWidth };
     setDragging(true);
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -68,13 +98,25 @@ export function Sidebar() {
     if (!state) return;
     // Anchored to the left edge, so drag-right grows it — the mirror of the
     // chat drawer, which is anchored right and grows on drag-left.
-    setSidebarWidth(state.startWidth + (e.clientX - state.startX));
+    const nextWidth = Math.max(
+      SIDEBAR_WIDTH_MIN,
+      Math.min(SIDEBAR_WIDTH_MAX, Math.round(state.startWidth + (e.clientX - state.startX)))
+    );
+    state.currentWidth = nextWidth;
+    // Mutate width directly during drag and commit to the persisted store once
+    // on pointerup to avoid per-pixel localStorage writes and full tree re-renders.
+    if (asideRef.current) asideRef.current.style.width = `${nextWidth}px`;
+    e.currentTarget.setAttribute("aria-valuenow", String(nextWidth));
   };
 
   const onResizeEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!dragStateRef.current) return;
+    const state = dragStateRef.current;
+    if (!state) return;
     dragStateRef.current = null;
     setDragging(false);
+    if (state.currentWidth !== state.startWidth) {
+      setSidebarWidth(state.currentWidth);
+    }
     try {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -121,8 +163,9 @@ export function Sidebar() {
 
   return (
     <aside
+      ref={asideRef}
       className={cn(
-        "relative flex h-full flex-col bg-panel border-r border-border-soft pb-2.5",
+        "relative flex h-full flex-col bg-sidebar border-r border-border-soft pb-2.5",
         // The transition is for the collapse toggle. During a drag it has to be
         // off, or the edge trails the pointer by 200ms and the drag feels stuck.
         !dragging && "transition-[width] duration-200",
@@ -143,6 +186,7 @@ export function Sidebar() {
           onPointerMove={onResizeMove}
           onPointerUp={onResizeEnd}
           onPointerCancel={onResizeEnd}
+          onLostPointerCapture={onResizeEnd}
           onDoubleClick={() => setSidebarWidth(SIDEBAR_WIDTH_DEFAULT)}
           title="Drag to resize · double-click to reset"
           className="group absolute inset-y-0 right-0 z-[1] flex w-2 cursor-col-resize touch-none select-none items-stretch"
@@ -157,12 +201,11 @@ export function Sidebar() {
       {/* Desktop shell only: the traffic lights' strip. The header band below
           is then the same in both shells. */}
       <TitlebarStrip />
+      <TooltipProvider>
       <div
         data-slot="sidebar-header"
         data-tauri-drag-region
-        // 16px between the header's two icons on a touch screen, where full
-        // screen joins Collapse: their 28px boxes reach 8px each.
-        className={cn("flex h-13 shrink-0 items-center", collapsed ? "justify-center" : "gap-2 px-1 pointer-coarse:gap-4")}
+        className={cn("flex h-13 shrink-0 items-center", collapsed ? "justify-center" : "gap-2 pl-2 pr-[3px]")}
       >
         {/* Collapsed rail: nothing else occupies the band, so the expand
             toggle sits in it, level with the pane headers' titles. */}
@@ -181,16 +224,33 @@ export function Sidebar() {
           <NavButton
             to="/agent"
             data-slot="brand"
-            className="flex min-w-0 items-center gap-2 text-xs font-medium text-chrome transition-colors hover:text-foreground"
+            className="flex min-w-0 items-center gap-2.5 text-xs font-semibold text-foreground/90 transition-colors hover:text-foreground"
           >
-            <img src={brandLogoSrc} alt="" className="h-4 w-4 shrink-0" />
+            <img src={brandLogoSrc} alt="" className="size-4 shrink-0" />
             <span className="truncate">Mandate</span>
           </NavButton>
         )}
         {!collapsed && (
-          <>
-            <span className="flex-1" />
-            <FullscreenToggle size="icon-xs" touchOnly />
+          // 16px between Search and Collapse on a touch screen: each 28px
+          // icon's 44px .hit box reaches 8px out. Fullscreen lives in the
+          // footer beside Settings so the brand label stays unclipped on
+          // narrow/foldable touch viewports.
+          <div className="ml-auto flex shrink-0 items-center gap-1 pointer-coarse:gap-4">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  data-slot="quick-switcher-trigger"
+                  className="text-chrome hover:text-foreground"
+                  onClick={(event) => useQuickSwitcherStore.getState().openDialog(event.currentTarget)}
+                  aria-label="Quick switcher"
+                >
+                  <Search className="size-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">Quick switcher · {quickSwitcherShortcutLabel()}</TooltipContent>
+            </Tooltip>
             <Button
               variant="ghost"
               size="icon-xs"
@@ -200,11 +260,10 @@ export function Sidebar() {
             >
               <PanelLeftClose className="size-4" />
             </Button>
-          </>
+          </div>
         )}
       </div>
 
-      <TooltipProvider>
         {/* The nav's upper box is a scroll container, and the collapsed
             attention badge overhangs its link by 2px on top and right
             (absolute -top/right-0.5). Anything past the padding box gets
@@ -212,21 +271,12 @@ export function Sidebar() {
             needs headroom inside it: w-full (not the shrink-wrapped rail width)
             absorbs the right overhang, and the collapsed rail's pt-1 keeps the
             first link's badge off the box's top edge. */}
-        {/* The collapsed rail has no room beside Expand: full screen sits
-            under it, apart from the destinations. 4px down on a touch screen
-            (the only place it shows), where Expand's touch area reaches 4px
-            below the header; an empty slot (a mouse) takes no room. */}
-        {collapsed && (
-          <div className="flex shrink-0 justify-center empty:hidden pt-1 pb-2">
-            <FullscreenToggle size="icon-sm" touchOnly />
-          </div>
-        )}
-        <nav data-slot="app-nav" className={cn("flex flex-col flex-1 min-h-0 w-full", gapClass)}>
+        <nav ref={navRef} data-slot="app-nav" className={cn("flex flex-col flex-1 min-h-0 w-full", gapClass, NO_NATIVE_CALLOUT_CLASS)}>
           {/* One scroller for the menu and the threads, wherever a person
               wheels. Scrolling only the threads put
               them in a box a short window squeezed while the menu above stayed
               put. */}
-          <div className={cn("flex flex-col flex-1 min-h-0 overflow-y-auto w-full", gapClass, collapsed && "pt-1")}>
+          <div data-scrollbar="none" className={cn("flex flex-col flex-1 min-h-0 overflow-y-auto w-full", gapClass, collapsed && "pt-1")}>
             {/* No role="group" on the destination clusters. Both names were
                 invisible, so the split was a fact only a screen reader got — and
                 "System" is a word that says nothing `Activity` and `Memory` do
@@ -241,21 +291,28 @@ export function Sidebar() {
               />
             ) : (<>
             <div className={groupClass}>
+              {collapsed && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      data-slot="quick-switcher-trigger"
+                      className="text-chrome hover:text-foreground"
+                      onClick={(event) => useQuickSwitcherStore.getState().openDialog(event.currentTarget)}
+                      aria-label="Quick switcher"
+                    >
+                      <Search className="size-4" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="right">Quick switcher · {quickSwitcherShortcutLabel()}</TooltipContent>
+                </Tooltip>
+              )}
               <PersonalAgentRow collapsed={collapsed} current={pathname === "/agent"} />
-              <TasksNavRow collapsed={collapsed} current={pathname === "/tasks" || pathname.startsWith("/tasks/")} />
-              <NotesNavRow collapsed={collapsed} current={pathname === "/notes"} />
-              <CalendarNavRow collapsed={collapsed} current={pathname === "/calendar"} />
-              {navMain.map((item) => renderItem(item))}
-              <OnDutyNavRow collapsed={collapsed} current={pathname === "/duty"} />
-            </div>
-
-            {/* The lower-frequency destinations, rendered exactly like the rest.
-                They kept a 12px gap and h-9 rows after the "System" heading went,
-                but a shorter row with no separator to explain it reads as a
-                rendering fault, not as a category. nav-config still orders them
-                last, which is the whole of the distinction now. */}
-            <div className={groupClass}>
-              {navSystem.map((item) => renderItem(item))}
+              <SidebarNavItems
+                collapsed={collapsed}
+                onOpenCustomize={() => setCustomizeOpen(true)}
+              />
             </div>
 
             {/* Threads go last because theirs is the only height that varies.
@@ -275,20 +332,58 @@ export function Sidebar() {
           </div>
           {/* Under the scroller, not in it, so they anchor the bottom however
               long the list. While voice is on, from any page (Settings too):
-              its state, Mute, Stop. */}
-          <div className={cn("flex shrink-0 flex-col w-full empty:hidden", gapClass)}>
+              its state, Mute, Stop. On touch browsers, Fullscreen joins the
+              footer beside Settings (or above it in the collapsed rail) so
+              the header stays at two icons and the brand never truncates. */}
+          <div
+            data-slot="sidebar-footer"
+            className={cn(
+              "flex shrink-0 flex-col w-full border-t border-border-soft pt-2 mt-1 empty:hidden",
+              gapClass,
+              collapsed && "pointer-coarse:gap-2"
+            )}
+          >
             <VoiceDock collapsed={collapsed} />
-            {!settingsMode && renderItem(navSettings)}
+            {collapsed ? (
+              <>
+                <FullscreenToggle size="icon-sm" touchOnly />
+                {!settingsMode && renderItem(navSettings)}
+              </>
+            ) : settingsMode ? (
+              <FullscreenToggle size="icon-xs" touchOnly className="mr-[3px] self-end" />
+            ) : (
+              <div className="flex items-center gap-1 pointer-coarse:gap-2">
+                <div className="min-w-0 flex-1">{renderItem(navSettings)}</div>
+                <FullscreenToggle size="icon-xs" touchOnly className="mr-[3px]" />
+              </div>
+            )}
           </div>
         </nav>
       </TooltipProvider>
+      <CustomizeSidebarHost
+        open={customizeOpen}
+        onOpenChange={setCustomizeOpen}
+        returnFocusTo={resolveCustomizeFocusTarget}
+      />
     </aside>
   );
 }
 
+const SETTINGS_SECTION_ICONS: Record<SettingsSectionId, LucideIcon> = {
+  general: SlidersHorizontal,
+  notifications: Bell,
+  providers: Cpu,
+  routing: GitFork,
+  voice: Mic,
+  skills: Sparkles,
+  "web-search": Globe,
+  mcp: Plug,
+  secrets: KeyRound
+};
+
 /** Sidebar body while on /settings: back to the app, then the section groups.
- *  Collapsed keeps only the back affordance — the sections have no icons, so
- *  the page's tab strip takes over (it un-hides when the sidebar collapses). */
+ *  Collapsed keeps only the back affordance so the page's tab strip takes over
+ *  (it un-hides when the sidebar collapses). */
 function SettingsSidebarNav({
   collapsed,
   section,
@@ -302,11 +397,11 @@ function SettingsSidebarNav({
     <NavButton
       to="/agent"
       className={cn(
-        "flex items-center gap-2 rounded-sm text-xs text-muted-foreground transition-colors hover:bg-sel hover:text-foreground",
-        collapsed ? "h-9 w-9 justify-center" : "w-full px-2.5 py-1.5"
+        "flex items-center rounded-sm text-xs text-muted-foreground transition-colors hover:bg-nav-hover hover:text-foreground",
+        collapsed ? "h-9 w-9 justify-center" : "h-[30px] w-full gap-2.5 px-2 pointer-coarse:h-9"
       )}
     >
-      <ArrowLeft className="h-3.5 w-3.5 shrink-0" aria-hidden />
+      <ArrowLeft className="size-4 shrink-0" aria-hidden />
       {!collapsed && <span>Back</span>}
     </NavButton>
   );
@@ -324,21 +419,23 @@ function SettingsSidebarNav({
     <nav aria-label="Settings sections" className="flex flex-col gap-px">
       <div className={groupClass}>{backRow}</div>
       {SETTINGS_NAV_GROUPS.map((group) => (
-        <div key={group.label} className="flex flex-col gap-px">
-          <div className="label-group px-2.5 pb-1 pt-5">{group.label}</div>
+        <div key={group.label} className="flex flex-col gap-0.5">
+          <div className="label-group mt-3.5 mb-1 flex h-6 items-center px-2">{group.label}</div>
           {group.items.map((item) => {
             const active = item.id === section;
+            const Icon = SETTINGS_SECTION_ICONS[item.id];
             return (
               <NavButton
                 key={item.id}
                 to={`/settings?tab=${item.id}`}
                 aria-current={active ? "page" : undefined}
                 className={cn(
-                  "w-full rounded-sm px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-sel hover:text-foreground",
+                  "flex h-[30px] w-full items-center gap-2 rounded-sm px-2 text-left text-xs text-muted-foreground transition-colors hover:bg-sel hover:text-foreground pointer-coarse:h-9",
                   active && "bg-sel font-medium text-foreground"
                 )}
               >
-                {item.label}
+                <Icon className={cn("size-3.5 shrink-0", active ? "text-foreground" : "text-chrome")} aria-hidden />
+                <span className="min-w-0 truncate">{item.label}</span>
               </NavButton>
             );
           })}

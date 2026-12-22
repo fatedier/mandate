@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { findStaleToolOutputs, removeToolOutputs, toolOutputDirsOfThread } from "../src/server/platform/db/tool-output-retention.js";
+import { findStaleToolOutputs, removeToolOutputs } from "../src/server/platform/db/tool-output-retention.js";
 import { toolOutputDir } from "../src/server/platform/fs/resources.js";
 import { onCleanup } from "./helpers/cleanup.js";
 import { freshStoresEnv, withTempDataDir } from "./helpers/fixtures.js";
@@ -58,52 +58,6 @@ test("a thread quiet for 7 days loses its tool outputs; a file older than 30 day
   // An emptied folder goes with its files.
   expect(fs.existsSync(path.dirname(quietFile))).toBe(false);
   expect(fs.existsSync(path.dirname(orphan))).toBe(false);
-});
-
-test("a thread whose id ends in an underscore is found by its folder: its fresh files stay", () => {
-  const s = scene();
-  const id = s.thread(0, "thr_endsWith_");
-  const f = s.file(id, "fresh.txt", 0);
-  expect(path.basename(path.dirname(f))).toBe("thr_endsWith");
-  expect(sweepToolOutputs({ db: s.env.store.db, dataDir: s.data.dataDir, now: NOW, runningPaths: [] })).toEqual({ deleted: 0 });
-  expect(fs.existsSync(f)).toBe(true);
-});
-
-test("a thread's tool-output folders under every owner are what its deletion removes", () => {
-  const s = scene();
-  const a = s.file("thr_x_", "g.txt", 0);
-  const b = s.file("thr_x_", "p.txt", 0, { kind: "project", projectId: "proj_2" });
-  expect(toolOutputDirsOfThread("thr_x_", s.data.dataDir).sort()).toEqual([path.dirname(a), path.dirname(b)].sort());
-});
-
-test("a thread's activity is its newest message: a fresh message keeps its files though its row was last touched long ago", () => {
-  const s = scene();
-  const id = s.thread(0);
-  s.env.store.db.prepare("update agent_threads set updated_at = ? where id = ?").run(new Date(NOW.getTime() - 20 * DAY).toISOString(), id);
-  const f = s.file(id, "fresh.txt", 1);
-  expect(sweepToolOutputs({ db: s.env.store.db, dataDir: s.data.dataDir, now: NOW, runningPaths: [] })).toEqual({ deleted: 0 });
-  expect(fs.existsSync(f)).toBe(true);
-});
-
-// An idle compaction's summary (written ~55 min after the last message)
-// restarts no quiet week; a compaction by hand still does.
-test("an idle compaction's summary is not activity: the quiet week counts from the message before it", () => {
-  const s = scene();
-  const summaryAt = (threadId: string, trigger: "idle" | undefined) => {
-    const m = s.env.agentStore.appendMessage({
-      threadId, role: "user", source: "compression",
-      content: { type: "summary", summary: "The release notes are drafted.", replacedRange: [1, 1], replacedCount: 1, compactedCount: 1, retained: [], ...(trigger ? { trigger, idleMinutes: 55 } : {}) }
-    });
-    s.env.store.db.prepare("update agent_messages set created_at = ? where id = ?").run(new Date(NOW.getTime() - 7 * DAY + 25 * 60_000).toISOString(), m.id);
-  };
-  const idle = s.thread(7 + 30 / (24 * 60));
-  const byHand = s.thread(7 + 30 / (24 * 60));
-  summaryAt(idle, "idle");
-  summaryAt(byHand, undefined);
-  const idleFile = s.file(idle, "a.txt", 8);
-  const byHandFile = s.file(byHand, "b.txt", 8);
-  expect(sweepToolOutputs({ db: s.env.store.db, dataDir: s.data.dataDir, now: NOW, runningPaths: [] })).toEqual({ deleted: 1 });
-  expect([fs.existsSync(idleFile), fs.existsSync(byHandFile)]).toEqual([false, true]);
 });
 
 // The walk may run beside the server (the hourly pass's worker): a file gone

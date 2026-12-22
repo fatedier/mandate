@@ -193,7 +193,7 @@ test("the + opens an open thread beside the personal agent, ticking those open; 
   }
 }, 60_000);
 
-test("on a phone the threads open beside the personal agent are tabs of its panel; a drawer row's ⋯ opens one there", async () => {
+test("on a phone the threads open beside the personal agent are tabs of its panel; long-pressing a drawer row opens one there", async () => {
   await closeAll();
   await fetch(`${server.baseUrl}/api/agents/personal/thread-tabs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ threadId: seeded.ci }) });
   const page = await open("/agent", PHONE);
@@ -203,15 +203,26 @@ test("on a phone the threads open beside the personal agent are tabs of its pane
     await waitFor(view(page).getByPlaceholder("Message the manager…"));
     await look(page, "phone-page-view");
 
-    // The drawer's rows each have their ⋯, always in sight.
+    // On a touch screen the drawer hides each row's ⋯ button so thread titles
+    // keep the full row width; long-pressing the row opens the action menu.
     await page.goto(`${server.baseUrl}/home`);
     await page.getByRole("button", { name: "Open navigation" }).tap();
-    const drawer = page.getByRole("dialog");
-    const more = drawer.getByRole("button", { name: "Actions for Release 3.21" });
-    await waitFor(more);
-    expect(await more.evaluate((el) => getComputedStyle(el).opacity)).toBe("1");
+    const drawer = page.locator('[data-slot="sheet-content"]');
+    const rowLink = drawer.locator('[data-thread-title="Release 3.21"]');
+    await waitFor(rowLink);
+    expect(await drawer.locator('[data-slot="nav-row-menu"]').first().evaluate((el) => getComputedStyle(el).display)).toBe("none");
     await look(page, "phone-drawer");
-    await more.tap();
+    const box = (await rowLink.boundingBox())!;
+    const cx = Math.round(box.x + box.width / 2);
+    const cy = Math.round(box.y + box.height / 2);
+    await rowLink.evaluate((el, pt) => {
+      el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 12, pointerType: "touch", clientX: pt.cx, clientY: pt.cy }));
+    }, { cx, cy });
+    await waitFor(page.getByRole("menuitem", { name: "Open beside Juno" }), { timeout: 2_000 });
+    await rowLink.evaluate((el, pt) => {
+      el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 12, pointerType: "touch", clientX: pt.cx, clientY: pt.cy }));
+      (el as HTMLElement).click();
+    }, { cx, cy });
     await page.getByRole("menuitem", { name: "Open beside Juno" }).tap();
     await page.waitForURL(`${server.baseUrl}/agent`);
     await waitFor(view(page).getByText(REPLY));
@@ -302,12 +313,12 @@ test("a panel too narrow for its tabs lists them all at its end, the + beside th
 
     await allTabs.click();
     const menu = page.locator('[data-slot="all-tabs-menu"]');
-    expect(await menu.getByRole("menuitem").allTextContents()).toEqual(["Page", "Release 3.21", "CI speed-up", "Docs layout"]);
+    expect(await menu.getByRole("menuitem").allTextContents()).toEqual(["Page", "Release 3.21", "CI speed-up", "Docs layout", "Close all tabs"]);
     await look(page, "narrow-row-list");
     // Its × closes that tab only: nothing is chosen, and the list stays open.
     await menu.getByRole("button", { name: "Close CI speed-up" }).click();
-    await waitUntil(async () => (await menu.getByRole("menuitem").count()) === 3, { timeout: 5_000, interval: 50, label: "the closed tab to leave the list" });
-    expect(await menu.getByRole("menuitem").allTextContents()).toEqual(["Page", "Release 3.21", "Docs layout"]);
+    await waitUntil(async () => (await menu.getByRole("menuitem").count()) === 4, { timeout: 5_000, interval: 50, label: "the closed tab to leave the list" });
+    expect(await menu.getByRole("menuitem").allTextContents()).toEqual(["Page", "Release 3.21", "Docs layout", "Close all tabs"]);
     expect(await served()).toEqual([seeded.release, seeded.docs]);
     expect(await page.locator('[role="tablist"][aria-label="Page tabs"] [aria-selected="true"]').textContent()).toBe("Page");
     await menu.getByRole("menuitem", { name: "Docs layout" }).click();
@@ -419,5 +430,51 @@ test("a file open beside the personal agent and in a thread's panel is dragged i
     expect(await page.evaluate(() => (JSON.parse(localStorage.getItem("mandate.agent-page.v1") ?? "{}") as { state?: { order?: string[] } }).state?.order ?? null)).toBeNull();
   } finally {
     await context.close();
+  }
+}, 60_000);
+
+test("sidebar thread rows open their menu on desktop right-click and mobile touch long-press", async () => {
+  await closeAll();
+  const desktop = await open("/projects", DESKTOP);
+  try {
+    const rowLink = desktop.locator('[data-slot="app-nav"] [data-thread-title="CI speed-up"]');
+    await waitFor(rowLink);
+    await rowLink.click({ button: "right" });
+    await waitFor(desktop.getByRole("menuitem", { name: "Open beside Juno" }));
+    expect(desktop.url()).toBe(`${server.baseUrl}/projects`);
+    await desktop.getByRole("menuitem", { name: "Open beside Juno" }).click();
+    await desktop.waitForURL(`${server.baseUrl}/agent`);
+    await waitFor(threadTab(desktop, seeded.ci).and(desktop.locator('[aria-selected="true"]')));
+  } finally {
+    await desktop.context().close();
+  }
+
+  await closeAll();
+  const phone = await open("/projects", PHONE);
+  try {
+    await phone.getByRole("button", { name: "Open navigation" }).tap();
+    const drawer = phone.locator('[data-slot="sheet-content"]');
+    const rowLink = drawer.locator('[data-thread-title="Release 3.21"]');
+    await waitFor(rowLink);
+    const box = (await rowLink.boundingBox())!;
+    const cx = Math.round(box.x + box.width / 2);
+    const cy = Math.round(box.y + box.height / 2);
+    // Hold touch pointer past the long-press threshold, then lift and confirm
+    // the release does not navigate away or dismiss the drawer.
+    await rowLink.evaluate((el, pt) => {
+      el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 11, pointerType: "touch", clientX: pt.cx, clientY: pt.cy }));
+    }, { cx, cy });
+    await waitFor(phone.getByRole("menuitem", { name: "Open beside Juno" }), { timeout: 2_000 });
+    await rowLink.evaluate((el, pt) => {
+      el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 11, pointerType: "touch", clientX: pt.cx, clientY: pt.cy }));
+      (el as HTMLElement).click();
+    }, { cx, cy });
+    expect(phone.url()).toBe(`${server.baseUrl}/projects`);
+    expect(await drawer.getAttribute("data-state")).toBe("open");
+    await phone.getByRole("menuitem", { name: "Open beside Juno" }).tap();
+    await phone.waitForURL(`${server.baseUrl}/agent`);
+    await waitFor(threadTab(phone, seeded.release).and(phone.locator('[aria-selected="true"]')));
+  } finally {
+    await phone.context().close();
   }
 }, 60_000);

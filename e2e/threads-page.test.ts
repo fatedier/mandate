@@ -109,7 +109,6 @@ const row = (page: Page, id: string) => page.locator(`[data-slot="thread-row"][d
 const titles = (page: Page) => rows(page).locator('[data-slot="thread-row-title"]').allTextContents();
 const tab = (page: Page, name: "Active" | "Archived") => page.getByRole("tab", { name: new RegExp(`^${name}`) });
 const tabCount = (page: Page, name: "Active" | "Archived") => tab(page, name).locator('[data-slot="tab-count"]').textContent();
-const allThreadsCount = (page: Page) => page.locator('button[data-slot="all-threads"] [data-slot="all-threads-count"]').textContent();
 const labelsOf = (target: Locator) => target.locator('[data-slot="thread-label"]').allTextContents().then((all) => all.map((name) => name.trim()));
 
 /** What a cell of a row shows of its items: how many, what it says of the
@@ -171,7 +170,7 @@ test("a phone: two-line rows with every label and project, the Filter sheet, Sel
     const sheet = page.locator('[data-slot="thread-filter-sheet"]');
     await waitFor(sheet.getByRole("menuitemcheckbox", { name: "batches" }));
     expect(await sheet.locator("h2").textContent()).toBe("Filter threads");
-    expect(await sheet.locator('[data-slot="filter-group"]').allTextContents()).toEqual(["Label", "Project"]);
+    expect(await sheet.locator('[data-slot="filter-group"]').allTextContents()).toEqual(["Lifecycle", "Label", "Project"]);
     await lookBoth(page, "phone-filter-sheet");
     await sheet.getByRole("menuitemcheckbox", { name: "batches" }).tap();
     await waitFor(rows(page).nth(1));
@@ -226,12 +225,13 @@ test("a desktop pane of 600px: the tabs, rows whose labels fit their line, a fil
     const pane = await page.locator('[data-slot="threads-page"]').evaluate((el) => el.getBoundingClientRect().width);
     expect(Math.abs(pane - 600) <= 2).toBe(true);
 
-    expect([await tabCount(page, "Active"), await tabCount(page, "Archived"), await allThreadsCount(page)]).toEqual(["4", "3", "7"]);
+    expect([await tabCount(page, "Active"), await tabCount(page, "Archived")]).toEqual(["4", "3"]);
     expect(await page.locator('[data-slot="threads-head-cell"]').allTextContents()).toEqual(["Thread", "Project", "Last activity"]);
     expect(await titles(page)).toEqual(["Sell rye by the slice", "Bread prices from one sheet for every shop in a chain", "Vegan menu replies", "Frost alerts"]);
     expect(await rows(page).locator('[data-slot="thread-row-time"]').allTextContents()).toEqual(["2h ago", "5h ago", "1d ago", "2d ago"]);
-    // Idle active rows draw the subtle hollow ring to keep titles aligned.
-    expect(await row(page, ids.vegan).locator('[data-slot="idle-ring"]').count()).toBe(1);
+    // Idle active rows keep a compact 10px state slot without an idle ring.
+    expect(await row(page, ids.vegan).locator('[data-slot="idle-ring"]').count()).toBe(0);
+    expect(await row(page, ids.vegan).locator('[role="img"]').getAttribute("aria-label")).toBe("state: idle");
 
     // Five labels do not fit the column: as many as do, then how many more,
     // right after them and inside the cell.
@@ -253,14 +253,26 @@ test("a desktop pane of 600px: the tabs, rows whose labels fit their line, a fil
     expect(await pageOverflow(page)).toEqual([]);
     await lookBoth(page, "desktop-active");
 
-    // A wider pane fits more of them.
+    // A wider pane switches to the master-detail workbench: left thread list + right live preview,
+    // with filters/search lifted into the single-band PaneHeader and bulk selection spanning full width.
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.waitForFunction((before) => document.querySelectorAll('[data-slot="thread-row"] [data-slot="thread-row-labels"]')[0]!.querySelectorAll('[data-slot="thread-label"]').length > before, fit.shown);
-    const wide = await labelsCell(slices);
-    expect([wide.more, wide.inside]).toEqual([wide.shown === 5 ? null : `+${5 - wide.shown}`, true]);
-    expect(await projectsCell(slices)).toEqual({ shown: 2, more: "+1", gap: 6, inside: true });
+    await waitFor(page.locator('[data-slot="threads-split"]'));
+    await waitFor(page.locator('[data-slot="thread-preview"]'));
+    expect(await page.locator('[data-slot="threads-toolbar"]').count()).toBe(0);
+    expect(await page.locator('[data-slot="pane-actions"] input[aria-label="Search threads"]').count()).toBe(1);
+    expect(await page.locator('[data-slot="thread-preview-title"]').textContent()).toBe("Sell rye by the slice");
+    await row(page, ids.prices).locator("[data-select-thread]").click();
+    await waitFor(page.locator(`[data-slot="thread-preview"][data-thread-id="${ids.prices}"]`));
+    await row(page, ids.prices).locator('input[data-slot="thread-row-select"]').check();
+    const wideSelectionBar = page.locator('[data-slot="threads-selection-bar"]');
+    await waitFor(wideSelectionBar);
+    expect(await page.locator('[data-slot="threads-split"] [data-slot="threads-selection-bar"]').count()).toBe(0);
+    expect(await pageOverflow(page)).toEqual([]);
     await lookBoth(page, "desktop-wide");
+    await wideSelectionBar.getByRole("button", { name: "Clear" }).click();
+    await waitFor(wideSelectionBar, { state: "detached" });
     await page.setViewportSize({ width: Math.round(1000 - (paneAt1000 - 600)), height: 900 });
+    await waitFor(page.locator('[data-slot="threads-head"]'));
 
     // The whole row opens its thread: a click on a label or on a project
     // too (at a point: what is hit there is the row's link, not the cell).
@@ -312,7 +324,8 @@ test("a desktop pane of 600px: the tabs, rows whose labels fit their line, a fil
     await waitFor(fieldBox);
     await header.getByRole("button", { name: "Add a label" }).click();
     await waitFor(fieldBox, { state: "detached", timeout: 3000 });
-    await page.locator('button[data-slot="all-threads"]').click();
+    await page.locator('[data-slot="nav-more-toggle"]').click();
+    await page.locator('[data-slot="nav-more-popover"] button[data-slot="threads-nav"]').click();
     await page.waitForURL(`${server.baseUrl}/threads`);
     await waitFor(row(page, ids.vegan).locator('[data-slot="thread-label"]', { hasText: "urgent" }));
     expect(await labelsOf(row(page, ids.vegan))).toEqual(["batches", "urgent"]);
@@ -338,7 +351,7 @@ test("a desktop pane of 600px: the tabs, rows whose labels fit their line, a fil
     await bar.getByRole("button", { name: "Archive…" }).click();
     const dialog = page.getByRole("dialog");
     expect(await dialog.locator("h2").textContent()).toBe("Archive 2 threads?");
-    expect(await dialog.locator('[data-slot="dialog-description"]').textContent()).toBe("They move to the Archived tab of Threads, where you can still read them.");
+    expect(await dialog.locator('[data-slot="dialog-description"]').textContent()).toBe("Remain readable in Archived.");
     await lookBoth(page, "desktop-archive-dialog");
     await dialog.getByRole("button", { name: "Archive", exact: true }).click();
     await waitFor(dialog, { state: "detached" });
@@ -365,7 +378,7 @@ test("a desktop pane of 600px: the tabs, rows whose labels fit their line, a fil
     const left = (await serverThreads()).archived;
     expect(left.includes("Flaky upload test") || left.includes("Old release notes")).toBe(false);
     expect(left.includes("Cache expiry leak")).toBe(true);
-    expect([await tabCount(page, "Archived"), await allThreadsCount(page)]).toEqual(["3", "5"]);
+    expect([await tabCount(page, "Active"), await tabCount(page, "Archived")]).toEqual(["2", "3"]);
     expect(await pageOverflow(page)).toEqual([]);
     await lookBoth(page, "desktop-archived");
   } finally {
@@ -391,18 +404,19 @@ test("a touch screen with desktop rows: a tap anywhere left of a row's title tic
     // where the column heads were, and the rows move.
     const where = async () => (await target.boundingBox())!;
     expect((await where()).height).toBeGreaterThanOrEqual(44);
-    // In the row's padding near its top edge, then just before the title's
-    // area (it starts 1.75rem in) near its bottom edge.
+    const selectArea = async () => (await target.locator('[data-slot="thread-row-select-area"]').boundingBox())!;
+    // In the row's padding near its top edge, then just inside the selection
+    // area's right boundary near its bottom edge.
     let at = await where();
     await page.touchscreen.tap(at.x + 3, at.y + 4);
     expect(await box.isChecked()).toBe(true);
-    at = await where();
-    await page.touchscreen.tap(at.x + 26, at.y + at.height - 4);
+    let area = await selectArea();
+    await page.touchscreen.tap(area.x + area.width - 2, area.y + area.height - 4);
     expect(await box.isChecked()).toBe(false);
     expect(new URL(page.url()).pathname).toBe("/threads");
-    // Past it, the row opens its thread as before.
-    at = await where();
-    await page.touchscreen.tap(at.x + 31, at.y + at.height / 2);
+    // Past the selection area, the row opens its thread as before.
+    area = await selectArea();
+    await page.touchscreen.tap(area.x + area.width + 4, area.y + area.height / 2);
     await page.waitForURL(new RegExp(`/threads/${ids.vegan}$`));
   } finally {
     await page.close();

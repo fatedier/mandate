@@ -76,6 +76,8 @@ export function decideLlmFailure(
  * this provider and this content, so another model is still worth trying.
  */
 export function isContentRefusalLlmError(error: unknown): boolean {
+  const code = error && typeof error === "object" ? (error as Record<string, unknown>).code : undefined;
+  if (code === "bioPolicy" || code === "misalignmentPolicyViolation") return true;
   const provider = embeddedProviderError(errorMessage(error))?.message ?? errorMessage(error);
   const message = provider.toLowerCase();
   return [
@@ -129,7 +131,8 @@ export function isUnreachableLlmError(error: unknown): boolean {
  * and not retryable.
  */
 export function isCyberPolicyLlmError(error: unknown): boolean {
-  if (error && typeof error === "object" && (error as Record<string, unknown>).code === "cyber_policy") return true;
+  const code = error && typeof error === "object" ? (error as Record<string, unknown>).code : undefined;
+  if (code === "cyber_policy" || code === "cyberPolicy") return true;
   const message = errorMessage(error).toLowerCase();
   return message.includes("cyber_policy") || message.includes("high-risk cyber activity");
 }
@@ -233,11 +236,43 @@ export function countsAgainstModel(error: unknown): boolean {
     "acp connection closed",
     "acp prompt timed out",
     "quota exhausted",
+    "quota exceeded",
+    "quota reached",
     "resource_exhausted",
     "no credits",
     "insufficient credits",
     "insufficient_quota",
     "credit balance"
+  ].some((needle) => message.includes(needle));
+}
+
+/** True when a provider failure indicates quota exhaustion, rate limiting, or
+ *  depleted credits/balance (eligible for read-only quota early-unlock probing). */
+export function isQuotaLlmError(error: unknown): boolean {
+  if (isNonFallbackLlmError(error)) return false;
+  const status = statusInChain(error);
+  if (status === 401 || status === 403) return false;
+  if (status === 402 || status === 429) return true;
+  const message = errorMessage(error).toLowerCase();
+  return [
+    "rate limit",
+    "too many requests",
+    "quota exhausted",
+    "quota exceeded",
+    "quota reached",
+    "usage limit",
+    "usage cap",
+    "daily limit",
+    "daily cap",
+    "weekly limit",
+    "weekly cap",
+    "resource_exhausted",
+    "no credits",
+    "out of credits",
+    "insufficient credits",
+    "insufficient_quota",
+    "credit balance",
+    "zero balance"
   ].some((needle) => message.includes(needle));
 }
 
@@ -296,6 +331,8 @@ export function isNonFallbackLlmError(error: unknown): boolean {
 /** The provider rejected the input itself — too long, or a role or image the
  *  model does not take — rather than how the request was put. */
 export function isInputRejectedLlmError(error: unknown): boolean {
+  const code = error && typeof error === "object" ? (error as Record<string, unknown>).code : undefined;
+  if (typeof code === "string" && code.toLowerCase() === "contextwindowexceeded") return true;
   const message = errorMessage(error).toLowerCase();
   return [
     "context length",
@@ -304,7 +341,8 @@ export function isInputRejectedLlmError(error: unknown): boolean {
     "too many tokens",
     "unsupported role",
     "unsupported image"
-  ].some((needle) => message.includes(needle));
+  ].some((needle) => message.includes(needle)) ||
+    /\bcan hold at most [\d,]+ tokens of conversation\b/.test(message);
 }
 
 /** The wait before retry number `attempt` (1-based) after `error`. */

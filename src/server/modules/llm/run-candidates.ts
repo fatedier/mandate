@@ -10,6 +10,12 @@ import type { ModelPauses } from "./model-pauses.js";
 
 export type { LlmAttempt };
 
+/** First failed candidate carried across multi-segment background routes. */
+export interface FallbackOrigin {
+  ref: string;
+  reason: string;
+}
+
 interface LlmFailure extends LlmAttempt {
   error: unknown;
   /** What the shared policy decided for this error. */
@@ -57,6 +63,13 @@ export async function runLlmCandidates<C, T>(input: {
     /** True when another unpaused candidate exists after this call's candidate
      *  list (e.g. a later ACP fallback segment in a mixed route). */
     hasExternalUnpaused?: boolean;
+    /** Scope metadata attached to recorded fallback events, or `false` when the
+     *  caller records its own higher-level switch event. */
+    fallbackScope?: false | { scopeType?: string; scopeId?: string; scopeLabel?: string };
+    /** Shared failure origin carried across multi-segment background routes
+     *  (native + ACP segments in Memory Dream / Skill Review). Populated on the
+     *  first failed candidate and cleared once a later attempt succeeds. */
+    fallbackOrigin?: { current: FallbackOrigin | null };
   };
   /** Each candidate skipped because its model is paused, as it is skipped. */
   onSkip?: (candidate: C, candidateIndex: number, skipped: { model: string; until: string }) => void;
@@ -72,6 +85,7 @@ export async function runLlmCandidates<C, T>(input: {
     blockedUntil(index) !== null &&
     (input.pauses?.hasExternalUnpaused === true || refs.some((_, later) => later > index && blockedUntil(later) === null));
   const skipped: Array<{ model: string; until: string }> = [];
+  const origin: { current: FallbackOrigin | null } = input.pauses?.fallbackOrigin ?? { current: null };
   for (let candidateIndex = 0; candidateIndex < input.candidates.length; candidateIndex++) {
     const candidate = input.candidates[candidateIndex]!;
     const hasNextInList = candidateIndex < input.candidates.length - 1;
@@ -92,11 +106,31 @@ export async function runLlmCandidates<C, T>(input: {
       try {
         const value = await input.attempt(candidate, at);
         if (feeds && ref) record!.end(ref, check, "succeeded");
+        if (origin.current) {
+          const failed = origin.current;
+          origin.current = null;
+          if (
+            record &&
+            ref &&
+            ref !== failed.ref &&
+            input.pauses?.fallbackScope !== false
+          ) {
+            record.noteFallback({
+              fromRef: failed.ref,
+              toRef: ref,
+              reason: failed.reason,
+              ...(input.pauses?.fallbackScope ?? {})
+            });
+          }
+        }
         return value;
       } catch (error) {
         lastError = error;
         if (feeds && ref) record!.end(ref, check, input.signal?.aborted ? "aborted" : { error });
         if (input.signal?.aborted) throw error;
+        if (!origin.current && ref) {
+          origin.current = { ref, reason: errorMessage(error) || "provider error" };
+        }
         const policy = decideLlmFailure(error, at);
         const decision = input.onFailure?.({ ...at, error, ...policy }) ?? policy.decision;
         // A model this attempt has just paused is not retried while a later

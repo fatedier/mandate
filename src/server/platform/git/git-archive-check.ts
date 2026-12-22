@@ -24,6 +24,8 @@ const PATCH_OPTIONS = ["--binary", "--no-color", "--no-ext-diff", "--no-relative
 
 /** The archive check, and what it lets the archive delete. */
 export interface GitArchiveCheck extends ArchiveCheckDto {
+  /** Resolved local branch tip commit SHA when the branch exists locally. */
+  branchTip?: string;
   /** The branch found merged and the commit it was found at: deleting it
    *  there loses nothing, though git's own safe delete refuses a squash or
    *  rebase merge. Null when no branch was found merged. */
@@ -54,8 +56,12 @@ function git(client: GitClient, repoDir: string, args: string[], options: Comman
  * base, or when they all matched it at one of its commits since then whose
  * change is the branch's whole change (found by `git patch-id`), as a squash
  * merge's commit does: the last two let squash and rebase merges through, the
- * third also once the base has changed those files again. No fetch: a stale
- * base only costs one extra question.
+ * third also once the base has changed those files again. When the recorded
+ * base is a local branch behind its remote (e.g. local `master` behind
+ * `origin/master`), its local remote-tracking counterpart (`<base>@{upstream}`
+ * or `origin/<base>`) is also checked with no network fetch. Unrelated
+ * branches such as `origin/HEAD` are never substituted for a different target
+ * base (e.g. a backport targeting `origin/release`).
  *
  * A worker that deleted or renamed its recorded branch in a worktree of its
  * own is measured by what is there now: the branch git records it renamed
@@ -86,6 +92,7 @@ export async function gitArchiveCheck(
   let unmergedCommits: number | null = null;
   let baseRef: string | null = null;
   let branch = input.branch;
+  let branchTip: string | undefined;
   let merged: GitArchiveCheck["merged"] = null;
   if (input.branch) {
     baseRef = await resolveWorkerBaseRef({ repoDir: input.repoDir, workingDir: input.workingDir, baseRefHint: input.baseRefHint }, client);
@@ -103,22 +110,121 @@ export async function gitArchiveCheck(
     else {
       const work = await workerWork(client, { ...input, branch: input.branch });
       branch = work.branch;
-      const count = await git(client, input.repoDir, ["rev-list", "--count", `${baseRef}..${work.ref}`]);
-      const ahead = count.status === 0 ? Number.parseInt(count.stdout.trim(), 10) : Number.NaN;
-      if (!Number.isFinite(ahead)) findings.push(`Could not compare "${branch}" with ${baseRef}.`);
-      else if (ahead === 0 || await contentInBase(client, input.repoDir, baseRef, work.ref)) {
+      if (work.tip) branchTip = work.tip;
+      const primary = await checkMergedIntoRef(client, input.repoDir, baseRef, work.ref);
+      if (primary?.merged) {
         unmergedCommits = 0;
         if (work.tip) merged = { branch, tip: work.tip };
-      } else if (work.headOnly) {
-        // The worktree's commit, the worker's branch gone: asked as before.
-        findings.push(`Could not compare "${branch}" with ${baseRef}.`);
       } else {
-        unmergedCommits = ahead;
-        findings.push(`Branch "${branch}" has ${ahead} commit${ahead === 1 ? "" : "s"} not in ${baseRef}.`);
+        let mergedBase: string | null = null;
+        if (primary !== null || work.tip !== null) {
+          for (const candidate of await alternateRemoteBaseRefs(client, input.repoDir, baseRef, branch)) {
+            const alt = await checkMergedIntoRef(client, input.repoDir, candidate.ref, work.ref);
+            if (alt?.merged) {
+              mergedBase = candidate.label;
+              break;
+            }
+          }
+        }
+        if (mergedBase) {
+          baseRef = mergedBase;
+          unmergedCommits = 0;
+          if (work.tip) merged = { branch, tip: work.tip };
+        } else if (!primary) {
+          findings.push(`Could not compare "${branch}" with ${baseRef}.`);
+        } else if (work.headOnly) {
+          // The worktree's commit, the worker's branch gone: asked as before.
+          findings.push(`Could not compare "${branch}" with ${baseRef}.`);
+        } else {
+          unmergedCommits = primary.ahead;
+          findings.push(`Branch "${branch}" has ${primary.ahead} commit${primary.ahead === 1 ? "" : "s"} not in ${baseRef}.`);
+        }
       }
     }
   }
-  return { dirtyFiles, unmergedCommits, branch, baseRef, findings, merged };
+  return { dirtyFiles, unmergedCommits, branch, ...(branchTip ? { branchTip } : {}), baseRef, findings, merged };
+}
+
+async function checkMergedIntoRef(
+  client: GitClient,
+  repoDir: string,
+  baseRef: string,
+  workRef: string
+): Promise<{ ahead: number; merged: boolean } | null> {
+  const count = await git(client, repoDir, ["rev-list", "--count", `${baseRef}..${workRef}`]);
+  const ahead = count.status === 0 ? Number.parseInt(count.stdout.trim(), 10) : Number.NaN;
+  if (!Number.isFinite(ahead)) return null;
+  if (ahead === 0 || await contentInBase(client, repoDir, baseRef, workRef)) {
+    return { ahead: 0, merged: true };
+  }
+  return { ahead, merged: false };
+}
+
+function isOwnBranchRef(ref: string, branch: string, remoteName?: string): boolean {
+  if (ref === branch || ref === `refs/heads/${branch}`) return true;
+  if (remoteName && remoteName !== ".") {
+    if (ref === `${remoteName}/${branch}` || ref === `refs/remotes/${remoteName}/${branch}`) return true;
+  }
+  if (ref.startsWith("refs/remotes/")) {
+    const afterRemote = ref.slice("refs/remotes/".length);
+    const slash = afterRemote.indexOf("/");
+    return slash > 0 && afterRemote.slice(slash + 1) === branch;
+  }
+  const slash = ref.indexOf("/");
+  return slash > 0 && ref.slice(slash + 1) === branch;
+}
+
+function formatBaseLabel(fullRef: string): string {
+  if (fullRef.startsWith("refs/remotes/")) return fullRef.slice("refs/remotes/".length);
+  if (fullRef.startsWith("refs/heads/")) return fullRef.slice("refs/heads/".length);
+  return fullRef;
+}
+
+/** Local remote-tracking ref representing the same intended base branch when
+ *  `baseRef` resolves to a local branch behind its remote (zero network
+ *  calls). Tags, commits, and remote refs return none. Uses the branch's
+ *  configured upstream exclusively when any upstream config exists (never
+ *  falling back to a fork's `origin/<base>` even if the upstream tracking ref
+ *  is missing), keeps fully qualified refs for unambiguous git comparisons,
+ *  and never compares a branch against itself on any remote. */
+async function alternateRemoteBaseRefs(
+  client: GitClient,
+  repoDir: string,
+  baseRef: string,
+  branch: string
+): Promise<Array<{ ref: string; label: string }>> {
+  const resolvedBase = await git(client, repoDir, ["rev-parse", "--symbolic-full-name", "--verify", "--quiet", baseRef]);
+  const fullBase = resolvedBase.status === 0 ? resolvedBase.stdout.trim() : "";
+  if (!fullBase.startsWith("refs/heads/")) return [];
+  const localBranch = fullBase.slice("refs/heads/".length);
+
+  const candidates: Array<{ ref: string; label: string }> = [];
+  const add = (fullRef: string | null | undefined, remoteName?: string) => {
+    const trimmed = fullRef?.trim();
+    if (!trimmed || !trimmed.startsWith("refs/remotes/") || trimmed === baseRef || trimmed === fullBase || isOwnBranchRef(trimmed, branch, remoteName)) return;
+    if (!candidates.some((entry) => entry.ref === trimmed)) {
+      candidates.push({ ref: trimmed, label: formatBaseLabel(trimmed) });
+    }
+  };
+
+  const configuredRemote = await git(client, repoDir, ["config", "--get", `branch.${localBranch}.remote`]);
+  if (configuredRemote.status === 0 && configuredRemote.stdout.trim()) {
+    const remoteName = configuredRemote.stdout.trim();
+    if (remoteName === ".") return candidates;
+    const upstream = await git(client, repoDir, ["rev-parse", "--symbolic-full-name", `${localBranch}@{upstream}`]);
+    if (upstream.status === 0) add(upstream.stdout, remoteName);
+    return candidates;
+  }
+  if (configuredRemote.status !== 1) return [];
+
+  const configuredMerge = await git(client, repoDir, ["config", "--get", `branch.${localBranch}.merge`]);
+  if (configuredMerge.status !== 1) return [];
+
+  const originRemoteRef = `refs/remotes/origin/${localBranch}`;
+  if (await gitRefExists(repoDir, originRemoteRef, client)) {
+    add(originRemoteRef, "origin");
+  }
+  return candidates;
 }
 
 /** What the worker's work is now: the branch it goes by, the ref that is

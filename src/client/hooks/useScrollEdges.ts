@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import { revealScrollLeft, scrollEdges, type ScrollMore } from "@/lib/scroll-edges";
+import { EDGE_FADE_PX, revealScrollLeft, scrollEdges, type ScrollMore } from "@/lib/scroll-edges";
 
 /** Which sides of a sideways-scrolling row have content past its edges, kept
  *  current as it scrolls and resizes: the row's `data-more`, which
@@ -10,7 +10,7 @@ import { revealScrollLeft, scrollEdges, type ScrollMore } from "@/lib/scroll-edg
  *
  *  A row of tabs passes `selected`, whatever tells one selection (and one
  *  set of tabs) from the next: when it changes, and when the row resizes, the
- *  selected child (aria-selected or aria-current) is scrolled clear of the
+ *  selected child (aria-selected, aria-current, or aria-pressed) is scrolled clear of the
  *  fades as well. Only the row scrolls, never the page. */
 export function useScrollEdges<T extends HTMLElement>(selected?: unknown) {
   const ref = useRef<T | null>(null);
@@ -20,12 +20,18 @@ export function useScrollEdges<T extends HTMLElement>(selected?: unknown) {
   const reveal = useCallback((child: HTMLElement | null) => {
     const row = ref.current;
     if (!row || !child) return;
+    if (child.hasAttribute("data-pinned-tab")) return;
+    const pinned = row.querySelector<HTMLElement>("[data-pinned-tab]");
+    const leftInset = pinned && pinned.offsetWidth > 0
+      ? Math.max(EDGE_FADE_PX, pinned.offsetWidth + 8)
+      : EDGE_FADE_PX;
     const next = revealScrollLeft({
       start: child.offsetLeft,
       end: child.offsetLeft + child.offsetWidth,
       scrollLeft: row.scrollLeft,
       clientWidth: row.clientWidth,
-      scrollWidth: row.scrollWidth
+      scrollWidth: row.scrollWidth,
+      leftInset
     });
     if (next !== row.scrollLeft) row.scrollLeft = next;
   }, []);
@@ -33,7 +39,7 @@ export function useScrollEdges<T extends HTMLElement>(selected?: unknown) {
   const settle = useCallback(() => {
     const row = ref.current;
     if (!row) return;
-    if (follows) reveal(row.querySelector<HTMLElement>('[aria-current="page"], [aria-selected="true"]'));
+    if (follows) reveal(row.querySelector<HTMLElement>('[aria-current="page"], [aria-selected="true"], [aria-pressed="true"]'));
     setMore(scrollEdges(row));
   }, [follows, reveal]);
 

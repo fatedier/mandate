@@ -85,7 +85,7 @@ export function SecretRequestCard({
           onChange={(e) => { setValue(e.target.value); setError(null); }}
           {...enter.textareaProps}
           // Masked as a password field is, yet a key of many lines fits.
-          className="max-h-32 min-h-9 min-w-0 flex-1 resize-none rounded-md border border-border-soft bg-background/50 px-2.5 py-[7px] font-mono text-sm leading-5 [-webkit-text-security:disc] placeholder:font-sans placeholder:text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 read-only:opacity-60 max-sm:basis-full pointer-coarse:min-h-11"
+          className="max-h-32 min-h-9 min-w-0 flex-1 resize-none rounded-md border border-border-soft bg-background/50 px-2.5 py-[7px] font-mono text-sm leading-5 [-webkit-text-security:disc] placeholder:font-sans placeholder:text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 read-only:opacity-60 max-sm:basis-full"
         />
         <Button
           type="button"
@@ -93,7 +93,7 @@ export function SecretRequestCard({
           data-slot="secret-request-save"
           aria-disabled={busy !== null || !value.trim() || undefined}
           onClick={() => { void send({ value }); }}
-          className="h-9 shrink-0 text-xs font-semibold aria-disabled:pointer-events-none aria-disabled:opacity-50 max-sm:flex-1 pointer-coarse:h-11"
+          className="h-9 shrink-0 text-xs font-semibold aria-disabled:pointer-events-none aria-disabled:opacity-50 max-sm:flex-1"
         >
           {busy === "save" ? "Saving…" : "Save"}
         </Button>
@@ -104,7 +104,7 @@ export function SecretRequestCard({
           data-slot="secret-request-decline"
           aria-disabled={busy !== null || undefined}
           onClick={() => { void send({ decline: true }); }}
-          className="h-9 shrink-0 text-xs text-muted-foreground aria-disabled:pointer-events-none aria-disabled:opacity-50 max-sm:flex-1 pointer-coarse:h-11"
+          className="h-9 shrink-0 text-xs text-muted-foreground aria-disabled:pointer-events-none aria-disabled:opacity-50 max-sm:flex-1"
         >
           Decline
         </Button>

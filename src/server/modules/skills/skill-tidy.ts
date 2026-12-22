@@ -4,7 +4,8 @@ import type { ToolDefinition } from "../agent/tool-registry.js";
 import type { NotifyRequest } from "../notifications/notification-service.js";
 import { newId } from "../../platform/ids.js";
 import { errorText } from "../../../shared/error-text.js";
-import type { ChangeFields, LearnedSkill, LearnedSkillStore } from "./learned-skill-store.js";
+import { UNUSED_ARCHIVE_DAYS, type ChangeFields, type LearnedSkill, type LearnedSkillStore } from "./learned-skill-store.js";
+import { evaluateSkillIdleLifecycle, type SkillActiveDaysSince } from "./skill-activity.js";
 import { learnedSkillWhereText } from "./learned-skill-lines.js";
 import { skillChangeNotice, type SkillNoticeKind } from "./learned-skill-notices.js";
 import { runReview, type ReviewCandidate, type ReviewRunInput } from "./skill-review-run.js";
@@ -19,13 +20,14 @@ export interface SkillTidyDeps {
   /** The models paused now (model-pauses.ts); absent, none is skipped. */
   modelPauses?: ModelPauses;
   store: LearnedSkillStore;
-  /** The Skill review route's models in order, read at each run. */
+  /** The Dream & Skills route's models in order, read at each run. */
   candidates: () => readonly ReviewCandidate[];
   /** Memory, read only, built at each run. */
   lookupTools: () => readonly ToolDefinition[];
   /** The active projects a skill may move to. */
   projects: () => ReadonlyArray<{ id: string; name: string }>;
   projectName: (id: string) => string | null;
+  activeDaysSince?: SkillActiveDaysSince;
   notify?: (request: NotifyRequest) => void;
   limits?: ReviewRunInput["limits"];
   llmTimeout?: TimeoutConfiguration<ToolSet>;
@@ -38,7 +40,7 @@ class Refused extends Error {}
 
 /**
  * The tidy of all learned skills (the store says when one is due): one run
- * over every skill on the Skill review route, at most TIDY_MAX_CHANGES
+ * over every skill on the Dream & Skills route, at most TIDY_MAX_CHANGES
  * changes, written together when it ends well — each a revision by the tidy
  * with its reason, the owner told of archived skills — or not at all.
  */
@@ -90,14 +92,36 @@ export function createSkillTidy(deps: SkillTidyDeps): { run(): Promise<void> } {
   };
 
   function opening(): string {
-    const at = now().getTime();
+    const current = now();
+    const at = current.getTime();
     const since = (days: number) => new Date(at - days * DAY_MS).toISOString();
-    const lineOf = (s: LearnedSkill): TidyLine => ({
-      name: s.name, description: s.description, where: learnedSkillWhereText(s, deps.projectName), revision: s.revision,
-      uses30: deps.store.usesSince(s.id, since(30)), uses90: deps.store.usesSince(s.id, since(90)),
-      lastUsedAt: s.lastUsedAt, lastChangedAt: s.updatedAt, lines: s.body.split("\n").length,
-      references: deps.store.referenceCount(s.id)
-    });
+    const idleNoteOf = (s: LearnedSkill, whereText: string): string | undefined => {
+      const lifecycle = evaluateSkillIdleLifecycle({
+        status: s.status,
+        where: s.where,
+        lastUsedAt: s.lastUsedAt,
+        updatedAt: s.updatedAt,
+        now: current,
+        archiveDays: UNUSED_ARCHIVE_DAYS,
+        activeDaysSince: deps.activeDaysSince
+      });
+      if (!lifecycle || lifecycle.state === "active") return undefined;
+      if (lifecycle.state === "dormant_paused") {
+        return `idle ${lifecycle.idleDays}d (${whereText} dormant: ${lifecycle.scopeActiveDays} active days — keep unless obsolete)`;
+      }
+      return `idle ${lifecycle.idleDays}d across ${lifecycle.scopeActiveDays} active days — idle review candidate`;
+    };
+    const lineOf = (s: LearnedSkill): TidyLine => {
+      const where = learnedSkillWhereText(s, deps.projectName);
+      const idleNote = idleNoteOf(s, where);
+      return {
+        name: s.name, description: s.description, where, revision: s.revision,
+        uses30: deps.store.usesSince(s.id, since(30)), uses90: deps.store.usesSince(s.id, since(90)),
+        lastUsedAt: s.lastUsedAt, lastChangedAt: s.updatedAt, lines: s.body.split("\n").length,
+        references: deps.store.referenceCount(s.id),
+        ...(idleNote ? { idleNote } : {})
+      };
+    };
     const all = deps.store.list();
     return renderTidyOpening({ available: all.filter((s) => s.status === "available").map(lineOf), archived: all.filter((s) => s.status === "archived").map(lineOf) });
   }

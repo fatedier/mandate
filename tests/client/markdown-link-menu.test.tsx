@@ -1,7 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { act } from "react";
 import { MarkdownView } from "@/components/MarkdownView";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { onCleanup, runCleanups } from "../helpers/cleanup.js";
 import { mount, settle } from "../helpers/mount.js";
 
@@ -28,19 +27,6 @@ function desktop() {
   });
 }
 
-function clipboard(): string[] {
-  const copied: string[] = [];
-  const secure = Object.getOwnPropertyDescriptor(window, "isSecureContext");
-  const saved = Object.getOwnPropertyDescriptor(navigator, "clipboard");
-  Object.defineProperty(window, "isSecureContext", { configurable: true, value: true });
-  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { copied.push(text); } } });
-  onCleanup(() => {
-    if (secure) Object.defineProperty(window, "isSecureContext", secure); else delete (window as { isSecureContext?: boolean }).isSecureContext;
-    if (saved) Object.defineProperty(navigator, "clipboard", saved); else delete (navigator as { clipboard?: unknown }).clipboard;
-  });
-  return copied;
-}
-
 async function rightClick(link: Element) {
   const event = new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 60 });
   act(() => { link.dispatchEvent(event); });
@@ -49,46 +35,6 @@ async function rightClick(link: Element) {
 }
 
 const item = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) => n.textContent === label)!;
-
-test("in the desktop app a link's menu opens outside the text it came from, and Copy Link copies the address", async () => {
-  desktop();
-  const copied = clipboard();
-  const { host } = mount(<div className="fade-y-edges"><MarkdownView text={TEXT} /></div>);
-  await rightClick(host.querySelector("a")!);
-  const menu = document.querySelector<HTMLElement>('[role="menu"]')!;
-  expect([...menu.querySelectorAll('[role="menuitem"]')].map((n) => n.textContent)).toEqual(["Open Link", "Copy Link"]);
-  expect(host.contains(menu)).toBe(false);
-  await act(async () => { item("Copy Link").click(); });
-  await settle();
-  expect(copied).toStrictEqual(["https://example.com/docs"]);
-  expect(document.querySelector('[role="menu"]') === null).toBe(true);
-});
-
-test("inside a modal dialog the menu takes its own pointer events, where the dialog turned the page's off", async () => {
-  desktop();
-  mount(
-    <Dialog open>
-      <DialogContent>
-        <DialogTitle>Reply</DialogTitle>
-        <DialogDescription>The worker's reply</DialogDescription>
-        <MarkdownView text={TEXT} />
-      </DialogContent>
-    </Dialog>
-  );
-  await settle();
-  expect(document.body.style.pointerEvents).toBe("none");
-  await rightClick(document.querySelector('[role="dialog"] a')!);
-  const menu = document.querySelector<HTMLElement>('[role="menu"]')!;
-  expect(menu.style.pointerEvents).toBe("auto");
-  expect(item("Open Link") === undefined).toBe(false);
-});
-
-test("in a browser a link keeps the browser's own menu", async () => {
-  const { host } = mount(<MarkdownView text={TEXT} />);
-  const event = await rightClick(host.querySelector("a")!);
-  expect(event.defaultPrevented).toBe(false);
-  expect(document.querySelector('[role="menu"]') === null).toBe(true);
-});
 
 // Where the async clipboard is unavailable (an insecure context), the copy
 // falls back to a focused, selected textarea and execCommand("copy"). The

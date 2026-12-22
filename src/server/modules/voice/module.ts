@@ -1,5 +1,11 @@
 import { initializeVoiceSchema } from "./schema.js";
-import { mountVoiceCallRoutes, mountVoiceCheckRoute, mountVoiceRoute } from "./voice-routes.js";
+import {
+  mountVoiceCallRoutes,
+  mountVoiceCheckRoute,
+  mountVoicePreviewRoute,
+  mountVoiceRoute,
+  mountVoiceTestWsRoute
+} from "./voice-routes.js";
 import type { MandateModule } from "../module.js";
 
 export const voiceModule: MandateModule = {
@@ -12,5 +18,7 @@ export const voiceModule: MandateModule = {
     });
     if (deps.voiceCallStore) mountVoiceCallRoutes(app, deps.voiceCallStore);
     mountVoiceCheckRoute(app, { getConfig: () => deps.config });
+    mountVoicePreviewRoute(app, { getConfig: () => deps.config });
+    mountVoiceTestWsRoute(app, upgradeWebSocket, { getConfig: () => deps.config });
   }
 };

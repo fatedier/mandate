@@ -1,10 +1,14 @@
 import { expect, test } from "bun:test";
 import { act } from "react";
-import { TerminalHeader } from "@/routes/terminal/TerminalHeader";
+import { TerminalControls, TerminalHeader, type TerminalControlProps } from "@/routes/terminal/TerminalHeader";
 import { mount } from "../helpers/mount.js";
 
-function render(switcher?: { windowName: string; paneIndex: number | null; open: boolean; onToggle: () => void }, isMobile = true) {
-  return mount(<TerminalHeader isMobile={isMobile} titleText="Build cache notes" path="~/works/project-1" status="connected"
+function render(
+  switcher?: { windowName: string; paneIndex: number | null; open: boolean; onToggle: () => void },
+  isMobile = true,
+  status: TerminalControlProps["status"] = "connected"
+) {
+  return mount(<TerminalHeader isMobile={isMobile} titleText="Build cache notes" path="~/works/project-1" status={status}
     windowZoomed={false} display="auto" keysVisible={false}
     onDisplay={() => {}} onToggleKeysVisible={() => {}} onRefresh={() => {}} switcher={switcher} />).host;
 }
@@ -23,16 +27,33 @@ test("mobile with a switcher: the title is a button naming window / [n] pane, ex
   expect(toggled).toBe(1);
   expect(el.textContent).not.toContain("~/works/project-1");
   expect(el.querySelector('[aria-label="Terminal actions"]') === null).toBe(false);
-  // The status dot survives the switch to the button.
-  expect(el.querySelector('[aria-label="connected"]') === null).toBe(false);
+  // Connected state is silent visually but exposed on the header for probes.
+  expect(el.querySelector("header")?.getAttribute("data-terminal-status")).toBe("connected");
+  expect(el.querySelector('[aria-label="connected"]') === null).toBe(true);
 });
 
-test("mobile without a switcher, and desktop, keep today's header", () => {
-  const el = render(undefined, true);
-  expect(el.querySelector('[aria-label="Switch window or pane"]') === null).toBe(true);
-  expect(el.textContent).toContain("~/works/project-1");
-  const desk = render({ windowName: "main", paneIndex: 1, open: false, onToggle: () => {} }, false);
-  expect(desk.querySelector('[aria-label="Switch window or pane"]') === null).toBe(true);
-  // Desktop is byte-identical to before: the dot sits INSIDE the title div, beside the h2.
-  expect(desk.querySelector("h2")!.parentElement!.querySelector('[aria-label="connected"]') === null).toBe(false);
+test("connection status pill shows only for connecting, reconnecting, and error states", () => {
+  const switcher = { windowName: "main", paneIndex: 1, open: false, onToggle: () => {} };
+  for (const visible of ["connecting", "reconnecting", "error"] as const) {
+    const el = render(switcher, true, visible);
+    expect(el.querySelector("header")?.getAttribute("data-terminal-status")).toBe(visible);
+    expect(el.textContent).toContain(visible);
+  }
+  for (const silent of ["idle", "connected", "closed"] as const) {
+    const el = mount(
+      <TerminalControls
+        isMobile={false}
+        status={silent}
+        windowZoomed={false}
+        display="auto"
+        keysVisible={false}
+        onDisplay={() => {}}
+        onToggleKeysVisible={() => {}}
+        onRefresh={() => {}}
+      />
+    ).host;
+    expect(el.querySelector(`[data-terminal-status="${silent}"]`) === null).toBe(false);
+    expect(el.textContent).not.toContain(silent);
+    expect(el.querySelector('[aria-label="connected"]') === null).toBe(true);
+  }
 });

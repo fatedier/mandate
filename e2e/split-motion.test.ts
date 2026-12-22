@@ -50,10 +50,10 @@ async function open(reduced: boolean, viewport = { width: 1440, height: 900 }, p
   if (reduced) await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto(`${fixture.baseUrl}/threads/${THREAD_ID}`);
   await waitFor(chat(page));
-  // The fixture's thread opens with its panel: start from it shut, by the
-  // header's Panel toggle (Hide panel while the panel is open).
-  const hide = page.locator('[data-slot="panel-toggle"][aria-label="Hide panel"]');
-  await waitFor(page.locator('[data-slot="panel-toggle"]').first());
+  // The fixture's thread opens with its panel: start from it shut, via the
+  // panel's Hide panel button on wide desktop (or Panel toggle when narrow).
+  const hide = page.locator('[data-slot="panel-close"][aria-label="Hide panel"], [data-slot="panel-toggle"][aria-label="Hide panel"]').first();
+  await waitFor(page.locator('[data-slot="panel-close"], [data-slot="panel-toggle"]').first());
   if (await hide.count()) {
     await hide.click();
     await waitFor(panel(page), { state: "detached" });
@@ -91,7 +91,7 @@ test("the worker panel pushes in and out, and maximizing sweeps the divider to t
 
     // Hide: still there while it slides shut, then gone.
     const before = (await startedAnimations(page, "worker-panel")).length;
-    await page.locator('[data-slot="panel-toggle"][aria-label="Hide panel"]').click();
+    await panel(page).locator('[data-slot="panel-close"][aria-label="Hide panel"]').click();
     const shut = (await startedAnimations(page, "worker-panel")).slice(before);
     expect(shut.map((a) => a.frames.at(-1))).toEqual(["0px"]);
     await waitFor(panel(page), { state: "detached" });
@@ -109,7 +109,7 @@ test("asked for less motion, the worker panel opens, maximizes and closes at onc
     await panel(page).getByRole("button", { name: "Maximize panel" }).click();
     await waitFor(chat(page), { state: "hidden" });
     await page.keyboard.press("Escape");
-    await page.locator('[data-slot="panel-toggle"][aria-label="Hide panel"]').click();
+    await panel(page).locator('[data-slot="panel-close"][aria-label="Hide panel"]').click();
     await waitFor(panel(page), { state: "detached" });
     expect(await startedAnimations(page, "worker-panel")).toEqual([]);
     expect(errors).toEqual([]);

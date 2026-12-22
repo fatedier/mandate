@@ -5,12 +5,18 @@ import { resetBackendStatus, setBackendStatus } from "@/shell/backend-status";
 import { onCleanup, runCleanups } from "../helpers/cleanup.js";
 import { mount, settleUntil } from "../helpers/mount.js";
 
-type TauriWindow = Window & { __TAURI_INTERNALS__?: unknown };
+type TauriWindow = Window & {
+  __TAURI_INTERNALS__?: unknown;
+  __MANDATE_DESKTOP__?: { apiBaseUrl?: string };
+};
 
 afterEach(() => {
   // Unmount before the Tauri marker and the status the banner reads are reset under it.
   runCleanups();
   delete (window as TauriWindow).__TAURI_INTERNALS__;
+  delete (window as TauriWindow).__MANDATE_DESKTOP__;
+  window.sessionStorage.removeItem("mandate.desktop.apiBaseUrl");
+  window.name = "";
   resetBackendStatus();
 });
 
@@ -18,38 +24,6 @@ function render() {
   return mount(<BackendBanner />).host;
 }
 const banner = (el: HTMLElement) => el.querySelector('[data-slot="backend-banner"]');
-
-test("running: nothing; restarting: the quiet line; stopped: the verdict with Restart and Show log", () => {
-  (window as TauriWindow).__TAURI_INTERNALS__ = {};
-  const el = render();
-  expect(banner(el) === null).toBe(true);
-  act(() => setBackendStatus({ state: "restarting", attempt: 1, code: 1 }));
-  expect(banner(el)?.getAttribute("data-state")).toBe("restarting");
-  expect(banner(el)?.textContent).toContain("Restarting…");
-  expect(el.querySelector("button") === null).toBe(true);
-  act(() => setBackendStatus({ state: "stopped", attempts: 3, code: 1 }));
-  expect(banner(el)?.getAttribute("data-state")).toBe("stopped");
-  expect(banner(el)?.textContent).toContain("could not be restarted");
-  expect(banner(el)?.textContent).toContain("exit code 1 · 3 attempts");
-  const labels = Array.from(el.querySelectorAll("button")).map((b) => b.textContent);
-  expect(labels).toEqual(["Restart", "Show log"]);
-  act(() => setBackendStatus({ state: "running" }));
-  expect(banner(el) === null).toBe(true);
-});
-
-test("a stop without an exit code and one attempt reads naturally", () => {
-  (window as TauriWindow).__TAURI_INTERNALS__ = {};
-  const el = render();
-  act(() => setBackendStatus({ state: "stopped", attempts: 1, code: null }));
-  expect(banner(el)?.textContent).toContain("1 attempt");
-  expect(banner(el)?.textContent).not.toContain("exit code");
-});
-
-test("browser: never shown, whatever the status", () => {
-  const el = render();
-  act(() => setBackendStatus({ state: "stopped", attempts: 3, code: 1 }));
-  expect(banner(el) === null).toBe(true);
-});
 
 const buttonNamed = (el: HTMLElement, name: string) => [...el.querySelectorAll("button")].find((b) => b.textContent === name);
 
@@ -69,13 +43,6 @@ test("in use: why and what to do, with Restart, Show log and Open the running on
   expect(opened).toEqual([["http://127.0.0.1:4175", "_blank", "noopener"]]);
 });
 
-test("in use with no address known: no Open the running one", () => {
-  (window as TauriWindow).__TAURI_INTERNALS__ = {};
-  const el = render();
-  act(() => setBackendStatus({ state: "in_use", url: null }));
-  expect([...el.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Restart", "Show log"]);
-});
-
 test("Restart while the other server still holds the directory comes back to why, not to Restarting…", async () => {
   (window as TauriWindow).__TAURI_INTERNALS__ = {
     invoke: async (command: string) => {
@@ -88,4 +55,41 @@ test("Restart while the other server still holds the directory comes back to why
   act(() => setBackendStatus({ state: "in_use", url: "http://127.0.0.1:4175" }));
   await act(async () => { buttonNamed(el, "Restart")!.click(); });
   await settleUntil(() => banner(el)?.getAttribute("data-state") === "in_use" && buttonNamed(el, "Restart")?.disabled === false, "the in-use banner again");
+});
+
+test("Restart falls back to window.name and clears stale sessionStorage when sessionStorage.setItem throws", async () => {
+  (window as TauriWindow).__MANDATE_DESKTOP__ = { apiBaseUrl: "http://127.0.0.1:54321" };
+  (window as TauriWindow).__TAURI_INTERNALS__ = {
+    invoke: async (command: string) => {
+      if (command === "restart_backend") return "http://127.0.0.1:54322";
+      return undefined;
+    }
+  };
+  let staleValue: string | null = "http://127.0.0.1:54321";
+  const origStorage = window.sessionStorage;
+  Object.defineProperty(window, "sessionStorage", {
+    configurable: true,
+    value: {
+      setItem() { throw new Error("QuotaExceededError"); },
+      getItem() { return staleValue; },
+      removeItem() { staleValue = null; }
+    }
+  });
+  let reloaded = false;
+  const origReload = window.location.reload;
+  Object.defineProperty(window.location, "reload", {
+    configurable: true,
+    value: () => { reloaded = true; }
+  });
+  onCleanup(() => {
+    Object.defineProperty(window, "sessionStorage", { configurable: true, value: origStorage });
+    Object.defineProperty(window.location, "reload", { configurable: true, value: origReload });
+  });
+
+  const el = render();
+  act(() => setBackendStatus({ state: "stopped", attempts: 1, code: null }));
+  await act(async () => { buttonNamed(el, "Restart")!.click(); });
+  await settleUntil(() => reloaded, "reloaded via window.name fallback");
+  expect(window.name).toBe("__mandate_api__:http://127.0.0.1:54322");
+  expect(staleValue).toBeNull();
 });

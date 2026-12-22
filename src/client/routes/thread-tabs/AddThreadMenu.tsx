@@ -40,7 +40,7 @@ export function AddThreadMenu({ name }: { name: string }) {
           type="button"
           aria-label={label}
           title={label}
-          className="hit relative flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-chrome hover:bg-sel hover:text-foreground pointer-coarse:w-11"
+          className="hit relative flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-chrome hover:bg-sel hover:text-foreground pointer-coarse:size-8"
         >
           <Plus className="h-3.5 w-3.5" />
         </button>
@@ -55,7 +55,7 @@ export function AddThreadMenu({ name }: { name: string }) {
         <DropdownMenuItem data-slot="add-notes-tab" onSelect={() => useAgentPageUi.getState().openNotes()}>
           <StickyNote aria-hidden className="size-3.5 text-chrome" />
           <span className="min-w-0 flex-1 truncate">Notes</span>
-          <AttentionBadge count={unseenNotes} urgent={false} />
+          {unseenNotes > 0 && <span title="Unseen notes" className="inline-flex"><AttentionBadge count={unseenNotes} urgent={false} /></span>}
           {notesOpen && <Check role="img" aria-label="Open" className="size-3.5 text-faint" />}
         </DropdownMenuItem>
         <DropdownMenuItem data-slot="add-calendar-tab" onSelect={() => useAgentPageUi.getState().openCalendar()}>

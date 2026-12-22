@@ -28,7 +28,7 @@ test("a wake step to a custom provider names its thread in two headers; one to a
     llmForThread: () => ({
       model: proxied,
       candidates: [
-        { model: proxied, meta: { provider: "anthropic", providerType: "openai-compatible", providerName: "provider-1", model: "anthropic/claude-opus-5-5" } },
+        { model: proxied, meta: { provider: "anthropic", providerType: "custom", providerName: "provider-1", model: "anthropic/claude-opus-5-5" } },
         { model: direct, meta: { provider: "openai", providerType: "openai", providerName: "openai", model: "gpt-6.1-sol" } }
       ]
     }),

@@ -183,7 +183,7 @@ test("Personal agent's page from its first version to an answer", async () => {
     await waitFor(page.locator('[data-slot="agent-chat"]').getByText("Make your page.").first(), { timeout: 15_000 });
 
     // 2. The page subagent's first page, published at its end.
-    await waitFor(pane.getByText("· updated"), { timeout: 30_000 });
+    await waitFor(pane.getByText(/^Updated \d\d:\d\d$/), { timeout: 30_000 });
     const frame = page.frameLocator('[data-slot="agent-page"] [data-in-sight] iframe');
     await waitFor(frame.locator("#head").getByText("First page"), { timeout: 15_000 });
     // Drawn from the built-in data: the seeded thread.
@@ -396,6 +396,7 @@ test("Personal agent's page is kept while another page shows: the report's frame
     await frame.evaluate(() => { (window as unknown as { kept: string }).kept = "left here"; window.scrollTo(0, 1200); });
     await waitUntil(() => frame.evaluate(() => window.scrollY === 1200), { label: "the report scrolled down" });
 
+    await page.locator('[data-slot="nav-more-toggle"]').first().click();
     await page.locator('button[data-nav-to="/projects"]').first().click();
     await page.waitForURL(`${server.baseUrl}/projects`);
     // Hidden, and nothing of it in the header: the page shown has the header.

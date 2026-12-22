@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Infinity as InfinityIcon } from "lucide-react";
 import { useLocation, useNavigate } from "react-router";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -138,6 +139,7 @@ export function ArchiveThreadDialog({ threadIds, onDone }: { threadIds: readonly
   const count = workers.length + strangers.length;
   const one = ids.length === 1 ? ids[0]! : null;
   const onDuty = ids.some((id) => Boolean(threads.get(id)?.duty));
+  const longLivedCount = ids.filter((id) => Boolean(threads.get(id)?.longLived)).length;
   const workerRow = (worker: ThreadWorker) => {
     const check = checks.get(worker.workerId);
     const findings = findingsOf(worker.workerId);
@@ -181,12 +183,12 @@ export function ArchiveThreadDialog({ threadIds, onDone }: { threadIds: readonly
           </DialogTitle>
           {one !== null ? (
             <DialogDescription>
-              It moves to the Archived tab of Threads, where you can still read it.
+              Remains readable in Archived.
               {count > 0 && ` Its ${count === 1 ? "worker is" : `${count} workers are`} archived with it.`}
             </DialogDescription>
           ) : (
             <DialogDescription>
-              They move to the Archived tab of Threads, where you can still read them.
+              Remain readable in Archived.
               {count > 0 && ` Their ${count === 1 ? "worker is" : `${count} workers are`} archived with them.`}
             </DialogDescription>
           )}
@@ -194,6 +196,19 @@ export function ArchiveThreadDialog({ threadIds, onDone }: { threadIds: readonly
             <p data-slot="archive-duty" className="text-sm text-muted-foreground">
               {one !== null ? "Its schedules are paused and cannot be resumed." : "Schedules of the threads on duty are paused and cannot be resumed."}
             </p>
+          )}
+          {longLivedCount > 0 && (
+            <div
+              data-slot="archive-long-lived"
+              className="mt-1 flex items-start gap-2 rounded-md border border-amber/35 bg-amber/10 px-3 py-2 text-xs text-foreground"
+            >
+              <InfinityIcon aria-hidden className="mt-0.5 size-3.5 shrink-0 text-amber" />
+              <span>
+                {one !== null
+                  ? "Marked Long-lived."
+                  : `${longLivedCount} selected ${longLivedCount === 1 ? "thread is" : "threads are"} marked Long-lived.`}
+              </span>
+            </div>
           )}
         </DialogHeader>
 

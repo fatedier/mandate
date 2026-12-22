@@ -22,9 +22,21 @@ const agentParser = unified().use(remarkParse).use(remarkGfm).use(remarkCjkFrien
 
 type MdLeaf = MdNode & { value?: string; url?: string; identifier?: string };
 
+const RUNS_CACHE_MAX = 256;
+const RUNS_CACHE_MAX_LEN = 4096;
+const runsCache = new Map<string, readonly TextRun[]>();
+
 /** markdownToText's words, with its links kept as links: the same text,
  *  split where a link (or a canvas's path, bare or as code) begins and ends. */
 export function markdownToRuns(markdown: string): TextRun[] {
+  if (!markdown) return [];
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const cacheable = markdown.length <= RUNS_CACHE_MAX_LEN;
+  const cacheKey = cacheable ? `${origin}\0${markdown}` : "";
+  if (cacheable) {
+    const hit = runsCache.get(cacheKey);
+    if (hit !== undefined) return hit as TextRun[];
+  }
   const tree = agentParser.runSync(agentParser.parse(markdown)) as MdLeaf;
   // A link written by reference (`[words][p]`) points where its definition says.
   const definitions = new Map<string, string>();
@@ -84,7 +96,15 @@ export function markdownToRuns(markdown: string): TextRun[] {
     for (const child of node.children ?? []) read(child);
   };
   read(tree);
-  return blocks.flatMap((runs, index) => (index === 0 ? runs : [{ text: "\n" }, ...runs]));
+  const result = blocks.flatMap((runs, index) => (index === 0 ? runs : [{ text: "\n" }, ...runs]));
+  if (cacheable) {
+    if (runsCache.size >= RUNS_CACHE_MAX) {
+      const oldest = runsCache.keys().next().value;
+      if (oldest !== undefined) runsCache.delete(oldest);
+    }
+    runsCache.set(cacheKey, result);
+  }
+  return result;
 }
 
 /** The runs with the block's leading and trailing blanks gone, as

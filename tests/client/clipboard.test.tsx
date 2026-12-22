@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, test } from "bun:test";
 import { act } from "react";
-import { copyTextToClipboard } from "@/lib/clipboard";
+import { canReadClipboardText, copyTextToClipboard, readTextFromClipboard } from "@/lib/clipboard";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { runCleanups } from "../helpers/cleanup.js";
 import { mountAsync, settle } from "../helpers/mount.js";
@@ -105,5 +105,48 @@ describe("copyTextToClipboard", () => {
       expect(document.getElementsByTagName("textarea").length).toBe(0);
       expect(document.activeElement === copy).toBe(true);
     });
+  });
+});
+
+describe("readTextFromClipboard", () => {
+  it("reports availability only in secure contexts with clipboard.readText", async () => {
+    await withPatched(window, "isSecureContext", true, () =>
+      withPatched(navigator, "clipboard", { readText: async () => "ok" }, async () => {
+        expect(canReadClipboardText()).toBe(true);
+      })
+    );
+    await withPatched(window, "isSecureContext", false, () =>
+      withPatched(navigator, "clipboard", { readText: async () => "ok" }, async () => {
+        expect(canReadClipboardText()).toBe(false);
+      })
+    );
+    await withPatched(window, "isSecureContext", true, () =>
+      withPatched(navigator, "clipboard", {}, async () => {
+        expect(canReadClipboardText()).toBe(false);
+      })
+    );
+  });
+
+  it("returns ok, empty, denied, and unsupported results", async () => {
+    await withPatched(window, "isSecureContext", true, () =>
+      withPatched(navigator, "clipboard", { readText: async () => "git status" }, async () => {
+        expect(await readTextFromClipboard()).toEqual({ status: "ok", text: "git status" });
+      })
+    );
+    await withPatched(window, "isSecureContext", true, () =>
+      withPatched(navigator, "clipboard", { readText: async () => "" }, async () => {
+        expect(await readTextFromClipboard()).toEqual({ status: "empty" });
+      })
+    );
+    await withPatched(window, "isSecureContext", true, () =>
+      withPatched(navigator, "clipboard", { readText: async () => { throw new Error("NotAllowedError"); } }, async () => {
+        expect(await readTextFromClipboard()).toEqual({ status: "denied" });
+      })
+    );
+    await withPatched(window, "isSecureContext", false, () =>
+      withPatched(navigator, "clipboard", { readText: async () => "blocked" }, async () => {
+        expect(await readTextFromClipboard()).toEqual({ status: "unsupported" });
+      })
+    );
   });
 });

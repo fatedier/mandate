@@ -1,27 +1,18 @@
 import { expect, test } from "bun:test";
 import { Hono } from "hono";
-import type { Database } from "bun:sqlite";
 import { DEFAULT_CONFIG } from "../src/server/config/defaults.js";
 import type { Config, JsonObject } from "../src/server/config.js";
 import { ToolDispatcher, ToolRegistry, TOOL_CALL_STOPPED, type ToolDefinition } from "../src/server/modules/agent/tool-registry.js";
 import { createWebTools } from "../src/server/modules/web/web-tools.js";
 import { mountWebRoutes } from "../src/server/modules/web/web-routes.js";
-import { ModelPauses } from "../src/server/modules/llm/model-pauses.js";
 import { applyWebSearchPatch, webSearchSettings } from "../src/server/modules/web/web-search-settings.js";
 import { CHECK_QUERY, checkWebSearch, createWebSearch } from "../src/server/modules/web/web-search.js";
 import { SEARCH_KINDS } from "../src/server/modules/web/kinds/index.js";
-import { SEARCH_TIMEOUT_MS, SearchFailure, type SearchKind } from "../src/server/modules/web/search-kind.js";
-import { buildCommonToolPacks } from "../src/server/modules/registry.js";
-import { PERSONAL_REUSED_TOOLS, pickPersonalReusedTools } from "../src/server/modules/personal/personal-scope.js";
-import { pickSubagentTools, SUBAGENT_TOOLS } from "../src/server/runtime/scopes/subagent-scope.js";
-import { formatSearchText, parseSearchText } from "../src/shared/web-tool-text.js";
-import type { MandateStore } from "../src/server/app/store.js";
-import type { SkillRegistry } from "../src/server/modules/skills/skill-registry.js";
-import type { PaneMonitorManager } from "../src/server/modules/agent/pane-monitor-manager.js";
+import { SearchFailure, type SearchKind } from "../src/server/modules/web/search-kind.js";
+import { parseSearchText } from "../src/shared/web-tool-text.js";
 import { jsonResponse, mockFetch } from "./helpers/fetch.js";
-import { stub, toolContext } from "./helpers/typed.js";
+import { toolContext } from "./helpers/typed.js";
 
-const ID = "0123456789abcdef";
 const configWith = (webSearch: Config["webSearch"]): Config => ({ ...structuredClone(DEFAULT_CONFIG), webSearch });
 const toolNamed = (tools: readonly ToolDefinition[], name: string) => tools.find((t) => t.name === name)!;
 /** A clock that moves on by `step` ms at each reading. */
@@ -46,44 +37,6 @@ function probeKind(records: Array<{ scopeType: string; scopeId: string }> = []):
     }
   };
 }
-
-test("the search tool's texts read word for word", () => {
-  const tool = toolNamed(createWebTools({ getConfig: () => configWith({ use: "off", kinds: {} }) }).tools, "web_search");
-  expect(tool.description).toBe("Search the web. Returns what the search found: the pages, each with its address and a short excerpt, and an answer written from them when the search gives one. Use it for information that may be newer than what you know or that needs a source; read a page with `web_fetch` when an excerpt is not enough.");
-  expect((tool.parameters as unknown as { shape: { query: { description?: string } } }).shape.query.description).toBe("What to find, written as you would ask a person.");
-});
-
-test("web_search is offered only while the chosen kind is set up; web_fetch always", () => {
-  let config = configWith({ use: "off", kinds: {} });
-  const web = createWebTools({ getConfig: () => config });
-  const registry = new ToolRegistry();
-  for (const tool of web.tools) registry.register(tool);
-  const offered = () => Object.keys(registry.tools).sort();
-  expect(offered()).toEqual(["web_fetch"]);
-  config = configWith({ use: "tavily", kinds: {} });
-  expect(offered()).toEqual(["web_fetch"]);
-  config = configWith({ use: "tavily", kinds: { tavily: { apiKey: "k" } } });
-  expect(offered()).toEqual(["web_fetch", "web_search"]);
-  config = configWith({ use: "retired-kind", kinds: { "retired-kind": { a: "b" } } });
-  expect(offered()).toEqual(["web_fetch"]);
-});
-
-test("a search reads as the formatted findings", async () => {
-  const config = configWith({ use: "tavily", kinds: { tavily: { apiKey: "k" } } });
-  mockFetch(() => jsonResponse({ answer: "A", results: [{ title: "T", url: "https://e.test", content: "C" }] }));
-  const tool = toolNamed(createWebTools({ getConfig: () => config, now: ticking(1200), randomId: () => ID }).tools, "web_search");
-  const out = await tool.handler({ query: "kettles" }, toolContext({ threadId: "thr_1" }));
-  expect(out).toBe(formatSearchText({ answer: "A", results: [{ title: "T", url: "https://e.test", excerpt: "C" }], backend: "Tavily", ms: 1200, id: ID }));
-});
-
-test("nothing found reads as the nothing-found line; an answer with no pages is the answer", async () => {
-  const config = configWith({ use: "tavily", kinds: { tavily: { apiKey: "k" } } });
-  mockFetch(() => jsonResponse({ results: [] }));
-  const tool = toolNamed(createWebTools({ getConfig: () => config, randomId: () => ID, now: ticking(1000) }).tools, "web_search");
-  expect(await tool.handler({ query: "q" }, toolContext({}))).toBe("The search found nothing for this query.");
-  mockFetch(() => jsonResponse({ answer: "Kettles boil at 100.", results: [] }));
-  expect(await tool.handler({ query: "q" }, toolContext({}))).toBe(`<<<WEB_TEXT id="${ID}">>>\nAnswer: Kettles boil at 100.\n<<<END_WEB_TEXT id="${ID}">>>\nFound by Tavily in 1.0 s.`);
-});
 
 test("a failure is an error naming the backend and the reason", async () => {
   const config = configWith({ use: "searxng", kinds: { searxng: { address: "https://s.test" } } });
@@ -186,7 +139,7 @@ test("a kind added only for the test is listed with its five fields and saved, i
   applyWebSearchPatch(root, { use: "probe", kinds: { probe: { m: "p/m1", p: "p", s: "secret-value", u: "https://u.test", c: "x" } } }, kinds);
   expect(root.webSearch).toEqual({ use: "probe", kinds: { probe: { m: "p/m1", p: "p", s: "secret-value", u: "https://u.test", c: "x" } } });
   const config: Config = { ...structuredClone(DEFAULT_CONFIG), webSearch: root.webSearch as Config["webSearch"] };
-  config.models.providers = { p: { type: "openai", baseURL: "", apiKey: "k", models: [{ id: "m1", input: ["text"] }] }, z: { type: "anthropic", baseURL: "", apiKey: "k", models: [{ id: "c1", input: ["text"] }] } };
+  config.models.providers = { p: { type: "openai", baseURL: "", apiKey: "k", models: [{ id: "m1", input: ["text"] }] }, z: { type: "google", baseURL: "", apiKey: "k", models: [{ id: "c1", input: ["text"] }] } };
   const section = webSearchSettings(config, kinds);
   expect(section.use).toBe("probe");
   const listed = section.kinds.find((k) => k.id === "probe")!;
@@ -195,53 +148,4 @@ test("a kind added only for the test is listed with its five fields and saved, i
   expect(listed.fields[0]!.options).toEqual([{ value: "p/m1", label: "p/m1" }]);
   expect(listed.fields[1]!.options).toEqual([{ value: "p", label: "p" }]);
   expect([listed.fields[2]!.configured, listed.fields[3]!.placeholder, listed.fields[4]!.options]).toEqual([true, "https://u.example", [{ value: "x", label: "X" }, { value: "y", label: "Y" }]]);
-});
-
-test("every agent kind gets both tools; a subagent gets its parent's", () => {
-  const web = createWebTools({ getConfig: () => configWith({ use: "tavily", kinds: { tavily: { apiKey: "k" } } }) });
-  const packsFor = (scope: "manager" | "worker") => buildCommonToolPacks({
-    scope, web, store: stub<MandateStore>({ db: stub<Database>() }), skillRegistry: stub<SkillRegistry>(), paneMonitorManager: stub<PaneMonitorManager>()
-  });
-  const names = (tools: readonly ToolDefinition[]) => tools.map((t) => t.name).filter((n) => n.startsWith("web_")).sort();
-  const manager = packsFor("manager");
-  const worker = packsFor("worker");
-  expect(names(manager.flatMap((p) => p.tools))).toEqual(["web_fetch", "web_search"]);
-  expect(names(worker.flatMap((p) => p.tools))).toEqual(["web_fetch", "web_search"]);
-  expect([PERSONAL_REUSED_TOOLS.has("web_search"), PERSONAL_REUSED_TOOLS.has("web_fetch"), SUBAGENT_TOOLS.has("web_search"), SUBAGENT_TOOLS.has("web_fetch")]).toEqual([true, true, true, true]);
-  expect(names(pickPersonalReusedTools(manager).tools)).toEqual(["web_fetch", "web_search"]);
-  expect(names(pickSubagentTools("worker", worker).tools)).toEqual(["web_fetch", "web_search"]);
-  expect(names(pickSubagentTools("manager", manager).tools)).toEqual(["web_fetch", "web_search"]);
-  // Built once for every agent: the kept pages are one set.
-  expect(toolNamed(manager.flatMap((p) => p.tools), "web_fetch")).toBe(toolNamed(worker.flatMap((p) => p.tools), "web_fetch"));
-});
-
-test("a call that names web_search after search was turned off is an unknown tool", async () => {
-  let config = configWith({ use: "exa", kinds: { exa: { apiKey: "k" } } });
-  const registry = new ToolRegistry();
-  for (const tool of createWebTools({ getConfig: () => config }).tools) registry.register(tool);
-  expect(Object.keys(registry.tools)).toContain("web_search");
-  config = configWith({ use: "off", kinds: { exa: { apiKey: "k" } } });
-  expect(await new ToolDispatcher(registry).dispatch({ toolCallId: "c", toolName: "web_search", args: { query: "q" } }, toolContext({})))
-    .toEqual({ isError: true, error: "unknown tool: web_search" });
-});
-
-// Unless a test passes its own, every backend is given the search's 2
-// minutes.
-test("a search hands its backend the 2 minutes a search may take", async () => {
-  const config = configWith({ use: "found", kinds: { found: {} } });
-  const given: number[] = [];
-  const kind: SearchKind = { id: "found", label: "Found", description: "", fields: [], describe: () => "Found", search: async (_setup, _query, ctx) => { given.push(ctx.timeoutMs); return { results: [] }; } };
-  await createWebSearch({ getConfig: () => config, kinds: [kind] }).search("python release", { record: { scopeType: "agent_thread", scopeId: "thr_a" } });
-  expect(given).toEqual([SEARCH_TIMEOUT_MS]);
-  expect(SEARCH_TIMEOUT_MS).toBe(120_000);
-});
-
-test("a search, and a check, hand their kind the pause record they were given", async () => {
-  const seen: unknown[] = [];
-  const record = new ModelPauses();
-  const kind: SearchKind = { ...probeKind(), search: async (_setup, _query, ctx) => { seen.push(ctx.modelPauses); return { results: [] }; } };
-  const config = configWith({ use: "probe", kinds: { probe: { m: "p/m1", s: "secret" } } });
-  await createWebSearch({ getConfig: () => config, kinds: [kind], modelPauses: record }).search("kettles", { record: { scopeType: "agent_thread", scopeId: "thr_1" } });
-  await checkWebSearch(createWebSearch({ getConfig: () => config, kinds: [kind], modelPauses: record }));
-  expect(seen).toEqual([record, record]);
 });

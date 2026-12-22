@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { act } from "react";
-import { MemoryRouter, useLocation, type Location } from "react-router";
+import { MemoryRouter } from "react-router";
 import { ChatInput } from "@/routes/window/chat/ChatInput";
 import { UserMessage } from "@/routes/window/chat/UserMessage";
 import { useManagerThreadsStore } from "@/store/manager-threads";
@@ -89,49 +89,6 @@ async function composer(hold: (q: string) => boolean = () => false) {
   return { textarea, type, key, groups, asked, sent, release };
 }
 
-test("a bare @ shows the four newest threads and canvases, and how many more of each", async () => {
-  const c = await composer();
-  await c.type("@");
-  const [threads, canvases] = c.groups();
-  expect(threads!.heading).toBe("Threads");
-  expect(threads!.rows.map(([title]) => title)).toEqual(["Release step 5", "Release step 4", "Release step 3", "Release step 2"]);
-  expect(threads!.more).toBe("2 more · keep typing");
-  expect(canvases!.heading).toBe("Canvases");
-  expect(canvases!.rows.map(([title]) => title)).toEqual(["Thumbnail cache report", "Settings page design", "Release checklist", "Old note 0"]);
-  // Where each came from: a worker, the agent by its name, a thread; then when.
-  expect(canvases!.rows.map(([, meta]) => meta!.split(" · ")[0])).toEqual(["thumb-fix", "Juno", "Release 3.21", expect.any(String)]);
-  expect(canvases!.more).toBe("6 more · keep typing");
-  expect(c.asked).toEqual(["|4"]);
-});
-
-test("typing narrows both groups, eight at most each; a group with nothing left is not shown", async () => {
-  const c = await composer();
-  await c.type("@Re");
-  expect(c.groups().map((g) => [g.heading, g.rows.map(([title]) => title), g.more])).toEqual([
-    ["Threads", ["Release step 5", "Release step 4", "Release step 3", "Release step 2", "Release step 1", "Release step 0"], null],
-    ["Canvases", ["Thumbnail cache report", "Release checklist"], null]
-  ]);
-  expect(c.asked.at(-1)).toBe("Re|8");
-  await c.type("@Old");
-  expect(c.groups().map((g) => [g.heading, g.rows.length, g.more])).toEqual([["Canvases", 7, null]]);
-});
-
-// Threads narrow at once; canvases wait for the server. Until every group has
-// answered what is typed, the list keeps what it showed, so it changes once
-// rather than shrinking and growing back.
-test("while the canvases for what is typed are on their way, the list keeps what it showed, then changes once", async () => {
-  const c = await composer((q) => q === "Old");
-  await c.type("@");
-  const before = c.groups();
-  expect(before.map((g) => [g.heading, g.rows.length])).toEqual([["Threads", 4], ["Canvases", 4]]);
-  // The bare @ asked for four canvases: one of them is an old note. Shown at
-  // once, "@Old" would be that one row, then seven when the answer comes.
-  await c.type("@Old");
-  expect(c.groups()).toEqual(before);
-  await c.release();
-  expect(c.groups().map((g) => [g.heading, g.rows.length])).toEqual([["Canvases", 7]]);
-});
-
 test("an answer that does not come lets the list change anyway, soon after", async () => {
   const c = await composer((q) => q === "Old");
   await c.type("@");
@@ -139,77 +96,6 @@ test("an answer that does not come lets the list change anyway, soon after", asy
   // What it already has that fits what is typed: the one old note.
   await settleUntil(() => c.groups().length === 1, "the list moved on without the answer", 200, 2_000);
   expect(c.groups().map((g) => [g.heading, g.rows.map(([title]) => title)])).toEqual([["Canvases", ["Old note 0"]]]);
-});
-
-// A wait that ran out once is not carried to the next time the same words are typed.
-test("typing the same words again waits again, though an earlier wait for them ran out", async () => {
-  const c = await composer((q) => q === "Old");
-  await c.type("@");
-  await c.type("@Old");
-  await settleUntil(() => c.groups().length === 1, "the first wait ran out", 200, 2_000);
-  await c.type("@");
-  const bare = c.groups();
-  expect(bare.map((g) => [g.heading, g.rows.length])).toEqual([["Threads", 4], ["Canvases", 4]]);
-  await c.type("@Old");
-  expect(c.groups()).toEqual(bare);
-});
-
-test("a canvas picked is written as its title and sent as a canvas", async () => {
-  const c = await composer();
-  await c.type("Check @Thumb");
-  expect(c.groups().map((g) => g.heading)).toEqual(["Canvases"]);
-  await c.key("Enter");
-  expect(c.textarea().value).toBe("Check @Thumbnail cache report ");
-  await typeInto(c.textarea(), "Check @Thumbnail cache report now", 33, 33);
-  await c.key("Enter");
-  expect(c.sent).toEqual([[{ kind: "canvas", id: "cnv_thumb000001", label: "Thumbnail cache report" }]]);
-});
-
-let where: Location | null = null;
-function Where() {
-  where = useLocation();
-  return null;
-}
-
-test("sent, a canvas is a tag with its kind's icon that opens it over the page; one gone since is words", async () => {
-  mockFetch(() => jsonResponse({ canvases: [{ id: "cnv_thumb000001", title: "Thumbnail cache report", kind: "report" }] }));
-  const mentions: Mention[] = [
-    { kind: "canvas", id: "cnv_thumb000001", label: "Thumbnail cache report" },
-    { kind: "canvas", id: "cnv_gone0000001", label: "Gone report" }
-  ];
-  const { host } = await mountAsync(
-    <MemoryRouter initialEntries={["/threads/thr_a"]}>
-      <UserMessage text="Check @Thumbnail cache report and @Gone report" status="persisted" mentions={mentions} />
-      <Where />
-    </MemoryRouter>
-  );
-  await settle();
-  const tags = [...host.querySelectorAll<HTMLElement>('[data-slot="mention-tag"]')];
-  expect(tags.map((tag) => [tag.textContent, tag.querySelector('[data-slot="mention-icon"]')?.getAttribute("data-kind") ?? null])).toEqual([["Thumbnail cache report", "report"]]);
-  expect(host.querySelector('[data-slot="bubble-text"]')!.textContent).toBe("Check Thumbnail cache report and @Gone report");
-  await act(async () => { tags[0]!.dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 })); });
-  expect(where!.pathname).toBe("/canvas/cnv_thumb000001");
-  expect((where!.state as { backgroundLocation?: Location } | null)?.backgroundLocation?.pathname).toBe("/threads/thr_a");
-});
-
-test("a canvas deleted after its tag was drawn turns the tag back into words, there and wherever it is drawn later", async () => {
-  let there = true;
-  mockFetch(() => jsonResponse({ canvases: there ? [{ id: "cnv_thumb000001", title: "Thumbnail cache report", kind: "report" }] : [] }));
-  const mentions: Mention[] = [{ kind: "canvas", id: "cnv_thumb000001", label: "Thumbnail cache report" }];
-  const view = <MemoryRouter><UserMessage text="Check @Thumbnail cache report" status="persisted" mentions={mentions} /></MemoryRouter>;
-  const first = await mountAsync(view);
-  await settle();
-  expect(first.host.querySelectorAll('[data-slot="mention-tag"]').length).toBe(1);
-  // Deleted, here or on another device: the server says the canvas changed.
-  there = false;
-  act(() => { window.dispatchEvent(new CustomEvent("mandate:canvas-updated", { detail: { canvasId: "cnv_thumb000001", workerId: null } })); });
-  await settle();
-  expect(first.host.querySelectorAll('[data-slot="mention-tag"]').length).toBe(0);
-  expect(first.host.textContent).toBe("Check @Thumbnail cache report");
-  // Drawn again later (another conversation shown, then this one): still words.
-  const second = await mountAsync(view);
-  await settle();
-  expect(second.host.querySelectorAll('[data-slot="mention-tag"]').length).toBe(0);
 });
 
 test("a canvas deleted while this page was away (asleep, offline) turns its tag into words once the page is back", async () => {

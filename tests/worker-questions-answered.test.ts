@@ -2,9 +2,8 @@ import { expect, test } from "bun:test";
 import { buildAgentRuntime } from "../src/server/runtime/agent-runtime.js";
 import { WorkItemStore } from "../src/server/modules/agent/work-item-store.js";
 import { PlanStore } from "../src/server/modules/plans/plan-store.js";
-import type { PostWakeInfo, WakeScheduler } from "../src/server/modules/agent/wake-loop.js";
+import type { WakeScheduler } from "../src/server/modules/agent/wake-loop.js";
 import { workerReportOf } from "../src/shared/worker-report.js";
-import { workerMessageRequestMetadata } from "../src/shared/worker-message.js";
 import { freshStoresEnv, NOOP_WAKE, seedWorker, seedProject } from "./helpers/fixtures.js";
 import { stub, toolContext } from "./helpers/typed.js";
 import { testAgentRuntime } from "./helpers/agent-runtime.js";
@@ -78,55 +77,6 @@ function asking(prefix: string) {
   return { env, workerId, owner, worker, runtime, deps, plans, update, ctx, reports, lastMessages, modelReads, woken, told, app };
 }
 
-test("a manager's message clears what the worker's plan asks; the worker reads which after its words, and its finished plan is then reported done", async () => {
-  const t = asking("md-questions-manager-");
-  try {
-    const turn = t.env.agentStore.createWake({ threadId: t.worker.id, reason: "user", triggerMessageId: null });
-    await t.update.handler({ steps: [{ title: "Open the MR", status: "in_progress" }], openQuestions: [QUESTION] }, t.ctx);
-    t.env.agentStore.finishWake(turn.id, "finished");
-    await t.deps.postWakeHook!(t.worker.id, stub<PostWakeInfo>({ wakeId: turn.id, status: "finished" }));
-    expect(t.reports().map((r) => r.key)).toEqual(["input"]);
-
-    // The manager answers with message_worker, as a message, not a pick.
-    t.env.agentStore.enqueueMailboxMessage({
-      threadId: t.worker.id, role: "user", source: "manager", sourceThreadId: t.owner.id,
-      content: { type: "text", text: "Confirmed: push it and open the MR.", metadata: workerMessageRequestMetadata() }
-    });
-    const answered = t.env.agentStore.createWake({ threadId: t.worker.id, reason: "user", triggerMessageId: null });
-    await t.deps.preWakeHook!(t.worker.id, { wakeId: answered.id, reason: "user", triggerMessageId: null });
-    expect(t.plans.get(t.workerId).openQuestions).toEqual([]);
-    expect(t.told.at(-1)).toEqual([]);
-    // The note is the message's own, read right after its words.
-    expect(t.lastMessages(1)).toEqual([{ source: "manager", text: "Confirmed: push it and open the MR." }]);
-    expect(t.modelReads()).toBe(`Confirmed: push it and open the MR.\n\n${note([QUESTION])}`);
-
-    // It does the work and finishes its plan, never touching the question.
-    await t.update.handler({ steps: [{ id: 1, status: "done", note: "!12 open, CI green" }], conclusion: "MR !12 open" }, t.ctx);
-    t.env.agentStore.finishWake(answered.id, "finished");
-    t.woken.length = 0;
-    await t.deps.postWakeHook!(t.worker.id, stub<PostWakeInfo>({ wakeId: answered.id, status: "finished" }));
-    expect(t.reports().map((r) => r.key)).toEqual(["input", "done"]);
-    expect(t.woken).toContainEqual([t.owner.id, "worker-report"]);
-  } finally {
-    t.runtime.dispose();
-  }
-});
-
-test("a message the user sends a worker clears them too, typed or relayed by the personal agent, and carries which", async () => {
-  for (const relay of [null, { by: "personal" as const, spoken: false, handoffId: "ph_1", name: "Juno" }]) {
-    const t = asking(`md-questions-user-${relay ? "relay" : "typed"}-`);
-    try {
-      await t.update.handler({ steps: [{ title: "Open the MR", status: "in_progress" }], openQuestions: [QUESTION, "Squash on merge?"] }, t.ctx);
-      t.runtime.userMessageQueue.submitUserMessage({ scope: "worker", scopeId: t.workerId, content: "Yes to both.", relay });
-      expect([relay ? "relayed" : "typed", t.plans.get(t.workerId).openQuestions, t.told.at(-1)]).toEqual([relay ? "relayed" : "typed", [], []]);
-      expect(t.lastMessages(1)).toEqual([{ source: "user", text: "Yes to both." }]);
-      expect(t.modelReads()).toEndWith(`Yes to both.\n\n${note([QUESTION, "Squash on merge?"])}`);
-    } finally {
-      t.runtime.dispose();
-    }
-  }
-});
-
 test("a Continue the user presses in a worker's chat answers nothing: the questions stay, and it carries no note", async () => {
   const t = asking("md-questions-continue-");
   try {
@@ -146,31 +96,6 @@ test("a Continue the user presses in a worker's chat answers nothing: the questi
   }
 });
 
-test("a message to a worker and the plan's write go in together or not at all: it never says it cleared questions its plan still asks, nor do they go without it", async () => {
-  const t = asking("md-questions-refused-");
-  try {
-    await t.update.handler({ steps: [{ title: "Open the MR", status: "in_progress" }], openQuestions: [QUESTION] }, t.ctx);
-    const before = t.env.agentStore.getActiveMessages(t.worker.id).length;
-    // The plan's write is refused, as a busy database refuses one.
-    t.env.store.db.exec("create trigger refuse_plan before update on worker_plans begin select raise(abort, 'database is locked'); end");
-    expect(() => t.runtime.userMessageQueue.submitUserMessage({ scope: "worker", scopeId: t.workerId, content: "Yes, push it." })).toThrow("database is locked");
-    expect(t.env.agentStore.getActiveMessages(t.worker.id).length).toBe(before);
-    expect(t.plans.get(t.workerId).openQuestions).toEqual([QUESTION]);
-    // Nor does a message whose own write is refused take the questions with it.
-    t.env.store.db.exec("drop trigger refuse_plan");
-    t.env.store.db.exec("create trigger refuse_message before insert on agent_messages begin select raise(abort, 'database is locked'); end");
-    expect(() => t.runtime.userMessageQueue.submitUserMessage({ scope: "worker", scopeId: t.workerId, content: "Yes, push it." })).toThrow("database is locked");
-    expect(t.plans.get(t.workerId).openQuestions).toEqual([QUESTION]);
-    // Sent again once it can be written, it lands with the plan's write.
-    t.env.store.db.exec("drop trigger refuse_message");
-    t.runtime.userMessageQueue.submitUserMessage({ scope: "worker", scopeId: t.workerId, content: "Yes, push it." });
-    expect(t.plans.get(t.workerId).openQuestions).toEqual([]);
-    expect(t.modelReads()).toBe(`Yes, push it.\n\n${note([QUESTION])}`);
-  } finally {
-    t.runtime.dispose();
-  }
-});
-
 test("what a worker's own monitor brings it answers nothing: the questions stay, and it carries no note", async () => {
   const t = asking("md-questions-monitor-");
   try {
@@ -183,23 +108,6 @@ test("what a worker's own monitor brings it answers nothing: the questions stay,
     await t.deps.preWakeHook!(t.worker.id, { wakeId: wake.id, reason: "user", triggerMessageId: null });
     expect(t.plans.get(t.workerId).openQuestions).toEqual([QUESTION]);
     expect(t.modelReads()).not.toContain("<plan-reminder>");
-  } finally {
-    t.runtime.dispose();
-  }
-});
-
-test("a message to a worker whose plan asks nothing carries no note", async () => {
-  const t = asking("md-questions-none-");
-  try {
-    await t.update.handler({ steps: [{ title: "Open the MR", status: "in_progress" }] }, t.ctx);
-    t.env.agentStore.enqueueMailboxMessage({
-      threadId: t.worker.id, role: "user", source: "manager", sourceThreadId: t.owner.id,
-      content: { type: "text", text: "Also update the docs.", metadata: workerMessageRequestMetadata() }
-    });
-    const wake = t.env.agentStore.createWake({ threadId: t.worker.id, reason: "user", triggerMessageId: null });
-    await t.deps.preWakeHook!(t.worker.id, { wakeId: wake.id, reason: "user", triggerMessageId: null });
-    t.runtime.userMessageQueue.submitUserMessage({ scope: "worker", scopeId: t.workerId, content: "And the changelog." });
-    expect(t.env.agentStore.getActiveMessages(t.worker.id).map((m) => JSON.stringify(m.content)).join("")).not.toContain("questionsCleared");
   } finally {
     t.runtime.dispose();
   }

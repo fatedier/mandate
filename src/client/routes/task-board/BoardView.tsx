@@ -1,5 +1,5 @@
-import { useRef, useState, type DragEvent, type PointerEvent } from "react";
-import { ChevronDown, ChevronLeft, ChevronRight, MoreHorizontal } from "lucide-react";
+import { useCallback, useMemo, useRef, useState, type DragEvent, type PointerEvent } from "react";
+import { ChevronDown, ChevronLeft, ChevronRight, MoreHorizontal, Trash2 } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobile } from "@/hooks/useIsMobile";
@@ -48,10 +48,25 @@ export function BoardView({ tasks, showCancelled, selected, agentName, now, onOp
   onMove: (id: string, status: TaskStatus) => void;
   onDeleteAllDone: () => void;
 }) {
-  const statuses = showCancelled ? [...BOARD_STATUSES, "cancelled" as const] : BOARD_STATUSES;
+  const statuses = useMemo(
+    () => (showCancelled ? [...BOARD_STATUSES, "cancelled" as const] : BOARD_STATUSES),
+    [showCancelled]
+  );
+  const itemsByStatus = useMemo(() => {
+    const map = new Map<TaskStatus, TaskDto[]>();
+    for (const status of statuses) {
+      map.set(status, tasks.filter((t) => t.status === status).sort(columnOrder(status)));
+    }
+    return map;
+  }, [tasks, statuses]);
   // The card being dragged: a browser's dataTransfer holds it too, but not
   // every drag carries one this page can read.
   const dragged = useRef<string | null>(null);
+  const handleCardDragStart = useCallback((event: DragEvent<HTMLDivElement>, taskId: string) => {
+    dragged.current = taskId;
+    event.dataTransfer?.setData(DRAG_TYPE, taskId);
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+  }, []);
   const [over, setOver] = useState<TaskStatus | null>(null);
   const drop = (status: TaskStatus) => (event: DragEvent<HTMLElement>) => {
     event.preventDefault();
@@ -134,13 +149,13 @@ export function BoardView({ tasks, showCancelled, selected, agentName, now, onOp
     onDragLeave: () => setOver((current) => (current === status ? null : current)),
     onDrop: drop(status)
   });
-  const count = (status: TaskStatus) => tasks.filter((t) => t.status === status).length;
+  const count = (status: TaskStatus) => itemsByStatus.get(status)?.length ?? 0;
 
   return (
     <div ref={frameRef} data-slot="task-board-frame" className="flex min-h-0 min-w-0 flex-1 flex-col">
       {shelved.length > 0 && (
         // The statuses folded away, in their order: each its heading, and a press opens it.
-        <div data-slot="task-board-folded" className="flex shrink-0 flex-wrap gap-1.5 pt-1 pb-2" style={{ paddingInline: inset }}>
+        <div data-slot="task-board-folded" className="flex shrink-0 flex-wrap gap-1.5 pt-3 pb-1" style={{ paddingInline: inset }}>
           {shelved.map((status) => (
             <section
               key={status}
@@ -155,7 +170,7 @@ export function BoardView({ tasks, showCancelled, selected, agentName, now, onOp
                   data-slot="task-column-fold"
                   aria-expanded={false}
                   onClick={() => useTaskBoardStore.getState().setBoardFolded(status, false)}
-                  className="flex h-7 items-center gap-1.5 rounded-full border border-border-soft bg-panel pr-2 pl-2.5 transition-colors hover:border-border hover:bg-sel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 pointer-coarse:h-11"
+                  className="hit relative flex h-7 items-center gap-1.5 rounded-full border border-border-soft bg-panel pr-2 pl-2.5 transition-colors hover:border-border hover:bg-sel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 pointer-coarse:h-8"
                 >
                   <TaskStatusIcon status={status} />
                   {TASK_STATUS_LABEL[status]}
@@ -185,11 +200,15 @@ export function BoardView({ tasks, showCancelled, selected, agentName, now, onOp
           // Sideways when even the narrowed columns do not fit; one row as
           // tall as the board, each column scrolling its own cards. Positioned:
           // a card reached by keyboard is scrolled clear of the edge fade by its offsets.
-          className={cn("fade-x-edges relative grid min-h-0 min-w-0 flex-1 overflow-x-auto overflow-y-hidden pt-1 pb-6", panning && "cursor-grabbing select-none")}
+          className={cn(
+            "scrollbar-drag-desktop fade-x-edges relative grid min-h-0 min-w-0 flex-1 overflow-x-auto overflow-y-hidden pb-6",
+            shelved.length > 0 ? "pt-1" : "pt-3",
+            panning && "cursor-grabbing select-none"
+          )}
           style={{ gap: COLUMN_GAP_PX, paddingInline: inset, gridTemplateColumns: `repeat(${Math.max(1, shown.length)}, minmax(${COLUMN_MIN_PX}px, 1fr))`, gridTemplateRows: "minmax(0, 1fr)" }}
         >
           {shown.map((status) => {
-            const items = tasks.filter((t) => t.status === status).sort(columnOrder(status));
+            const items = itemsByStatus.get(status) ?? [];
             return (
               <section
                 key={status}
@@ -206,7 +225,7 @@ export function BoardView({ tasks, showCancelled, selected, agentName, now, onOp
                     data-slot="task-column-fold"
                     aria-expanded
                     onClick={() => useTaskBoardStore.getState().setBoardFolded(status, true)}
-                    className="-my-1 flex min-w-0 items-center gap-2 rounded-sm px-1 py-1 hover:bg-sel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 pointer-coarse:min-h-11"
+                    className="hit relative -my-1 flex min-w-0 items-center gap-2 rounded-sm px-1 py-1 hover:bg-sel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 pointer-coarse:min-h-8"
                   >
                     <TaskStatusIcon status={status} />
                     <span className="truncate">{TASK_STATUS_LABEL[status]}</span>
@@ -220,13 +239,16 @@ export function BoardView({ tasks, showCancelled, selected, agentName, now, onOp
                           type="button"
                           aria-label="Done actions"
                           title="Done actions"
-                          className="ml-auto inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-chrome transition-colors hover:bg-sel hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:size-11"
+                          className="hit relative ml-auto inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-chrome transition-colors hover:bg-sel hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:size-8"
                         >
                           <MoreHorizontal aria-hidden className="size-4" />
                         </button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
-                        <DropdownMenuItem variant="destructive" onSelect={onDeleteAllDone}>Delete all Done</DropdownMenuItem>
+                        <DropdownMenuItem variant="destructive" onSelect={onDeleteAllDone}>
+                          <Trash2 aria-hidden />
+                          Delete all Done
+                        </DropdownMenuItem>
                       </DropdownMenuContent>
                     </DropdownMenu>
                   )}
@@ -239,12 +261,8 @@ export function BoardView({ tasks, showCancelled, selected, agentName, now, onOp
                       agentName={agentName}
                       now={now}
                       selected={task.id === selected}
-                      onOpen={() => onOpen(task.id)}
-                      onDragStart={(event) => {
-                        dragged.current = task.id;
-                        event.dataTransfer?.setData(DRAG_TYPE, task.id);
-                        if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
-                      }}
+                      onOpen={onOpen}
+                      onDragStart={handleCardDragStart}
                     />
                   ))}
                 </div>
@@ -262,7 +280,7 @@ export function BoardView({ tasks, showCancelled, selected, agentName, now, onOp
             title={side === "left" ? "Scroll left" : "Scroll right"}
             onClick={() => step(side)}
             className={cn(
-              "absolute top-1 z-[2] inline-flex size-7 items-center justify-center rounded-full border border-border bg-background text-foreground shadow-sm transition-colors hover:bg-sel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:size-11",
+              "hit absolute top-1 z-[2] inline-flex size-7 items-center justify-center rounded-full border border-border bg-background text-foreground shadow-sm transition-colors hover:bg-sel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:size-8",
               side === "left" ? "left-1" : "right-1"
             )}
           >

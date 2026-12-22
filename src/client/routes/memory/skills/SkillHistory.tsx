@@ -61,7 +61,7 @@ function RevisionChange({ skillId, revision, refreshKey }: { skillId: string; re
         {data.patch !== null ? (
           <DiffHunkView hunks={parseUnifiedDiff(data.patch)} unified />
         ) : (
-          <pre className="overflow-x-auto px-3 py-2 font-mono text-xs leading-5">{data.body}</pre>
+          <pre className="scrollbar-drag overflow-x-auto px-3 py-2 font-mono text-xs leading-5">{data.body}</pre>
         )}
       </div>
     );
@@ -77,7 +77,7 @@ function RevisionChange({ skillId, revision, refreshKey }: { skillId: string; re
           {data.patch !== null ? (
             <DiffHunkView hunks={parseUnifiedDiff(data.patch)} unified />
           ) : (
-            <pre className="overflow-x-auto px-3 py-2 font-mono text-xs leading-5">{data.body}</pre>
+            <pre className="scrollbar-drag overflow-x-auto px-3 py-2 font-mono text-xs leading-5">{data.body}</pre>
           )}
         </div>
       )}
@@ -90,7 +90,7 @@ function RevisionChange({ skillId, revision, refreshKey }: { skillId: string; re
           {ref.status === "changed" && ref.patch !== null ? (
             <DiffHunkView hunks={parseUnifiedDiff(ref.patch)} unified />
           ) : (
-            <pre className={cn("overflow-x-auto px-3 py-2 font-mono text-xs leading-5", ref.status === "removed" && "text-muted-foreground")}>{ref.content}</pre>
+            <pre className={cn("scrollbar-drag overflow-x-auto px-3 py-2 font-mono text-xs leading-5", ref.status === "removed" && "text-muted-foreground")}>{ref.content}</pre>
           )}
         </div>
       ))}

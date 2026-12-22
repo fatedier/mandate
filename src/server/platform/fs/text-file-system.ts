@@ -28,9 +28,25 @@ export const nodeTextFileSystem: TextFileSystem = {
   },
 
   atomicWriteText(filePath, contents, tmpPrefix = ".tmp") {
+    let existingMode: number | undefined;
+    try {
+      existingMode = fs.statSync(filePath).mode & 0o777;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+    }
     const tmp = path.join(path.dirname(filePath), `${tmpPrefix}-${randomUUID()}.tmp`);
     try {
-      fs.writeFileSync(tmp, contents, "utf8");
+      fs.writeFileSync(
+        tmp,
+        contents,
+        existingMode !== undefined ? { encoding: "utf8", mode: existingMode } : "utf8"
+      );
+      if (existingMode !== undefined) {
+        // Apply mode explicitly so process umask cannot strip bits (e.g. +x or g+w).
+        fs.chmodSync(tmp, existingMode);
+      }
       fs.renameSync(tmp, filePath);
     } catch (error) {
       try { fs.unlinkSync(tmp); } catch { /* ignore cleanup failure */ }

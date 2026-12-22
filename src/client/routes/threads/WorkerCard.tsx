@@ -3,20 +3,20 @@ import { planRounds } from "@shared/plan-rounds";
 import type { ThreadWorker } from "@/hooks/useThreadWorkers";
 import type { WorkerStripRow } from "@/routes/window/chat/worker-strip";
 import { MONITOR_WAIT_LABEL, waitingStateLabel } from "@/lib/worker-status";
+import { useSecondClock } from "@/hooks/useSecondClock";
 import { formatElapsedClock } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 /** A worker not done yet, in the Workers tab: its name and project; its
  *  state and for how long, as the strip above the composer says them; the
  *  step it is on, or how far its steps have come; its goal. */
-export function WorkerCard({ worker: w, groupLabel, plan, row, now, onOpen }: {
+export function WorkerCard({ worker: w, groupLabel, plan, row, onOpen }: {
   worker: ThreadWorker;
   /** Its group's heading: a state the heading says is not said again. */
   groupLabel: string;
   plan: WorkerPlanDto | null;
   /** Its row on the strip, when it is at work there. */
   row: WorkerStripRow | null;
-  now: number;
   onOpen: (workerId: string) => void;
 }) {
   // Asleep on a monitor reads Watching or Monitoring, so the thread's
@@ -27,7 +27,6 @@ export function WorkerCard({ worker: w, groupLabel, plan, row, now, onOpen }: {
   // A turn running reads Running; the strip says what a monitor waits on by name.
   const says = row?.kind === "running" ? "Running" : row?.kind === "waiting" ? `${row.wait.lead} ${row.wait.label}` : word;
   const since = row?.since ? Date.parse(row.since) : Number.NaN;
-  const clock = Number.isFinite(since) ? formatElapsedClock(Math.max(0, now - since)) : null;
   // The group already says it, unless the word adds something (Planning
   // under In progress) or is the live signal of a running worker.
   const shown = w.running || waits !== null || row?.kind === "waiting" || word !== groupLabel;
@@ -56,7 +55,7 @@ export function WorkerCard({ worker: w, groupLabel, plan, row, now, onOpen }: {
           // A long label (a pane's name) gives way, up to most of the row; the clock stays.
           <span data-slot="worker-state" className={cn("ml-auto flex min-w-0 max-w-[60%] items-baseline text-2xs", stateColor)}>
             <span data-slot="worker-state-label" className="min-w-0 truncate">{says}</span>
-            {clock && <span data-slot="worker-clock" className="shrink-0 whitespace-pre">{` · ${clock}`}</span>}
+            {Number.isFinite(since) && <WorkerCardClock since={since} />}
           </span>
         )}
       </span>
@@ -75,4 +74,9 @@ export function WorkerCard({ worker: w, groupLabel, plan, row, now, onOpen }: {
       )}
     </button>
   );
+}
+
+function WorkerCardClock({ since }: { since: number }) {
+  const now = useSecondClock();
+  return <span data-slot="worker-clock" className="shrink-0 whitespace-pre">{` · ${formatElapsedClock(Math.max(0, now - since))}`}</span>;
 }

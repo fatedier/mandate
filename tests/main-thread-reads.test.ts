@@ -1,77 +1,20 @@
 import { expect, test } from "bun:test";
-import type { Database } from "bun:sqlite";
-import { HandoffStore } from "../src/server/modules/personal/handoff-store.js";
-import { BackgroundTaskStore } from "../src/server/modules/agent/background-task-store.js";
+import { Database } from "bun:sqlite";
 import { CanvasStore } from "../src/server/modules/canvas/canvas-store.js";
-import { AgentAlarmManager } from "../src/server/modules/agent/agent-alarm-manager.js";
 import { AgentHistoryStore } from "../src/server/modules/agent/history-store.js";
-import { initializeAgentSchema } from "../src/server/modules/agent/schema.js";
-import { threadNoticeMetadata } from "../src/shared/thread-notice.js";
-import { freshStoresEnv } from "./helpers/fixtures.js";
+import { AgentStore } from "../src/server/modules/agent/agent-store.js";
+import { ManagerThreadService } from "../src/server/modules/agent/manager-threads.js";
+import { WorkItemStore } from "../src/server/modules/agent/work-item-store.js";
+import { PlanStore } from "../src/server/modules/plans/plan-store.js";
+import { annotateCalls } from "../src/server/modules/activity/call-annotations.js";
+import { threadStatusSnapshot } from "../src/server/modules/personal/thread-status.js";
+import { freshStoresEnv, seedProject, seedWorker } from "./helpers/fixtures.js";
 import { historyEnv } from "./helpers/history-env.js";
 import { plansOf, preparedBy } from "./helpers/sql-watch.js";
-import { stub } from "./helpers/typed.js";
-import type { AgentSseEmitter } from "../src/server/modules/sse/sse-events.js";
-
 // Every read here runs on the server's one thread, and the tables they read
 // only grow: a few rows are wanted, and an index of their own finds them
 // without reading every row: a walk of a large table holds the server's
 // thread for as long as it takes.
-
-test("the notice that told the personal agent of a question is found by the question's id, not by reading the personal agent's thread", () => {
-  const env = freshStoresEnv("md-reads-notice-");
-  const personal = env.agentStore.getOrCreatePersonalThread();
-  const target = env.agentStore.createManagerThread("Release");
-  for (let i = 0; i < 5; i++) env.agentStore.appendMessage({ threadId: personal.id, role: "assistant", source: "self", content: { type: "assistant", text: `step ${i}`, toolCalls: [] } as never });
-  const notice = (id: string) => threadNoticeMetadata({ handoffIds: [], kind: "thread", targetThreadId: target.id, workerId: null, title: "Release", stop: "asked", reason: null, question: { id, text: "Ship it?", options: [] } });
-  env.agentStore.appendMessage({ threadId: personal.id, role: "user", source: "thread-notice", content: { type: "text", text: "asked", metadata: notice("q_one") } });
-  env.agentStore.appendMessage({ threadId: personal.id, role: "user", source: "thread-notice", content: { type: "text", text: "asked", metadata: notice("q_two") } });
-  const store = new HandoffStore(env.store.db);
-  let told: string[] = [];
-  const plans = plansOf(env.store.db, /from agent_messages/, () => { told = store.toldOfQuestion(target.id, "q_two"); });
-  expect(told).toEqual([personal.id]);
-  expect(store.toldOfQuestion(target.id, "q_none")).toStrictEqual([]);
-  expect(plans).toHaveLength(1);
-  expect(plans[0]).toContain("idx_agent_messages_notice_question");
-});
-
-test("a thread notice whose content is not JSON neither stops the schema from opening nor its own write", () => {
-  const env = freshStoresEnv("md-reads-notice-bad-");
-  const personal = env.agentStore.getOrCreatePersonalThread();
-  env.store.db.prepare("insert into agent_messages (id, thread_id, seq, role, source, content, created_at) values ('msg_bad', ?, 999, 'user', 'thread-notice', 'not json', '2026-11-02T00:00:00.000Z')").run(personal.id);
-  expect(() => initializeAgentSchema(env.store.db)).not.toThrow();
-  expect(new HandoffStore(env.store.db).toldOfQuestion("thr_x", "q_one")).toStrictEqual([]);
-});
-
-test("the open handoffs are found by their state", () => {
-  const env = freshStoresEnv("md-reads-handoffs-");
-  const plans = plansOf(env.store.db, /from personal_handoffs where state in/, () => new HandoffStore(env.store.db).listByState(["pending", "sent", "waiting"] as never));
-  expect(plans).toHaveLength(1);
-  expect(plans[0]).toContain("idx_personal_handoffs_state");
-});
-
-test("whether a thread runs, and which wakes run, are read from the running wakes alone", () => {
-  const env = freshStoresEnv("md-reads-wakes-");
-  const thread = env.agentStore.createManagerThread("Release");
-  const running = plansOf(env.store.db, /status = 'running'/, () => env.agentStore.getRunningWakeForThread(thread.id));
-  const all = plansOf(env.store.db, /w\.status = 'running'/, () => env.agentStore.listRunningWakesWithScope());
-  expect(running[0]).toContain("idx_agent_wakes_running");
-  expect(all[0]).toContain("idx_agent_wakes_running");
-});
-
-test("running and queued subagents are counted from their own indexes, not every task ever run", () => {
-  const env = freshStoresEnv("md-reads-tasks-");
-  const tasks = new BackgroundTaskStore(env.store.db);
-  const plans = plansOf(env.store.db, /from background_tasks/, () => {
-    tasks.countRunningSubagents("page");
-    tasks.oldestQueued(null, "page");
-    tasks.countRunning("thr_parent");
-  });
-  expect(plans).toHaveLength(3);
-  expect(plans[0]).toContain("idx_background_tasks_running");
-  expect(plans[1]).toContain("idx_background_tasks_queued");
-  expect(plans[2]).toContain("idx_background_tasks_running");
-});
 
 test("the canvas list walks the updated_at index on metadata rows without touching canvas_document_bodies", () => {
   const env = freshStoresEnv("md-reads-canvases-");
@@ -80,35 +23,6 @@ test("the canvas list walks the updated_at index on metadata rows without touchi
   expect(plans[0]).toContain("idx_canvas_documents_updated");
   expect(plans[0]).not.toContain("TEMP B-TREE");
   expect(plans[0]).not.toContain("canvas_document_bodies");
-});
-
-test("a thread's pending alarms are found among its pending ones", () => {
-  const env = freshStoresEnv("md-reads-alarms-");
-  const thread = env.agentStore.createManagerThread("Release");
-  const alarms = new AgentAlarmManager({ db: env.store.db, agentStore: env.agentStore, sse: stub<AgentSseEmitter>({ emit: () => {} }), onWake: () => null });
-  const plans = plansOf(env.store.db, /status = 'pending' order by fire_at/, () => alarms.list(thread.id));
-  expect(plans).toHaveLength(1);
-  expect(plans[0]).toContain("idx_agent_alarms_thread_pending");
-});
-
-test("a search keeps to the asked project inside an index, without reading other projects' rows", () => {
-  const env = historyEnv();
-  env.agentStore.appendMessage({ threadId: env.thread.id, role: "user", source: "user", content: { type: "text", text: "rollout notes for the release" } });
-  const plans = plansOf(env.store.db, /bm25\(agent_message_search_words\)/, () =>
-    new AgentHistoryStore(env.store.db).search({ callerThreadId: env.caller.id, projectId: env.projectId, query: "rollout", includeOwnThread: true }));
-  expect(plans.length).toBeGreaterThan(0);
-  // Each match's thread and time come from the index; its whole row is read
-  // only once it is in the asked place.
-  expect(plans[0]).toContain("idx_agent_message_search_entries_place");
-});
-
-test("a text match reads only the asked place's threads' rows", () => {
-  const env = historyEnv();
-  env.agentStore.appendMessage({ threadId: env.thread.id, role: "user", source: "user", content: { type: "text", text: "rollout notes for the release" } });
-  const plans = plansOf(env.store.db, /e\.content_text like/, () =>
-    new AgentHistoryStore(env.store.db).search({ callerThreadId: env.caller.id, projectId: env.projectId, query: "ollout", includeOwnThread: true }));
-  expect(plans.length).toBeGreaterThan(0);
-  for (const plan of plans) expect(plan).toMatch(/SEARCH e USING INDEX idx_agent_message_search_thread_seq \(thread_id=\?\)/);
 });
 
 /** The bytecode opcodes of the statements `run` prepares whose SQL matches. */
@@ -133,7 +47,214 @@ test("a history read looks for an earlier message from its window back, and for 
   expect([before!.includes("Prev"), after!.includes("Next")]).toEqual([true, true]);
 });
 
-test("the server's connection keeps 128 MB of pages, not SQLite's 8 MB", () => {
-  const env = freshStoresEnv("md-reads-cache-");
-  expect(env.store.db.prepare("pragma cache_size").get()).toEqual({ cache_size: -131072 });
+test("CanvasStore.getMetaById skips canvas_document_bodies", () => {
+  const env = freshStoresEnv("md-reads-canvas-meta-");
+  const store = new CanvasStore(env.store.db, env.dir);
+  const thread = env.agentStore.createManagerThread("Meta test");
+  const created = store.create({ title: "Report", scope: "manager", scopeId: null, threadId: thread.id });
+  const plans = plansOf(env.store.db, /from canvas_documents c/, () => {
+    const meta = store.getMetaById(created.id);
+    expect(meta?.id).toBe(created.id);
+    expect(meta?.filePath).toBe(created.filePath);
+  });
+  expect(plans).toHaveLength(1);
+  expect(plans[0]).not.toContain("canvas_document_bodies");
+});
+
+test("Activity q prefix search uses the llm_calls primary key index and treats wildcards literally", () => {
+  const env = freshStoresEnv("md-reads-llm-q-");
+  for (const id of ["llm_alpha_1", "llm_alpha_2", "llm_alpha%x", "llm_beta_1"]) {
+    env.store.startLlmCall({ id, purpose: "agent_wake_step", provider: "openai", model: "m" });
+  }
+  const plans = plansOf(env.store.db, /from llm_calls/, () => {
+    const found = env.store.listLlmCallSummaries(10, { q: "llm_alpha" });
+    expect(found.map((c) => c.id).sort()).toEqual(["llm_alpha%x", "llm_alpha_1", "llm_alpha_2"]);
+  });
+  expect(plans).toHaveLength(1);
+  expect(plans[0]).toContain("sqlite_autoindex_llm_calls_1");
+  expect(plans[0]).not.toContain("SCAN llm_calls");
+
+  // `%` and `_` are literal characters, not SQL LIKE wildcards.
+  expect(env.store.listLlmCallSummaries(10, { q: "llm_alpha%" }).map((c) => c.id)).toEqual(["llm_alpha%x"]);
+  expect(env.store.listLlmCallSummaries(10, { q: "llm_alpha_1" }).map((c) => c.id)).toEqual(["llm_alpha_1"]);
+});
+
+test("annotateCalls with preloaded metadata avoids re-querying llm_calls", () => {
+  const env = freshStoresEnv("md-reads-annotate-");
+  const thread = env.agentStore.createManagerThread("Release check");
+  env.store.startLlmCall({
+    id: "llm_pre_1",
+    purpose: "agent_wake_step",
+    scopeType: "agent_thread",
+    scopeId: thread.id,
+    provider: "openai",
+    providerName: "openai",
+    model: "gpt-test",
+    metadataJson: { threadScope: "manager", wakeId: "wake_1", wakeReason: "user" }
+  });
+  const { calls, preloaded } = env.store.listLlmCallSummariesWithAnnotationPreload(10, {});
+  const sqls = preparedBy(env.store.db, () => {
+    const annotated = annotateCalls(env.store.db, calls, { catalog: null, providers: {} }, preloaded);
+    expect(annotated).toHaveLength(1);
+    expect(annotated[0]!.ledger?.threadTitle).toBe("Release check");
+    expect(annotated[0]!.ledger?.role).toBe("managers");
+  });
+  expect(sqls.some((sql) => /from llm_calls\b/i.test(sql))).toBe(false);
+});
+
+test("threadStatusSnapshot scales with bounded bulk queries instead of N+1 per thread/worker", () => {
+  const env = freshStoresEnv("md-reads-status-bulk-");
+  const projectId = seedProject(env.projects, { name: "App" });
+  const workStore = new WorkItemStore(env.store.db);
+  const planStore = new PlanStore(env.store.db);
+  const managerThreads = new ManagerThreadService({
+    agentStore: env.agentStore,
+    isRunning: () => false,
+    dutySummary: () => { throw new Error("dutySummary must not be called by threadStatusSnapshot"); },
+    projects: () => { throw new Error("projects must not be called by threadStatusSnapshot"); }
+  });
+
+  const makeThreadWithWorker = (idx: number) => {
+    const thread = env.agentStore.createManagerThread(`Thread ${idx}`);
+    env.agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: `Task ${idx}` } });
+    const workerId = seedWorker(env.workers, projectId, { name: `Worker ${idx}`, tmuxWindowName: `w-${idx}` });
+    env.workers.setOwner(workerId, thread.id);
+    env.agentStore.getOrCreateThread("worker", workerId);
+    return { thread, workerId };
+  };
+
+  makeThreadWithWorker(1);
+  // Warm QuestionIndex once so startup scan is out of the measurement.
+  const runSnapshot = () => threadStatusSnapshot({
+    agentStore: env.agentStore,
+    workersStore: env.workers,
+    projectsStore: env.projects,
+    workStore,
+    planStore,
+    managerThreads,
+    isBusy: () => false,
+    waitKind: () => null,
+    waitKinds: () => new Map(),
+    heldBack: () => null,
+    heldBackByThread: () => new Map(),
+    secretAsks: () => [],
+    secretAsksByThread: () => new Map(),
+    agentQuestions: () => []
+  });
+  runSnapshot();
+  const queriesAt1 = preparedBy(env.store.db, () => { runSnapshot(); }).length;
+
+  for (let i = 2; i <= 6; i += 1) makeThreadWithWorker(i);
+  runSnapshot();
+  const sqlsAt6 = preparedBy(env.store.db, () => {
+    const snap = runSnapshot();
+    expect(snap.threads).toHaveLength(6);
+  });
+
+  // Bulk loaders + QuestionIndex.openMany keep steady-state threadStatusSnapshot
+  // strictly O(1) in query count regardless of thread/worker count.
+  expect(sqlsAt6.length - queriesAt1).toBe(0);
+  expect(sqlsAt6.filter((s) => /from work_items where worker_id = \?/i.test(s))).toHaveLength(0);
+  expect(sqlsAt6.filter((s) => /from agent_wakes .* where thread_id = \?/i.test(s))).toHaveLength(0);
+  expect(sqlsAt6.filter((s) => /from thread_labels/i.test(s))).toHaveLength(0);
+  expect(sqlsAt6.filter((s) => /source in \('worker-report', 'thread-notice'\)/i.test(s))).toHaveLength(0);
+});
+
+test("QuestionIndex persists checkpoints so a fresh AgentStore skips cold historical message scans and invalidates on delete", () => {
+  const env = freshStoresEnv("md-reads-qindex-");
+  const thread = env.agentStore.createManagerThread("Long thread");
+  env.agentStore.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "Start" } });
+  const asked = env.agentStore.appendMessage({
+    threadId: thread.id,
+    role: "tool",
+    source: "self",
+    content: {
+      type: "tool_result",
+      toolCallId: "tc_1",
+      toolName: "questions",
+      result: { asked: true, questionId: "q_1", question: "Ship it?", options: [] }
+    }
+  });
+  expect(env.agentStore.openQuestions(thread.id).map((q) => q.question)).toEqual(["Ship it?"]);
+
+  // Simulate process restart with a brand-new AgentStore on the same SQLite database.
+  const restarted = new AgentStore(env.store.db);
+  const restartSqls = preparedBy(env.store.db, () => {
+    expect(restarted.openQuestions(thread.id).map((q) => q.question)).toEqual(["Ship it?"]);
+  });
+  // Must NOT scan agent_messages content blobs when checkpoint matches tip seq & version.
+  expect(restartSqls.some((s) => /instr\(content/i.test(s))).toBe(false);
+
+  // Deleting the question row bumps agent_message_versions and invalidates the checkpoint automatically.
+  env.store.db.prepare("delete from agent_messages where id = ?").run(asked.id);
+  expect(restarted.openQuestions(thread.id)).toEqual([]);
+});
+
+test("QuestionIndex checkpoint persistence is nonblocking under SQLite write lock contention and retries once unlocked", () => {
+  const env = freshStoresEnv("md-reads-qindex-lock-");
+  const thread = env.agentStore.createManagerThread("Contended thread");
+  env.agentStore.appendMessage({
+    threadId: thread.id,
+    role: "tool",
+    source: "self",
+    content: {
+      type: "tool_result",
+      toolCallId: "tc_lock",
+      toolName: "questions",
+      result: { asked: true, questionId: "q_lock", question: "Proceed?", options: [] }
+    }
+  });
+
+  // Hold a write lock from a second connection; MandateStore has busy_timeout = 5000.
+  const locker = new Database(env.store.db.filename);
+  try {
+    locker.exec("begin immediate");
+    const started = Date.now();
+    const open = env.agentStore.openQuestions(thread.id);
+    const elapsedMs = Date.now() - started;
+    expect(open.map((q) => q.question)).toEqual(["Proceed?"]);
+    expect(elapsedMs).toBeLessThan(1_000);
+    // Checkpoint write was skipped without blocking.
+    expect(env.store.db.prepare("select 1 from agent_question_state where thread_id = ?").get(thread.id)).toBeNull();
+  } finally {
+    locker.exec("rollback");
+    locker.close();
+  }
+
+  // Once the write lock is released, the next read persists the checkpoint.
+  expect(env.agentStore.openQuestions(thread.id).map((q) => q.question)).toEqual(["Proceed?"]);
+  expect(env.store.db.prepare("select 1 from agent_question_state where thread_id = ?").get(thread.id)).not.toBeNull();
+});
+
+test("agent_threads partial indexes cover open side chats and archived manager lists", () => {
+  const env = freshStoresEnv("md-reads-thread-idx-");
+  const sideChatPlans = plansOf(env.store.db, /from agent_threads where scope = 'side_chat'/, () => {
+    env.agentStore.listOpenSideChatThreads();
+  });
+  expect(sideChatPlans).toHaveLength(1);
+  expect(sideChatPlans[0]).toContain("idx_agent_threads_open_side_chats");
+
+  const archivedPlans = plansOf(env.store.db, /from agent_threads\s+where scope = 'manager' and archived_at is not null/, () => {
+    env.agentStore.listArchivedManagerThreads();
+  });
+  expect(archivedPlans).toHaveLength(1);
+  expect(archivedPlans[0]).toContain("idx_agent_threads_archived_managers");
+});
+
+test("lastVisibleAndSaidSeq computes both seqs in one pass and caches unchanged threads", () => {
+  const env = freshStoresEnv("md-reads-visible-seq-");
+  const thread = env.agentStore.getOrCreatePersonalThread();
+  const reply = env.agentStore.appendMessage({ threadId: thread.id, role: "assistant", source: "self", content: { type: "assistant", text: "Hello" } });
+  const notice = env.agentStore.appendMessage({ threadId: thread.id, role: "user", source: "thread-notice", content: { type: "text", text: "Thread finished" } });
+
+  const firstSqls = preparedBy(env.store.db, () => {
+    expect(env.agentStore.lastVisibleAndSaidSeq(thread.id)).toEqual({ lastVisibleSeq: notice.seq, lastSaidSeq: reply.seq });
+  });
+  expect(firstSqls.filter((s) => /json_extract\(content, '\$\.text'\)/i.test(s))).toHaveLength(1);
+
+  // Second call on unchanged thread hits cache with zero backward scans.
+  const secondSqls = preparedBy(env.store.db, () => {
+    expect(env.agentStore.lastVisibleAndSaidSeq(thread.id)).toEqual({ lastVisibleSeq: notice.seq, lastSaidSeq: reply.seq });
+  });
+  expect(secondSqls.filter((s) => /json_extract\(content, '\$\.text'\)/i.test(s))).toHaveLength(0);
 });

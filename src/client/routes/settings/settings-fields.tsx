@@ -11,7 +11,8 @@ import { cn } from "@/lib/utils";
  * than a pile of separately-styled inputs.
  */
 const CONTROL =
-  "h-9 w-full rounded-md border border-border bg-background px-3 text-sm outline-none " +
+  "h-9 w-full rounded-[7px] border border-field-border bg-field-bg px-3 text-[13.5px] shadow-field outline-none " +
+  "transition-[border-color,box-shadow,background-color] duration-150 hover:border-field-border-hover " +
   "focus:border-ring focus:ring-[3px] focus:ring-ring/20 " +
   "disabled:cursor-not-allowed disabled:opacity-50";
 
@@ -68,10 +69,10 @@ export function TextField({
 }) {
   return (
     <FieldShell label={label} hint={hint}>
-      <div className="flex h-9 overflow-hidden rounded-md border border-border bg-background focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/20">
+      <div className="flex h-9 overflow-hidden rounded-[7px] border border-field-border bg-field-bg shadow-field transition-[border-color,box-shadow,background-color] duration-150 hover:border-field-border-hover focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/20">
         <input
           className={cn(
-            "min-w-0 flex-1 bg-transparent px-3 text-sm outline-none disabled:cursor-not-allowed disabled:opacity-50",
+            "min-w-0 flex-1 bg-transparent px-3 text-[13.5px] outline-none disabled:cursor-not-allowed disabled:opacity-50",
             mono && "font-mono text-xs"
           )}
           type={type}

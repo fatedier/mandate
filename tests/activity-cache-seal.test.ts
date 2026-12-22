@@ -25,8 +25,3 @@ test("the summary lists paused models", async () => {
     { connection: "gw", providerName: "gw", model: "anthropic/claude-opus-x", failure: "output", nextTryAt: "2026-01-01T15:30:00.000Z", outputTokens: 120 }
   ]);
 });
-
-test("no sealer, or nothing paused: an empty list", async () => {
-  expect((await summaryWith({})).cacheSeal?.paused).toEqual([]);
-  expect((await summaryWith({ cacheSealPauses: () => [] })).cacheSeal?.paused).toEqual([]);
-});

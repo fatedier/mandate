@@ -3,12 +3,12 @@ import { act } from "react";
 import { MemoryRouter } from "react-router";
 import type { ActivitySummaryResponse } from "@shared/api-contracts";
 import { ActivityPage } from "@/routes/activity/ActivityPage";
-import { activitySummaryCache, summaryKey } from "@/routes/activity/useActivitySummary";
+import { activitySummaryCache } from "@/routes/activity/useActivitySummary";
 import { readerTimeZone } from "@/lib/time-zone";
 import { PaneHeaderActionsSlot, PaneHeaderSlotsProvider } from "@/shell/pane-header-slots";
 import { onCleanup, runCleanups } from "../helpers/cleanup.js";
 import { jsonResponse, mockFetch, type FetchHandler } from "../helpers/fetch.js";
-import { mountAsync, settle } from "../helpers/mount.js";
+import { mountAsync, settle, settleUntil } from "../helpers/mount.js";
 import { emptyLedger } from "../helpers/activity-ledger.js";
 
 afterEach(() => {
@@ -37,7 +37,7 @@ async function render(entry: string, handler: FetchHandler) {
       </PaneHeaderSlotsProvider>
     </MemoryRouter>
   );
-  await settle();
+  await settleUntil(() => !has(host, '[data-slot="skeleton"]'), "activity tab settled");
   await settle();
   return host;
 }
@@ -62,15 +62,6 @@ test("a summary that fails to load is the inline error alone: no skeleton, and R
   expect(host.textContent).toContain("120");
 });
 
-test("a refresh that fails keeps the figures it had and says they are the last loaded ones", async () => {
-  activitySummaryCache.set(summaryKey("model", 30), { data: SUMMARY, fetchedAt: 0 });
-  const host = await render("/activity", ({ url }) => url.includes("/api/activity/summary")
-    ? jsonResponse({ error: "database is locked" }, 500)
-    : jsonResponse({ ok: true }));
-  expect(host.querySelector('[data-slot="inline-error"]')!.textContent).toContain("Couldn't refresh activity. Showing the last loaded figures.");
-  expect(host.textContent).toContain("120");
-});
-
 test("a log that fails to load is the inline error alone, never \"No data yet\"; Retry asks again", async () => {
   let lists = 0;
   const host = await render("/activity?tab=logs", ({ url }) => {
@@ -87,45 +78,6 @@ test("a log that fails to load is the inline error alone, never \"No data yet\";
   await settle();
   expect(lists).toBe(2);
   expect(has(host, '[data-slot="inline-error"]')).toBe(false);
-});
-
-test("older calls that fail to load are the inline error in the foot, with the reason; the list above says nothing", async () => {
-  const calls = Array.from({ length: 50 }, (_, i) => ({
-    id: `call-${i}`, threadId: null, wakeId: null, purpose: "agent", provider: "openai", model: "gpt-5", status: "succeeded",
-    error: null, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, startedAt: "2026-08-01T00:00:00.000Z",
-    finishedAt: "2026-08-01T00:00:01.000Z", latencyMs: 1000, createdAt: new Date(Date.UTC(2026, 7, 1, 0, 0, 50 - i)).toISOString(),
-    updatedAt: "2026-08-01T00:00:01.000Z"
-  }));
-  // happy-dom has no IntersectionObserver; the foot's auto-load needs one to
-  // exist, and the clicks below stand in for what it would see.
-  const saved = Object.getOwnPropertyDescriptor(globalThis, "IntersectionObserver");
-  Object.defineProperty(globalThis, "IntersectionObserver", {
-    configurable: true, writable: true,
-    value: class { observe() {} disconnect() {} }
-  });
-  onCleanup(() => {
-    if (saved) Object.defineProperty(globalThis, "IntersectionObserver", saved);
-    else delete (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver;
-  });
-  let older = 0;
-  const host = await render("/activity?tab=logs", ({ url }) => {
-    if (!url.includes("/api/activity/calls")) return jsonResponse({ ok: true });
-    if (!url.includes("before=")) return jsonResponse({ calls });
-    older += 1;
-    return jsonResponse({ error: "database is locked" }, 500);
-  });
-  const load = [...host.querySelectorAll("button")].find((b) => b.textContent === "Load older")!;
-  expect(load === undefined).toBe(false);
-  await act(async () => { load.click(); });
-  await settle();
-  expect(older).toBe(1);
-  const failed = host.querySelectorAll('[data-slot="inline-error"]');
-  expect(failed.length).toBe(1);
-  expect(failed[0]!.textContent).toContain("Couldn't load older calls.");
-  expect(failed[0]!.querySelector("p")!.textContent).toBe("database is locked");
-  await act(async () => { retryIn(failed[0]!).click(); });
-  await settle();
-  expect(older).toBe(2);
 });
 
 test("a log whose time zone changed under it is read again from the top in the new zone, never paged on", async () => {

@@ -137,19 +137,20 @@ test("the thread page's own controls: another thread's result dot and no count o
     // No measurement yet: no context meter at all.
     const header = page.locator('[data-slot="pane-header"]');
     expect(await header.textContent()).not.toContain("--");
-    // Beside the open panel the header's Panel is lit and hides it; it counts
-    // nothing, the panel's Workers tab does.
-    const toggle = page.locator('[data-slot="panel-toggle"]');
-    expect([(await toggle.textContent())?.trim(), await toggle.getAttribute("aria-label"), await toggle.getAttribute("aria-pressed")]).toEqual(["Panel", "Hide panel", "true"]);
+    // Beside the open panel the panel owns its own Hide panel button and the
+    // chat header stays free of a duplicate toggle.
+    expect(await page.locator('[data-slot="panel-toggle"]').count()).toBe(0);
+    const close = panel.locator('[data-slot="panel-close"]');
+    expect(await close.getAttribute("aria-label")).toBe("Hide panel");
 
     // Nothing floats over the transcript: the chat column holds no control of
-    // its own; the header's Panel toggle gives the chat the whole row.
+    // its own; hiding the panel gives the chat the whole row.
     const chat = page.locator('[data-slot="thread-chat"]');
     expect(await chat.locator("[data-pane-zoom]").count()).toBe(0);
     await look(page, "split");
 
     // Hidden: the header's Panel brings it back, and counts nothing.
-    await page.locator('[data-slot="panel-toggle"][aria-label="Hide panel"]').click();
+    await close.click();
     await waitFor(panel, { state: "detached" });
     expect((await page.locator('[data-slot="panel-toggle"][aria-label="Show panel"]').textContent())?.trim()).toBe("Panel");
     await look(page, "chat-alone");

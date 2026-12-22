@@ -147,6 +147,7 @@ export function QuestionDock({ questions, answers, working = false, onLeave }: {
       // Its own field per question: a draft stays with its question.
       key={question.id}
       expandable
+      chatProse
       heading={QUESTION_HEADING}
       question={question.question}
       options={question.options}

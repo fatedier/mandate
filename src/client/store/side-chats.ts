@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { apiPath } from "@/lib/api-base";
 import { API_PATHS } from "@shared/api/routes";
 import type { SideChatDto } from "@shared/api/side-chat";
+import { useAgentChatStore } from "./agent-chat";
 
 /** A side chat's page. */
 export function sideChatHref(id: string): string {
@@ -77,7 +78,23 @@ export const useSideChatsStore = create<SideChatsState>((set, get) => ({
   },
 
   send: async (id, summary, note) => {
-    await request(API_PATHS.sideChatSend(id), { method: "POST", body: JSON.stringify({ summary, note }) });
+    const result = await request<{ ok: true; queued?: boolean; personalThreadId?: string; requestId?: string }>(
+      API_PATHS.sideChatSend(id),
+      { method: "POST", body: JSON.stringify({ summary, note }) }
+    );
+    if (result.queued && result.personalThreadId && result.requestId) {
+      useAgentChatStore.getState().noteQueuedMessage(
+        { type: "personal", threadId: result.personalThreadId },
+        {
+          localId: result.requestId,
+          content: note.trim() || summary.trim(),
+          status: "queued",
+          createdAt: new Date().toISOString(),
+          sideChat: true,
+          cancellable: false
+        }
+      );
+    }
     get().remove(id);
   },
 

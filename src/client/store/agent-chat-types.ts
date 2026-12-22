@@ -11,6 +11,7 @@ import type {
   AgentMessageStreamDto,
   AgentMonitorsRevision,
   AgentPendingMonitorDto,
+  AgentQueuedMessageDto,
   AgentScope,
   AgentWakeReason
 } from "@shared/api-contracts";
@@ -35,6 +36,8 @@ export interface PendingMessage {
   localId: string;
   content: string;
   attachments?: AgentMessageAttachment[];
+  /** Server-hydrated image count when full attachment payloads are not in memory. */
+  attachmentCount?: number;
   status: "sending" | "queued" | "sent" | "failed";
   createdAt: string;
   messageId?: string;
@@ -47,6 +50,13 @@ export interface PendingMessage {
   /** The page's items it quotes: drawn above its words while it is on its
    *  way, and sent again by a retry. */
   pageQuotes?: PageQuote[];
+  /** True when this queued item originated from Side Chat "Send to <agent>". */
+  sideChat?: boolean;
+  /** False when the queued item cannot be removed via DELETE queued-messages. */
+  cancellable?: boolean;
+  /** Monotonic client epoch recorded when this item entered `queued` locally,
+   *  preventing an older in-flight GET snapshot from pruning it prematurely. */
+  queuedEpoch?: number;
 }
 
 export type AgentContextUsage = AgentContextUsageDto;
@@ -81,6 +91,9 @@ export interface ThreadState {
   } | null;
   pendingUserMessages: Map<string, PendingMessage>;
   contextUsage: AgentContextUsage | null;
+  /** Monotonic client sequence of the last contextUsage write so an older
+   *  in-flight HTTP snapshot never overwrites newer live SSE usage. */
+  contextUsageSeq?: number;
   /** What the agent is still waiting on: its pending monitors. */
   monitors: AgentPendingMonitorDto[];
   /** The revision that set is current as of (a read's monitorsRevision, an
@@ -92,6 +105,11 @@ export interface ThreadState {
    *  before one went can land after: what it carries of them is not taken
    *  back in (withoutDeleted). Absent until one is. */
   deletedIds?: ReadonlySet<string>;
+  /** Local queue cancellations (`localId -> queueSeq`) not yet observed by a
+   *  newer server snapshot, preventing stale in-flight GETs from restoring them. */
+  cancelledQueuedIds?: ReadonlyMap<string, number>;
+  /** Highest queue-snapshot sequence already applied to `pendingUserMessages`. */
+  queuedSnapshotSeq?: number;
 }
 
 export interface AgentChatStore {
@@ -133,6 +151,9 @@ export interface AgentChatStore {
   continueTurn: (scope: ChatThreadScope) => Promise<void>;
   retryFailedMessage: (scope: ChatThreadScope, localId: string) => Promise<void>;
   deleteQueuedMessage: (scope: ChatThreadScope, localId: string) => Promise<void>;
+  /** Records an already server-queued item (e.g. a Side Chat send queued behind
+   *  a busy personal-agent turn) so the target conversation shows it immediately. */
+  noteQueuedMessage: (scope: ChatThreadScope, message: PendingMessage) => void;
   /** Deletes a message of the owner's the agent has not answered; rejects
    *  with the server's words when it will not. */
   deleteMessage: (messageId: string) => Promise<void>;
@@ -168,6 +189,8 @@ export interface AgentChatStore {
   onWakeFinished: (threadId: string, wakeId: string, contextUsage?: AgentContextUsage | null) => void;
   /** What the thread's agent is still waiting on changed (agentMonitorsChanged). */
   onMonitorsChanged: (threadId: string, monitors: AgentPendingMonitorDto[], revision: AgentMonitorsRevision) => void;
+  /** The thread's server-side busy queue changed (enqueue, cancel, steer lock/release, clear). */
+  onQueuedMessagesChanged: (threadId: string, queuedMessages: AgentQueuedMessageDto[]) => void;
   onCompressionStarted: (threadId: string, compressionId: string, startedAt: string) => void;
   onCompressionFinished: (
     threadId: string,

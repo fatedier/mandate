@@ -1,4 +1,5 @@
 import {
+  cloneElement,
   createContext,
   isValidElement,
   memo,
@@ -18,18 +19,21 @@ import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import stringWidth from "string-width";
 import { markdownSizeClass } from "./markdown-size";
+import { HighlightedCode } from "./code-highlight";
+import { splitMarkdownBlocks } from "./streaming-markdown";
 import { ArrowUpRight, Copy, ExternalLink, File as FileGlyph, FileText, Image as ImageGlyph } from "lucide-react";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { useCopyFeedback } from "@/hooks/useCopyFeedback";
+import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { isTauriRuntime } from "@/lib/runtime";
 import { normalizeExternalHttpUrl, openExternalHttpUrl } from "@/lib/open-external";
 import { canvasIdOfPath, canvasPathOf } from "@/lib/canvas-link";
 import { useOpenCanvas } from "@/routes/canvas/canvas-opener";
 import { remarkLineBreaks } from "@/lib/remark-line-breaks";
-import { remarkAgentPaths, taskIdOfPath, threadIdOfCode, threadIdOfPath } from "@/lib/remark-mandate-paths";
+import { remarkAgentPaths, scheduleIdOfCode, scheduleIdOfPath, taskIdOfPath, threadIdOfCode, threadIdOfPath } from "@/lib/remark-mandate-paths";
 import { TaskChip } from "@/routes/task-board/TaskChip";
-import { ThreadChip } from "@/routes/threads/ThreadChip";
+import { ScheduleRefChip, ThreadChip } from "@/routes/threads/ThreadChip";
 import { ChipMenu } from "@/routes/window/chat/composer-mention";
 import { remarkAutolinkEnds } from "@/lib/remark-autolink-ends";
 import { useCanvasTitles } from "@/store/canvas-titles";
@@ -69,6 +73,12 @@ interface MarkdownViewProps {
   read?: number;
   /** A line break is drawn as one, as it was typed (a task's comments). */
   breaks?: boolean;
+  /** Split into memoized top-level blocks while streaming so completed
+   *  paragraphs and code blocks above the tail skip re-parsing per delta. */
+  streaming?: boolean;
+  /** Scale typography with the user's `Chat font size` preference
+   *  (conversation replies only; keeps cards, files, and tool panels fixed). */
+  chatProse?: boolean;
 }
 
 /** `linkCanvasPaths`: whether inline code that is a canvas's path is drawn as
@@ -114,7 +124,7 @@ function createMarkdownComponents(linkCanvasPaths: boolean, imagesAsLinks = fals
       }
       const code = (
         <code
-          className="bg-muted px-1 rounded-xs text-[0.85em] font-mono text-md-code [overflow-wrap:anywhere]"
+          className="bg-inline-code-bg px-1 rounded-xs text-[0.85em] font-mono text-md-code [overflow-wrap:anywhere]"
           {...props}
         >
           {children}
@@ -149,17 +159,17 @@ function createMarkdownComponents(linkCanvasPaths: boolean, imagesAsLinks = fals
     // a heading scales with its level; space below stays tight so each heading
     // groups with the text it introduces.
     h1: ({ children, node: _node, ...props }) => (
-      <h3 className="mt-4 mb-2 text-xl font-semibold" {...props}>
+      <h3 data-md-heading="1" className="mt-4 mb-2 text-xl font-semibold" {...props}>
         {children}
       </h3>
     ),
     h2: ({ children, node: _node, ...props }) => (
-      <h4 className="mt-3 mb-1.5 text-lg font-semibold" {...props}>
+      <h4 data-md-heading="2" className="mt-3 mb-1.5 text-lg font-semibold" {...props}>
         {children}
       </h4>
     ),
     h3: ({ children, node: _node, ...props }) => (
-      <h5 className="mt-3 mb-1 text-base font-semibold" {...props}>
+      <h5 data-md-heading="3" className="mt-3 mb-1 text-base font-semibold" {...props}>
         {children}
       </h5>
     ),
@@ -199,7 +209,7 @@ function createMarkdownComponents(linkCanvasPaths: boolean, imagesAsLinks = fals
     th: ({ children, node, ...props }) => {
       const long = textWidthCh(node) > LONG_CELL_CH;
       return (
-        <th className={`border border-border-soft px-2 py-1 text-left font-semibold${long ? "" : " whitespace-nowrap"}`} {...props}>
+        <th className={`border border-border-soft bg-sel/50 px-2 py-1 text-left text-xs font-medium text-muted-foreground${long ? "" : " whitespace-nowrap"}`} {...props}>
           <TableCell long={long}>{children}</TableCell>
         </th>
       );
@@ -249,6 +259,15 @@ export function MarkdownLink({ files = true, web = false, ...props }: ComponentP
     return (
       <InsideLink.Provider value>
         <ThreadChip id={threadId} fallback={fallback} />
+      </InsideLink.Provider>
+    );
+  }
+  // A duty schedule: its chip, live from the owning duty thread; unknown ids stay plain text.
+  const scheduleId = web ? null : scheduleIdOfPath(props.href);
+  if (scheduleId) {
+    return (
+      <InsideLink.Provider value>
+        <ScheduleRefChip id={scheduleId} fallback={props.children} />
       </InsideLink.Provider>
     );
   }
@@ -359,7 +378,7 @@ function PlainLink({ children, href, onClick, openInPlace, canvasId = null, ...p
       // Bold or code inside a link takes the link's colour: the link is what they are.
       // Underlined only under the pointer or keyboard focus: its colour, weight
       // and mark (an icon, an arrow) say it is a link at rest.
-      className="font-medium text-primary no-underline hover:underline focus-visible:underline [&_strong]:text-inherit [&_code]:text-inherit"
+      className="font-medium text-primary-soft no-underline hover:underline focus-visible:underline [&_strong]:text-inherit [&_code]:text-inherit"
       onClick={handleClick}
       {...props}
     >
@@ -375,9 +394,9 @@ function PlainLink({ children, href, onClick, openInPlace, canvasId = null, ...p
   return canvasId ? <ChipMenu kind="canvas" id={canvasId} fallback={menued}>{link}</ChipMenu> : menued;
 }
 
-/** Inline code that is a canvas's path or a known thread's id/path, drawn as
+/** Inline code that is a canvas's path or a known thread/schedule id, drawn as
  *  a link or chip: agents often write these in backticks, where plain code
- *  could not be opened. Unknown thread ids stay code so synthetic examples in
+ *  could not be opened. Unknown ids stay code so synthetic examples in
  *  technical prose remain code. */
 function InlinePathCode({ text, children }: { text: string; children: ReactNode }) {
   const insideLink = useContext(InsideLink);
@@ -385,6 +404,8 @@ function InlinePathCode({ text, children }: { text: string; children: ReactNode 
   if (canvasPath) return <MarkdownLink href={canvasPath}><CanvasTitle path={canvasPath} fallback={children} /></MarkdownLink>;
   const threadId = insideLink ? null : threadIdOfCode(text);
   if (threadId) return <KnownThreadCode id={threadId}>{children}</KnownThreadCode>;
+  const scheduleId = insideLink ? null : scheduleIdOfCode(text);
+  if (scheduleId) return <ScheduleRefChip id={scheduleId} fallback={children} />;
   return <>{children}</>;
 }
 
@@ -408,6 +429,10 @@ function CodeBlock({
 }) {
   const language = languageOf(children);
   const text = textOf(children);
+  const renderedCode =
+    language && isValidElement<{ className?: string; children?: ReactNode }>(children)
+      ? cloneElement(children, undefined, <HighlightedCode code={text} language={language} />)
+      : children;
   const { copied, copy } = useCopyFeedback();
   // Copy is revealed, not shown: hidden until the block is hovered or the
   // button is focused, kept visible while it says Copied, and always visible
@@ -422,7 +447,7 @@ function CodeBlock({
         "hit rounded-sm px-1.5 text-2xs text-muted-foreground transition-opacity hover:bg-sel hover:text-foreground",
         "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100",
         copied ? "opacity-100" : "",
-        language ? "relative" : "absolute top-1.5 right-1.5 bg-code-bg"
+        language ? "relative" : "absolute top-1.5 right-1.5 bg-code-surface"
       ]
         .filter(Boolean)
         .join(" ")}
@@ -434,12 +459,12 @@ function CodeBlock({
   return (
     <div
       data-slot="code-block"
-      className="group relative my-2 rounded-md border border-border-soft bg-code-bg"
+      className="group relative my-2 rounded-md border border-border-soft bg-code-surface"
     >
       {language ? (
         <div
           data-slot="code-head"
-          className="flex h-7 items-center gap-2 rounded-t-md border-b border-border-soft px-3 text-2xs text-chrome"
+          className="flex h-7 items-center gap-2 rounded-t-md border-b border-border-soft bg-code-bg px-3 text-2xs text-chrome"
         >
           <span data-slot="code-lang" className="font-mono">
             {language}
@@ -453,10 +478,10 @@ function CodeBlock({
       {/* Corners rounded on the parts, not clipped by the block: Copy's
           touch area reaches past the block's edge. */}
       <pre
-        className={`${language ? "rounded-b-md px-3" : "rounded-md pl-3 pr-16"} bg-code-bg text-foreground py-2.5 whitespace-pre-wrap [overflow-wrap:anywhere] overflow-x-auto`}
+        className={`${language ? "rounded-b-md px-3" : "rounded-md pl-3 pr-16"} bg-code-surface text-foreground py-2.5 whitespace-pre-wrap [overflow-wrap:anywhere] overflow-x-auto`}
         {...preProps}
       >
-        {children}
+        {renderedCode}
       </pre>
     </div>
   );
@@ -495,6 +520,10 @@ async function copyToClipboard(text: string): Promise<void> {
  *  the page's off. Not modal: a modal menu's focus trap takes focus back from
  *  the textarea the clipboard fallback copies from, and nothing is copied. */
 function LinkMenu({ url, children }: { url: string; children: ReactNode }) {
+  // On coarse-pointer touch devices, leave link long-press to the native
+  // browser/OS link menu so it never collides with Radix's 700ms touch timer.
+  const isTouch = useMediaQuery("(pointer: coarse)");
+  if (isTouch) return <>{children}</>;
   return (
     <ContextMenu modal={false}>
       <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
@@ -516,7 +545,25 @@ const MARKDOWN_COMPONENTS = createMarkdownComponents(true);
 const INLINE_MARKDOWN_COMPONENTS = createMarkdownComponents(false);
 const WEB_MARKDOWN_COMPONENTS = createMarkdownComponents(false, true);
 
-export const MarkdownView = memo(function MarkdownView({ text, dense = false, small = false, inline = false, fromWeb = false, base, read, breaks = false }: MarkdownViewProps) {
+const MarkdownBlock = memo(function MarkdownBlock({
+  text,
+  remarkPlugins,
+  components,
+  urlTransform
+}: {
+  text: string;
+  remarkPlugins: typeof REMARK_PLUGINS;
+  components: Components;
+  urlTransform: typeof defaultUrlTransform;
+}) {
+  return (
+    <ReactMarkdown remarkPlugins={remarkPlugins} components={components} urlTransform={urlTransform}>
+      {text}
+    </ReactMarkdown>
+  );
+});
+
+export const MarkdownView = memo(function MarkdownView({ text, dense = false, small = false, inline = false, fromWeb = false, base, read, breaks = false, streaming = false, chatProse = false }: MarkdownViewProps) {
   const fileComponents = useMemo(() => (base ? createMarkdownComponents(true, false, base, read) : null), [base, read]);
   if (inline) {
     return (
@@ -526,12 +573,40 @@ export const MarkdownView = memo(function MarkdownView({ text, dense = false, sm
     );
   }
 
+  const remarkPlugins = fromWeb ? REMARK_PLUGINS : breaks ? BREAKING_REMARK_PLUGINS : AGENT_REMARK_PLUGINS;
+  const components = fromWeb ? WEB_MARKDOWN_COMPONENTS : fileComponents ?? MARKDOWN_COMPONENTS;
+  const urlTransform = fromWeb ? defaultUrlTransform : keepFileUrls;
+
+  const chatProseAttr = chatProse && !small ? "" : undefined;
+
+  if (streaming) {
+    const blocks = splitMarkdownBlocks(text);
+    return (
+      <div
+        data-slot="markdown"
+        data-chat-prose={chatProseAttr}
+        className={`${markdownSizeClass({ dense, small })} min-w-0 [overflow-wrap:anywhere]`}
+      >
+        {blocks.map((block, index) => (
+          <MarkdownBlock
+            key={index}
+            text={block}
+            remarkPlugins={remarkPlugins}
+            components={components}
+            urlTransform={urlTransform}
+          />
+        ))}
+      </div>
+    );
+  }
+
   return (
     <div
       data-slot="markdown"
+      data-chat-prose={chatProseAttr}
       className={`${markdownSizeClass({ dense, small })} min-w-0 [overflow-wrap:anywhere]`}
     >
-      <ReactMarkdown remarkPlugins={fromWeb ? REMARK_PLUGINS : breaks ? BREAKING_REMARK_PLUGINS : AGENT_REMARK_PLUGINS} components={fromWeb ? WEB_MARKDOWN_COMPONENTS : fileComponents ?? MARKDOWN_COMPONENTS} urlTransform={fromWeb ? defaultUrlTransform : keepFileUrls}>
+      <ReactMarkdown remarkPlugins={remarkPlugins} components={components} urlTransform={urlTransform}>
         {text}
       </ReactMarkdown>
     </div>

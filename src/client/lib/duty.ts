@@ -107,28 +107,16 @@ export function pausedText(reason: string): string {
   return /^paused\b/i.test(reason) ? reason : `Paused: ${reason}`;
 }
 
-/** It reported to the personal agent after the owner last read the thread. */
-function reportUnread(thread: Pick<ManagerThreadDto, "seenSeq">, duty: DutySummaryDto): boolean {
-  return duty.reportedSeq !== null && duty.reportedSeq > thread.seenSeq;
-}
-
-/** A duty thread waits on the owner: a report not read yet, or a check
- *  failing. The one rule behind the page's count, Home and every duty row's
- *  mark; the nav entry counts only the failing (OnDutyNavRow). */
-export function dutyNeedsLook(thread: Pick<ManagerThreadDto, "seenSeq" | "duty">): boolean {
-  return thread.duty != null && (reportUnread(thread, thread.duty) || dutyFailing(thread.duty));
-}
-
 /** A duty thread's mark, in the sidebar's own marks: a check (or a turn)
- *  running, failing, a report to read; else the thread's own (a question to
- *  the owner, a decision, a wait on a monitor). A result to read comes only
- *  from a report sent: a quiet round never lights. Quiet or paused: none. */
-export function dutyMark(thread: Pick<ManagerThreadDto, "seenSeq" | "duty">, dot: ThreadDot): ThreadDot {
+ *  running, failing, or a direct wait on the thread (a question to the owner,
+ *  a decision, a wait on a monitor). Sent reports go to the personal agent
+ *  where the owner reads them, so unread reports never light a dot. Quiet or
+ *  paused: none. */
+export function dutyMark(thread: Pick<ManagerThreadDto, "duty">, dot: ThreadDot): ThreadDot {
   const duty = thread.duty;
   if (!duty) return dot;
   if (dot === "working" || duty.schedules.some((x) => x.running)) return "working";
   if (dot === "failed" || dutyFailing(duty)) return "failed";
-  if (reportUnread(thread, duty)) return "result";
   return dot === "needs_you" || dot === "decision" || dot === "watching" ? dot : "idle";
 }
 

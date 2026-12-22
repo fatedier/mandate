@@ -64,9 +64,18 @@ export interface PriceMatchDto {
   dataDate: string | null;
 }
 
+/** A suggested model context window from the downloaded pricing catalogs. */
+export interface ContextWindowSuggestionDto {
+  tokens: number;
+  label: string;
+  origin: PriceOrigin;
+}
+
 export interface PriceMatchResponse {
   found: PriceMatchDto | null;
   suggestion: PriceMatchDto | null;
+  /** Optional catalog context window suggestion for Settings (never applied automatically). */
+  contextWindow?: ContextWindowSuggestionDto | null;
 }
 
 export interface ProviderPricingResponse {

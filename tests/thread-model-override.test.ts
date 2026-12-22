@@ -13,9 +13,9 @@ import { tempDir } from "./helpers/temp.js";
 import { testStore } from "./helpers/test-store.js";
 import { configJson } from "./helpers/config-file.js";
 
-// A thread's own model, picked in its composer: it goes first, then the
-// route's primary, then the route's fallbacks, each model once. Activity
-// files each call under the model that made it.
+// A thread's own model, picked in its composer: it runs strictly on itself
+// without auto-falling back to the route's alternatives. Activity files each
+// call under the model that made it.
 
 const PROVIDERS = {
   main: {
@@ -24,7 +24,7 @@ const PROVIDERS = {
   },
   // A decision model lives on a compatible provider.
   backup: {
-    type: "openai-compatible", apiKey: "backup-key", baseURL: "https://backup.example/v1",
+    type: "custom", apiKey: "backup-key", baseURL: "https://backup.example/v1",
     models: [{ id: "vision-1", input: ["text", "image"] }, { id: "judge-1", input: ["text"], kind: "decision" }]
   }
 };
@@ -60,6 +60,7 @@ function setup(agentExtra: Record<string, unknown> = {}) {
     store,
     scopeOf: (threadId) => SCOPES.get(threadId),
     parentOf: (threadId) => PARENTS.get(threadId),
+    isPageSubagent: (threadId) => threadId === "thr_sub_own",
     modelOverrideOf: (threadId) => picks.get(threadId) ?? null
   });
   const reload = (next: Config) => {
@@ -79,53 +80,11 @@ function logged(store: MandateStore, recorder: AgentLlmCallRecorder | undefined)
   return (store.db.prepare("select model from llm_calls where id = ?").get(id) as { model: string }).model;
 }
 
-test("a thread's pick goes first, then the route's primary, then its fallbacks, each model once", () => {
-  const s = setup();
-  expect(chainOf(s, "thr_manager")).toEqual(["main/gpt-5.5", "backup/vision-1"]);
-  s.picks.set("thr_manager", "main/gpt-5.5-mini");
-  expect(chainOf(s, "thr_manager")).toEqual(["main/gpt-5.5-mini", "main/gpt-5.5", "backup/vision-1"]);
-  s.picks.set("thr_manager", "backup/vision-1");
-  expect(chainOf(s, "thr_manager")).toEqual(["backup/vision-1", "main/gpt-5.5"]);
-  s.picks.set("thr_manager", "main/gpt-5.5");
-  expect(chainOf(s, "thr_manager")).toEqual(["main/gpt-5.5", "backup/vision-1"]);
-  // Another thread of the same kind keeps the route.
-  expect(chainOf(s, "thr_other")).toEqual(["main/gpt-5.5", "backup/vision-1"]);
-});
-
-test("the pick runs at the route's reasoning effort, and leads the call", () => {
-  const s = setup();
-  s.picks.set("thr_manager", "main/gpt-5.5-mini");
-  const llm = s.router.llmForThread("thr_manager");
-  expect(llm.candidates[0]!.meta.reasoningEffort).toBe("high");
-  expect(llm.model).toBe(llm.candidates[0]!.model);
-});
-
-test("Activity files the pick's calls under the pick, and the route's primary under its own", () => {
-  const s = setup();
-  s.picks.set("thr_manager", "main/gpt-5.5-mini");
-  const llm = s.router.llmForThread("thr_manager");
-  expect(logged(s.store, llm.llmCallRecorder)).toBe("gpt-5.5-mini");
-  expect(logged(s.store, llm.candidates[0]!.llmCallRecorder)).toBe("gpt-5.5-mini");
-  expect(logged(s.store, llm.candidates[1]!.llmCallRecorder)).toBe("gpt-5.5");
-  expect(logged(s.store, llm.candidates[2]!.llmCallRecorder)).toBe("vision-1");
-});
-
-test("a pick Settings no longer has, or a decision model, is passed over", () => {
-  const s = setup();
-  s.picks.set("thr_manager", "gone/model-x");
-  expect(chainOf(s, "thr_manager")).toEqual(["main/gpt-5.5", "backup/vision-1"]);
-  s.picks.set("thr_manager", "backup/judge-1");
-  expect(chainOf(s, "thr_manager")).toEqual(["main/gpt-5.5", "backup/vision-1"]);
-  s.picks.set("thr_manager", "main/gpt-5.5-mini");
-  s.reload(configWith({}, { ...PROVIDERS, main: { ...PROVIDERS.main, models: [PROVIDERS.main.models[0]!] } }));
-  expect(chainOf(s, "thr_manager")).toEqual(["main/gpt-5.5", "backup/vision-1"]);
-});
-
-test("a subagent on its parent's route follows the parent's pick; one on a route of its own does not", () => {
+test("a general subagent follows the parent's pick; a page subagent on Fast tasks does not", () => {
   const s = setup();
   s.picks.set("thr_manager", "main/gpt-5.5-mini");
   expect(chainOf(s, "thr_sub")[0]).toBe("main/gpt-5.5-mini");
-  const own = setup({ subagentModel: { model: "main/gpt-5.5", reasoningEffort: "low" }, subagentModelFallbacks: [] });
+  const own = setup({ fastModel: { model: "main/gpt-5.5", reasoningEffort: "low" }, fastModelFallbacks: [] });
   own.picks.set("thr_manager", "main/gpt-5.5-mini");
   expect(chainOf(own, "thr_sub_own")).toEqual(["main/gpt-5.5"]);
 });
@@ -136,12 +95,6 @@ test("what the thread takes in, and its compaction, follow the pick", () => {
   s.picks.set("thr_manager", "backup/vision-1");
   expect(s.router.supportsInputForThread("thr_manager", "image")).toBe(true);
   const compression = s.router.compressionForThread("thr_manager");
-  expect(compression.candidates.map((c) => c.provider)).toEqual(["openai-compatible", "openai"]);
+  expect(compression.candidates.map((c) => c.provider)).toEqual(["openai-compatible"]);
   expect(logged(s.store, compression.candidates[0]!.recorder)).toBe("vision-1");
-});
-
-test("a pick stored with spaces around its parts is still the one model", () => {
-  const s = setup();
-  s.picks.set("thr_manager", " main / gpt-5.5 ");
-  expect(chainOf(s, "thr_manager")).toEqual(["main/gpt-5.5", "backup/vision-1"]);
 });

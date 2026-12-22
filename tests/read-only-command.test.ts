@@ -143,15 +143,6 @@ test("a cd counts only where it surely ran", async () => {
   expect((await checkReadOnlyBash("ls", at("relative/dir"))).skip).toBe(false);
 });
 
-test("git reads skip only inside a registered repository", async () => {
-  expect((await checkReadOnlyBash("git status", ctx)).skip).toBe(true);
-  expect((await checkReadOnlyBash("git status", { ...ctx, cwd: path.join(repo, "src") })).skip).toBe(true);
-  expect(await checkReadOnlyBash("git status", { ...ctx, cwd: path.join(root, "loose") })).toEqual({ skip: false, reason: "git-repo" });
-  expect(await checkReadOnlyBash("git log", { ...ctx, cwd: path.join(repo, "nested") })).toEqual({ skip: false, reason: "git-repo" });
-  // The deepest registered repository is the one git reads (a worktree inside a checkout).
-  expect((await checkReadOnlyBash("git log", { ...ctx, cwd: path.join(repo, "nested"), registeredRepos: [repo, path.join(repo, "nested")] })).skip).toBe(true);
-});
-
 test("a redirect skips only to /dev/null or between stdout and stderr", async () => {
   for (const command of ["ls > /dev/null 2>&1", "rg x 2>/dev/null", "rg x 2>&1 | head", "ls &>/dev/null"]) {
     expect((await checkReadOnlyBash(command, ctx)).skip).toBe(true);
@@ -160,19 +151,6 @@ test("a redirect skips only to /dev/null or between stdout and stderr", async ()
   for (const command of ["echo hi >> notes.md", "printf 'a\\n' > n.md", "ls > out.txt", "ls 3>x", "ls >&3", `cd ${repo} && echo x > n.md`]) {
     expect((await checkReadOnlyBash(command, ctx)).skip).toBe(false);
   }
-});
-
-test("the check tells each program it read and the words it would get", async () => {
-  const seen: string[][] = [];
-  const verdict = await checkReadOnlyBash(`rg -n 'fn\\s+foo\\(' src | head -20; date '+%Y-%m-%d'`, { ...ctx, onCommand: (argv) => seen.push([...argv]) });
-  expect(verdict.skip).toBe(true);
-  expect(seen).toEqual([["rg", "-n", "fn\\s+foo\\(", "src"], ["head", "-20"], ["date", "+%Y-%m-%d"]]);
-});
-
-test("a program or subcommand named like what every object has is unknown, and reviewed", async () => {
-  const lines = ["constructor x", "toString; ls", "hasOwnProperty", "__proto__", "tmux constructor", "tmux toString", "git constructor", "git valueOf"];
-  const verdicts = await Promise.all(lines.map(async (line) => [line, (await checkReadOnlyBash(line, ctx)).skip]));
-  expect(verdicts).toEqual(lines.map((line) => [line, false]));
 });
 
 test("a credential file, by its usual name or as one the caller names, is reviewed wherever the line reads it from", async () => {

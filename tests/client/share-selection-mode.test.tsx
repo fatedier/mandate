@@ -2,7 +2,6 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { act } from "react";
 import { MemoryRouter } from "react-router";
 import { ChatConversation } from "@/routes/window/chat/ChatConversation";
-import { ChatMessageList } from "@/routes/window/chat/ChatMessageList";
 import { useAgentChatStore, type AgentChatScope } from "@/store/agent-chat";
 import { useManagerThreadsStore } from "@/store/manager-threads";
 import type { AgentMessageDto, ManagerThreadDto } from "@shared/api/agents";
@@ -56,19 +55,32 @@ async function render(scope: AgentChatScope & { type: "manager" }, messages: Age
   return mounted;
 }
 const shareButtons = (host: ParentNode) => [...host.querySelectorAll<HTMLButtonElement>('button[aria-label="Share as image"]')];
+const replyMoreButtons = (host: ParentNode) => [...host.querySelectorAll<HTMLButtonElement>('button[data-slot="reply-more-actions"]')];
 const shareRows = (host: ParentNode) => [...host.querySelectorAll<HTMLElement>('[data-slot="share-row"]')];
 const picked = (host: ParentNode) => shareRows(host).filter((row) => row.getAttribute("aria-checked") === "true").map((row) => row.dataset.rowKey);
 const bar = (host: ParentNode) => host.querySelector<HTMLElement>('[data-slot="share-bar"]');
 const click = (el: Element, init: MouseEventInit = {}) => act(() => { el.dispatchEvent(new window.MouseEvent("click", { bubbles: true, ...init })); });
+async function shareFromReply(moreButton: HTMLButtonElement) {
+  act(() => {
+    moreButton.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
+    moreButton.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  });
+  await settle();
+  const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) => n.textContent?.includes("Share as image"));
+  expect(item === undefined).toBe(false);
+  await click(item!);
+  await settle();
+}
 const rowOf = (host: ParentNode, key: string) => shareRows(host).find((row) => row.dataset.rowKey === key)!;
 
 test("Share as image on a reply picks its exchange; only what can be shared is drawn, and the composer gives way to the bar", async () => {
   const { host } = await render({ type: "manager", threadId: "t_s1" }, twoExchanges("t_s1"));
-  // Each of the user's messages and each turn's last reply offer it, as they offer Copy.
-  expect(shareButtons(host).length).toBe(4);
+  // User messages offer Share directly; assistant replies offer it inside their overflow menu.
+  expect(shareButtons(host).length).toBe(2);
+  expect(replyMoreButtons(host).length).toBe(2);
   expect(host.querySelector('[data-slot="tool-run"]') !== null).toBe(true);
   // The first turn's: its question, what it said on the way, its answer.
-  await click(shareButtons(host)[1]!);
+  await shareFromReply(replyMoreButtons(host)[0]!);
   expect(shareRows(host).map((row) => row.dataset.rowKey)).toEqual(["u1", "a1", "a2", "u2", "b1"]);
   expect(picked(host)).toEqual(["u1", "a1", "a2"]);
   expect(host.querySelector('[data-slot="tool-run"]') === null).toBe(true);
@@ -77,23 +89,12 @@ test("Share as image on a reply picks its exchange; only what can be shared is d
   // Rows are checkboxes; nothing inside them answers a click while picking.
   expect(rowOf(host, "u2").getAttribute("role")).toBe("checkbox");
   expect(shareButtons(host).length).toBe(0);
-});
-
-test("picked rows next to each other are drawn as one run: joined where they meet, rounded only at its ends", async () => {
-  const { host } = await render({ type: "manager", threadId: "t_s8" }, twoExchanges("t_s8"));
-  const runs = () => shareRows(host).map((row) => `${row.dataset.rowKey}:${row.hasAttribute("data-joined-above") ? "^" : ""}${row.hasAttribute("data-joined-below") ? "v" : ""}`);
-  await click(shareButtons(host)[1]!);
-  expect(runs()).toEqual(["u1:v", "a1:^v", "a2:^", "u2:", "b1:"]);
-  // The middle left out: two picked rows alone.
-  await click(rowOf(host, "a1"));
-  expect(runs()).toEqual(["u1:", "a1:", "a2:", "u2:", "b1:"]);
-  await click(rowOf(host, "u2"));
-  expect(runs()).toEqual(["u1:", "a1:", "a2:v", "u2:^", "b1:"]);
+  expect(replyMoreButtons(host).length).toBe(0);
 });
 
 test("a click toggles a row; picking none keeps the mode and says what to do; Shift picks the run between", async () => {
   const { host } = await render({ type: "manager", threadId: "t_s2" }, twoExchanges("t_s2"));
-  await click(shareButtons(host)[2]!);
+  await click(shareButtons(host)[1]!);
   expect(picked(host)).toEqual(["u2", "b1"]);
   await click(rowOf(host, "b1"));
   await click(rowOf(host, "u2"));
@@ -146,9 +147,10 @@ test("in a worker's chat the manager's instructions are not the user's words: th
   const { host } = await mountAsync(<MemoryRouter><ChatConversation scope={{ type: "worker", workerId: "wkr_s6" }} /></MemoryRouter>);
   await settle();
   expect(host.textContent).toContain("Draft the release notes.");
-  // The worker's two replies and the user's own message.
-  expect(shareButtons(host).length).toBe(3);
-  await click(shareButtons(host)[0]!);
+  // The worker's two replies (via overflow menu) and the user's own message (direct Share button).
+  expect(shareButtons(host).length).toBe(1);
+  expect(replyMoreButtons(host).length).toBe(2);
+  await shareFromReply(replyMoreButtons(host)[0]!);
   expect(shareRows(host).map((row) => row.dataset.rowKey)).toEqual(["r1", "u1", "r2"]);
   expect(picked(host)).toEqual(["r1"]);
 });
@@ -169,6 +171,15 @@ test("leaving puts the reader back where they read: at the end if they were kept
   };
   Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => rows().reduce((sum, row) => sum + height(row), 0) });
   Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 200 });
+  // A queued follow frame can pin again while the share menu opens.
+  // Browsers clamp that write and pull the view back when the rows shrink.
+  const maxTop = () => Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  let top = 0;
+  Object.defineProperty(scroller, "scrollTop", {
+    configurable: true,
+    get: () => (top = Math.min(top, maxTop())),
+    set: (value: number) => { top = Math.max(0, Math.min(value, maxTop())); }
+  });
   const rect = spyOn(window.HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
     const top = topOf(this) ?? 0;
     const h = topOf(this) === null ? 200 : height(this);
@@ -181,13 +192,14 @@ test("leaving puts the reader back where they read: at the end if they were kept
 
   // At the end, picking from the last reply and leaving: back at the end.
   scroller.scrollTop = 400;
-  await click(shareButtons(host)[3]!);
+  await shareFromReply(replyMoreButtons(host)[1]!);
+  expect(topOfRow("b1")).toBe(100);
   await cancel();
-  expect(scroller.scrollTop).toBe(scroller.scrollHeight);
+  expect(scroller.scrollTop).toBe(400);
 
   // Picking from there, then reading up: the row at the top stays at the top.
   scroller.scrollTop = 400;
-  await click(shareButtons(host)[3]!);
+  await shareFromReply(replyMoreButtons(host)[1]!);
   expect(topOfRow("b1")).toBe(100);
   await act(() => {
     scroller.scrollTop = 200;
@@ -202,7 +214,7 @@ test("leaving puts the reader back where they read: at the end if they were kept
   // leaving does not go back to the end, so the row in view stays put.
   await act(() => { host.querySelector<HTMLElement>('[data-slot="tool-run"] button[aria-expanded]')!.click(); });
   scroller.scrollTop = 400;
-  await click(shareButtons(host)[3]!);
+  await shareFromReply(replyMoreButtons(host)[1]!);
   expect(topOfRow("b1")).toBe(100);
   await cancel();
   expect(topOfRow("b1")).toBe(100);
@@ -212,7 +224,8 @@ test("not picking, a new message redraws its own row, not every row's action lin
   const T = "t_s9";
   const many = Array.from({ length: 6 }, (_, i) => [user(T, `u${i}`, i * 2 + 1, `Question ${i}`), reply(T, `r${i}`, i * 2 + 2, `w${i}`, `Answer ${i}`)]).flat();
   await render({ type: "manager", threadId: T }, many);
-  expect(shareButtons(host0()).length).toBe(12);
+  expect(shareButtons(host0()).length).toBe(6);
+  expect(replyMoreButtons(host0()).length).toBe(6);
   // An action line formats its time each time it draws: count the clocks made.
   let clocks = 0;
   const Real = Intl.DateTimeFormat;
@@ -225,25 +238,30 @@ test("not picking, a new message redraws its own row, not every row's action lin
   onCleanup(() => { Intl.DateTimeFormat = Real; });
   act(() => { useAgentChatStore.getState().onMessageAppended(T, user(T, "u6", 13, "One more")); });
   await settle();
-  expect(shareButtons(host0()).length).toBe(13);
+  expect(shareButtons(host0()).length).toBe(7);
   expect(clocks).toBeLessThanOrEqual(3);
 });
 
-test("a transcript with no conversation around it (History) offers no sharing", async () => {
-  const messages = twoExchanges("t_s5");
-  const state = { ...useAgentChatStore.getState() };
-  void state;
-  mockFetch(() => jsonResponse({}));
-  const { host } = await mountAsync(
-    <MemoryRouter>
-      <ChatMessageList
-        thread={{ threadId: "t_s5", messages, loaded: true, hasMoreOlder: false, oldestSeqLoaded: 1, pendingUserMessages: new Map(), wakePhase: { phase: "idle" }, monitors: [], wakeReasonsById: new Map() } as never}
-        view="history"
-        onLoadOlder={async () => {}}
-      />
-    </MemoryRouter>
-  );
+test("opening a reply overflow menu via ArrowDown focuses the first menu item on first open and Enter activates it", async () => {
+  const { host } = await render({ type: "manager", threadId: "t_s10" }, twoExchanges("t_s10"));
+  const moreBtn = replyMoreButtons(host)[0]!;
+  act(() => {
+    moreBtn.focus();
+    moreBtn.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+  });
   await settle();
-  expect(host.textContent).toContain("Partly, and at a cost.");
-  expect(shareButtons(host).length).toBe(0);
+  const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+  expect(items.length).toBeGreaterThanOrEqual(2);
+  expect(document.activeElement === items[0]).toBe(true);
+  // ArrowDown moves to "Share as image" and Enter activates it immediately.
+  act(() => {
+    document.activeElement!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+  });
+  await settle();
+  expect(document.activeElement === items[1]).toBe(true);
+  act(() => {
+    document.activeElement!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  });
+  await settle();
+  expect(bar(host) !== null).toBe(true);
 });

@@ -1,6 +1,6 @@
 import { isTauriRuntime } from "@/lib/runtime";
 
-const INTERACTIVE = 'button, a, input, textarea, select, summary, [role="button"], [role="tab"], [role="menuitem"], [role="separator"], [contenteditable]';
+const INTERACTIVE = 'button, a, input, textarea, select, label, summary, [role="button"], [role="tab"], [role="menuitem"], [role="separator"], [contenteditable], [data-no-drag]';
 
 /** Tauri's built-in drag handler only fires when the mousedown target itself
  *  carries `data-tauri-drag-region`; any child (a title, a slot div) blocks it.

@@ -3,7 +3,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+  ACP_CODEX_DEFAULT_CLIENT_NAME,
   ACP_CODEX_DEFAULT_MODEL_PROVIDER,
+  isValidCodexClientName,
   type AcpProviderConfig
 } from "../../../shared/settings.js";
 import { errorText } from "../../../shared/error-text.js";
@@ -11,9 +13,11 @@ import { logError } from "../../platform/logger.js";
 import { WakeCanceledError } from "../agent/wake-canceled-error.js";
 import { ACP_INIT_TIMEOUT_MS as INIT_TIMEOUT_MS } from "./acp-process-utils.js";
 
-/** Built-in Codex CLI flags disabled for Mandate sessions so every shell,
- *  file, search, browser, memory, skill, goal, and subagent operation routes
- *  solely through Mandate's dynamic tools and policy gates. */
+/** Built-in Codex CLI flags passed via `--disable` for Mandate sessions so
+ *  core shell, file, browser, memory, goal, and subagent tools stay disabled
+ *  at process startup. Keep only flags recognized across supported Codex CLI
+ *  releases (`--disable` rejects unknown flags at startup); newer 0.179+ and
+ *  retired feature flags are additionally disabled via `thread/start.config.features`. */
 export const CODEX_DISABLED_FLAGS = [
   "shell_tool",
   "unified_exec",
@@ -25,9 +29,32 @@ export const CODEX_DISABLED_FLAGS = [
   "computer_use",
   "multi_agent",
   "memories",
-  "skill_search",
   "apps",
   "goals"
+] as const;
+
+/** Feature flags disabled per-thread via `thread/start|resume|fork` `config.features`
+ *  (which safely ignores flags unknown to older or newer Codex versions). Includes
+ *  all `CODEX_DISABLED_FLAGS` plus Codex 0.179+ built-in host/plugin/hook/guardian
+ *  features so every operation routes solely through Mandate's dynamic tools. */
+export const CODEX_THREAD_DISABLED_FEATURES = [
+  ...CODEX_DISABLED_FLAGS,
+  "skill_search",
+  "browser_use_external",
+  "browser_use_full_cdp_access",
+  "in_app_chat",
+  "in_app_dictation",
+  "in_app_local_automation",
+  "in_app_voice",
+  "multi_agent_v2",
+  "external_agent_memory_import",
+  "hooks",
+  "plugins",
+  "tool_suggest",
+  "skill_mcp_dependency_install",
+  "code_mode_host",
+  "guardian_approval",
+  "tool_call_mcp_elicitation"
 ] as const;
 
 export interface CodexArgResolveOptions {
@@ -104,7 +131,7 @@ function parseCodexProfileHeader(content: string): {
   return { modelProvider, modelCatalogJson };
 }
 
-function hasCodexConfigOverride(args: readonly string[], key: string): boolean {
+export function hasCodexConfigOverride(args: readonly string[], key: string): boolean {
   const prefixRe = new RegExp(`^\\s*${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*=`);
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -223,6 +250,11 @@ export function prepareCodexAppServerArgs(
 export function effectiveCodexModelProvider(config: Pick<AcpProviderConfig, "modelProvider">): string {
   const mp = config.modelProvider?.trim();
   return mp || ACP_CODEX_DEFAULT_MODEL_PROVIDER;
+}
+
+export function effectiveCodexClientName(config: Pick<AcpProviderConfig, "clientName">): string {
+  const name = config.clientName?.trim();
+  return name && isValidCodexClientName(name) ? name : ACP_CODEX_DEFAULT_CLIENT_NAME;
 }
 
 /** Minimal JSON-RPC 2.0 NDJSON transport over a spawned `codex app-server` child process. */
@@ -373,7 +405,8 @@ export class CodexJsonRpcConnection {
     method: string,
     params: unknown,
     timeoutMs: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onResolve?: (value: T) => void
   ): Promise<T> {
     if (signal?.aborted) {
       return Promise.reject(new WakeCanceledError());
@@ -400,7 +433,10 @@ export class CodexJsonRpcConnection {
       timer.unref?.();
       signal?.addEventListener("abort", onAbort, { once: true });
       this.pending.set(id, {
-        resolve: (value) => done(() => resolve(value as T)),
+        resolve: (value) => done(() => {
+          onResolve?.(value as T);
+          resolve(value as T);
+        }),
         reject: (err) => done(() => reject(err))
       });
       try {
@@ -455,12 +491,17 @@ export class CodexJsonRpcConnection {
 export async function initializeCodexAppServer(
   rpc: CodexJsonRpcConnection,
   timeoutMs = INIT_TIMEOUT_MS,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  clientName?: string
 ): Promise<Record<string, unknown>> {
+  const trimmedClientName = clientName?.trim();
+  const resolvedName = trimmedClientName && isValidCodexClientName(trimmedClientName)
+    ? trimmedClientName
+    : ACP_CODEX_DEFAULT_CLIENT_NAME;
   const result = await rpc.request<Record<string, unknown>>(
     "initialize",
     {
-      clientInfo: { name: "mandate", version: "0.1.0" },
+      clientInfo: { name: resolvedName, version: "0.1.0" },
       capabilities: { experimentalApi: true }
     },
     timeoutMs,

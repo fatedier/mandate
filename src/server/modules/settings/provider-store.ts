@@ -61,7 +61,10 @@ function parseStoredConfig(raw: string): StoredProviderConfig {
       ...(parsed.organizationId !== undefined ? { organizationId: parsed.organizationId } : {}),
       ...(parsed.serviceTier !== undefined ? { serviceTier: parsed.serviceTier } : {}),
       ...(parsed.billing !== undefined ? { billing: parsed.billing } : {}),
-      ...(parsed.acp !== undefined ? { acp: parsed.acp } : {})
+      ...(parsed.acp !== undefined ? { acp: parsed.acp } : {}),
+      ...(typeof parsed.quotaPauseBelowPercent === "number"
+        ? { quotaPauseBelowPercent: parsed.quotaPauseBelowPercent }
+        : {})
     };
   } catch {
     return { baseURL: "", apiKey: "", models: [] };
@@ -224,6 +227,30 @@ export class ProviderStore {
 
   delete(id: string): boolean {
     return this.db.prepare("delete from model_providers where id = ?").run(id).changes > 0;
+  }
+
+  /** Sets the display order to `ids`, which must name every stored provider
+   *  exactly once. Leaves `updated_at` alone: the order is not the provider's
+   *  own settings. */
+  reorder(ids: readonly string[]): void {
+    const run = () => {
+      const existing = new Set(this.list().map((row) => row.id));
+      const given = new Set(ids);
+      if (given.size !== ids.length) throw new Error("Provider order lists a provider twice.");
+      if (given.size !== existing.size || ids.some((id) => !existing.has(id))) {
+        throw new Error("Provider order must list every provider exactly once.");
+      }
+      const update = this.db.prepare("update model_providers set sort_order = ? where id = ?");
+      ids.forEach((id, index) => update.run(index, id));
+    };
+    if (this.db.inTransaction) run();
+    else this.db.transaction(run).immediate();
+  }
+
+  /** Returns all stored provider IDs in `sort_order` order, preserving order
+   *  even for numeric legacy IDs that JS objects sort numerically. */
+  orderedIds(): string[] {
+    return this.list().map((row) => row.id);
   }
 
   /** Projects all stored providers into the `Config["models"]["providers"]` map

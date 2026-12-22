@@ -1,4 +1,4 @@
-import type { AcpPreset, ProviderProxyMode, ProviderType } from "@shared/settings";
+import type { AcpPreset, ModelProtocol, ProviderProxyMode, ProviderType } from "@shared/settings";
 
 export type SetupProviderCategory = "api" | "plan" | "acp";
 
@@ -9,6 +9,10 @@ export type QuickModelForm = {
   displayName: string;
   providerType: ProviderType;
   model: string;
+  /** Wire API protocol for `openai-compatible` models (`chat` | `responses` | `messages`). */
+  protocol: ModelProtocol;
+  /** True once the user explicitly selected a protocol in the current form session. */
+  protocolTouched?: boolean;
   baseURL: string;
   organizationId: string;
   apiKey: string;

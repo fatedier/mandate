@@ -6,9 +6,11 @@ import { removeStaleScratchEntries } from "../platform/db/scratch-retention.js";
 import { removeToolOutputs } from "../platform/db/tool-output-retention.js";
 import { sweepSideChatArchives } from "../platform/fs/side-chat-archive-retention.js";
 import { sideChatArchiveDir } from "../platform/fs/resources.js";
+import { sweepTerminalImages, terminalImagesDir } from "../modules/sessions/terminal-images.js";
 import { runRetentionAway, type RetentionOutcome, type RetentionRequest } from "../platform/db/retention-away.js";
 import { resolveDataDir } from "../platform/fs/data-dir.js";
 import { BackgroundTaskStore } from "../modules/agent/background-task-store.js";
+import { FailoverEventStore } from "../modules/activity/failover-store.js";
 import { mergeHistoryWords, runHistoryWordsFill } from "../modules/agent/history-words.js";
 import { advanceHistoryBackfillMark } from "../modules/agent/history-store.js";
 import { WorkerRecordStore } from "../modules/plans/record-store.js";
@@ -279,6 +281,21 @@ export function createBackgroundJobsStarter(input: {
               if (deleted > 0) console.log(`[mandate] retention: deleted ${deleted} side chat files`);
             } catch (e) {
               logError("retention-job", e, "side chat retention failed");
+            }
+            // Temporary terminal image uploads older than 24 hours.
+            try {
+              const { deleted } = stallWatch.run("terminal image retention", () => sweepTerminalImages({ dir: terminalImagesDir(resolveDataDir()), now: new Date() }));
+              if (deleted > 0) console.log(`[mandate] retention: deleted ${deleted} terminal image files`);
+            } catch (e) {
+              logError("retention-job", e, "terminal image retention failed");
+            }
+            // Failover history older than the 90-day Activity window.
+            try {
+              const cutoff = new Date(Date.now() - 90 * 86_400_000).toISOString();
+              const deleted = stallWatch.run("failover retention", () => new FailoverEventStore(db).pruneOlderThan(cutoff));
+              if (deleted > 0) console.log(`[mandate] retention: pruned ${deleted} old failover events`);
+            } catch (e) {
+              logError("retention-job", e, "failover retention failed");
             }
             // Thread and personal-agent scratch entries past their 7-day window
             // (async fs.promises removal so large stale trees do not stall the event loop).

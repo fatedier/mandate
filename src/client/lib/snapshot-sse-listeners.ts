@@ -6,11 +6,13 @@ import { activitySummaryCache } from "@/routes/activity/useActivitySummary";
 import { useReplyTabsStore } from "@/store/reply-tabs";
 import { useThreadTabsStore } from "@/store/thread-tabs";
 import { useTerminalsStore } from "@/store/terminals";
+import { applyPinnedModelsFromServer } from "@/routes/window/chat/pinned-models";
 import { useInterruptedWakesStore } from "@/store/interrupted-wakes";
 import { SSE_EVENTS, SSE_HEARTBEAT_EVENT, type SseEventPayloadMap } from "@shared/api-contracts";
 import { useAgentChatStore } from "@/store/agent-chat";
 import { useTaskBoardStore } from "@/store/task-board";
 import { useStickyNotesStore } from "@/store/sticky-notes";
+import { useBookmarksStore } from "@/store/bookmarks";
 import { useCalendarStore } from "@/store/calendar";
 import { useManagerThreadsStore } from "@/store/manager-threads";
 import { useThreadStatusStore } from "@/store/thread-status";
@@ -140,6 +142,7 @@ export function attachSnapshotSseListeners(source: EventSource, deps: SnapshotLi
   });
   safeListener(SSE_EVENTS.projectArchived, (data) => {
     useProjectsStore.getState().removeProject(data.id);
+    useBookmarksStore.getState().refreshIfHasKind("reply");
     pageData("work");
   });
   safeListener(SSE_EVENTS.workerCreated, (data) => {
@@ -148,27 +151,40 @@ export function attachSnapshotSseListeners(source: EventSource, deps: SnapshotLi
   });
   safeListener(SSE_EVENTS.workerRestored, (data) => {
     useProjectsStore.getState().addWorker(data.projectId, data);
+    useBookmarksStore.getState().refreshIfHasKind("reply");
     pageData("work");
     window.dispatchEvent(new CustomEvent("mandate:thread-workers-changed"));
   });
   // A worker moved to another thread (a restore into one) changes which
   // canvases are each thread's (the Workers tab's list, use-thread-canvases).
   safeListener(SSE_EVENTS.workerOwnerChanged, () => {
+    useBookmarksStore.getState().refreshIfHasKind("reply");
     window.dispatchEvent(new CustomEvent("mandate:thread-workers-changed"));
   });
   safeListener(SSE_EVENTS.workerArchived, (data) => {
     pageData("work");
     useProjectsStore.getState().removeWorker(data.projectId, data.id);
+    useBookmarksStore.getState().refreshIfHasKind("reply");
   });
+  const refreshPausedThreadModel = (threadId: string) => {
+    const cached = useThreadModelsStore.getState().byThread.get(threadId);
+    if (cached && (cached.pausedFallback || cached.default.pausedUntil || cached.stickyFallback?.pausedUntil)) {
+      useThreadModelsStore.getState().changed(threadId);
+    }
+  };
   // ── agent chat ─────────────────────────────────────────────────────────
   safeListener(SSE_EVENTS.agentMessageAppended, (data) => {
     useAgentChatStore.getState().onMessageAppended(data.threadId, data.message);
     // A step's own message ends its thinking: until the next step reasons, the
     // line says Working, not the heading of a thought that is over.
     if (data.message.role === "assistant" && data.message.wakeId) useWakeRuntimeStore.getState().clearHeading(data.message.wakeId);
+    // An appended user/tool message may introduce images that change which
+    // fallback candidate is image-eligible while the leading model is paused.
+    if (data.message.role === "user" || data.message.role === "tool") refreshPausedThreadModel(data.threadId);
   });
   safeListener(SSE_EVENTS.dutyReportRecorded, (data) => {
     useAgentChatStore.getState().onDutyReport(data.threadId, data.messageId, data.outcome);
+    useManagerThreadsStore.getState().noteDutyReport();
   });
   safeListener(SSE_EVENTS.agentReasoningHeading, (data) => {
     useWakeRuntimeStore.getState().setHeading(data.wakeId, data.heading);
@@ -178,6 +194,7 @@ export function attachSnapshotSseListeners(source: EventSource, deps: SnapshotLi
   });
   safeListener(SSE_EVENTS.agentMessageDeleted, (data) => {
     useAgentChatStore.getState().onMessagesDeleted(data.threadId, data.messageIds);
+    refreshPausedThreadModel(data.threadId);
   });
   safeListener(SSE_EVENTS.agentMessagePatch, (data) => {
     if (data.deltaText) useWakeRuntimeStore.getState().touchReplyActivity(data.wakeId);
@@ -197,6 +214,9 @@ export function attachSnapshotSseListeners(source: EventSource, deps: SnapshotLi
     // Every thread's, for the sidebar's watching state.
     useMonitorActivityStore.getState().changed(data);
   });
+  safeListener(SSE_EVENTS.agentQueuedMessagesChanged, (data) => {
+    useAgentChatStore.getState().onQueuedMessagesChanged(data.threadId, data.queuedMessages);
+  });
   safeListener(SSE_EVENTS.agentWakeModel, (data) => {
     useWakeRuntimeStore.getState().setModel(data.wakeId, data.model);
   });
@@ -212,6 +232,9 @@ export function attachSnapshotSseListeners(source: EventSource, deps: SnapshotLi
   safeListener(SSE_EVENTS.terminalPinsChanged, () => {
     useTerminalsStore.getState().changed();
   });
+  safeListener(SSE_EVENTS.pinnedModelsChanged, (data) => {
+    applyPinnedModelsFromServer(data.pinned);
+  });
   safeListener(SSE_EVENTS.agentContextUsageUpdated, (data) => {
     useAgentChatStore.getState().onContextUsageUpdated(data.threadId, data.wakeId, data.contextUsage);
   });
@@ -222,6 +245,7 @@ export function attachSnapshotSseListeners(source: EventSource, deps: SnapshotLi
     useWakeRuntimeStore.getState().clearWake(data.wakeId);
     useAgentChatStore.getState().onWakeFinished(data.threadId, data.wakeId, data.contextUsage);
     useWakeActivityStore.getState().wakeFinished(data);
+    refreshPausedThreadModel(data.threadId);
     pageData("work");
     pageData("usage");
   });
@@ -230,6 +254,7 @@ export function attachSnapshotSseListeners(source: EventSource, deps: SnapshotLi
   });
   safeListener(SSE_EVENTS.agentCompressionFinished, (data) => {
     useAgentChatStore.getState().onCompressionFinished(data.threadId, data.compressionId, data.contextUsage ?? null);
+    refreshPausedThreadModel(data.threadId);
   });
   safeListener(SSE_EVENTS.agentCompressionFailed, (data) => {
     useAgentChatStore.getState().onCompressionFailed(data.threadId, data.compressionId);
@@ -250,6 +275,7 @@ export function attachSnapshotSseListeners(source: EventSource, deps: SnapshotLi
   });
   safeListener(SSE_EVENTS.managerThreadUpdated, (data) => {
     useManagerThreadsStore.getState().upsert(data.thread);
+    useBookmarksStore.getState().refreshIfAffected("thread", data.thread.id);
     pageData("work");
   });
   // Each thread's state and what waits on the user, worked out on the
@@ -259,15 +285,18 @@ export function attachSnapshotSseListeners(source: EventSource, deps: SnapshotLi
   safeListener(SSE_EVENTS.taskBoard, (data) => { useTaskBoardStore.getState().replaceAll(data.tasks); });
   safeListener(SSE_EVENTS.taskBoardTaskUpdated, (data) => {
     useTaskBoardStore.getState().upsert(data.task);
+    useBookmarksStore.getState().refreshIfAffected("task", data.task.id);
     pageData("tasks");
   });
   safeListener(SSE_EVENTS.taskBoardTaskRemoved, (data) => {
     useTaskBoardStore.getState().remove(data.id);
+    useBookmarksStore.getState().refreshIfAffected("task", data.id);
     pageData("tasks");
   });
   // The personal agent's sticky notes: whole on every open, then each change.
   safeListener(SSE_EVENTS.stickyNotes, (data) => { useStickyNotesStore.getState().replaceAll(data); });
   safeListener(SSE_EVENTS.stickyNoteUpdated, (data) => { useStickyNotesStore.getState().upsert(data.note); });
+  safeListener(SSE_EVENTS.bookmarks, (data) => { useBookmarksStore.getState().replaceAll(data.bookmarks); });
   safeListener(SSE_EVENTS.calendarChanged, () => { useCalendarStore.getState().ping(); });
   safeListener(SSE_EVENTS.threadStatus, (data) => {
     useThreadStatusStore.getState().replace(data);
@@ -278,16 +307,28 @@ export function attachSnapshotSseListeners(source: EventSource, deps: SnapshotLi
     useManagerThreadsStore.getState().removeDeleted(data.threadId);
     // Its delete closed its tab beside the personal agent.
     useThreadTabsStore.getState().changed();
+    // Deleting a manager thread cascades to its workers and canvases as well.
+    useBookmarksStore.getState().refreshIfNonEmpty();
     pageData("work");
   });
 
   // ── personal agent ───────────────────────────────────────────────────────
   safeListener(SSE_EVENTS.personalAgent, (data) => { usePersonalAgentStore.getState().setAgent(data.agent); });
   safeListener(SSE_EVENTS.sideChats, (data) => { useSideChatsStore.getState().replaceAll(data.sideChats); });
-  safeListener(SSE_EVENTS.sideChatUpdated, (data) => { useSideChatsStore.getState().upsert(data.sideChat); });
-  safeListener(SSE_EVENTS.sideChatDeleted, (data) => { useSideChatsStore.getState().remove(data.id); });
+  safeListener(SSE_EVENTS.sideChatUpdated, (data) => {
+    useSideChatsStore.getState().upsert(data.sideChat);
+    useBookmarksStore.getState().refreshIfAffected("thread", data.sideChat.id);
+  });
+  safeListener(SSE_EVENTS.sideChatDeleted, (data) => {
+    useSideChatsStore.getState().remove(data.id);
+    useBookmarksStore.getState().refreshIfAffected("thread", data.id);
+  });
   safeListener(SSE_EVENTS.personalAgentUpdated, (data) => {
+    const prevName = usePersonalAgentStore.getState().agent?.name;
     usePersonalAgentStore.getState().setAgent(data.agent);
+    if (prevName !== undefined && prevName !== data.agent.name) {
+      useBookmarksStore.getState().refreshIfHasKind("reply");
+    }
     pageData("questions");
   });
   safeListener(SSE_EVENTS.personalHandoffUpdated, (data) => { usePersonalAgentStore.getState().upsertHandoff(data.handoff); });
@@ -300,6 +341,7 @@ export function attachSnapshotSseListeners(source: EventSource, deps: SnapshotLi
   // ── UI bridge ──────────────────────────────────────────────────────────
   safeListener(SSE_EVENTS.canvasUpdated, (data) => {
     window.dispatchEvent(new CustomEvent("mandate:canvas-updated", { detail: data }));
+    useBookmarksStore.getState().refreshIfAffected("canvas", data.canvasId);
     pageData("canvases");
   });
   // A worker's task record, for its Plan tab's row (WorkRecordRow).
@@ -356,8 +398,20 @@ export function attachSnapshotSseListeners(source: EventSource, deps: SnapshotLi
     const quota = useAcpQuotaStore.getState();
     const shouldReloadQuota = quota.loaded || quota.loading;
     quota.markStale();
-    if (shouldReloadQuota) void quota.ensureLoaded();
+    if (shouldReloadQuota) void quota.refreshStale({ silent: true });
     window.dispatchEvent(new CustomEvent("mandate:settings-changed", { detail: data }));
+  });
+
+  safeListener(SSE_EVENTS.mcpServersChanged, (data) => {
+    window.dispatchEvent(new CustomEvent("mandate:mcp-servers-changed", { detail: data }));
+  });
+
+  safeListener(SSE_EVENTS.acpQuotaUpdated, (data) => {
+    useAcpQuotaStore.getState().applyEntry(data.entry);
+  });
+
+  safeListener(SSE_EVENTS.modelPausesChanged, () => {
+    useThreadModelsStore.getState().changedAll();
   });
 
 }

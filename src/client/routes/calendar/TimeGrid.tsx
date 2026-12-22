@@ -7,8 +7,8 @@ import { entryTone, isPast, repeatText, timeKey, type CalendarTone } from "./cal
 
 const HOUR_PX = 56;
 const PHONE_HOUR_PX = 48;
-const AXIS_PX = 46;
-const PHONE_AXIS_PX = 42;
+const AXIS_PX = 48;
+const PHONE_AXIS_PX = 44;
 const STACK_GAP_PX = 2;
 const MORE_PILL_PX = 20;
 const NARROW_COLUMN_PX = 110;
@@ -46,7 +46,8 @@ function layoutDayTimes(
 ): { blocks: PlacedBlock[]; mores: OverflowPill[] } {
   const sorted = [...times].sort((a, b) => a.at - b.at || a.entryId.localeCompare(b.entryId));
   const compactH = Math.max(22, Math.round(hour * 0.41));
-  const roomyH = phoneWeek ? Math.max(34, Math.round(hour * 0.72)) : Math.max(46, Math.round(hour * 0.84));
+  // Sized for 12px (text-2xs) clock + 2-line title on desktop without clipping.
+  const roomyH = phoneWeek ? Math.max(36, Math.round(hour * 0.75)) : Math.max(52, Math.round(hour * 0.93));
   const daySingleH = Math.max(compactH, 30);
   const maxStack = single ? 5 : 3;
   const gridHeight = hour * 24;
@@ -206,7 +207,7 @@ export function TimeGrid({ days, times, entries, now, where, onOpen, onOpenMore 
         <div className="relative grid" style={{ gridTemplateColumns: columns, height: hour * 24 }}>
           <div className="relative" aria-hidden>
             {Array.from({ length: 23 }, (_, i) => (
-              <span key={i} className="absolute right-1.5 -translate-y-1/2 whitespace-nowrap text-[10.5px] tabular-nums text-faint" style={{ top: (i + 1) * hour }}>{`${String(i + 1).padStart(2, "0")}:00`}</span>
+              <span key={i} className="absolute right-1.5 -translate-y-1/2 whitespace-nowrap text-2xs tabular-nums text-faint" style={{ top: (i + 1) * hour }}>{`${String(i + 1).padStart(2, "0")}:00`}</span>
             ))}
           </div>
           {days.map((day) => {
@@ -214,7 +215,7 @@ export function TimeGrid({ days, times, entries, now, where, onOpen, onOpenMore 
             const weekend = day.getDay() === 0 || day.getDay() === 6;
             const { blocks, mores } = layoutDayTimes(mine, hour, single, phoneWeek);
             return (
-              <div key={day.getTime()} data-slot="calendar-day-column" className={cn("relative min-w-0 border-l border-border-soft", weekend && "bg-panel/60")}>
+              <div key={day.getTime()} data-slot="calendar-day-column" className={cn("relative min-w-0 border-l border-border-soft", weekend && "bg-sidebar/60")}>
                 {Array.from({ length: 23 }, (_, i) => <div key={i} aria-hidden className="absolute inset-x-0 border-t border-border-soft" style={{ top: (i + 1) * hour }} />)}
                 {sameDay(day, now) ? (
                   <div
@@ -249,10 +250,10 @@ export function TimeGrid({ days, times, entries, now, where, onOpen, onOpenMore 
                       title={tooltip}
                       onClick={(event) => onOpen(time, event.currentTarget)}
                       className={cn(
-                        "absolute z-[2] flex min-w-0 overflow-hidden rounded-[4px] border-l-[3px] px-1.5 text-left text-[11px] leading-tight transition-colors focus-visible:outline-2 focus-visible:outline-ring",
-                        multi ? "flex-col justify-start gap-0.5 py-0.5" : "items-center gap-1 whitespace-nowrap",
+                        "absolute z-[2] flex min-w-0 overflow-hidden rounded-[4px] border-l-[3px] px-1.5 text-left text-2xs leading-tight transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                        multi ? "flex-col justify-start gap-px py-0.5" : "items-center gap-1 whitespace-nowrap",
                         blockSurfaceClass(tone, past),
-                        phoneWeek && "border-l-2 px-[3px] text-[10px]"
+                        phoneWeek && "border-l-2 px-[3px] text-[11px]"
                       )}
                       style={{ top, height, left: "2px", width: "calc(100% - 5px)" }}
                     >
@@ -260,7 +261,7 @@ export function TimeGrid({ days, times, entries, now, where, onOpen, onOpenMore 
                         <>
                           {showClock || showRepeatIcon ? (
                             <span className="flex w-full min-w-0 items-center gap-1">
-                              {showClock ? <span className="shrink-0 text-[10px] tabular-nums opacity-80">{clock}</span> : null}
+                              {showClock ? <span className={cn("shrink-0 leading-none tabular-nums opacity-80", phoneWeek ? "text-[10.5px]" : "text-2xs")}>{clock}</span> : null}
                               {showRepeatIcon ? <Repeat2 aria-hidden className={cn("size-2.5 shrink-0", repeating ? "text-phase-verifying" : "opacity-70")} /> : null}
                             </span>
                           ) : null}
@@ -283,7 +284,7 @@ export function TimeGrid({ days, times, entries, now, where, onOpen, onOpenMore 
                     type="button"
                     data-slot="calendar-slot-more"
                     onClick={(event) => onOpenMore(day, more.times, event.currentTarget)}
-                    className="absolute z-[3] flex items-center truncate rounded-[4px] border border-border bg-panel px-1.5 text-left text-[10px] font-semibold text-muted-foreground hover:bg-sel hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                    className="absolute z-[3] flex items-center truncate rounded-[4px] border border-border-soft bg-panel px-1.5 text-left text-2xs font-semibold text-muted-foreground hover:bg-sel hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
                     style={{ top: more.top, height: more.height, left: "2px", width: "calc(100% - 5px)" }}
                   >
                     +{more.hidden} more

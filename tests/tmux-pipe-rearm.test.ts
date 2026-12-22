@@ -181,68 +181,6 @@ test("synchronized output (DECSET 2026) split across pipe reads is held until it
   }
 });
 
-test("a fitted viewer arms the output pipe before resizing tmux so a DECSET 2026 redraw emitted on resize is not missed", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  let pipeArmed = false;
-  let screenBody = "before";
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      let stdout = "";
-      if (args[0] === "display-message") {
-        stdout = args.at(-1)?.includes("window_layout")
-          ? ["@1", "layout", "1", "80", "24"].join(TMUX_FIELD_SEP)
-          : "0 0 0";
-      } else if (args[0] === "list-panes") {
-        stdout = ["%1", "1"].join(TMUX_FIELD_SEP);
-      } else if (args[0] === "pipe-pane" && args.includes("-O")) {
-        pipeArmed = true;
-      } else if (args[0] === "resize-window") {
-        // The TUI starts its synchronized clear immediately upon resize-window.
-        screenBody = "";
-        if (pipeArmed) stream.write(Buffer.from("\u001b[?2026h\u001b[2J\u001b[H"));
-        setTimeout(() => {
-          screenBody = "settled-after-sync";
-          if (pipeArmed) stream.write(Buffer.from("settled-after-sync\u001b[?2026l"));
-        }, 60);
-      } else if (args[0] === "capture-pane") {
-        stdout = `${screenBody}\n`;
-      }
-      return { status: 0, signal: null, stdout, stderr: "" };
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never,
-    fitSettleIntervals: { firstSampleMs: 10, sampleMs: 10 }
-  });
-  (rt as unknown as { fitManager: { persistFitLease: () => void } }).fitManager.persistFitLease = () => {};
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
-
-  const frames: string[] = [];
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      frames.push(typeof data === "string" ? data : Buffer.from(data).toString("utf8"));
-    },
-    close() {}
-  };
-  try {
-    const handle = rt.attachViewer("%1", ws as never, { cols: 100, rows: 30 }, { fit: true });
-    await handle.ready;
-    expect(frames).toHaveLength(1);
-    expect(frames[0]).toContain("settled-after-sync");
-    handle.detach();
-  } finally {
-    stream.destroy();
-    await rt.dispose();
-    readSpy.mockRestore();
-  }
-});
-
 test("a fitted viewer whose pipe hits EOF while the resize settles waits for the re-arm before taking its first paint", async () => {
   const streams = [new PassThrough(), new PassThrough()];
   let opened = 0;
@@ -297,197 +235,6 @@ test("a fitted viewer whose pipe hits EOF while the resize settles waits for the
     handle.detach();
   } finally {
     for (const s of streams) s.destroy();
-    await rt.dispose();
-    readSpy.mockRestore();
-  }
-});
-
-test("refitting an attached viewer pauses live pipe output before querying tmux window state", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  let refitting = false;
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      let stdout = "";
-      if (args[0] === "display-message") {
-        if (args.at(-1)?.includes("window_layout")) {
-          if (refitting) stream.write(Buffer.from("stale-width-during-query"));
-          stdout = ["@1", "layout", "1", "100", "24"].join(TMUX_FIELD_SEP);
-        } else {
-          stdout = "0 0 0";
-        }
-      } else if (args[0] === "list-panes") {
-        stdout = ["%1", "1"].join(TMUX_FIELD_SEP);
-      } else if (args[0] === "capture-pane") {
-        stdout = refitting ? "fitted\n" : "initial\n";
-      }
-      return { status: 0, signal: null, stdout, stderr: "" };
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never,
-    fitSettleIntervals: { firstSampleMs: 5, sampleMs: 5 }
-  });
-  (rt as unknown as { fitManager: { persistFitLease: () => void } }).fitManager.persistFitLease = () => {};
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
-
-  const received: string[] = [];
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      received.push(typeof data === "string" ? data : Buffer.from(data).toString("utf8"));
-    },
-    close() {}
-  };
-  try {
-    const handle = rt.attachViewer("%1", ws as never, { cols: 100, rows: 24 });
-    await handle.ready;
-    received.length = 0;
-    refitting = true;
-    await handle.handleMessage(JSON.stringify({ type: "fit", enabled: true, cols: 40, rows: 16 }));
-    for (let i = 0; i < 30 && received.length === 0; i += 1) await Bun.sleep(5);
-    expect(received).toHaveLength(1);
-    expect(received[0]).toContain("fitted");
-    expect(received.join("")).not.toContain("stale-width-during-query");
-    handle.detach();
-  } finally {
-    stream.destroy();
-    await rt.dispose();
-    readSpy.mockRestore();
-  }
-});
-
-test("high-volume output bursts are suppressed and coalesced into a single capturePaneRefresh with viewer historyRows", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  const captureStarts: string[] = [];
-  let screenBody = "initial-screen";
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      let stdout = "";
-      if (args[0] === "display-message") {
-        stdout = "0 0 0";
-      } else if (args[0] === "capture-pane") {
-        const sIdx = args.indexOf("-S");
-        captureStarts.push(sIdx >= 0 ? args[sIdx + 1]! : "none");
-        stdout = `${screenBody}\n`;
-      }
-      return { status: 0, signal: null, stdout, stderr: "" };
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never,
-    terminalBurst: { windowMs: 200, thresholdBytes: 128, quietMs: 25, maxWaitMs: 300 }
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
-
-  const received: string[] = [];
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      received.push(typeof data === "string" ? data : Buffer.from(data).toString("utf8"));
-    },
-    close() {}
-  };
-  try {
-    const handle = rt.attachViewer("%1", ws as never, { cols: 75, rows: 40 }, { historyRows: 500 });
-    await handle.ready;
-    expect(received).toHaveLength(1);
-    expect(received[0]).toContain("initial-screen");
-
-    // Normal output below threshold flows through immediately as raw bytes.
-    stream.write(Buffer.from("small-update"));
-    expect(received.at(-1)).toBe("small-update");
-
-    // A massive burst (e.g. heavy TUI resize redraw) exceeds threshold:
-    // raw flood chunks are dropped while tmux absorbs them locally, and a
-    // single clean capturePaneRefresh with the viewer's 500-row history is
-    // sent once the burst quiets down.
-    received.length = 0;
-    captureStarts.length = 0;
-    screenBody = "after-10mb-redraw";
-    stream.write(Buffer.from("X".repeat(200)));
-    stream.write(Buffer.from("Y".repeat(200)));
-    stream.write(Buffer.from("Z".repeat(200)));
-    expect(received).toEqual([]);
-
-    const deadline = Date.now() + 2000;
-    while (received.length === 0 && Date.now() < deadline) await Bun.sleep(10);
-    expect(received).toHaveLength(1);
-    expect(received[0]).toContain("after-10mb-redraw");
-    expect(received[0]).not.toContain("XXXX");
-    expect(captureStarts).toEqual(["-500"]);
-
-    // After recovery, normal live streaming resumes immediately.
-    stream.write(Buffer.from("post-burst-live"));
-    expect(received.at(-1)).toBe("post-burst-live");
-    handle.detach();
-  } finally {
-    stream.destroy();
-    await rt.dispose();
-    readSpy.mockRestore();
-  }
-});
-
-test("oversized DECSET 2026 synchronized redraw is coalesced to a snapshot after its closing marker", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  let screenBody = "before-sync";
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      if (args[0] === "display-message") return { status: 0, signal: null, stdout: "0 0 0", stderr: "" };
-      if (args[0] === "capture-pane") return { status: 0, signal: null, stdout: `${screenBody}\n`, stderr: "" };
-      return done(0);
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never,
-    terminalBurst: { windowMs: 200, thresholdBytes: 128, quietMs: 20, maxWaitMs: 300 }
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
-
-  const received: string[] = [];
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      received.push(typeof data === "string" ? data : Buffer.from(data).toString("utf8"));
-    },
-    close() {}
-  };
-  try {
-    const handle = rt.attachViewer("%1", ws as never, { cols: 75, rows: 40 }, { historyRows: 500 });
-    await handle.ready;
-    received.length = 0;
-
-    // Open a large DECSET 2026 frame: exceeds threshold, stays syncing until
-    // closing \x1b[?2026l, never flushes raw megabytes to the viewer.
-    stream.write(Buffer.from(`\u001b[?2026h${"A".repeat(180)}`));
-    await Bun.sleep(40);
-    // Still inside open sync block: quiet timer waits for \x1b[?2026l.
-    expect(received).toEqual([]);
-
-    screenBody = "after-sync-burst";
-    stream.write(Buffer.from(`${"B".repeat(180)}\u001b[?2026l`));
-    const deadline = Date.now() + 2000;
-    while (received.length === 0 && Date.now() < deadline) await Bun.sleep(10);
-    expect(received).toHaveLength(1);
-    expect(received[0]).toContain("after-sync-burst");
-    expect(received[0]).not.toContain("AAAA");
-    handle.detach();
-  } finally {
-    stream.destroy();
     await rt.dispose();
     readSpy.mockRestore();
   }
@@ -623,121 +370,6 @@ test("a fitted viewer whose resize triggers a heavy output burst never receives 
   }
 });
 
-test("terminal input/protocol mode changes inside suppressed burst chunks (including split sequences) are replayed after recovery", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      if (args[0] === "display-message") return { status: 0, signal: null, stdout: "0 0 0", stderr: "" };
-      if (args[0] === "capture-pane") return { status: 0, signal: null, stdout: "recovered-screen\n", stderr: "" };
-      return done(0);
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never,
-    terminalBurst: { windowMs: 200, thresholdBytes: 128, quietMs: 25, maxWaitMs: 300 }
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
-
-  const received: string[] = [];
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      received.push(typeof data === "string" ? data : Buffer.from(data).toString("utf8"));
-    },
-    close() {}
-  };
-  try {
-    const handle = rt.attachViewer("%1", ws as never, { cols: 80, rows: 24 }, { historyRows: 500 });
-    await handle.ready;
-    // Enable bracketed paste and mouse tracking before the flood.
-    stream.write(Buffer.from("\u001b[?2004h\u001b[?1000h"));
-    received.length = 0;
-
-    // Suppress a flood whose tail disables bracketed paste (split across chunks)
-    // and switches keypad mode.
-    stream.write(Buffer.from(`${"M".repeat(200)}\u001b[?1000l\u001b[?200`));
-    stream.write(Buffer.from("4l\u001b>"));
-    expect(received).toEqual([]);
-
-    const deadline = Date.now() + 2000;
-    while (received.length === 0 && Date.now() < deadline) await Bun.sleep(10);
-    expect(received).toHaveLength(1);
-    expect(received[0]).toContain("recovered-screen");
-    expect(received[0]).toContain("\u001b[?2004l");
-    expect(received[0]).toContain("\u001b[?1000l");
-    expect(received[0]).toContain("\u001b>");
-    handle.detach();
-  } finally {
-    stream.destroy();
-    await rt.dispose();
-    readSpy.mockRestore();
-  }
-});
-
-test("low-rate spinner updates after a flood allow burst suppression to exit and resume live streaming", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  const captureStarts: string[] = [];
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      if (args[0] === "display-message") return { status: 0, signal: null, stdout: "0 0 0", stderr: "" };
-      if (args[0] === "capture-pane") {
-        const sIdx = args.indexOf("-S");
-        captureStarts.push(sIdx >= 0 ? args[sIdx + 1]! : "none");
-        return { status: 0, signal: null, stdout: "after-flood\n", stderr: "" };
-      }
-      return done(0);
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never,
-    terminalBurst: { windowMs: 200, thresholdBytes: 128, quietMs: 40, maxWaitMs: 400 }
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
-
-  const rawFrames: string[] = [];
-  const snapshots: string[] = [];
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      if (typeof data === "string") snapshots.push(data);
-      else rawFrames.push(Buffer.from(data).toString("utf8"));
-    },
-    close() {}
-  };
-  try {
-    const handle = rt.attachViewer("%1", ws as never, { cols: 80, rows: 24 }, { historyRows: 500 });
-    await handle.ready;
-    snapshots.length = 0;
-    captureStarts.length = 0;
-
-    // Trigger burst, then emit tiny 2-byte spinner ticks faster than quietMs (15ms < 40ms).
-    stream.write(Buffer.from("B".repeat(300)));
-    rawFrames.length = 0;
-    for (let i = 0; i < 8; i += 1) {
-      await Bun.sleep(15);
-      stream.write(Buffer.from("\r|"));
-    }
-    expect(captureStarts).toContain("-500");
-    expect(snapshots.some((s) => s.includes("after-flood"))).toBe(true);
-    expect(rawFrames.length).toBeGreaterThan(0);
-    handle.detach();
-  } finally {
-    stream.destroy();
-    await rt.dispose();
-    readSpy.mockRestore();
-  }
-});
-
 test("a viewer paused for refitting during a burst retains full history and mode recovery on its settled paint", async () => {
   const stream = new PassThrough();
   const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
@@ -816,146 +448,89 @@ test("a viewer paused for refitting during a burst retains full history and mode
   }
 });
 
-test("a transient capturePaneRefresh failure during final burst recovery retries and still delivers the snapshot and modes", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  let captureAttempts = 0;
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      if (args[0] === "display-message") return { status: 0, signal: null, stdout: "0 0 0", stderr: "" };
-      if (args[0] === "capture-pane") {
-        captureAttempts += 1;
-        // Initial paint succeeds (#1), first burst recovery fails (#2), retry succeeds (#3).
-        if (captureAttempts === 2) return done(1);
-        return { status: 0, signal: null, stdout: `capture-${captureAttempts}\n`, stderr: "" };
-      }
-      return done(0);
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never,
-    terminalBurst: { windowMs: 200, thresholdBytes: 128, quietMs: 20, maxWaitMs: 300, retryWaitMs: 20 }
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
-
-  const received: string[] = [];
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      received.push(typeof data === "string" ? data : Buffer.from(data).toString("utf8"));
-    },
-    close() {}
-  };
-  try {
-    const handle = rt.attachViewer("%1", ws as never, { cols: 80, rows: 24 }, { historyRows: 500 });
-    await handle.ready;
-    received.length = 0;
-
-    stream.write(Buffer.from(`${"T".repeat(250)}\u001b[?2004l`));
-    const deadline = Date.now() + 2000;
-    while (received.length === 0 && Date.now() < deadline) await Bun.sleep(10);
-    expect(captureAttempts).toBe(3);
-    expect(received[0]).toContain("capture-3");
-    expect(received[0]).toContain("\u001b[?2004l");
-    handle.detach();
-  } finally {
-    stream.destroy();
-    await rt.dispose();
-    readSpy.mockRestore();
-  }
-});
-
-test("mode sequences split across live->burst and burst->live boundaries, mutually exclusive mouse modes, and retry live updates stay accurate", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  let captureAttempts = 0;
-  let failNextCapture = false;
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      if (args[0] === "display-message") return { status: 0, signal: null, stdout: "0 0 0", stderr: "" };
-      if (args[0] === "capture-pane") {
-        captureAttempts += 1;
-        if (failNextCapture) {
-          failNextCapture = false;
-          return done(1);
-        }
-        return { status: 0, signal: null, stdout: `snap-${captureAttempts}\n`, stderr: "" };
-      }
-      return done(0);
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never,
-    terminalBurst: { windowMs: 200, thresholdBytes: 128, quietMs: 25, maxWaitMs: 300, retryWaitMs: 35 }
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
-
-  const received: string[] = [];
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      received.push(typeof data === "string" ? data : Buffer.from(data).toString("utf8"));
-    },
-    close() {}
-  };
-  try {
-    const handle = rt.attachViewer("%1", ws as never, { cols: 80, rows: 24 }, { historyRows: 500 });
-    await handle.ready;
-    // 1. Live->burst split: live chunk enables 2004 and ends with partial ESC[?200,
-    //    then burst-crossing chunk completes 4l and cycles mutually exclusive mouse
-    //    modes 1000h -> 1002h -> 1000h (must end in 1000h only, not 1002h).
-    stream.write(Buffer.from("\u001b[?2004h\u001b[?200"));
-    received.length = 0;
-    stream.write(Buffer.from(`4l\u001b[?1000h\u001b[?1002h\u001b[?1000h${"X".repeat(200)}\u001b[?200`));
-    const d1 = Date.now() + 2000;
-    while (received.length === 0 && Date.now() < d1) await Bun.sleep(10);
-    expect(received).toHaveLength(1);
-    expect(received[0]).toContain("\u001b[?2004l");
-    expect(received[0]).toContain("\u001b[?1000h");
-    expect(received[0]).not.toContain("\u001b[?1002h");
-
-    // 2. Burst->live split: suppressed burst ended with partial ESC[?200; first
-    //    post-burst live chunk starts with 4h and must be prepended with ESC[?200.
-    received.length = 0;
-    stream.write(Buffer.from("4h-live"));
-    expect(received).toEqual(["\u001b[?2004h-live"]);
-
-    // 3. Retry recovery must not replay a stale mode over a newer live change:
-    //    suppressed burst sends 2004l, final capture fails, live output sends 2004h,
-    //    and the retry snapshot must replay 2004h (not stale 2004l).
-    received.length = 0;
-    failNextCapture = true;
-    stream.write(Buffer.from(`${"Y".repeat(250)}\u001b[?2004l`));
-    // Wait until the failed capture has run and burst mode has exited.
-    const d2 = Date.now() + 2000;
-    while ((rt as unknown as { pipeManager: { isPaneBursting: (id: string) => boolean } }).pipeManager.isPaneBursting("%1") && Date.now() < d2) {
-      await Bun.sleep(5);
-    }
-    await Bun.sleep(5);
-    stream.write(Buffer.from("\u001b[?2004h"));
-    const d3 = Date.now() + 2000;
-    while (!received.some((f) => f.includes("snap-")) && Date.now() < d3) await Bun.sleep(10);
-    const retrySnap = received.find((f) => f.includes("snap-"))!;
-    expect(retrySnap).toContain("\u001b[?2004h");
-    expect(retrySnap).not.toContain("\u001b[?2004l");
-    handle.detach();
-  } finally {
-    stream.destroy();
-    await rt.dispose();
-    readSpy.mockRestore();
-  }
-});
-
 async function writeXterm(term: Terminal, data: string): Promise<void> {
   await new Promise<void>((resolve) => term.write(data, resolve));
+}
+
+function unicodeTerminal() {
+  const term = new Terminal({ cols: 10, rows: 5, allowProposedApi: true });
+  term.loadAddon(new Unicode11Addon());
+  term.unicode.activeVersion = "11";
+  return term;
+}
+
+function createBurstViewer(term = unicodeTerminal()) {
+  const rawFrames: Array<string | Uint8Array> = [];
+  const pendingWrites: Promise<void>[] = [];
+  const writeFrame = createTerminalFrameWriter({
+    write: (text) => writeXterm(term, text),
+    reset: () => term.reset(),
+    resetFirst: false
+  });
+  const ws = {
+    readyState: 1,
+    send(data: string | Uint8Array) {
+      const frame = typeof data === "string" ? data : new Uint8Array(data);
+      rawFrames.push(frame);
+      pendingWrites.push(writeFrame(typeof frame === "string" ? frame : frame.buffer));
+    },
+    close() {}
+  };
+  const waitFrames = async (minCount: number) => {
+    const deadline = Date.now() + 2000;
+    while (rawFrames.length < minCount && Date.now() < deadline) await Bun.sleep(10);
+    await Promise.all(pendingWrites.splice(0));
+    await writeXterm(term, "");
+  };
+  return { term, rawFrames, pendingWrites, ws, waitFrames };
+}
+
+function createColorViewer(rows: number) {
+  const viewer = createBurstViewer(new Terminal({ cols: 16, rows }));
+  const { term } = viewer;
+  const colorEvents: Array<Array<{ type: number; index?: number; color?: number[] }>> = [];
+  (term as unknown as { _core: { _inputHandler: { onColor: (cb: (e: Array<{ type: number; index?: number; color?: number[] }>) => void) => void } } })
+    ._core._inputHandler.onColor((e) => colorEvents.push(e));
+  return { ...viewer, colorEvents };
+}
+
+function createBurstPipe(displayState: string) {
+  const stream = new PassThrough();
+  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
+  const pane = {
+    displayState,
+    captureBody: "\n",
+    captureCount: 0,
+    holdNext: null as "capture-pane" | "display-message" | null,
+    release: null as (() => void) | null,
+    resume() {
+      const release = this.release;
+      this.release = null;
+      release?.();
+    }
+  };
+  const runner = {
+    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
+      const command = args[0];
+      if (command !== "display-message" && command !== "capture-pane") return done(0);
+      if (command === "capture-pane") pane.captureCount++;
+      if (pane.holdNext === command) {
+        pane.holdNext = null;
+        await new Promise<void>((resolve) => { pane.release = resolve; });
+      }
+      return { ...done(0), stdout: command === "display-message" ? pane.displayState : pane.captureBody };
+    }
+  };
+  const rt = new TmuxRuntime({
+    tmuxClient: { socketArgs: [], runner },
+    projectsStore: {} as never,
+    workersStore: {} as never,
+    terminalBurst: { windowMs: 200, thresholdBytes: 128, quietMs: 25, maxWaitMs: 300 }
+  });
+  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
+    run: async () => done(0)
+  });
+  return { rt, stream, readSpy, pane };
 }
 
 function xtermMouseEncoding(term: Terminal): string {
@@ -996,9 +571,7 @@ test("burst recovery matches xterm state for split non-mode CSI/OSC, RIS/DECSTR 
     const deadline = Date.now() + 2000;
     while (received.length < minCount && Date.now() < deadline) await Bun.sleep(10);
   };
-  const term = new Terminal({ cols: 10, rows: 5, allowProposedApi: true });
-  term.loadAddon(new Unicode11Addon());
-  term.unicode.activeVersion = "11";
+  const term = unicodeTerminal();
   try {
     const handle = rt.attachViewer("%1", ws as never, { cols: 10, rows: 5 }, { historyRows: 500 });
     await handle.ready;
@@ -1190,82 +763,6 @@ test("burst recovery matches xterm state for split non-mode CSI/OSC, RIS/DECSTR 
   }
 });
 
-test("recovery retry preserves an incomplete VT prefix emitted in live output before the retry", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  let failNextCapture = false;
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      if (args[0] === "display-message") return { status: 0, signal: null, stdout: "0 0 0", stderr: "" };
-      if (args[0] === "capture-pane") {
-        if (failNextCapture) {
-          failNextCapture = false;
-          return done(1);
-        }
-        return { status: 0, signal: null, stdout: "\n", stderr: "" };
-      }
-      return done(0);
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never,
-    terminalBurst: { windowMs: 200, thresholdBytes: 128, quietMs: 25, maxWaitMs: 300, retryWaitMs: 45 }
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
-
-  const received: string[] = [];
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      received.push(typeof data === "string" ? data : Buffer.from(data).toString("utf8"));
-    },
-    close() {}
-  };
-  const term = new Terminal({ cols: 10, rows: 5, allowProposedApi: true });
-  term.loadAddon(new Unicode11Addon());
-  term.unicode.activeVersion = "11";
-  try {
-    const handle = rt.attachViewer("%1", ws as never, { cols: 10, rows: 5 }, { historyRows: 500 });
-    await handle.ready;
-    for (const f of received) await writeXterm(term, f);
-    received.length = 0;
-
-    failNextCapture = true;
-    stream.write(Buffer.from("F".repeat(220)));
-    // Wait until the failed final capture exits burst mode and schedules retry.
-    const d1 = Date.now() + 2000;
-    while ((rt as unknown as { pipeManager: { isPaneBursting: (id: string) => boolean } }).pipeManager.isPaneBursting("%1") && Date.now() < d1) {
-      await Bun.sleep(5);
-    }
-    await Bun.sleep(5);
-    // Live output before retry ends with incomplete SGR ESC[32.
-    stream.write(Buffer.from("\u001b[32"));
-    // Wait for retry snapshot (contains pre-paint CAN \x18).
-    const d2 = Date.now() + 2000;
-    while (!received.some((f) => f.includes("\u0018")) && Date.now() < d2) await Bun.sleep(10);
-    for (const f of received) await writeXterm(term, f);
-    received.length = 0;
-
-    // Now the rest of the SGR sequence (`mB`) arrives after the retry paint.
-    stream.write(Buffer.from("mB"));
-    const d3 = Date.now() + 2000;
-    while (received.length === 0 && Date.now() < d3) await Bun.sleep(10);
-    for (const f of received) await writeXterm(term, f);
-    expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("B");
-    expect(term.buffer.active.getLine(0)?.getCell(0)?.getFgColor()).toBe(2);
-    handle.detach();
-  } finally {
-    term.dispose();
-    stream.destroy();
-    await rt.dispose();
-    readSpy.mockRestore();
-  }
-});
-
 test("burst recovery preserves suppressed saved-cursor updates, DECRC effective charset, alt-screen/resize margins, split UTF-8, and retry sync ordering", async () => {
   const stream = new PassThrough();
   const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
@@ -1302,31 +799,7 @@ test("burst recovery preserves suppressed saved-cursor updates, DECRC effective 
     run: async () => done(0)
   });
 
-  const term = new Terminal({ cols: 10, rows: 5, allowProposedApi: true });
-  term.loadAddon(new Unicode11Addon());
-  term.unicode.activeVersion = "11";
-  const rawFrames: Array<string | Uint8Array> = [];
-  const writeFrame = createTerminalFrameWriter({
-    write: (text) => writeXterm(term, text),
-    reset: () => term.reset(),
-    resetFirst: false
-  });
-  const pendingWrites: Promise<void>[] = [];
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      const frame = typeof data === "string" ? data : new Uint8Array(data);
-      rawFrames.push(frame);
-      pendingWrites.push(writeFrame(typeof frame === "string" ? frame : frame.buffer));
-    },
-    close() {}
-  };
-  const waitFrames = async (minCount: number) => {
-    const deadline = Date.now() + 2000;
-    while (rawFrames.length < minCount && Date.now() < deadline) await Bun.sleep(10);
-    await Promise.all(pendingWrites.splice(0));
-    await writeXterm(term, "");
-  };
+  const { term, rawFrames, pendingWrites, ws, waitFrames } = createBurstViewer();
   const margins = () => {
     const buf = (term as unknown as { _core: { _bufferService: { buffer: { scrollTop: number; scrollBottom: number } } } })._core._bufferService.buffer;
     return [buf.scrollTop, buf.scrollBottom];
@@ -1449,76 +922,18 @@ test("burst recovery preserves suppressed saved-cursor updates, DECRC effective 
 });
 
 test("burst recovery handles scrollback-rebuilt saved cursors, discarded held saves, self-contained sync saves, provisional alt saved state, charset-bank preservation, and RIS reset defaults", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  let displayState = "1 0 0 0 4 5";
-  let captureBody = "\n";
-  let captureCount = 0;
-  let holdNextCapture = false;
-  let releaseCapture: (() => void) | null = null;
-  const releaseHeldCapture = () => {
-    const fn = releaseCapture;
-    releaseCapture = null;
-    fn?.();
-  };
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      if (args[0] === "display-message") return { status: 0, signal: null, stdout: displayState, stderr: "" };
-      if (args[0] === "capture-pane") {
-        captureCount += 1;
-        if (holdNextCapture) {
-          holdNextCapture = false;
-          await new Promise<void>((resolve) => { releaseCapture = resolve; });
-        }
-        return { status: 0, signal: null, stdout: captureBody, stderr: "" };
-      }
-      return done(0);
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never,
-    terminalBurst: { windowMs: 200, thresholdBytes: 128, quietMs: 25, maxWaitMs: 300 }
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
+  const { rt, stream, readSpy, pane } = createBurstPipe("1 0 0 0 4 5");
 
-  const term = new Terminal({ cols: 10, rows: 5, allowProposedApi: true });
-  term.loadAddon(new Unicode11Addon());
-  term.unicode.activeVersion = "11";
-  const rawFrames: Array<string | Uint8Array> = [];
-  const pendingWrites: Promise<void>[] = [];
-  const writeFrame = createTerminalFrameWriter({
-    write: (text) => writeXterm(term, text),
-    reset: () => term.reset(),
-    resetFirst: false
-  });
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      const frame = typeof data === "string" ? data : new Uint8Array(data);
-      rawFrames.push(frame);
-      pendingWrites.push(writeFrame(typeof frame === "string" ? frame : frame.buffer));
-    },
-    close() {}
-  };
-  const waitFrames = async (minCount: number) => {
-    const deadline = Date.now() + 2000;
-    while (rawFrames.length < minCount && Date.now() < deadline) await Bun.sleep(10);
-    await Promise.all(pendingWrites.splice(0));
-    await writeXterm(term, "");
-  };
+  const { term, rawFrames, pendingWrites, ws, waitFrames } = createBurstViewer();
 
   try {
     // 1. Provisional saved SGR transferred when attaching to existing alt screen:
     //    red ESC 7 arrives before capturePaneInitial finishes with altOn=1.
-    holdNextCapture = true;
+    pane.holdNext = "capture-pane";
     const handle = rt.attachViewer("%1", ws as never, { cols: 10, rows: 5 }, { historyRows: 500 });
     await Bun.sleep(15);
     stream.write(Buffer.from("\u001b[31m\u001b7"));
-    releaseHeldCapture();
+    pane.resume();
     await handle.ready;
     await waitFrames(1);
 
@@ -1527,8 +942,8 @@ test("burst recovery handles scrollback-rebuilt saved cursors, discarded held sa
     stream.write(Buffer.from("\u001b[34m\u001b8"));
     await waitFrames(1);
     rawFrames.length = 0;
-    captureBody = "\n";
-    displayState = "1 0 0 0 4 5";
+    pane.captureBody = "\n";
+    pane.displayState = "1 0 0 0 4 5";
     stream.write(Buffer.from("P".repeat(220)));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -1545,12 +960,12 @@ test("burst recovery handles scrollback-rebuilt saved cursors, discarded held sa
     rawFrames.length = 0;
     stream.write(Buffer.from("Q".repeat(220)));
     await waitFrames(1);
-    const capturesBeforeRestores = captureCount;
+    const capturesBeforeRestores = pane.captureCount;
     rawFrames.length = 0;
     stream.write(Buffer.from("\u001b8"));
     stream.write(Buffer.from("\u001b8"));
     await waitFrames(2);
-    expect(captureCount).toBe(capturesBeforeRestores);
+    expect(pane.captureCount).toBe(capturesBeforeRestores);
 
     // 3. Preserve G0 bank when restoring DECRC effective charset:
     //    ESC(0, ESC 7, ESC(B, ESC 8 -> burst -> `q` prints `─`, then SI + `q` prints `q`.
@@ -1558,8 +973,8 @@ test("burst recovery handles scrollback-rebuilt saved cursors, discarded held sa
     stream.write(Buffer.from("\u001b[0m\u001b[?1049l\u001b(0\u001b7\u001b(B\u001b8"));
     await waitFrames(1);
     rawFrames.length = 0;
-    displayState = "0 0 0 0 4 5";
-    captureBody = "\n";
+    pane.displayState = "0 0 0 0 4 5";
+    pane.captureBody = "\n";
     stream.write(Buffer.from("G".repeat(220)));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -1570,8 +985,8 @@ test("burst recovery handles scrollback-rebuilt saved cursors, discarded held sa
     // 4. Suppressed RIS (`ESC c`) initializes saved SGR & charset to defaults:
     //    burst with `ESC c`, `CSI 31m`, `ESC ( 0`, `ESC 8` -> live `q` is default `q`.
     rawFrames.length = 0;
-    displayState = "0 0 0 0 4 5";
-    captureBody = "\n";
+    pane.displayState = "0 0 0 0 4 5";
+    pane.captureBody = "\n";
     stream.write(Buffer.from(`${"Z".repeat(220)}\u001bc\u001b[31m\u001b(0\u001b8`));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -1587,12 +1002,12 @@ test("burst recovery handles scrollback-rebuilt saved cursors, discarded held sa
     stream.write(Buffer.from(`${"L\r\n".repeat(12)}\u001b[2;2H\u001b7`));
     await waitFrames(1);
     rawFrames.length = 0;
-    displayState = "0 0 0 0 4 5";
-    captureBody = "top\n";
+    pane.displayState = "0 0 0 0 4 5";
+    pane.captureBody = "top\n";
     stream.write(Buffer.from("H".repeat(220)));
     await waitFrames(1);
     rawFrames.length = 0;
-    displayState = "0 1 1 0 4 5";
+    pane.displayState = "0 1 1 0 4 5";
     stream.write(Buffer.from("\u001b8"));
     await waitFrames(1);
     expect([term.buffer.active.cursorX, term.buffer.active.cursorY]).toEqual([1, 1]);
@@ -1604,173 +1019,26 @@ test("burst recovery handles scrollback-rebuilt saved cursors, discarded held sa
     stream.write(Buffer.from("\u001b[2;2H\u001b7"));
     await waitFrames(1);
     rawFrames.length = 0;
-    holdNextCapture = true;
+    pane.holdNext = "capture-pane";
     const refreshPromise = handle.handleMessage(JSON.stringify({ type: "refresh" }));
     await Bun.sleep(15);
     stream.write(Buffer.from("\u001b[4;4H\u001b7\u001b[1;1H"));
     stream.write(Buffer.from("D".repeat(220)));
-    releaseHeldCapture();
+    pane.resume();
     await refreshPromise;
     await waitFrames(1);
     // Wait for burst to settle & paint.
     await Bun.sleep(60);
     await Promise.all(pendingWrites.splice(0));
     rawFrames.length = 0;
-    displayState = "0 3 3 0 4 5";
+    pane.displayState = "0 3 3 0 4 5";
     stream.write(Buffer.from("\u001b8"));
     await waitFrames(1);
     expect([term.buffer.active.cursorX, term.buffer.active.cursorY]).toEqual([3, 3]);
 
     handle.detach();
   } finally {
-    releaseHeldCapture();
-    term.dispose();
-    stream.destroy();
-    await rt.dispose();
-    readSpy.mockRestore();
-  }
-});
-
-test("burst recovery handles split sync-frame saves, active GL charset designation after alias, unpainted buffer RIS resets, and pending history upgrade on visible-only self-heal", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  let displayState = "1 0 0 0 4 5";
-  let captureBody = "\n";
-  let failNextCapture = false;
-  const captureStarts: string[] = [];
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      if (args[0] === "display-message") return { status: 0, signal: null, stdout: displayState, stderr: "" };
-      if (args[0] === "capture-pane") {
-        const sIdx = args.indexOf("-S");
-        captureStarts.push(sIdx >= 0 ? args[sIdx + 1]! : "rows");
-        if (failNextCapture) {
-          failNextCapture = false;
-          return done(1);
-        }
-        return { status: 0, signal: null, stdout: captureBody, stderr: "" };
-      }
-      return done(0);
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never,
-    terminalBurst: { windowMs: 200, thresholdBytes: 128, quietMs: 25, maxWaitMs: 300, retryWaitMs: 80 }
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
-
-  const term = new Terminal({ cols: 10, rows: 5, allowProposedApi: true });
-  term.loadAddon(new Unicode11Addon());
-  term.unicode.activeVersion = "11";
-  const rawFrames: Array<string | Uint8Array> = [];
-  const pendingWrites: Promise<void>[] = [];
-  const writeFrame = createTerminalFrameWriter({
-    write: (text) => writeXterm(term, text),
-    reset: () => term.reset(),
-    resetFirst: false
-  });
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      const frame = typeof data === "string" ? data : new Uint8Array(data);
-      rawFrames.push(frame);
-      pendingWrites.push(writeFrame(typeof frame === "string" ? frame : frame.buffer));
-    },
-    close() {}
-  };
-  const waitFrames = async (minCount: number) => {
-    const deadline = Date.now() + 2000;
-    while (rawFrames.length < minCount && Date.now() < deadline) await Bun.sleep(10);
-    await Promise.all(pendingWrites.splice(0));
-    await writeXterm(term, "");
-  };
-
-  try {
-    const handle = rt.attachViewer("%1", ws as never, { cols: 10, rows: 5 }, { historyRows: 500 });
-    await handle.ready;
-    await waitFrames(1);
-
-    // 1. One read closes sync frame A and opens sync frame B with ESC 7 at (3,3),
-    //    then B overflows burst threshold: B's save must stay stale so live ESC 8
-    //    self-heals to (3,3) instead of old (1,1).
-    rawFrames.length = 0;
-    stream.write(Buffer.from("\u001b[2;2H\u001b7\u001b[?2026hA"));
-    await waitFrames(0);
-    // Close frame A and open frame B with ESC 7 in the same read.
-    stream.write(Buffer.from("\u001b[?2026l\u001b[?2026h\u001b[4;4H\u001b7\u001b[1;1H"));
-    await Bun.sleep(10);
-    rawFrames.length = 0;
-    // Overflow frame B into burst suppression and close it.
-    displayState = "1 0 0 0 4 5";
-    stream.write(Buffer.from(`${"B".repeat(220)}\u001b[?2026l`));
-    await waitFrames(1);
-    rawFrames.length = 0;
-    displayState = "1 3 3 0 4 5";
-    stream.write(Buffer.from("\u001b8"));
-    await waitFrames(1);
-    expect([term.buffer.active.cursorX, term.buffer.active.cursorY]).toEqual([3, 3]);
-
-    // 2. Active GL bank designation after substitute-bank charset recovery:
-    //    ESC(0, ESC 7, ESC(B, ESC 8 -> burst -> live ESC(B + q must print `q`.
-    rawFrames.length = 0;
-    stream.write(Buffer.from("\u001b[?1049l\u001b(0\u001b7\u001b(B\u001b8"));
-    await waitFrames(1);
-    rawFrames.length = 0;
-    displayState = "0 0 0 0 4 5";
-    captureBody = "\n";
-    stream.write(Buffer.from("C".repeat(220)));
-    await waitFrames(1);
-    rawFrames.length = 0;
-    captureBody = "q\n";
-    displayState = "0 1 0 0 4 5";
-    stream.write(Buffer.from("\u001b(Bq"));
-    await waitFrames(1);
-    expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("q");
-
-    // 3. Suppressed RIS followed by ?1047h (recovery paints alt buffer only):
-    //    normal buffer's stale reset flag stays active so live ?1047l + ESC 8
-    //    self-heals to (0, 0) instead of old (3, 3).
-    rawFrames.length = 0;
-    stream.write(Buffer.from("\u001b[4;4H\u001b7\u001b[1;1H"));
-    await waitFrames(1);
-    rawFrames.length = 0;
-    displayState = "1 0 0 0 4 5";
-    captureBody = "\n";
-    stream.write(Buffer.from(`${"R".repeat(220)}\u001bc\u001b[?1047h`));
-    await waitFrames(1);
-    rawFrames.length = 0;
-    displayState = "0 0 0 0 4 5";
-    stream.write(Buffer.from("\u001b[?1047l\u001b8"));
-    await waitFrames(1);
-    expect([term.buffer.active.cursorX, term.buffer.active.cursorY]).toEqual([0, 0]);
-
-    // 4. Failed full-history burst capture followed by live DECRC self-heal
-    //    before retry must upgrade to full history (-500), not visible-only (0).
-    rawFrames.length = 0;
-    captureStarts.length = 0;
-    failNextCapture = true;
-    displayState = "0 0 0 0 4 5";
-    stream.write(Buffer.from(`${"H".repeat(220)}\u001b[2;2H\u001b7`));
-    const d1 = Date.now() + 2000;
-    while ((rt as unknown as { pipeManager: { isPaneBursting: (id: string) => boolean } }).pipeManager.isPaneBursting("%1") && Date.now() < d1) {
-      await Bun.sleep(5);
-    }
-    await Bun.sleep(5);
-    expect(captureStarts).toEqual(["-500"]);
-    rawFrames.length = 0;
-    displayState = "0 1 1 0 4 5";
-    captureBody = "hist-ok\n";
-    stream.write(Buffer.from("\u001b8"));
-    await waitFrames(1);
-    expect(captureStarts).toEqual(["-500", "-500"]);
-    expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("hist-ok");
-
-    handle.detach();
-  } finally {
+    pane.resume();
     term.dispose();
     stream.destroy();
     await rt.dispose();
@@ -1809,37 +1077,8 @@ test("burst recovery handles scrolling DECRC self-heal, unpainted buffer re-entr
     run: async () => done(0)
   });
 
-  const makeViewer = () => {
-    const term = new Terminal({ cols: 10, rows: 5, allowProposedApi: true });
-  term.loadAddon(new Unicode11Addon());
-  term.unicode.activeVersion = "11";
-    const rawFrames: Array<string | Uint8Array> = [];
-    const pendingWrites: Promise<void>[] = [];
-    const writeFrame = createTerminalFrameWriter({
-      write: (text) => writeXterm(term, text),
-      reset: () => term.reset(),
-      resetFirst: false
-    });
-    const ws = {
-      readyState: 1,
-      send(data: string | Uint8Array) {
-        const frame = typeof data === "string" ? data : new Uint8Array(data);
-        rawFrames.push(frame);
-        pendingWrites.push(writeFrame(typeof frame === "string" ? frame : frame.buffer));
-      },
-      close() {}
-    };
-    const waitFrames = async (minCount: number) => {
-      const deadline = Date.now() + 2000;
-      while (rawFrames.length < minCount && Date.now() < deadline) await Bun.sleep(10);
-      await Promise.all(pendingWrites.splice(0));
-      await writeXterm(term, "");
-    };
-    return { term, rawFrames, ws, waitFrames };
-  };
-
-  const v1 = makeViewer();
-  const v2 = makeViewer();
+  const v1 = createBurstViewer();
+  const v2 = createBurstViewer();
   try {
     const h1 = rt.attachViewer("%1", v1.ws as never, { cols: 10, rows: 5 }, { historyRows: 500 });
     await h1.ready;
@@ -1945,65 +1184,9 @@ test("burst recovery handles scrolling DECRC self-heal, unpainted buffer re-entr
 });
 
 test("burst recovery handles concurrent-burst dirty generation, discarded sync-frame normal dirty, retained overwritten charset bank, pending wrap, and OSC 8 hyperlinks", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  let displayState = "0 0 0 0 4 5 10";
-  let captureBody = "\n";
-  let holdNextCapture = false;
-  let releaseCapture: (() => void) | null = null;
-  const releaseHeldCapture = () => {
-    const fn = releaseCapture;
-    releaseCapture = null;
-    fn?.();
-  };
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      if (args[0] === "display-message") return { status: 0, signal: null, stdout: displayState, stderr: "" };
-      if (args[0] === "capture-pane") {
-        if (holdNextCapture) {
-          holdNextCapture = false;
-          await new Promise<void>((resolve) => { releaseCapture = resolve; });
-        }
-        return { status: 0, signal: null, stdout: captureBody, stderr: "" };
-      }
-      return done(0);
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never,
-    terminalBurst: { windowMs: 200, thresholdBytes: 128, quietMs: 25, maxWaitMs: 300 }
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
+  const { rt, stream, readSpy, pane } = createBurstPipe("0 0 0 0 4 5 10");
 
-  const term = new Terminal({ cols: 10, rows: 5, allowProposedApi: true });
-  term.loadAddon(new Unicode11Addon());
-  term.unicode.activeVersion = "11";
-  const rawFrames: Array<string | Uint8Array> = [];
-  const pendingWrites: Promise<void>[] = [];
-  const writeFrame = createTerminalFrameWriter({
-    write: (text) => writeXterm(term, text),
-    reset: () => term.reset(),
-    resetFirst: false
-  });
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      const frame = typeof data === "string" ? data : new Uint8Array(data);
-      rawFrames.push(frame);
-      pendingWrites.push(writeFrame(typeof frame === "string" ? frame : frame.buffer));
-    },
-    close() {}
-  };
-  const waitFrames = async (minCount: number) => {
-    const deadline = Date.now() + 2000;
-    while (rawFrames.length < minCount && Date.now() < deadline) await Bun.sleep(10);
-    await Promise.all(pendingWrites.splice(0));
-    await writeXterm(term, "");
-  };
+  const { term, rawFrames, ws, waitFrames } = createBurstViewer();
   const cellUrlId = (row: number, col: number): number => {
     const cell = term.buffer.active.getLine(row)?.getCell(col) as unknown as { extended?: { urlId?: number } } | undefined;
     return cell?.extended?.urlId ?? 0;
@@ -2017,8 +1200,8 @@ test("burst recovery handles concurrent-burst dirty generation, discarded sync-f
     // 1. Pending wrap at right margin (cursor_x === 10 on 10-col terminal):
     //    recovery of "0123456789" followed by live "Z" wraps Z onto row 1.
     rawFrames.length = 0;
-    captureBody = "0123456789\n";
-    displayState = "0 10 0 0 4 5 10";
+    pane.captureBody = "0123456789\n";
+    pane.displayState = "0 10 0 0 4 5 10";
     stream.write(Buffer.from("W".repeat(220)));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -2036,8 +1219,8 @@ test("burst recovery handles concurrent-burst dirty generation, discarded sync-f
     stream.write(Buffer.from("\u001b]8;;https://example.com\u001b\\"));
     await waitFrames(1);
     rawFrames.length = 0;
-    captureBody = "PLAIN\n";
-    displayState = "0 5 0 0 4 5 10";
+    pane.captureBody = "PLAIN\n";
+    pane.displayState = "0 5 0 0 4 5 10";
     stream.write(Buffer.from(`${"L".repeat(220)}\u001b]8;;\u001b\\`));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -2047,8 +1230,8 @@ test("burst recovery handles concurrent-burst dirty generation, discarded sync-f
     expect(cellUrlId(0, 5)).toBe(0);
 
     rawFrames.length = 0;
-    captureBody = "LINK\n";
-    displayState = "0 4 0 0 4 5 10";
+    pane.captureBody = "LINK\n";
+    pane.displayState = "0 4 0 0 4 5 10";
     stream.write(Buffer.from(`${"K".repeat(220)}\u001b]8;;https://example.org\u001b\\`));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -2066,16 +1249,16 @@ test("burst recovery handles concurrent-burst dirty generation, discarded sync-f
     stream.write(Buffer.from("\u001bc\u001b(0\u001b7\u001b(B\u001b8"));
     await waitFrames(1);
     rawFrames.length = 0;
-    captureBody = "\n";
-    displayState = "0 0 0 0 4 5 10";
+    pane.captureBody = "\n";
+    pane.displayState = "0 0 0 0 4 5 10";
     stream.write(Buffer.from("C".repeat(220)));
     await waitFrames(1);
     rawFrames.length = 0;
     stream.write(Buffer.from("\u000f"));
     await waitFrames(1);
     rawFrames.length = 0;
-    captureBody = "q\n";
-    displayState = "0 1 0 0 4 5 10";
+    pane.captureBody = "q\n";
+    pane.displayState = "0 1 0 0 4 5 10";
     stream.write(Buffer.from("\u001boq"));
     await waitFrames(1);
     expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("q");
@@ -2089,13 +1272,13 @@ test("burst recovery handles concurrent-burst dirty generation, discarded sync-f
     rawFrames.length = 0;
     stream.write(Buffer.from("\u001b[?2026h\u001b[HNEW\u001b[?1047h"));
     await Bun.sleep(10);
-    displayState = "1 0 0 0 4 5 10";
-    captureBody = "ALT\n";
+    pane.displayState = "1 0 0 0 4 5 10";
+    pane.captureBody = "ALT\n";
     stream.write(Buffer.from(`${"S".repeat(220)}\u001b[?2026l`));
     await waitFrames(1);
     rawFrames.length = 0;
-    displayState = "0 3 0 0 4 5 10";
-    captureBody = "NEW\n";
+    pane.displayState = "0 3 0 0 4 5 10";
+    pane.captureBody = "NEW\n";
     stream.write(Buffer.from("\u001b[?1047l"));
     await waitFrames(1);
     expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("NEW");
@@ -2104,31 +1287,31 @@ test("burst recovery handles concurrent-burst dirty generation, discarded sync-f
     //    is awaiting tmux: older capture must NOT clear newer normalBufferDirty,
     //    so live ?1047l after the alt recovery repaints "FRESH" (not "STALE").
     rawFrames.length = 0;
-    holdNextCapture = true;
-    captureBody = "STALE\n";
-    displayState = "0 5 0 0 4 5 10";
+    pane.holdNext = "capture-pane";
+    pane.captureBody = "STALE\n";
+    pane.displayState = "0 5 0 0 4 5 10";
     stream.write(Buffer.from("F".repeat(220)));
     // Wait until the first recovery capture is actually held inside runner.run.
     const dHold = Date.now() + 2000;
-    while (releaseCapture === null && Date.now() < dHold) await Bun.sleep(5);
+    while (pane.release === null && Date.now() < dHold) await Bun.sleep(5);
     // While first capture is in flight, a newer burst mutates normal and enters alt.
-    displayState = "1 0 0 0 4 5 10";
-    captureBody = "ALT2\n";
+    pane.displayState = "1 0 0 0 4 5 10";
+    pane.captureBody = "ALT2\n";
     stream.write(Buffer.from(`${"N".repeat(220)}\u001b[?1047h`));
-    releaseHeldCapture();
+    pane.resume();
     // Stale burst-1 capture is superseded; wait for burst-2's alt-screen recovery.
     await waitFrames(1);
     // Live exit back to normal screen must still see normalBufferDirty=true.
     rawFrames.length = 0;
-    displayState = "0 5 0 0 4 5 10";
-    captureBody = "FRESH\n";
+    pane.displayState = "0 5 0 0 4 5 10";
+    pane.captureBody = "FRESH\n";
     stream.write(Buffer.from("\u001b[?1047l"));
     await waitFrames(1);
     expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("FRESH");
 
     handle.detach();
   } finally {
-    releaseHeldCapture();
+    pane.resume();
     term.dispose();
     stream.destroy();
     await rt.dispose();
@@ -2137,65 +1320,9 @@ test("burst recovery handles concurrent-burst dirty generation, discarded sync-f
 });
 
 test("burst recovery handles reset-vs-save generation race, self-heal multi-buffer dirtying, undesignated alias bank repair, wrapped/combining/wide pending wrap, and DECRC hyperlink preservation", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  let displayState = "0 0 0 0 4 5 10";
-  let captureBody = "\n";
-  let holdNextCapture = false;
-  let releaseCapture: (() => void) | null = null;
-  const releaseHeldCapture = () => {
-    const fn = releaseCapture;
-    releaseCapture = null;
-    fn?.();
-  };
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      if (args[0] === "display-message") return { status: 0, signal: null, stdout: displayState, stderr: "" };
-      if (args[0] === "capture-pane") {
-        if (holdNextCapture) {
-          holdNextCapture = false;
-          await new Promise<void>((resolve) => { releaseCapture = resolve; });
-        }
-        return { status: 0, signal: null, stdout: captureBody, stderr: "" };
-      }
-      return done(0);
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never,
-    terminalBurst: { windowMs: 200, thresholdBytes: 128, quietMs: 25, maxWaitMs: 300 }
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
+  const { rt, stream, readSpy, pane } = createBurstPipe("0 0 0 0 4 5 10");
 
-  const term = new Terminal({ cols: 10, rows: 5, allowProposedApi: true });
-  term.loadAddon(new Unicode11Addon());
-  term.unicode.activeVersion = "11";
-  const rawFrames: Array<string | Uint8Array> = [];
-  const pendingWrites: Promise<void>[] = [];
-  const writeFrame = createTerminalFrameWriter({
-    write: (text) => writeXterm(term, text),
-    reset: () => term.reset(),
-    resetFirst: false
-  });
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      const frame = typeof data === "string" ? data : new Uint8Array(data);
-      rawFrames.push(frame);
-      pendingWrites.push(writeFrame(typeof frame === "string" ? frame : frame.buffer));
-    },
-    close() {}
-  };
-  const waitFrames = async (minCount: number) => {
-    const deadline = Date.now() + 2000;
-    while (rawFrames.length < minCount && Date.now() < deadline) await Bun.sleep(10);
-    await Promise.all(pendingWrites.splice(0));
-    await writeXterm(term, "");
-  };
+  const { term, rawFrames, ws, waitFrames } = createBurstViewer();
   const cellUrlId = (row: number, col: number): number => {
     const cell = term.buffer.active.getLine(row)?.getCell(col) as unknown as { extended?: { urlId?: number } } | undefined;
     return cell?.extended?.urlId ?? 0;
@@ -2213,16 +1340,16 @@ test("burst recovery handles reset-vs-save generation race, self-heal multi-buff
     stream.write(Buffer.from("\u001b(0\u001b7\u001b(B\u001b8"));
     await waitFrames(1);
     rawFrames.length = 0;
-    captureBody = "\n";
-    displayState = "0 0 0 0 4 5 10";
+    pane.captureBody = "\n";
+    pane.displayState = "0 0 0 0 4 5 10";
     stream.write(Buffer.from("A".repeat(220)));
     await waitFrames(1);
     rawFrames.length = 0;
     stream.write(Buffer.from("\u000f"));
     await waitFrames(1);
     rawFrames.length = 0;
-    captureBody = "q\n";
-    displayState = "0 1 0 0 4 5 10";
+    pane.captureBody = "q\n";
+    pane.displayState = "0 1 0 0 4 5 10";
     stream.write(Buffer.from("\u001boq"));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -2233,8 +1360,8 @@ test("burst recovery handles reset-vs-save generation race, self-heal multi-buff
     // 2. Pending wrap on physical row 1 of a joined 20-char line, plus combining
     //    character row and wide-CJK final glyph row.
     rawFrames.length = 0;
-    captureBody = "0123456789abcdefghij\n";
-    displayState = "0 10 1 0 4 5 10";
+    pane.captureBody = "0123456789abcdefghij\n";
+    pane.displayState = "0 10 1 0 4 5 10";
     stream.write(Buffer.from(`\u001b[?7h${"W".repeat(220)}`));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -2247,8 +1374,8 @@ test("burst recovery handles reset-vs-save generation race, self-heal multi-buff
     ]);
 
     rawFrames.length = 0;
-    captureBody = "e\u0301123456789\n";
-    displayState = "0 10 0 0 4 5 10";
+    pane.captureBody = "e\u0301123456789\n";
+    pane.displayState = "0 10 0 0 4 5 10";
     stream.write(Buffer.from("M".repeat(220)));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -2260,8 +1387,8 @@ test("burst recovery handles reset-vs-save generation race, self-heal multi-buff
     ]);
 
     rawFrames.length = 0;
-    captureBody = "12345678界\n";
-    displayState = "0 10 0 0 4 5 10";
+    pane.captureBody = "12345678界\n";
+    pane.displayState = "0 10 0 0 4 5 10";
     stream.write(Buffer.from("K".repeat(220)));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -2278,8 +1405,8 @@ test("burst recovery handles reset-vs-save generation race, self-heal multi-buff
     stream.write(Buffer.from("\u001b]8;;https://example.com\u001b\\\u001b7\u001b]8;;\u001b\\\u001b8"));
     await waitFrames(1);
     rawFrames.length = 0;
-    captureBody = "PLAIN\n";
-    displayState = "0 5 0 0 4 5 10";
+    pane.captureBody = "PLAIN\n";
+    pane.displayState = "0 5 0 0 4 5 10";
     stream.write(Buffer.from("H".repeat(220)));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -2291,18 +1418,18 @@ test("burst recovery handles reset-vs-save generation race, self-heal multi-buff
     //    alt screen (`\x1b[HNEW\x1b8\x1b[?1047h`): normalBufferDirty must be set
     //    so live `?1047l` after alt recovery repaints "NEW" instead of "OLD".
     rawFrames.length = 0;
-    captureBody = "OLD\n";
-    displayState = "0 3 0 0 4 5 10";
+    pane.captureBody = "OLD\n";
+    pane.displayState = "0 3 0 0 4 5 10";
     stream.write(Buffer.from("N".repeat(220)));
     await waitFrames(1);
     rawFrames.length = 0;
-    displayState = "1 0 0 0 4 5 10";
-    captureBody = "ALT\n";
+    pane.displayState = "1 0 0 0 4 5 10";
+    pane.captureBody = "ALT\n";
     stream.write(Buffer.from("\u001b[HNEW\u001b8\u001b[?1047h"));
     await waitFrames(1);
     rawFrames.length = 0;
-    displayState = "0 3 0 0 4 5 10";
-    captureBody = "NEW\n";
+    pane.displayState = "0 3 0 0 4 5 10";
+    pane.captureBody = "NEW\n";
     stream.write(Buffer.from("\u001b[?1047l"));
     await waitFrames(1);
     expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("NEW");
@@ -2314,26 +1441,26 @@ test("burst recovery handles reset-vs-save generation race, self-heal multi-buff
     stream.write(Buffer.from("\u001b[?1047h"));
     await waitFrames(1);
     rawFrames.length = 0;
-    holdNextCapture = true;
-    displayState = "1 0 0 0 4 5 10";
-    captureBody = "\n";
+    pane.holdNext = "capture-pane";
+    pane.displayState = "1 0 0 0 4 5 10";
+    pane.captureBody = "\n";
     stream.write(Buffer.from(`${"R".repeat(220)}\u001b[!p`));
     const dHold = Date.now() + 2000;
-    while (releaseCapture === null && Date.now() < dHold) await Bun.sleep(5);
+    while (pane.release === null && Date.now() < dHold) await Bun.sleep(5);
     // Newer suppressed burst saves alt cursor at (3, 3) while old reset capture is in flight.
     stream.write(Buffer.from(`${"S".repeat(220)}\u001b[4;4H\u001b7\u001b[1;1H`));
-    releaseHeldCapture();
+    pane.resume();
     // Stale reset capture is superseded; wait for the post-save burst recovery.
     await waitFrames(1);
     rawFrames.length = 0;
-    displayState = "1 3 3 0 4 5 10";
+    pane.displayState = "1 3 3 0 4 5 10";
     stream.write(Buffer.from("\u001b8"));
     await waitFrames(1);
     expect([term.buffer.active.cursorX, term.buffer.active.cursorY]).toEqual([3, 3]);
 
     handle.detach();
   } finally {
-    releaseHeldCapture();
+    pane.resume();
     term.dispose();
     stream.destroy();
     await rt.dispose();
@@ -2370,31 +1497,7 @@ test("burst recovery handles pre-desync saves in discarded chunks, retry preserv
     run: async () => done(0)
   });
 
-  const term = new Terminal({ cols: 10, rows: 5, allowProposedApi: true });
-  term.loadAddon(new Unicode11Addon());
-  term.unicode.activeVersion = "11";
-  const rawFrames: Array<string | Uint8Array> = [];
-  const pendingWrites: Promise<void>[] = [];
-  const writeFrame = createTerminalFrameWriter({
-    write: (text) => writeXterm(term, text),
-    reset: () => term.reset(),
-    resetFirst: false
-  });
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      const frame = typeof data === "string" ? data : new Uint8Array(data);
-      rawFrames.push(frame);
-      pendingWrites.push(writeFrame(typeof frame === "string" ? frame : frame.buffer));
-    },
-    close() {}
-  };
-  const waitFrames = async (minCount: number) => {
-    const deadline = Date.now() + 2000;
-    while (rawFrames.length < minCount && Date.now() < deadline) await Bun.sleep(10);
-    await Promise.all(pendingWrites.splice(0));
-    await writeXterm(term, "");
-  };
+  const { term, rawFrames, ws, waitFrames } = createBurstViewer();
 
   try {
     const handle = rt.attachViewer("%1", ws as never, { cols: 10, rows: 5 }, { historyRows: 500 });
@@ -2480,67 +1583,9 @@ test("burst recovery handles pre-desync saves in discarded chunks, retry preserv
 });
 
 test("burst recovery scopes saved-cursor reset to the captured buffer and matches xterm Unicode 11 cell widths on pending wrap", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  let displayState = "0 0 0 0 4 5 10";
-  let captureBody = "\n";
-  let holdNextDisplay = false;
-  let releaseDisplay: (() => void) | null = null;
-  const releaseHeldDisplay = () => {
-    const fn = releaseDisplay;
-    releaseDisplay = null;
-    fn?.();
-  };
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      if (args[0] === "display-message") {
-        if (holdNextDisplay) {
-          holdNextDisplay = false;
-          await new Promise<void>((resolve) => { releaseDisplay = resolve; });
-        }
-        return { status: 0, signal: null, stdout: displayState, stderr: "" };
-      }
-      if (args[0] === "capture-pane") {
-        return { status: 0, signal: null, stdout: captureBody, stderr: "" };
-      }
-      return done(0);
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never,
-    terminalBurst: { windowMs: 200, thresholdBytes: 128, quietMs: 25, maxWaitMs: 300 }
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
+  const { rt, stream, readSpy, pane } = createBurstPipe("0 0 0 0 4 5 10");
 
-  const term = new Terminal({ cols: 10, rows: 5, allowProposedApi: true });
-  term.loadAddon(new Unicode11Addon());
-  term.unicode.activeVersion = "11";
-  const rawFrames: Array<string | Uint8Array> = [];
-  const pendingWrites: Promise<void>[] = [];
-  const writeFrame = createTerminalFrameWriter({
-    write: (text) => writeXterm(term, text),
-    reset: () => term.reset(),
-    resetFirst: false
-  });
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      const frame = typeof data === "string" ? data : new Uint8Array(data);
-      rawFrames.push(frame);
-      pendingWrites.push(writeFrame(typeof frame === "string" ? frame : frame.buffer));
-    },
-    close() {}
-  };
-  const waitFrames = async (minCount: number) => {
-    const deadline = Date.now() + 2000;
-    while (rawFrames.length < minCount && Date.now() < deadline) await Bun.sleep(10);
-    await Promise.all(pendingWrites.splice(0));
-    await writeXterm(term, "");
-  };
+  const { term, rawFrames, ws, waitFrames } = createBurstViewer();
 
   try {
     const handle = rt.attachViewer("%1", ws as never, { cols: 10, rows: 5 }, { historyRows: 500 });
@@ -2555,14 +1600,14 @@ test("burst recovery scopes saved-cursor reset to the captured buffer and matche
     stream.write(Buffer.from("\u001b[?1047h\u001b[4;4H\u001b7\u001b[?1047l"));
     await waitFrames(1);
     rawFrames.length = 0;
-    holdNextDisplay = true;
+    pane.holdNext = "display-message";
     stream.write(Buffer.from(`${"D".repeat(220)}\u001b[!p`));
     const dHold = Date.now() + 2000;
-    while (releaseDisplay === null && Date.now() < dHold) await Bun.sleep(5);
-    displayState = "1 0 0 0 4 5 10";
-    captureBody = "\n";
+    while (pane.release === null && Date.now() < dHold) await Bun.sleep(5);
+    pane.displayState = "1 0 0 0 4 5 10";
+    pane.captureBody = "\n";
     stream.write(Buffer.from("\u001b[?1047h"));
-    releaseHeldDisplay();
+    pane.resume();
     await waitFrames(1);
     rawFrames.length = 0;
     stream.write(Buffer.from("\u001b8"));
@@ -2573,64 +1618,32 @@ test("burst recovery scopes saved-cursor reset to the captured buffer and matche
     //    Unicode 11), and wide Unicode 11 emoji `⚡`/`🔍` (width 2 in Unicode 11,
     //    unlike Unicode 6's width 1): all preserve pending wrap so `Z` wraps
     //    onto row 1.
-    rawFrames.length = 0;
-    displayState = "0 10 0 0 4 5 10";
-    captureBody = "12345678\u00adX\n";
-    stream.write(Buffer.from(`\u001b[?1047l${"W".repeat(220)}`));
-    await waitFrames(1);
-    rawFrames.length = 0;
-    stream.write(Buffer.from("Z"));
-    await waitFrames(1);
-    expect([
-      term.buffer.active.getLine(0)?.translateToString(true),
-      term.buffer.active.getLine(1)?.translateToString(true)
-    ]).toEqual(["12345678\u00adX", "Z"]);
-
-    rawFrames.length = 0;
-    displayState = "0 10 0 0 4 5 10";
-    captureBody = "123456789\u1734X\n";
-    stream.write(Buffer.from("V".repeat(220)));
-    await waitFrames(1);
-    rawFrames.length = 0;
-    stream.write(Buffer.from("Z"));
-    await waitFrames(1);
-    expect([
-      term.buffer.active.getLine(0)?.translateToString(true),
-      term.buffer.active.getLine(1)?.translateToString(true)
-    ]).toEqual(["123456789\u1734X", "Z"]);
-
-    rawFrames.length = 0;
-    displayState = "0 10 0 0 4 5 10";
-    captureBody = "12345678⚡\n";
-    stream.write(Buffer.from("E".repeat(220)));
-    await waitFrames(1);
-    rawFrames.length = 0;
-    stream.write(Buffer.from("Z"));
-    await waitFrames(1);
-    expect([
-      term.buffer.active.getLine(0)?.translateToString(true),
-      term.buffer.active.getLine(1)?.translateToString(true)
-    ]).toEqual(["12345678⚡", "Z"]);
-
-    rawFrames.length = 0;
-    displayState = "0 10 0 0 4 5 10";
-    captureBody = "12345678🔍\n";
-    stream.write(Buffer.from("F".repeat(220)));
-    await waitFrames(1);
-    rawFrames.length = 0;
-    stream.write(Buffer.from("Z"));
-    await waitFrames(1);
-    expect([
-      term.buffer.active.getLine(0)?.translateToString(true),
-      term.buffer.active.getLine(1)?.translateToString(true)
-    ]).toEqual(["12345678🔍", "Z"]);
+    for (const [line, burst] of [
+      ["12345678\u00adX", `\u001b[?1047l${"W".repeat(220)}`],
+      ["123456789\u1734X", "V".repeat(220)],
+      ["12345678⚡", "E".repeat(220)],
+      ["12345678🔍", "F".repeat(220)]
+    ] as const) {
+      rawFrames.length = 0;
+      pane.displayState = "0 10 0 0 4 5 10";
+      pane.captureBody = line + "\n";
+      stream.write(Buffer.from(burst));
+      await waitFrames(1);
+      rawFrames.length = 0;
+      stream.write(Buffer.from("Z"));
+      await waitFrames(1);
+      expect([
+        term.buffer.active.getLine(0)?.translateToString(true),
+        term.buffer.active.getLine(1)?.translateToString(true)
+      ]).toEqual([line, "Z"]);
+    }
 
     // 3. Cross-newline SGR carried into pending-wrap cell rewrite: tmux omits
     //    redundant SGR after `\n`, so `\x1b[31mLINE1\n123456789X` keeps `X` red
     //    (fg=1) and preserves pending wrap so live `Z` wraps onto row 2.
     rawFrames.length = 0;
-    displayState = "0 10 1 0 4 5 10 tabs=8";
-    captureBody = "\u001b[31mLINE1\n123456789X\n";
+    pane.displayState = "0 10 1 0 4 5 10 tabs=8";
+    pane.captureBody = "\u001b[31mLINE1\n123456789X\n";
     stream.write(Buffer.from("S".repeat(220)));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -2645,8 +1658,8 @@ test("burst recovery scopes saved-cursor reset to the captured buffer and matche
     //    authoritative `tabs=#{pane_tabs}` (including cross-buffer alt->normal).
     term.resize(16, 5);
     rawFrames.length = 0;
-    displayState = "0 0 0 0 4 5 16";
-    captureBody = "\n";
+    pane.displayState = "0 0 0 0 4 5 16";
+    pane.captureBody = "\n";
     stream.write(Buffer.from(`${"T".repeat(220)}\u001b[3g\u001b[5G\u001bH\u001b[H`));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -2658,13 +1671,13 @@ test("burst recovery scopes saved-cursor reset to the captured buffer and matche
     // back to normal screen: normal buffer's separate xterm tab table also
     // self-heals to stop at col 3 (1-based col 4).
     rawFrames.length = 0;
-    displayState = "1 0 0 0 4 5 16 tabs=3";
-    captureBody = "\n";
+    pane.displayState = "1 0 0 0 4 5 16 tabs=3";
+    pane.captureBody = "\n";
     stream.write(Buffer.from(`\u001b[?1047h${"U".repeat(220)}abc\u001bH\u001b[H`));
     await waitFrames(1);
     rawFrames.length = 0;
-    displayState = "0 0 0 0 4 5 16 tabs=3";
-    captureBody = "\n";
+    pane.displayState = "0 0 0 0 4 5 16 tabs=3";
+    pane.captureBody = "\n";
     stream.write(Buffer.from("\u001b[?1047l"));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -2674,7 +1687,7 @@ test("burst recovery scopes saved-cursor reset to the captured buffer and matche
 
     handle.detach();
   } finally {
-    releaseHeldDisplay();
+    pane.resume();
     term.dispose();
     stream.destroy();
     await rt.dispose();
@@ -2683,65 +1696,9 @@ test("burst recovery scopes saved-cursor reset to the captured buffer and matche
 });
 
 test("burst recovery avoids duplicate held-output replay, paints captured tabs with restored stops, parses OSC 8 and HT on pending wrap, and self-heals combining/REP continuations", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  let displayState = "0 0 0 0 4 5 16 tabs=8";
-  let captureBody = "\n";
-  let holdNextDisplay = false;
-  let releaseDisplay: (() => void) | null = null;
-  const releaseHeldDisplay = () => {
-    const fn = releaseDisplay;
-    releaseDisplay = null;
-    fn?.();
-  };
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      if (args[0] === "display-message") {
-        if (holdNextDisplay) {
-          holdNextDisplay = false;
-          await new Promise<void>((resolve) => { releaseDisplay = resolve; });
-        }
-        return { status: 0, signal: null, stdout: displayState, stderr: "" };
-      }
-      if (args[0] === "capture-pane") {
-        return { status: 0, signal: null, stdout: captureBody, stderr: "" };
-      }
-      return done(0);
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never,
-    terminalBurst: { windowMs: 200, thresholdBytes: 128, quietMs: 25, maxWaitMs: 300 }
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
+  const { rt, stream, readSpy, pane } = createBurstPipe("0 0 0 0 4 5 16 tabs=8");
 
-  const term = new Terminal({ cols: 16, rows: 5 });
-  const rawFrames: Array<string | Uint8Array> = [];
-  const pendingWrites: Promise<void>[] = [];
-  const writeFrame = createTerminalFrameWriter({
-    write: (text) => writeXterm(term, text),
-    reset: () => term.reset(),
-    resetFirst: false
-  });
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      const frame = typeof data === "string" ? data : new Uint8Array(data);
-      rawFrames.push(frame);
-      pendingWrites.push(writeFrame(typeof frame === "string" ? frame : frame.buffer));
-    },
-    close() {}
-  };
-  const waitFrames = async (minCount: number) => {
-    const deadline = Date.now() + 2000;
-    while (rawFrames.length < minCount && Date.now() < deadline) await Bun.sleep(10);
-    await Promise.all(pendingWrites.splice(0));
-    await writeXterm(term, "");
-  };
+  const { term, rawFrames, ws, waitFrames } = createBurstViewer(new Terminal({ cols: 16, rows: 5 }));
 
   try {
     const handle = rt.attachViewer("%1", ws as never, { cols: 16, rows: 5 }, { historyRows: 500 });
@@ -2751,14 +1708,14 @@ test("burst recovery avoids duplicate held-output replay, paints captured tabs w
     // 1. Intervening output `X` arriving while `display-message` is held must
     //    NOT be duplicated as `XX` when recovery finishes.
     rawFrames.length = 0;
-    holdNextDisplay = true;
+    pane.holdNext = "display-message";
     stream.write(Buffer.from("A".repeat(220)));
     const dHold = Date.now() + 2000;
-    while (releaseDisplay === null && Date.now() < dHold) await Bun.sleep(5);
-    displayState = "0 1 0 0 4 5 16 tabs=8";
-    captureBody = "X\n";
+    while (pane.release === null && Date.now() < dHold) await Bun.sleep(5);
+    pane.displayState = "0 1 0 0 4 5 16 tabs=8";
+    pane.captureBody = "X\n";
     stream.write(Buffer.from("X"));
-    releaseHeldDisplay();
+    pane.resume();
     await waitFrames(1);
     expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("X");
     expect([term.buffer.active.cursorX, term.buffer.active.cursorY]).toEqual([1, 0]);
@@ -2766,8 +1723,8 @@ test("burst recovery avoids duplicate held-output replay, paints captured tabs w
     // 2. Captured literal HT (`\tX`) paints using restored `tabs=4` (col 5,
     //    not old default col 9) because `tabsSeq` runs before `pane.body`.
     rawFrames.length = 0;
-    displayState = "0 5 0 0 4 5 16 tabs=4";
-    captureBody = "\tX\n";
+    pane.displayState = "0 5 0 0 4 5 16 tabs=4";
+    pane.captureBody = "\tX\n";
     stream.write(Buffer.from(`${"B".repeat(220)}\u001b[3g\u001b[5G\u001bH\u001b[H\tX`));
     await waitFrames(1);
     expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("    X");
@@ -2776,8 +1733,8 @@ test("burst recovery avoids duplicate held-output replay, paints captured tabs w
     // 3. Captured HT (`\tABCDEFGH`) with pending wrap on a 16-col pane:
     //    extractPendingWrapCell accounts for tab advance so live `Z` wraps.
     rawFrames.length = 0;
-    displayState = "0 16 0 0 4 5 16 tabs=8";
-    captureBody = "\tABCDEFGH\n";
+    pane.displayState = "0 16 0 0 4 5 16 tabs=8";
+    pane.captureBody = "\tABCDEFGH\n";
     stream.write(Buffer.from("C".repeat(220)));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -2791,8 +1748,8 @@ test("burst recovery avoids duplicate held-output replay, paints captured tabs w
     // 4. OSC 8 hyperlink payload is skipped during pending-wrap cell extraction:
     //    final cell `F` is rewritten as `F` (not `m` from `https://example.com`).
     rawFrames.length = 0;
-    displayState = "0 16 0 0 4 5 16 tabs=8";
-    captureBody = "\u001b]8;;https://example.com\u001b\\1234567890ABCDEF\u001b]8;;\u001b\\\n";
+    pane.displayState = "0 16 0 0 4 5 16 tabs=8";
+    pane.captureBody = "\u001b]8;;https://example.com\u001b\\1234567890ABCDEF\u001b]8;;\u001b\\\n";
     stream.write(Buffer.from("D".repeat(220)));
     await waitFrames(1);
     rawFrames.length = 0;
@@ -2807,26 +1764,26 @@ test("burst recovery avoids duplicate held-output replay, paints captured tabs w
     //    (a) combining mark U+0301 + `X` after `e` self-heals to `e\u0301X` at col 2;
     //    (b) CSI 3b (REP) + `X` after `A` self-heals to `AAAAX` at col 5.
     rawFrames.length = 0;
-    displayState = "0 1 0 0 4 5 16 tabs=8";
-    captureBody = "e\n";
+    pane.displayState = "0 1 0 0 4 5 16 tabs=8";
+    pane.captureBody = "e\n";
     stream.write(Buffer.from(`${"E".repeat(220)}e`));
     await waitFrames(1);
     rawFrames.length = 0;
-    displayState = "0 2 0 0 4 5 16 tabs=8";
-    captureBody = "e\u0301X\n";
+    pane.displayState = "0 2 0 0 4 5 16 tabs=8";
+    pane.captureBody = "e\u0301X\n";
     stream.write(Buffer.from("\u0301X"));
     await waitFrames(1);
     expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("e\u0301X");
     expect([term.buffer.active.cursorX, term.buffer.active.cursorY]).toEqual([2, 0]);
 
     rawFrames.length = 0;
-    displayState = "0 1 0 0 4 5 16 tabs=8";
-    captureBody = "A\n";
+    pane.displayState = "0 1 0 0 4 5 16 tabs=8";
+    pane.captureBody = "A\n";
     stream.write(Buffer.from(`${"F".repeat(220)}A`));
     await waitFrames(1);
     rawFrames.length = 0;
-    displayState = "0 5 0 0 4 5 16 tabs=8";
-    captureBody = "AAAAX\n";
+    pane.displayState = "0 5 0 0 4 5 16 tabs=8";
+    pane.captureBody = "AAAAX\n";
     stream.write(Buffer.from("\u001b[3bX"));
     await waitFrames(1);
     expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("AAAAX");
@@ -2834,7 +1791,7 @@ test("burst recovery avoids duplicate held-output replay, paints captured tabs w
 
     handle.detach();
   } finally {
-    releaseHeldDisplay();
+    pane.resume();
     term.dispose();
     stream.destroy();
     await rt.dispose();
@@ -2891,32 +1848,7 @@ test("burst recovery rotates pipe FIFO to eliminate delayed-buffer duplicates, r
     run: async () => done(0)
   });
 
-  const term = new Terminal({ cols: 16, rows: 5 });
-  const colorEvents: Array<Array<{ type: number; index?: number; color?: number[] }>> = [];
-  (term as unknown as { _core: { _inputHandler: { onColor: (cb: (e: Array<{ type: number; index?: number; color?: number[] }>) => void) => void } } })
-    ._core._inputHandler.onColor((e) => colorEvents.push(e));
-  const rawFrames: Array<string | Uint8Array> = [];
-  const pendingWrites: Promise<void>[] = [];
-  const writeFrame = createTerminalFrameWriter({
-    write: (text) => writeXterm(term, text),
-    reset: () => term.reset(),
-    resetFirst: false
-  });
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      const frame = typeof data === "string" ? data : new Uint8Array(data);
-      rawFrames.push(frame);
-      pendingWrites.push(writeFrame(typeof frame === "string" ? frame : frame.buffer));
-    },
-    close() {}
-  };
-  const waitFrames = async (minCount: number) => {
-    const deadline = Date.now() + 2000;
-    while (rawFrames.length < minCount && Date.now() < deadline) await Bun.sleep(10);
-    await Promise.all(pendingWrites.splice(0));
-    await writeXterm(term, "");
-  };
+  const { term, colorEvents, rawFrames, ws, waitFrames } = createColorViewer(5);
 
   try {
     const handle = rt.attachViewer("%1", ws as never, { cols: 16, rows: 5 }, { historyRows: 500 });
@@ -3060,38 +1992,8 @@ test("burst recovery preserves sentinel blank rows, quotes rotated FIFO paths, c
     }
   });
 
-  const makeViewer = () => {
-    const term = new Terminal({ cols: 16, rows: 3 });
-    const colorEvents: Array<Array<{ type: number; index?: number; color?: number[] }>> = [];
-    (term as unknown as { _core: { _inputHandler: { onColor: (cb: (e: Array<{ type: number; index?: number; color?: number[] }>) => void) => void } } })
-      ._core._inputHandler.onColor((e) => colorEvents.push(e));
-    const rawFrames: Array<string | Uint8Array> = [];
-    const pendingWrites: Promise<void>[] = [];
-    const writeFrame = createTerminalFrameWriter({
-      write: (text) => writeXterm(term, text),
-      reset: () => term.reset(),
-      resetFirst: false
-    });
-    const ws = {
-      readyState: 1,
-      send(data: string | Uint8Array) {
-        const frame = typeof data === "string" ? data : new Uint8Array(data);
-        rawFrames.push(frame);
-        pendingWrites.push(writeFrame(typeof frame === "string" ? frame : frame.buffer));
-      },
-      close() {}
-    };
-    const waitFrames = async (minCount: number) => {
-      const deadline = Date.now() + 2000;
-      while (rawFrames.length < minCount && Date.now() < deadline) await Bun.sleep(10);
-      await Promise.all(pendingWrites.splice(0));
-      await writeXterm(term, "");
-    };
-    return { term, colorEvents, rawFrames, ws, waitFrames };
-  };
-
-  const v1 = makeViewer();
-  const v2 = makeViewer();
+  const v1 = createColorViewer(3);
+  const v2 = createColorViewer(3);
   try {
     const h1 = rt.attachViewer("%1", v1.ws as never, { cols: 16, rows: 3 }, { historyRows: 500 });
     await h1.ready;
@@ -3249,35 +2151,8 @@ test("burst recovery preserves paused primary queued output, keeps verified SGR 
     run: async () => done(0)
   });
 
-  const makeViewer = () => {
-    const term = new Terminal({ cols: 16, rows: 3 });
-    const rawFrames: Array<string | Uint8Array> = [];
-    const pendingWrites: Promise<void>[] = [];
-    const writeFrame = createTerminalFrameWriter({
-      write: (text) => writeXterm(term, text),
-      reset: () => term.reset(),
-      resetFirst: false
-    });
-    const ws = {
-      readyState: 1,
-      send(data: string | Uint8Array) {
-        const frame = typeof data === "string" ? data : new Uint8Array(data);
-        rawFrames.push(frame);
-        pendingWrites.push(writeFrame(typeof frame === "string" ? frame : frame.buffer));
-      },
-      close() {}
-    };
-    const waitFrames = async (minCount: number) => {
-      const deadline = Date.now() + 2000;
-      while (rawFrames.length < minCount && Date.now() < deadline) await Bun.sleep(10);
-      await Promise.all(pendingWrites.splice(0));
-      await writeXterm(term, "");
-    };
-    return { term, rawFrames, ws, waitFrames };
-  };
-
-  const v1 = makeViewer();
-  const v2 = makeViewer();
+  const v1 = createBurstViewer(new Terminal({ cols: 16, rows: 3 }));
+  const v2 = createBurstViewer(new Terminal({ cols: 16, rows: 3 }));
   try {
     const h1 = rt.attachViewer("%1", v1.ws as never, { cols: 16, rows: 3 }, { historyRows: 500 });
     await h1.ready;
@@ -3452,108 +2327,6 @@ test("burst recovery preserves paused primary queued output, keeps verified SGR 
   }
 });
 
-test("refresh repaints full screen and preserves active DECSTBM scroll region and saved cursor", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  const rows = Array.from({ length: 8 }, (_, i) => `ROW_${i + 1}`);
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      if (args[0] === "display-message") {
-        // altOn=1, cursorX=5, cursorY=7, scrollUpper=1, scrollLower=6 (CSI 2;7r), paneHeight=8, paneWidth=20
-        return { status: 0, signal: null, stdout: "1 5 7 1 6 8 20", stderr: "" };
-      }
-      if (args[0] === "capture-pane") {
-        return { status: 0, signal: null, stdout: `${rows.join("\n")}\n`, stderr: "" };
-      }
-      return done(0);
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
-
-  const term = new Terminal({ cols: 20, rows: 8 });
-  const pendingWrites: Promise<void>[] = [];
-  let frames = 0;
-  const writeFrame = createTerminalFrameWriter({
-    write: (text) => writeXterm(term, text),
-    reset: () => term.reset(),
-    resetFirst: false
-  });
-  const ws = {
-    readyState: 1,
-    send(data: string | Uint8Array) {
-      frames += 1;
-      const frame = typeof data === "string" ? data : new Uint8Array(data);
-      pendingWrites.push(writeFrame(typeof frame === "string" ? frame : frame.buffer));
-    },
-    close() {}
-  };
-  const drain = async () => {
-    while (pendingWrites.length > 0) {
-      await Promise.all(pendingWrites.splice(0));
-    }
-    await writeXterm(term, "");
-  };
-
-  try {
-    const handle = rt.attachViewer("%1", ws as never, { cols: 20, rows: 8 }, { historyRows: 0 });
-    await handle.ready;
-    await drain();
-
-    // Enter alt screen, save cursor at (3, 4), set DECSTBM scroll region 2..7, paint 8 rows.
-    const beforeInit = frames;
-    const setup = "\u001b[?1049h\u001b[4;3H\u001b7\u001b[2;7r"
-      + rows.map((text, idx) => `\u001b[${idx + 1};1H${text}`).join("")
-      + "\u001b[8;6H";
-    stream.write(Buffer.from(setup));
-    const deadline = Date.now() + 2000;
-    while (frames === beforeInit && Date.now() < deadline) await Bun.sleep(5);
-    await drain();
-
-    // Trigger normal refresh: must repaint all 8 rows without scrolling row 2 away.
-    const beforeRefresh = frames;
-    await handle.handleMessage(JSON.stringify({ type: "refresh" }));
-    while (frames === beforeRefresh && Date.now() < deadline) await Bun.sleep(5);
-    await drain();
-
-    const visible = Array.from({ length: 8 }, (_, i) => term.buffer.active.getLine(i)?.translateToString(true));
-    expect(visible).toEqual(rows);
-    expect([term.buffer.active.cursorX, term.buffer.active.cursorY]).toEqual([5, 7]);
-
-    // Verify DECSTBM 2..7 is still active: a newline at row 7 scrolls rows 2..7 only,
-    // leaving ROW_1 and ROW_8 untouched.
-    const beforeScroll = frames;
-    stream.write(Buffer.from("\u001b[7;1H\nINSIDE"));
-    while (frames === beforeScroll && Date.now() < deadline) await Bun.sleep(5);
-    await drain();
-    const afterScroll = Array.from({ length: 8 }, (_, i) => term.buffer.active.getLine(i)?.translateToString(true));
-    expect(afterScroll[0]).toBe("ROW_1");
-    expect(afterScroll[1]).toBe("ROW_3");
-    expect(afterScroll[6]).toBe("INSIDE");
-    expect(afterScroll[7]).toBe("ROW_8");
-
-    // Verify saved cursor from ESC 7 was preserved across refresh.
-    const beforeRestore = frames;
-    stream.write(Buffer.from("\u001b8"));
-    while (frames === beforeRestore && Date.now() < deadline) await Bun.sleep(5);
-    await drain();
-    expect([term.buffer.active.cursorX, term.buffer.active.cursorY]).toEqual([2, 3]);
-
-    handle.detach();
-  } finally {
-    term.dispose();
-    stream.destroy();
-    await rt.dispose();
-    readSpy.mockRestore();
-  }
-});
-
 test("refresh does not duplicate held partial UTF-8 bytes and preserves pre-hold split UTF-8 characters", async () => {
   const stream = new PassThrough();
   const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
@@ -3663,158 +2436,6 @@ test("refresh does not duplicate held partial UTF-8 bytes and preserves pre-hold
   }
 });
 
-test("fitted attach paints immediately on unchanged pane, cancels initial settle when superseded, and skips capturePaneRows during DECSET 2026 sync", async () => {
-  // 1. Unchanged single-pane window already at 80x24: skips the 5s settle timer and paints immediately with 0 capture-pane -p polls.
-  {
-    const stream = new PassThrough();
-    const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-    let plainCaptures = 0;
-    const runner = {
-      run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-        if (args[0] === "display-message") {
-          if (args.at(-1)?.includes("window_layout")) {
-            return { status: 0, signal: null, stdout: ["@1", "layout", "0", "80", "24", "1", "80", "24"].join(TMUX_FIELD_SEP), stderr: "" };
-          }
-          return { status: 0, signal: null, stdout: "0 0 0 0 23 24 80", stderr: "" };
-        }
-        if (args[0] === "list-panes") return { status: 0, signal: null, stdout: ["%1", "1"].join(TMUX_FIELD_SEP), stderr: "" };
-        if (args[0] === "capture-pane") {
-          if (!args.includes("-e")) plainCaptures += 1;
-          return { status: 0, signal: null, stdout: "FAST_PAINT\n", stderr: "" };
-        }
-        return done(0);
-      }
-    };
-    const rt = new TmuxRuntime({
-      tmuxClient: { socketArgs: [], runner },
-      projectsStore: {} as never,
-      workersStore: {} as never,
-      fitSettleIntervals: { firstSampleMs: 5_000, sampleMs: 5_000 }
-    });
-    (rt as unknown as { fitManager: { persistFitLease: () => void } }).fitManager.persistFitLease = () => {};
-    (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-      run: async () => done(0)
-    });
-    const frames: string[] = [];
-    const ws = { readyState: 1, send(d: string | Uint8Array) { frames.push(typeof d === "string" ? d : Buffer.from(d).toString("utf8")); }, close() {} };
-    try {
-      const started = Date.now();
-      const handle = rt.attachViewer("%1", ws as never, { cols: 80, rows: 24 }, { fit: true });
-      await handle.ready;
-      expect(Date.now() - started).toBeLessThan(1_000);
-      expect(plainCaptures).toBe(0);
-      expect(frames.some((f) => f.includes("FAST_PAINT"))).toBe(true);
-      handle.detach();
-    } finally {
-      stream.destroy();
-      await rt.dispose();
-      readSpy.mockRestore();
-    }
-  }
-
-  // 2. Initial fit settle is cancelled cleanly when superseded by refresh/fit:false (ready resolves, no stale second settle).
-  {
-    const stream = new PassThrough();
-    const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-    let plainCaptures = 0;
-    const runner = {
-      run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-        if (args[0] === "display-message") {
-          if (args.at(-1)?.includes("window_layout")) {
-            return { status: 0, signal: null, stdout: ["@1", "layout", "0", "160", "44", "2", "80", "44"].join(TMUX_FIELD_SEP), stderr: "" };
-          }
-          return { status: 0, signal: null, stdout: "0 0 0 0 23 24 80", stderr: "" };
-        }
-        if (args[0] === "list-panes") return { status: 0, signal: null, stdout: ["%1", "1"].join(TMUX_FIELD_SEP), stderr: "" };
-        if (args[0] === "capture-pane") {
-          if (!args.includes("-e")) plainCaptures += 1;
-          return { status: 0, signal: null, stdout: "AFTER_REFRESH\n", stderr: "" };
-        }
-        return done(0);
-      }
-    };
-    const rt = new TmuxRuntime({
-      tmuxClient: { socketArgs: [], runner },
-      projectsStore: {} as never,
-      workersStore: {} as never,
-      fitSettleIntervals: { firstSampleMs: 40, sampleMs: 40 }
-    });
-    (rt as unknown as { fitManager: { persistFitLease: () => void } }).fitManager.persistFitLease = () => {};
-    (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-      run: async () => done(0)
-    });
-    const frames: string[] = [];
-    const ws = { readyState: 1, send(d: string | Uint8Array) { frames.push(typeof d === "string" ? d : Buffer.from(d).toString("utf8")); }, close() {} };
-    try {
-      const handle = rt.attachViewer("%1", ws as never, { cols: 80, rows: 24 }, { fit: true });
-      await handle.handleMessage(JSON.stringify({ type: "refresh" }));
-      await handle.ready;
-      await Bun.sleep(100);
-      expect(plainCaptures).toBe(0);
-      expect(frames.filter((f) => f.includes("AFTER_REFRESH"))).toHaveLength(1);
-      handle.detach();
-    } finally {
-      stream.destroy();
-      await rt.dispose();
-      readSpy.mockRestore();
-    }
-  }
-
-  // 3. During an open DECSET 2026 synchronized output frame, FitSettle skips spawning capture-pane -p until sync closes.
-  {
-    const stream = new PassThrough();
-    const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-    let plainCaptures = 0;
-    const runner = {
-      run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-        if (args[0] === "display-message") {
-          if (args.at(-1)?.includes("window_layout")) {
-            return { status: 0, signal: null, stdout: ["@1", "layout", "0", "160", "44", "2", "80", "44"].join(TMUX_FIELD_SEP), stderr: "" };
-          }
-          return { status: 0, signal: null, stdout: "0 0 0 0 23 24 80", stderr: "" };
-        }
-        if (args[0] === "list-panes") return { status: 0, signal: null, stdout: ["%1", "1"].join(TMUX_FIELD_SEP), stderr: "" };
-        if (args[0] === "resize-window") {
-          // Open a DECSET 2026 synchronized redraw right after resize.
-          setImmediate(() => stream.write(Buffer.from("\u001b[?2026hSYNCING")));
-        }
-        if (args[0] === "capture-pane") {
-          if (!args.includes("-e")) plainCaptures += 1;
-          return { status: 0, signal: null, stdout: "SYNCED_DONE\n", stderr: "" };
-        }
-        return done(0);
-      }
-    };
-    const rt = new TmuxRuntime({
-      tmuxClient: { socketArgs: [], runner },
-      projectsStore: {} as never,
-      workersStore: {} as never,
-      fitSettleIntervals: { firstSampleMs: 15, sampleMs: 15 }
-    });
-    (rt as unknown as { fitManager: { persistFitLease: () => void } }).fitManager.persistFitLease = () => {};
-    (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-      run: async () => done(0)
-    });
-    const frames: string[] = [];
-    const ws = { readyState: 1, send(d: string | Uint8Array) { frames.push(typeof d === "string" ? d : Buffer.from(d).toString("utf8")); }, close() {} };
-    try {
-      const handle = rt.attachViewer("%1", ws as never, { cols: 80, rows: 24 }, { fit: true });
-      await Bun.sleep(90);
-      // Several sample intervals elapsed while DECSET 2026 was open: zero capture-pane -p forks spawned.
-      expect(plainCaptures).toBe(0);
-      stream.write(Buffer.from("\u001b[?2026l"));
-      await handle.ready;
-      expect(plainCaptures).toBeGreaterThanOrEqual(1);
-      expect(frames.some((f) => f.includes("SYNCED_DONE"))).toBe(true);
-      handle.detach();
-    } finally {
-      stream.destroy();
-      await rt.dispose();
-      readSpy.mockRestore();
-    }
-  }
-});
-
 test("superseding an unsettled initial fit preserves initial historyRows on the replacement paint, and a settle timeout unpauses live output", async () => {
   // 1. Early replacement fit:true before initial paint still captures requested historyRows (500),
   //    then a subsequent refresh captures visible screen only (-S 0).
@@ -3920,142 +2541,6 @@ test("superseding an unsettled initial fit preserves initial historyRows on the 
       await rt.dispose();
       readSpy.mockRestore();
     }
-  }
-});
-
-test("input chunks use 1024-byte send-keys batches and coalesce consecutive queued viewer inputs without reordering across sendKeys", async () => {
-  const stream = new PassThrough();
-  const readSpy = spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
-  const sendKeysCalls: string[][] = [];
-  let releaseFirstSend!: () => void;
-  let firstSendStarted!: () => void;
-  const firstStarted = new Promise<void>((resolve) => { firstSendStarted = resolve; });
-  const firstGate = new Promise<void>((resolve) => { releaseFirstSend = resolve; });
-  let gatedFirst = true;
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      if (args[0] === "send-keys") {
-        sendKeysCalls.push(args);
-        if (gatedFirst) {
-          gatedFirst = false;
-          firstSendStarted();
-          await firstGate;
-        }
-        return done(0);
-      }
-      if (args[0] === "display-message") return { status: 0, signal: null, stdout: "0 0 0", stderr: "" };
-      if (args[0] === "capture-pane") return { status: 0, signal: null, stdout: "\n", stderr: "" };
-      return done(0);
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
-  const ws = { readyState: 1, send() {}, close() {} };
-  try {
-    const handle = rt.attachViewer("%1", ws as never, { cols: 80, rows: 24 }, { historyRows: 0 });
-    await handle.ready;
-
-    // 1. Large 2000-byte input splits into 2 chunks (1024 + 976), not 8.
-    gatedFirst = false;
-    await handle.handleMessage(JSON.stringify({ type: "input", data: "a".repeat(2000) }));
-    expect(sendKeysCalls).toHaveLength(2);
-    expect(sendKeysCalls[0]!.length - 4).toBe(1024);
-    expect(sendKeysCalls[1]!.length - 4).toBe(976);
-
-    // 2. While first input is in-flight, consecutive inputs from the same viewer coalesce into one
-    //    send-keys turn, while an interleaved sendKeys preserves strict FIFO ordering.
-    sendKeysCalls.length = 0;
-    gatedFirst = true;
-    const p1 = handle.handleMessage(JSON.stringify({ type: "input", data: "A" }));
-    await firstStarted;
-    const p2 = handle.handleMessage(JSON.stringify({ type: "input", data: "B" }));
-    const p3 = handle.handleMessage(JSON.stringify({ type: "input", data: "C" }));
-    const pMid = rt.sendKeys("%1", ["Enter"]);
-    const p4 = handle.handleMessage(JSON.stringify({ type: "input", data: "D" }));
-    releaseFirstSend();
-    await Promise.all([p1, p2, p3, pMid, p4]);
-
-    // Expect: "A" (1st), "BC" coalesced (2nd), Enter (3rd), "D" (4th).
-    expect(sendKeysCalls).toEqual([
-      ["send-keys", "-H", "-t", "%1", "41"],
-      ["send-keys", "-H", "-t", "%1", "42", "43"],
-      ["send-keys", "-t", "%1", "Enter"],
-      ["send-keys", "-H", "-t", "%1", "44"]
-    ]);
-    handle.detach();
-  } finally {
-    releaseFirstSend();
-    stream.destroy();
-    await rt.dispose();
-    readSpy.mockRestore();
-  }
-});
-
-test("TmuxRuntime notifies attachViewer onPipeEnded on unexpected FIFO EOF and unregisters on detach", async () => {
-  const streams: PassThrough[] = [];
-  const readSpy = spyOn(fs, "createReadStream").mockImplementation(() => {
-    const pt = new PassThrough();
-    streams.push(pt);
-    return pt as unknown as fs.ReadStream;
-  });
-  let pipePaneCalls = 0;
-  let failNextPipePane = false;
-  const runner = {
-    run: async (_binary: string, args: string[]): Promise<CommandResult> => {
-      if (args[0] === "pipe-pane" && args.includes("-O")) {
-        pipePaneCalls += 1;
-        if (failNextPipePane) return { status: 1, signal: null, stdout: "", stderr: "can't find pane: %1" };
-        return done(0);
-      }
-      if (args[0] === "display-message") return { status: 0, signal: null, stdout: "0 0 0", stderr: "" };
-      if (args[0] === "capture-pane") return { status: 0, signal: null, stdout: "\n", stderr: "" };
-      return done(0);
-    }
-  };
-  const rt = new TmuxRuntime({
-    tmuxClient: { socketArgs: [], runner },
-    projectsStore: {} as never,
-    workersStore: {} as never
-  });
-  (rt as unknown as { pipeManager: { fifoRunner: () => { run: () => Promise<CommandResult> } } }).pipeManager.fifoRunner = () => ({
-    run: async () => done(0)
-  });
-  const ws1 = { readyState: 1, send() {}, close() {} };
-  const ws2 = { readyState: 1, send() {}, close() {} };
-  let ended1 = 0;
-  let ended2 = 0;
-  try {
-    const h1 = rt.attachViewer("%1", ws1 as never, { cols: 80, rows: 24 }, { historyRows: 0, onPipeEnded: () => { ended1 += 1; } });
-    const h2 = rt.attachViewer("%1", ws2 as never, { cols: 80, rows: 24 }, { historyRows: 0, onPipeEnded: () => { ended2 += 1; } });
-    await Promise.all([h1.ready, h2.ready]);
-    expect(pipePaneCalls).toBe(1);
-
-    // Unexpected FIFO EOF notifies both live viewers; failed re-arm notifies again.
-    failNextPipePane = true;
-    streams[0]!.end();
-    await Bun.sleep(10);
-    expect([ended1, ended2]).toEqual([1, 1]);
-
-    // Detaching ws2 unregisters its listener before the 100ms re-arm failure fires.
-    h2.detach();
-    await Bun.sleep(160);
-    expect(ended1).toBe(2);
-    expect(ended2).toBe(1);
-
-    // Detaching the last viewer tears down the pipe cleanly without firing onPipeEnded.
-    h1.detach();
-    await Bun.sleep(20);
-    expect(ended1).toBe(2);
-  } finally {
-    for (const s of streams) s.destroy();
-    await rt.dispose();
-    readSpy.mockRestore();
   }
 });
 

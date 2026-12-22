@@ -267,9 +267,16 @@ function FocusedArtboard({ canvasId, design, revision, viewer }: DesignCanvasVie
       const message = readCanvasFrameMessage(event.data, canvasId);
       if (message?.type === "go" && design.artboards[message.path] !== undefined) viewerRef.current.focus(message.path);
       else if (message?.type === "key" && message.key === "Escape") viewerRef.current.unfocus();
-      else if (message?.type === "key" && message.key === "Enter" && (message.metaKey || message.ctrlKey) && message.shiftKey && shownRef.current) {
-        // ⌘⇧Enter does not bubble out of the frame: heard as the page's own,
-        // for the panel's Hide chat (as the report viewer passes it on).
+      else if (
+        message?.type === "key"
+        && shownRef.current
+        && (
+          (message.key === "Enter" && (message.metaKey || message.ctrlKey) && message.shiftKey)
+          || (message.key.toLowerCase() === "k" && (message.metaKey || message.ctrlKey) && !message.shiftKey)
+        )
+      ) {
+        // ⌘⇧Enter and ⌘K/Ctrl+K do not bubble out of the frame: heard as the
+        // page's own for panel zoom and the global quick switcher.
         frame.dispatchEvent(new KeyboardEvent("keydown", {
           key: message.key, metaKey: message.metaKey, ctrlKey: message.ctrlKey,
           shiftKey: message.shiftKey, bubbles: true, cancelable: true
@@ -304,7 +311,7 @@ function FocusedArtboard({ canvasId, design, revision, viewer }: DesignCanvasVie
   }, [frame, canvasId, design]);
 
   return (
-    <div ref={focusRef} data-slot="design-focus" className="absolute inset-0 grid place-items-center overflow-auto bg-panel" style={{ padding: board.expand === "fill" ? 0 : DESIGN_FOCUS_PADDING }}>
+    <div ref={focusRef} data-slot="design-focus" className="scrollbar-drag absolute inset-0 grid place-items-center overflow-auto bg-panel" style={{ padding: board.expand === "fill" ? 0 : DESIGN_FOCUS_PADDING }}>
       <div className="overflow-hidden shadow-md" style={{ width: `${layout.width * layout.scale}px`, height: `${layout.height * layout.scale}px`, borderRadius: `${board.radius * layout.scale}px` }}>
         <div style={{ width: `${layout.width}px`, height: `${layout.height}px`, transform: layout.scale === 1 ? undefined : `scale(${layout.scale})`, transformOrigin: "0 0" }}>
           <DesignArtboardFrame

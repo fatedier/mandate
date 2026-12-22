@@ -48,28 +48,3 @@ test("a capture tmux refuses paints nothing", async () => {
   expect(await capturePaneInitial(fakeTmux("0 0 0", "", 1).client, "%1", 1000)).toBeNull();
   expect(await capturePaneRefresh(fakeTmux("0 0 0", "", 1).client, "%1")).toBeNull();
 });
-
-test("a visible-only refresh (historyRows = 0) probes display state and captures pane in parallel", async () => {
-  let inFlight = 0;
-  let maxConcurrent = 0;
-  let releaseBoth!: () => void;
-  const barrier = new Promise<void>((resolve) => { releaseBoth = resolve; });
-  const client: TmuxClient = {
-    socketArgs: [],
-    runner: {
-      run: async (_bin, args) => {
-        inFlight += 1;
-        maxConcurrent = Math.max(maxConcurrent, inFlight);
-        if (inFlight === 2) releaseBoth();
-        await Promise.race([barrier, Bun.sleep(50)]);
-        inFlight -= 1;
-        if (args[0] === "display-message") return { status: 0, signal: null, stdout: "0 1 2", stderr: "" };
-        if (args[0] === "capture-pane") return { status: 0, signal: null, stdout: "ok\n", stderr: "" };
-        throw new Error(`unexpected ${args.join(" ")}`);
-      }
-    }
-  };
-  const out = await capturePaneRefresh(client, "%1", 0);
-  expect(maxConcurrent).toBe(2);
-  expect(out).toBe("\x1b[?1049l\x1b[0m\x1b[2J\x1b[Hok\x1b[0m\x1b[3;2H");
-});

@@ -11,6 +11,19 @@ export interface ThreadModelSettings {
   serviceTier: ServiceTier | null;
 }
 
+/** Persisted automatic fallback state for a Default thread (no manual model
+ *  override). Cleared on thread compaction or manual model switches. */
+export interface ThreadFallbackState {
+  /** Model ref (`provider/model`) sticky-locked for this thread after an
+   *  automatic switch into an ACP fallback, or null during a temporary API bridge. */
+  stickyModelRef: string | null;
+  /** The primary/leading model ref that failed before this fallback state was set. */
+  stickyFromRef: string | null;
+  /** The fallback model ref currently serving the thread (sticky or temporary
+   *  API bridge); null once the thread has returned to its primary model. */
+  activeFallbackRef: string | null;
+}
+
 interface RawThread {
   id: string;
   scope: string;
@@ -20,10 +33,11 @@ interface RawThread {
   archived_at: string | null;
   title: string | null;
   seen_seq: number;
+  long_lived: number;
 }
 
 const THREAD_COLUMNS = `id, scope, scope_id,
-  created_at, updated_at, archived_at, title, seen_seq`;
+  created_at, updated_at, archived_at, title, seen_seq, long_lived`;
 
 function toThread(r: RawThread): AgentThreadDto {
   return {
@@ -34,13 +48,22 @@ function toThread(r: RawThread): AgentThreadDto {
     updatedAt: r.updated_at,
     archivedAt: r.archived_at,
     title: r.title ?? null,
-    seenSeq: r.seen_seq ?? 0
+    seenSeq: r.seen_seq ?? 0,
+    longLived: Boolean(r.long_lived)
   };
 }
+
+const THREAD_SCOPE_CACHE_MAX = 2_000;
 
 /** Persistence for `agent_threads` and `thread_labels`. Delegated to by `AgentStore`. */
 export class AgentThreadStore {
   private managerThreadCreated = new Set<(thread: AgentThreadDto) => void>();
+  /** Monotonic per-thread counter incremented on every manual model selection
+   *  change so in-flight fallback completions never overwrite user switches. */
+  private modelSelectionVersions = new Map<string, number>();
+  /** Bounded cache of immutable `threadId -> scope` mappings so SSE fan-out
+   *  sinks avoid per-message SQLite lookups on `agent_threads`. */
+  private threadScopeCache = new Map<string, AgentScope>();
 
   constructor(private db: Database) {}
 
@@ -59,7 +82,36 @@ export class AgentThreadStore {
        from agent_threads where id = ?`
       )
       .get(id) as RawThread | undefined;
-    return r ? toThread(r) : null;
+    if (!r) return null;
+    const thread = toThread(r);
+    this.rememberScope(thread.id, thread.scope);
+    return thread;
+  }
+
+  /** Fast cached lookup of a thread's immutable `scope` (null if unknown). */
+  getThreadScope(id: string): AgentScope | null {
+    const cached = this.threadScopeCache.get(id);
+    if (cached !== undefined) return cached;
+    const row = this.db.prepare(`select scope from agent_threads where id = ?`).get(id) as { scope: string } | undefined;
+    if (!row) return null;
+    const scope = row.scope as AgentScope;
+    this.rememberScope(id, scope);
+    return scope;
+  }
+
+  forgetThreads(ids: readonly string[]): void {
+    for (const id of ids) {
+      this.threadScopeCache.delete(id);
+      this.modelSelectionVersions.delete(id);
+    }
+  }
+
+  private rememberScope(id: string, scope: AgentScope): void {
+    if (this.threadScopeCache.size >= THREAD_SCOPE_CACHE_MAX && !this.threadScopeCache.has(id)) {
+      const oldest = this.threadScopeCache.keys().next().value;
+      if (oldest !== undefined) this.threadScopeCache.delete(oldest);
+    }
+    this.threadScopeCache.set(id, scope);
   }
 
   /** The model a thread was switched to (`provider/model`); null: its route's. */
@@ -68,9 +120,24 @@ export class AgentThreadStore {
     return row?.model_override ?? null;
   }
 
+  /** Monotonic counter of manual thread model changes in this process. */
+  threadModelSelectionVersion(threadId: string): number {
+    return this.modelSelectionVersions.get(threadId) ?? 0;
+  }
+
+  /** Increments the manual model selection version for a thread (e.g. an
+   *  inheriting subagent whose parent's model changed). */
+  bumpThreadModelSelectionVersion(threadId: string): void {
+    this.modelSelectionVersions.set(threadId, (this.modelSelectionVersions.get(threadId) ?? 0) + 1);
+  }
+
   /** Sets or clears it; false when the thread is gone. */
   setThreadModelOverride(threadId: string, modelRef: string | null): boolean {
-    return this.db.prepare(`update agent_threads set model_override = ? where id = ?`).run(modelRef, threadId).changes > 0;
+    const changed = this.db.prepare(`update agent_threads set model_override = ? where id = ?`).run(modelRef, threadId).changes > 0;
+    if (changed) {
+      this.bumpThreadModelSelectionVersion(threadId);
+    }
+    return changed;
   }
 
   /** The thread's own reasoning effort and service tier; null: its route's. */
@@ -87,6 +154,59 @@ export class AgentThreadStore {
   setThreadModelSettings(threadId: string, settings: ThreadModelSettings): void {
     this.db.prepare(`update agent_threads set reasoning_effort = ?, service_tier = ? where id = ?`)
       .run(settings.reasoningEffort, settings.serviceTier, threadId);
+  }
+
+  getThreadFallbackState(threadId: string): ThreadFallbackState | null {
+    const row = this.db.prepare(
+      `select sticky_model_ref, sticky_from_ref, active_fallback_ref
+         from agent_thread_fallback_state where thread_id = ?`
+    ).get(threadId) as
+      | {
+          sticky_model_ref: string | null;
+          sticky_from_ref: string | null;
+          active_fallback_ref: string | null;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      stickyModelRef: row.sticky_model_ref ?? null,
+      stickyFromRef: row.sticky_from_ref ?? null,
+      activeFallbackRef: row.active_fallback_ref ?? null
+    };
+  }
+
+  setThreadFallbackState(threadId: string, state: ThreadFallbackState): void {
+    this.db.prepare(
+      `insert into agent_thread_fallback_state
+         (thread_id, sticky_model_ref, sticky_from_ref, active_fallback_ref, updated_at)
+       values (?, ?, ?, ?, ?)
+       on conflict(thread_id) do update set
+         sticky_model_ref    = excluded.sticky_model_ref,
+         sticky_from_ref     = excluded.sticky_from_ref,
+         active_fallback_ref = excluded.active_fallback_ref,
+         updated_at          = excluded.updated_at`
+    ).run(
+      threadId,
+      state.stickyModelRef,
+      state.stickyFromRef,
+      state.activeFallbackRef,
+      Date.now()
+    );
+  }
+
+  clearThreadFallbackState(threadId: string): void {
+    this.db.prepare(`delete from agent_thread_fallback_state where thread_id = ?`).run(threadId);
+  }
+
+  /** Subagent child threads started by `parentThreadId`. */
+  listChildSubagentThreadIds(parentThreadId: string): string[] {
+    const rows = this.db
+      .prepare(
+        `select child_thread_id from background_tasks
+           where parent_thread_id = ? and kind = 'subagent' and child_thread_id is not null`
+      )
+      .all(parentThreadId) as Array<{ child_thread_id: string }>;
+    return rows.map((r) => r.child_thread_id);
   }
 
   /** The newest thread of a worker, archived or not: an archived
@@ -143,6 +263,27 @@ export class AgentThreadStore {
       : this.db.prepare(`select ${THREAD_COLUMNS} from agent_threads where scope = ? and scope_id = ? and archived_at is null`).get(scope, scopeId)
     ) as RawThread | undefined;
     return r ? toThread(r) : null;
+  }
+
+  /** Bulk open-thread lookup for non-null `scopeId` values (e.g. active workers). */
+  getThreadsByScopes(
+    scope: Exclude<AgentScope, "personal" | "manager">,
+    scopeIds: readonly string[]
+  ): Map<string, AgentThreadDto> {
+    const result = new Map<string, AgentThreadDto>();
+    if (scopeIds.length === 0) return result;
+    const rows = this.db
+      .prepare(
+        `select ${THREAD_COLUMNS}
+         from agent_threads
+         where scope = ? and archived_at is null and scope_id in (select value from json_each(?))`
+      )
+      .all(scope, JSON.stringify([...new Set(scopeIds)])) as RawThread[];
+    for (const row of rows) {
+      const thread = toThread(row);
+      if (thread.scopeId !== null) result.set(thread.scopeId, thread);
+    }
+    return result;
   }
 
   getOrCreateThread(scope: AgentScope, scopeId: string | null): AgentThreadDto {
@@ -218,13 +359,16 @@ export class AgentThreadStore {
 
   /** A title the server picks (a worker's or a project's name) is the
    *  manager's to rename; one the user asked for is not. */
-  createManagerThread(title: string | null = null, { titleByUser = false }: { titleByUser?: boolean } = {}): AgentThreadDto {
+  createManagerThread(
+    title: string | null = null,
+    { titleByUser = false, longLived = false }: { titleByUser?: boolean; longLived?: boolean } = {}
+  ): AgentThreadDto {
     const id = newId("thr");
     const now = new Date().toISOString();
     this.db.prepare(
-      `insert into agent_threads (id, scope, scope_id, title, title_by_user, created_at, updated_at)
-       values (?, 'manager', null, ?, ?, ?, ?)`
-    ).run(id, title, title !== null && titleByUser ? 1 : 0, now, now);
+      `insert into agent_threads (id, scope, scope_id, title, title_by_user, long_lived, created_at, updated_at)
+       values (?, 'manager', null, ?, ?, ?, ?, ?)`
+    ).run(id, title, title !== null && titleByUser ? 1 : 0, longLived ? 1 : 0, now, now);
     const thread = this.getThreadById(id)!;
     for (const listener of this.managerThreadCreated) listener(thread);
     return thread;
@@ -269,6 +413,12 @@ export class AgentThreadStore {
   setThreadTitle(id: string, title: string): void {
     this.db.prepare(`update agent_threads set title = ?, title_by_user = 1, updated_at = ? where id = ?`)
       .run(title, new Date().toISOString(), id);
+  }
+
+  /** Marks or unmarks an open manager thread as long-lived. */
+  setThreadLongLived(id: string, longLived: boolean): void {
+    this.db.prepare(`update agent_threads set long_lived = ?, updated_at = ? where id = ? and scope = 'manager' and archived_at is null`)
+      .run(longLived ? 1 : 0, new Date().toISOString(), id);
   }
 
   /** The agent names a thread, or renames it when its task changed: never

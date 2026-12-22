@@ -69,6 +69,14 @@ export interface RawTmuxState {
   sessions: RawTmuxSession[];
   windows: RawTmuxWindow[];
   panes: RawTmuxPane[];
+  /** ISO timestamp recorded right before tmux enumeration began. */
+  enumeratedAt?: string;
+  /** True when `tmux list-windows -a` answered cleanly (even if zero windows). */
+  windowsAnswered?: boolean;
+  /** True when `tmux list-panes -a` answered cleanly (even if zero panes). */
+  panesAnswered?: boolean;
+  /** True when the tmux binary itself was not found (ENOENT). */
+  tmuxMissing?: boolean;
 }
 
 /** What the pane dot, get_worker_status and pane_status read of a pane;

@@ -7,7 +7,20 @@ import { acpChildProcessEnv } from "./acp-client-manager.js";
 import { fetchCodexQuota } from "./codex-app-server.js";
 
 const QUOTA_TIMEOUT_MS = 15_000;
+const DEFAULT_QUOTA_RETRY_DELAY_MS = 500;
 const MAX_OUTPUT_BYTES = 256 * 1024;
+
+function isNonRetryableQuotaError(err: unknown): boolean {
+  return /\b(ENOENT|EACCES|EISDIR)\b/i.test(errorText(err));
+}
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
 
 export interface AcpQuotaSnapshot {
   groupName: string;
@@ -325,19 +338,33 @@ export async function fetchGrokQuota(
   return runCliUsageJson(command, "grok", env, parseGrokUsageJson, opts);
 }
 
-/** Fetches subscription quota for any supported ACP/CLI provider (`agy`, `grok`, or Codex `openai`). */
+/** Fetches subscription quota for any supported ACP/CLI provider (`agy`, `grok`, or Codex `openai`),
+ *  retrying once after a brief delay on transient CLI or network failures. */
 export async function fetchAcpQuota(
   config: AcpProviderConfig,
-  opts: { timeoutMs?: number; spawner?: AgyQuotaSpawner } = {}
+  opts: { timeoutMs?: number; spawner?: AgyQuotaSpawner; retryDelayMs?: number } = {}
 ): Promise<AcpQuotaSnapshot> {
   if (!supportsAcpQuota(config)) {
     throw new Error(`Quota lookup is not supported for ACP preset "${config.preset ?? "custom"}"`);
   }
-  if (config.preset === "codex") {
-    return fetchCodexQuota(config, acpChildProcessEnv(config.env), { timeoutMs: opts.timeoutMs });
+  if (!config.command.trim()) {
+    throw new Error(config.preset === "codex" ? "Codex command is not configured" : "ACP command is not configured");
   }
-  if (config.preset === "grok") {
-    return fetchGrokQuota(config, opts);
+  const retryDelayMs = opts.retryDelayMs ?? DEFAULT_QUOTA_RETRY_DELAY_MS;
+  const runOnce = (): Promise<AcpQuotaSnapshot> => {
+    if (config.preset === "codex") {
+      return fetchCodexQuota(config, acpChildProcessEnv(config.env), { timeoutMs: opts.timeoutMs });
+    }
+    if (config.preset === "grok") {
+      return fetchGrokQuota(config, opts);
+    }
+    return fetchAgyQuota(config, opts);
+  };
+  try {
+    return await runOnce();
+  } catch (err) {
+    if (isNonRetryableQuotaError(err)) throw err;
+    await sleep(retryDelayMs);
+    return runOnce();
   }
-  return fetchAgyQuota(config, opts);
 }

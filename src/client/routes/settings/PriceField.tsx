@@ -1,17 +1,14 @@
 import { useEffect, useState } from "react";
 import { Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { cn } from "@/lib/utils";
-import type { CustomPriceSetting, ModelPriceSetting, PriceMatchDto, PricingStatusResponse, ProviderBilling } from "@shared/api/pricing";
+import type { CustomPriceSetting, ModelPriceSetting, PriceMatchDto, PriceMatchResponse, ProviderBilling } from "@shared/api/pricing";
 import { parseModelPriceSetting } from "@shared/settings";
-import { useSaveUnit } from "./settings-config";
 import { SelectField } from "./settings-fields";
 import { SettingRow } from "./SettingRow";
-import { SettingsSection } from "./SettingsSection";
-import { BILLING_OPTIONS, matchLine, priceDataLine } from "./price-text";
-import { searchPriceCatalog, usePriceMatch, usePricingStatus } from "./usePricing";
+import { BILLING_OPTIONS, matchLine } from "./price-text";
+import { searchPriceCatalog, usePriceMatch } from "./usePricing";
 
 type Mode = "automatic" | "as" | "your";
 
@@ -54,11 +51,13 @@ function yourPriceOf(fields: Record<keyof CustomPriceSetting, string>): ModelPri
  * price-list model, searched), or Your price (rates typed, USD per 1M tokens).
  * `onChange` gets the setting and whether it can be saved as it stands.
  */
-export function PriceField({ providerName, modelId, value, disabled, onChange }: {
+export function PriceField({ providerName, modelId, value, disabled, match: matchProp, onChange }: {
   providerName: string;
   modelId: string;
   value: ModelPriceSetting | undefined;
   disabled: boolean;
+  /** Optional pre-fetched pricing match shared with the parent dialog. */
+  match?: PriceMatchResponse | null;
   onChange: (next: ModelPriceSetting | undefined, valid: boolean) => void;
 }) {
   const [mode, setMode] = useState<Mode>(modeOf(value));
@@ -75,7 +74,8 @@ export function PriceField({ providerName, modelId, value, disabled, onChange }:
   const [chosen, setChosen] = useState<{ ref: string; label: string } | null>(() =>
     value && "as" in value ? { ref: value.as, label: value.as.slice(value.as.indexOf(":") + 1) } : null
   );
-  const match = usePriceMatch(providerName, modelId);
+  const fetchedMatch = usePriceMatch(matchProp === undefined ? providerName : "", matchProp === undefined ? modelId : "");
+  const match = matchProp === undefined ? fetchedMatch : matchProp;
 
   const choose = (next: Mode) => {
     setMode(next);
@@ -141,13 +141,12 @@ export function PriceField({ providerName, modelId, value, disabled, onChange }:
                   disabled={disabled}
                   value={fields[field.key]}
                   onChange={(event) => type(field.key, event.target.value)}
-                  className="num h-8 min-w-0 rounded-md border border-border bg-background px-2 font-mono text-xs text-foreground outline-none focus:border-ring focus:ring-[3px] focus:ring-ring/20 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="num h-8 min-w-0 rounded-md border border-border bg-background px-2 font-mono text-xs text-foreground outline-none focus:border-ring focus:ring-[3px] focus:ring-ring/20 disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:h-9"
                 />
               </label>
             ))}
           </div>
-          <p className="text-2xs text-faint">USD per 1M tokens</p>
-          <p className="text-xs leading-relaxed text-chrome">Applies to every call of this model, past and future.</p>
+          <p className="text-2xs text-faint">USD per 1M tokens · applies to past and future calls.</p>
         </div>
       )}
     </div>
@@ -201,7 +200,7 @@ function PriceAsSearch({ chosen, disabled, onPick }: {
         disabled={disabled}
         value={query}
         onChange={(event) => setQuery(event.target.value)}
-        className="h-8 min-w-0 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-ring focus:ring-[3px] focus:ring-ring/20 disabled:cursor-not-allowed disabled:opacity-50"
+        className="h-8 min-w-0 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-ring focus:ring-[3px] focus:ring-ring/20 disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:h-9"
       />
       {shown.length ? (
         <div className="flex max-h-48 flex-col overflow-auto rounded-md border border-border-soft">
@@ -232,7 +231,7 @@ export function BillingRow({ billing, planSuggested, onChange }: {
   return (
     <SettingRow
       label="Billing"
-      description="How this provider charges you. Calls on a plan show as Included; free calls are not counted as spend."
+      description="Plan calls show as Included; Free isn't counted as spend."
       hint={planSuggested && billing === "usage" ? (
         <span className="flex flex-wrap items-center gap-2">
           <span>This address looks like a plan.</span>
@@ -243,30 +242,4 @@ export function BillingRow({ billing, planSuggested, onChange }: {
       <SelectField ariaLabel="Billing" value={billing} options={BILLING_OPTIONS} onChange={onChange} />
     </SettingRow>
   );
-}
-
-/** The Prices section as it shows: the switch and the data's date. */
-export function PricesSectionView({ autoUpdate, status, onAutoUpdate }: {
-  autoUpdate: boolean;
-  status: PricingStatusResponse | null;
-  onAutoUpdate: (on: boolean) => void;
-}) {
-  return (
-    <SettingsSection title="Prices" rows anchor="prices">
-      <SettingRow label="Update prices automatically" hint={status ? priceDataLine(status) : undefined} fit="auto">
-        <Switch aria-label="Update prices automatically" checked={autoUpdate} onCheckedChange={onAutoUpdate} />
-      </SettingRow>
-    </SettingsSection>
-  );
-}
-
-/** The Prices section, saved at once like any switch. */
-export function PricesSection() {
-  const unit = useSaveUnit({
-    derive: (config) => ({ autoUpdate: config.models.prices.autoUpdate }),
-    buildPatch: (form) => ({ models: { prices: { autoUpdate: form.autoUpdate } } })
-  });
-  const status = usePricingStatus();
-  if (!unit.form) return null;
-  return <PricesSectionView autoUpdate={unit.form.autoUpdate} status={status} onAutoUpdate={(on) => unit.saveNow(() => ({ autoUpdate: on }))} />;
 }

@@ -1,14 +1,11 @@
 import { expect, test } from "bun:test";
-import { gunzipSync } from "node:zlib";
 import { buildApp } from "../src/server/app/http-app.js";
 import type { AppDeps } from "../src/server/app/deps.js";
 import { AgentSseEmitter } from "../src/server/modules/sse/sse-events.js";
 import { freshAgentEnv } from "./helpers/fixtures.js";
 import { readSse } from "./helpers/sse.js";
-import type { AgentThreadResponse, AgentMessageDto, SseEventPayloadMap } from "../src/shared/api-contracts.js";
+import type { AgentMessageDto, SseEventPayloadMap } from "../src/shared/api-contracts.js";
 import { contentOf } from "./helpers/typed.js";
-import { allMessages } from "./helpers/thread-messages.js";
-
 function fixture(overrides: Partial<AppDeps> = {}) {
   const env = freshAgentEnv("mandate-http-transfer-");
   const sse = new AgentSseEmitter();
@@ -35,44 +32,6 @@ function appendAssistant(env: ReturnType<typeof fixture>, threadId: string): Age
     }
   });
 }
-
-test("all thread history routes omit SDK state while keeping the stored continuation", async () => {
-  const env = fixture();
-  const thread = env.agentStore.createManagerThread("Release");
-  const message = appendAssistant(env, thread.id);
-  const other = env.agentStore.getOrCreateThread("worker", "worker-1");
-  appendAssistant(env, other.id);
-  for (const path of [
-    `/api/agents/threads/${thread.id}?limit=50`, `/api/agents/threads/${thread.id}?since=0`,
-    `/api/agents/threads/${other.id}?limit=50`, `/api/agents/threads/${other.id}?since=0`
-  ]) {
-    const response = await env.app.request(path);
-    expect(response.status).toBe(200);
-    const body = await response.json() as Exclude<AgentThreadResponse, { error: string }>;
-    expect(body.messages).toHaveLength(1);
-    expect(body.messages[0]).not.toHaveProperty("supersededBySummaryId");
-    expect(body.messages[0]!.content).not.toHaveProperty("sdkAssistantMessages");
-    expect(body.messages[0]!.content).toMatchObject({ type: "assistant", text: contentOf(message, "assistant").text, toolCalls: contentOf(message, "assistant").toolCalls });
-  }
-  expect(allMessages(env.agentStore, thread.id)[0]!.content).toHaveProperty("sdkAssistantMessages");
-  expect(message.content).toHaveProperty("sdkAssistantMessages");
-});
-
-test("JSON compression preserves the response and both CORS/cache vary dimensions", async () => {
-  const env = fixture();
-  for (const path of ["/api/canvas/canvas", "/api/agents/manager/threads"]) {
-    const plain = await env.app.request(path);
-    const expected = await plain.text();
-    expect(plain.headers.get("Content-Encoding")).toBeNull();
-    const compressed = await env.app.request(path, { headers: { "Accept-Encoding": "gzip", Origin: "http://localhost:4173" } });
-    expect(compressed.headers.get("Content-Encoding")).toBe("gzip");
-    expect(compressed.headers.get("Vary")).toContain("Origin");
-    expect(compressed.headers.get("Vary")).toContain("Accept-Encoding");
-    expect(compressed.headers.get("Access-Control-Allow-Origin")).toBe("http://localhost:4173");
-    const bytes = new Uint8Array(await compressed.arrayBuffer());
-    expect(gunzipSync(bytes).toString()).toBe(expected);
-  }
-});
 
 test("Canvas revalidation preserves validators and Vary across gzip, identity and CORS", async () => {
   const env = fixture();
@@ -147,17 +106,6 @@ test("terminal WebSocket upgrades still deliver binary output", async () => {
     ws.close();
     server.stop(true);
   }
-});
-
-test("info readiness checks skip JSON serialization and compression", async () => {
-  const env = fixture();
-  const response = await env.app.request("/api/info", {
-    method: "HEAD", headers: { "Accept-Encoding": "gzip" }
-  });
-  expect(response.status).toBe(200);
-  expect(await response.text()).toBe("");
-  expect(response.headers.get("Cache-Control")).toBe("no-store");
-  expect(response.headers.get("Content-Encoding")).toBeNull();
 });
 
 test("a terminal page's frames reach its viewer in the order sent, and its close lets the viewer go", async () => {

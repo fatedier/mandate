@@ -3,6 +3,7 @@ import type { Hono } from "hono";
 import type { Config } from "../../config.js";
 import type { ProviderConfig } from "../../config/types.js";
 import type { SealPause } from "../agent/cache-seal/seal-ledger.js";
+import type { ModelPauses } from "../llm/model-pauses.js";
 import type { PriceCatalog } from "../pricing/catalog.js";
 import { priceMatchDto } from "../pricing/pricing-routes.js";
 import { extendRequestTimeout } from "../../platform/http/request-timeout.js";
@@ -10,6 +11,9 @@ import type { LlmCallStore } from "./llm-call-store.js";
 import {
   ACTIVITY_GROUP_KEYS,
   API_ROUTES,
+  type ActivityFailoverPausesResponse,
+  type ActivityFailoverResponse,
+  type ActivityFailoverResumeResponse,
   type ActivityFilterOptionsResponse,
   type ActivityGroupKey,
   type ActivitySummaryResponse,
@@ -22,6 +26,13 @@ import {
 import { rollupInputs } from "./activity-rollup.js";
 import { countCallsAway, expiredVerdictsAway, listFilterOptionsAway, matchingProtocolsAway, summarizeActivityAway } from "./activity-summary-away.js";
 import { annotateCallDetail, annotateCalls, extraForCalls } from "./call-annotations.js";
+import {
+  buildModelStatusList,
+  buildPausedModelNotices,
+  formatFailoverModelLabel,
+  listStickyFallbackThreads
+} from "./failover-status.js";
+import { FailoverEventStore } from "./failover-store.js";
 import { sliceKeeperFor } from "./slice-keeper.js";
 
 /** A day is the smallest window that still has a shape; ninety is as far back as
@@ -36,10 +47,21 @@ const DEFAULT_DAYS = 30;
 const SLOW_ANSWER_SECONDS = 120;
 
 export interface ActivityRoutesDeps {
-  store: Pick<LlmCallStore, "listLlmCallSummaries" | "matchingLlmCallIds" | "getLlmCall"> & { db: Database };
+  store: Pick<LlmCallStore, "listLlmCallSummaries" | "matchingLlmCallIds" | "getLlmCall">
+    & Partial<Pick<LlmCallStore, "listLlmCallSummariesWithAnnotationPreload">>
+    & { db: Database };
   priceData?: { catalog(): PriceCatalog };
-  config?: Pick<Config, "models">;
+  config?: Pick<Config, "models"> & Partial<Pick<Config, "agent">>;
   cacheSealPauses?: () => SealPause[];
+  modelPauses?: ModelPauses;
+  failoverEvents?: FailoverEventStore;
+  threadModels?: {
+    state(threadId: string): {
+      default: { ref: string };
+      override?: { ref: string } | null;
+      stickyFallback?: { ref: string } | null;
+    } | null;
+  };
 }
 
 export function mountActivityRoutes(app: Hono, deps: ActivityRoutesDeps): void {
@@ -154,10 +176,12 @@ export function mountActivityRoutes(app: Hono, deps: ActivityRoutesDeps): void {
     if (periodBound) extendRequestTimeout(c, SLOW_ANSWER_SECONDS);
     const expired = filters.view === "expired" && since ? await expiredVerdictsAway({ dbPath: deps.store.db.filename, since }) : null;
     const ids = expired ? [...expired.keys()] : null;
-    const calls = deps.store.listLlmCallSummaries(limit, { ...filters, before, beforeId, since, ids });
+    const listed = deps.store.listLlmCallSummariesWithAnnotationPreload
+      ? deps.store.listLlmCallSummariesWithAnnotationPreload(limit, { ...filters, before, beforeId, since, ids })
+      : { calls: deps.store.listLlmCallSummaries(limit, { ...filters, before, beforeId, since, ids }), preloaded: undefined };
     const resolveName = createProviderNameResolver(deps.store.db, deps.config?.models.providers ?? {});
     const response: LlmCallsResponse = {
-      calls: annotateCalls(deps.store.db, calls, ledgerDeps()).map((call) => applyLiveProviderName(call, resolveName))
+      calls: annotateCalls(deps.store.db, listed.calls, ledgerDeps(), listed.preloaded).map((call) => applyLiveProviderName(call, resolveName))
     };
     // The view's whole set under every filter on it, cursor aside: the
     // count and the extra describe the same calls. Shown from the first
@@ -198,6 +222,96 @@ export function mountActivityRoutes(app: Hono, deps: ActivityRoutesDeps): void {
     const annotated = annotateCallDetail(deps.store.db, detail, ledgerDeps());
     const response = { call: applyLiveProviderName(annotated, resolveName) } satisfies LlmCallDetailResponse;
     return c.json(response);
+  });
+
+  app.get(API_ROUTES.activityFailoverPauses, (c) => {
+    const providers = deps.config?.models.providers ?? {};
+    const resolveName = createProviderNameResolver(deps.store.db, providers);
+    const response = {
+      paused: buildPausedModelNotices({
+        modelPauses: deps.modelPauses,
+        resolveProviderName: resolveName
+      })
+    } satisfies ActivityFailoverPausesResponse;
+    return c.json(response);
+  });
+
+  app.get(API_ROUTES.activityFailover, (c) => {
+    const days = readDays(c.req.query("days"));
+    const rawType = c.req.query("type");
+    const type: "all" | "switch" | "status" =
+      rawType === "switch" || rawType === "status" ? rawType : "all";
+    const modelRef = c.req.query("model")?.trim() || null;
+    const rawLimit = Number(c.req.query("limit") ?? "");
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : undefined;
+    const before = c.req.query("before")?.trim() || null;
+    const beforeId = c.req.query("beforeId")?.trim() || null;
+    const providers = deps.config?.models.providers ?? {};
+    const resolveName = createProviderNameResolver(deps.store.db, providers);
+    const fullConfig = deps.config?.agent
+      ? { models: deps.config.models, agent: deps.config.agent }
+      : undefined;
+    const personalAgentName = deps.config?.agent?.personalAgentName;
+    const models = buildModelStatusList({
+      config: fullConfig,
+      modelPauses: deps.modelPauses,
+      resolveProviderName: resolveName
+    });
+    const stickyThreads = listStickyFallbackThreads({
+      db: deps.store.db,
+      config: fullConfig,
+      threadModels: deps.threadModels,
+      personalAgentName,
+      resolveProviderName: resolveName
+    });
+    const failoverStore = deps.failoverEvents ?? new FailoverEventStore(deps.store.db);
+    const { events, eventModels, totalEvents, hasMore, summary } = failoverStore.list({
+      days,
+      type,
+      modelRef,
+      ...(limit !== undefined ? { limit } : {}),
+      before,
+      beforeId,
+      personalAgentName,
+      resolveLabel: (ref, fallback) => {
+        const slash = ref.indexOf("/");
+        if (slash > 0 && Object.hasOwn(providers, ref.slice(0, slash))) {
+          return formatFailoverModelLabel(ref, resolveName);
+        }
+        return fallback;
+      }
+    });
+    const pausedCount = models.filter((m) => m.status === "paused").length;
+    const response = {
+      days,
+      models,
+      stickyThreads,
+      events,
+      eventModels,
+      pausedCount,
+      totalEvents,
+      hasMore,
+      summary
+    } satisfies ActivityFailoverResponse;
+    return c.json(response);
+  });
+
+  app.post(API_ROUTES.activityFailoverResume, async (c) => {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: "invalid JSON body" } satisfies ActivityFailoverResumeResponse, 400);
+    }
+    const modelRef =
+      body && typeof body === "object" && !Array.isArray(body) && typeof (body as { modelRef?: unknown }).modelRef === "string"
+        ? (body as { modelRef: string }).modelRef.trim()
+        : "";
+    if (!modelRef) {
+      return c.json({ error: "modelRef is required" } satisfies ActivityFailoverResumeResponse, 400);
+    }
+    const resumed = deps.modelPauses?.clearModel(modelRef, { source: "manual" }) ?? false;
+    return c.json({ ok: true, resumed, modelRef } satisfies ActivityFailoverResumeResponse);
   });
 }
 

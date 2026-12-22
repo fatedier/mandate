@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import type { AgentScope } from "../../../../shared/api/agents.js";
 import type { ToolDefinition } from "../tool-registry.js";
 import type { AgentAlarmManager, AlarmRecord } from "../agent-alarm-manager.js";
 import { errorText } from "../../../../shared/error-text.js";
@@ -29,20 +30,24 @@ export type AlarmsToolResult =
   | CancelAlarmResult
   | { error: string };
 
-const DESCRIPTION = [
-  "Schedule, list, or cancel future wake alarms on YOUR OWN thread (persistent across server restarts). Actions:",
-  "- schedule: schedule a future wake of your own thread (`when`, `note`). Use for 'check back in N minutes' or 'follow up after the build' patterns — when the alarm fires, you are woken with the note attached so future-you knows what to do. To wait for something to change — a pane, a PR, a CI run — use `monitor` instead of scheduling wakes to check.",
-  "- list: list alarms scheduled on your own thread (optional `includeFired`, default false returns pending alarms only).",
-  "- cancel: cancel a pending alarm on your own thread by `alarmId`. Already-fired alarms are unchanged."
-].join("\n");
+function buildDescription(scope?: AgentScope): string {
+  const monitorExamples = scope === "personal"
+    ? "a PR, CI run, or external check"
+    : "a pane, PR, or CI run";
+  return [
+    "Persistent timed wake alarms on YOUR OWN thread. Actions:",
+    `- \`schedule\`: wake this thread later (\`when\`, \`note\`) for timed follow-ups. To wait for state changes (${monitorExamples}), use \`monitor\` instead.`,
+    "- `list` / `cancel`: list alarms (pending by default) or cancel a pending `alarmId`."
+  ].join("\n");
+}
 
 const exactGiven = (value: string | null | undefined): string | undefined =>
   typeof value === "string" && value.trim() !== "" ? value : undefined;
 
-export function buildAlarmTools(manager: AgentAlarmManager): ToolDefinition[] {
+export function buildAlarmTools(manager: AgentAlarmManager, opts?: { scope?: AgentScope }): ToolDefinition[] {
   const alarmsTool: ToolDefinition<z.infer<typeof alarmsParams>, AlarmsToolResult> = {
     name: "alarms",
-    description: DESCRIPTION,
+    description: buildDescription(opts?.scope),
     parameters: alarmsParams,
     handler: async (input, ctx) => {
       switch (input.action) {

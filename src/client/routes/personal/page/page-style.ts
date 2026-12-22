@@ -18,7 +18,7 @@ export const PAGE_STYLE_TOKENS: ReadonlyArray<readonly [string, string]> = [
   ["--mandate-faint", "--faint"],
   ["--mandate-border", "--border"],
   ["--mandate-code-bg", "--code-bg"],
-  ["--mandate-link", "--primary"],
+  ["--mandate-link", "--primary-soft"],
   ["--mandate-blue", "--phase-working"],
   ["--mandate-green", "--phase-done"],
   ["--mandate-amber", "--amber"],

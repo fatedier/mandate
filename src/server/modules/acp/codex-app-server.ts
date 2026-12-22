@@ -30,8 +30,11 @@ import {
 import type { SessionToolDefinition, SessionToolResult } from "./mandate-mcp-server.js";
 import {
   CODEX_DISABLED_FLAGS,
+  CODEX_THREAD_DISABLED_FEATURES,
   CodexJsonRpcConnection,
+  effectiveCodexClientName,
   effectiveCodexModelProvider,
+  hasCodexConfigOverride,
   initializeCodexAppServer,
   prepareCodexAppServerArgs,
   resolveCodexProfileModelCatalog,
@@ -40,7 +43,9 @@ import {
 
 export {
   CODEX_DISABLED_FLAGS,
+  CODEX_THREAD_DISABLED_FEATURES,
   CodexJsonRpcConnection,
+  effectiveCodexClientName,
   effectiveCodexModelProvider,
   initializeCodexAppServer,
   prepareCodexAppServerArgs,
@@ -54,6 +59,23 @@ const MAX_MODEL_LIST_PAGES = 5;
 /** Prefix applied to Mandate dynamic tools registered with Codex app-server
  *  so no built-in Codex tool (such as `update_plan`) can shadow Mandate tools. */
 export const CODEX_DYNAMIC_TOOL_PREFIX = "mandate_";
+
+/** Headroom multiplier applied to Mandate's compaction threshold when sizing
+ *  Codex app-server's `model_context_window` (e.g. 500k -> 600k). Codex applies
+ *  its ~95% effective-window factor (`600k -> 570k`) and Mandate caps ACP
+ *  compaction at 90% of that (`513k`), so Mandate compacts at the configured
+ *  threshold first while Codex automatically clamps to each model's
+ *  `max_context_window`. */
+export const CODEX_CONTEXT_WINDOW_HEADROOM_MULTIPLIER = 1.2;
+const CODEX_CONTEXT_WINDOW_MIN_TOKENS = 10_000;
+
+export function codexContextWindowForThreshold(thresholdTokens: number | null | undefined): number | null {
+  if (typeof thresholdTokens !== "number" || !Number.isFinite(thresholdTokens) || thresholdTokens <= 0) {
+    return null;
+  }
+  const target = Math.ceil(thresholdTokens * CODEX_CONTEXT_WINDOW_HEADROOM_MULTIPLIER);
+  return target >= CODEX_CONTEXT_WINDOW_MIN_TOKENS ? target : null;
+}
 
 export interface CodexTokenTotals {
   inputTokens: number;
@@ -78,12 +100,23 @@ export type CodexToolInvoker = (
   args: unknown
 ) => Promise<SessionToolResult>;
 
+const MAX_ERROR_DETAIL_CHARS = 600;
+const FAIL_FAST_INTERRUPT_GRACE_MS = 2_000;
+
+export type CodexNormalizedError = Error & { status?: number; code?: string };
+
 interface ActiveCodexTurn {
   turnId: string | null;
+  turnStartDispatched: boolean;
   cancelRequested: boolean;
+  userCancelRequested: boolean;
   interruptSent: boolean;
+  onTurnReady?: () => void;
   startTotals: CodexTokenTotals;
   streamedMessageItemIds: Set<string>;
+  lastError: CodexNormalizedError | null;
+  failFastError: CodexNormalizedError | null;
+  failFastTimer: ReturnType<typeof setTimeout> | null;
   resolve: (result: AcpPromptResult) => void;
   reject: (err: unknown) => void;
 }
@@ -117,13 +150,25 @@ export interface CodexAppServerRuntime {
   sessions: Map<string, CodexSessionRuntime>;
   defaultEffortByModel: Map<string, string>;
   loadedDefaultEffortsForProvider: Set<string>;
+  /** Restored cumulative token totals received from `thread/tokenUsage/updated`
+   *  before `registerCodexSession` runs (e.g. emitted in the same stdout chunk
+   *  as a `thread/resume` or `thread/fork` response). */
+  pendingThreadTotals?: Map<string, CodexTokenTotals>;
 }
 
 export interface CodexProbeResult {
   models: ProviderModelCatalogItem[];
   supportsImage: boolean;
   agentName: string;
+  agentVersion?: string;
   codexProviders?: CodexModelProviderOptionDto[];
+}
+
+function parseCodexUserAgentVersion(initResult: Record<string, unknown>): string | undefined {
+  const ua = typeof initResult.userAgent === "string" ? initResult.userAgent.trim() : "";
+  if (!ua) return undefined;
+  const match = /\/(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)(?:\s|$)/.exec(ua);
+  return match?.[1];
 }
 
 /** Probes a local `codex app-server` for its configured `model_providers` and
@@ -149,7 +194,8 @@ export async function probeCodexAppServer(
   const rpc = new CodexJsonRpcConnection(proc, stderrTail);
 
   try {
-    await initializeCodexAppServer(rpc, timeoutMs);
+    const initResult = await initializeCodexAppServer(rpc, timeoutMs, undefined, effectiveCodexClientName(config));
+    const agentVersion = parseCodexUserAgentVersion(initResult);
 
     let codexProviders: CodexModelProviderOptionDto[] | undefined;
     try {
@@ -250,6 +296,7 @@ export async function probeCodexAppServer(
       models,
       supportsImage,
       agentName: "codex-app-server",
+      ...(agentVersion ? { agentVersion } : {}),
       ...(codexProviders ? { codexProviders } : {})
     };
   } catch (err) {
@@ -378,7 +425,7 @@ export async function fetchCodexQuota(
   const rpc = new CodexJsonRpcConnection(proc, stderrTail);
 
   try {
-    await initializeCodexAppServer(rpc, timeoutMs);
+    await initializeCodexAppServer(rpc, timeoutMs, undefined, effectiveCodexClientName(config));
     const raw = await rpc.request<Record<string, unknown>>("account/rateLimits/read", {}, timeoutMs);
     return parseCodexRateLimits(raw);
   } catch (err) {
@@ -494,21 +541,79 @@ export function diffCodexTokenUsage(
   };
 }
 
-export function normalizeCodexTurnError(rawError: unknown): Error {
+const RETRYABLE_4XX_STATUSES = new Set([408, 409, 425, 429]);
+
+function isNonRetryableCodexHttpStatus(status: number | undefined): boolean {
+  return (
+    typeof status === "number" &&
+    status >= 400 &&
+    status < 500 &&
+    !RETRYABLE_4XX_STATUSES.has(status)
+  );
+}
+
+function clearFailFastTimer(active: ActiveCodexTurn): void {
+  if (active.failFastTimer !== null) {
+    clearTimeout(active.failFastTimer);
+    active.failFastTimer = null;
+  }
+}
+
+export function getCodexActiveTurnLastError(
+  runtime: CodexAppServerRuntime,
+  sessionId: string
+): CodexNormalizedError | null {
+  const active = runtime.sessions.get(sessionId)?.activeTurn;
+  return active?.failFastError ?? active?.lastError ?? null;
+}
+
+const CODEX_RATE_LIMIT_ERROR_CODES = new Set([
+  "rateLimitExceeded",
+  "usageLimitExceeded",
+  "sessionBudgetExceeded",
+  "apiKeySpendLimitExceeded",
+  "projectSpendLimitExceeded",
+  "organizationSpendLimitExceeded",
+  "gatewaySpendLimitExceeded"
+]);
+
+const CODEX_UNAVAILABLE_ERROR_CODES = new Set([
+  "serverOverloaded",
+  "policyCapacityUnavailable",
+  "flexUnavailable"
+]);
+
+export function normalizeCodexTurnError(rawError: unknown): CodexNormalizedError {
   const obj = rawError && typeof rawError === "object" ? (rawError as Record<string, unknown>) : null;
-  const message =
-    typeof obj?.message === "string" && obj.message.trim()
-      ? obj.message.trim()
-      : "Codex turn failed";
+  const rawMessage = typeof obj?.message === "string" ? obj.message.trim() : "";
+  const rawDetailsFull =
+    typeof obj?.additionalDetails === "string" ? obj.additionalDetails.trim() : "";
+  const rawDetails =
+    rawDetailsFull.length > MAX_ERROR_DETAIL_CHARS
+      ? `${rawDetailsFull.slice(0, MAX_ERROR_DETAIL_CHARS)}…`
+      : rawDetailsFull;
+  let message: string;
+  if (rawDetails) {
+    if (!rawMessage || /^reconnecting\b/i.test(rawMessage)) {
+      message = rawDetails;
+    } else if (rawMessage.includes(rawDetails)) {
+      message = rawMessage;
+    } else {
+      message = `${rawMessage}: ${rawDetails}`;
+    }
+  } else {
+    message = rawMessage || "Codex turn failed";
+  }
   const info = obj?.codexErrorInfo;
-  const err = new Error(message) as Error & { status?: number; code?: string };
+  const err = new Error(message) as CodexNormalizedError;
 
   if (typeof info === "string") {
     err.code = info;
-    if (info === "rateLimitExceeded" || info === "usageLimitExceeded") err.status = 429;
+    if (CODEX_RATE_LIMIT_ERROR_CODES.has(info)) err.status = 429;
     else if (info === "unauthorized") err.status = 401;
-    else if (info === "serverOverloaded" || info === "policyCapacityUnavailable") err.status = 503;
+    else if (CODEX_UNAVAILABLE_ERROR_CODES.has(info)) err.status = 503;
     else if (info === "badRequest") err.status = 400;
+    else if (info === "modelNotFound") err.status = 404;
     else if (info === "internalServerError") err.status = 500;
   } else if (info && typeof info === "object") {
     for (const [key, val] of Object.entries(info as Record<string, unknown>)) {
@@ -612,6 +717,12 @@ export function wireCodexAppServerHandlers(
       return;
     }
 
+    if (method === "mcpServer/elicitation/request") {
+      if (threadId) emitRejection(threadId, "mcp elicitation");
+      runtime.rpc.respond(id, { action: "decline", content: null, _meta: null });
+      return;
+    }
+
     runtime.rpc.respondError(id, -32601, `Unsupported Codex server request: ${method}`);
   });
 
@@ -619,13 +730,31 @@ export function wireCodexAppServerHandlers(
     const threadId = typeof params.threadId === "string" ? params.threadId : "";
     if (!threadId) return;
     const session = runtime.sessions.get(threadId);
-    if (!session) return;
+    if (!session) {
+      if (method === "thread/tokenUsage/updated") {
+        const tokenUsage =
+          params.tokenUsage && typeof params.tokenUsage === "object"
+            ? (params.tokenUsage as Record<string, unknown>)
+            : null;
+        const total = tokenUsage ? parseTokenBreakdown(tokenUsage.total) : null;
+        if (total) {
+          const pending = (runtime.pendingThreadTotals ??= new Map());
+          if (!pending.has(threadId) && pending.size >= 64) {
+            const oldest = pending.keys().next().value;
+            if (oldest !== undefined) pending.delete(oldest);
+          }
+          pending.set(threadId, total);
+        }
+      }
+      return;
+    }
 
     if (method === "turn/started") {
       const turn = params.turn && typeof params.turn === "object" ? (params.turn as Record<string, unknown>) : null;
       const turnId = typeof turn?.id === "string" ? turn.id : null;
       if (turnId && session.activeTurn && !session.activeTurn.turnId) {
         session.activeTurn.turnId = turnId;
+        notifyTurnReady(session.activeTurn);
         void sendInterruptIfPending(runtime, threadId, session.activeTurn);
       }
       return;
@@ -667,7 +796,14 @@ export function wireCodexAppServerHandlers(
             content: { type: "text", text }
           });
         }
+      } else if (item?.type === "contextCompaction") {
+        emitUpdate(threadId, { sessionUpdate: "compaction_update" } as unknown as acp.SessionUpdate);
       }
+      return;
+    }
+
+    if (method === "thread/compacted") {
+      emitUpdate(threadId, { sessionUpdate: "compaction_update" } as unknown as acp.SessionUpdate);
       return;
     }
 
@@ -677,8 +813,23 @@ export function wireCodexAppServerHandlers(
           ? (params.tokenUsage as Record<string, unknown>)
           : null;
       if (!tokenUsage) return;
+      const rawTurnId = typeof params.turnId === "string" ? params.turnId.trim() : null;
+      const active = session.activeTurn;
+      const isRestoredPreTurnBaseline = Boolean(
+        active &&
+        (!active.turnStartDispatched ||
+          !active.turnId ||
+          rawTurnId === "" ||
+          (rawTurnId !== null && rawTurnId !== active.turnId))
+      );
       const total = parseTokenBreakdown(tokenUsage.total);
-      if (total) session.threadTotals = total;
+      if (total) {
+        session.threadTotals = total;
+        if (isRestoredPreTurnBaseline && active) {
+          active.startTotals = { ...total };
+        }
+      }
+      if (isRestoredPreTurnBaseline) return;
       const last = parseTokenBreakdown(tokenUsage.last);
       const contextWindow =
         typeof tokenUsage.modelContextWindow === "number" &&
@@ -696,18 +847,70 @@ export function wireCodexAppServerHandlers(
       return;
     }
 
+    if (method === "error") {
+      const active = session.activeTurn;
+      if (!active) return;
+      const errorTurnId =
+        typeof params.turnId === "string" && params.turnId.trim() ? params.turnId.trim() : null;
+      if (active.turnId && errorTurnId && active.turnId !== errorTurnId) return;
+      if (!active.turnId && errorTurnId) {
+        active.turnId = errorTurnId;
+      }
+      const normalized = normalizeCodexTurnError(params.error);
+      active.lastError = normalized;
+
+      // Codex app-server treats some deterministic 4xx rejections (e.g. HTTP 422
+      // from a gateway) as retryable stream disconnects, stalling for 120s across
+      // stream_max_retries. Interrupt and fail fast on non-retryable 4xx so the
+      // UI and automatic model fallback receive the real upstream error immediately.
+      if (
+        params.willRetry === true &&
+        isNonRetryableCodexHttpStatus(normalized.status) &&
+        !active.userCancelRequested &&
+        !active.failFastError
+      ) {
+        active.failFastError = normalized;
+        active.cancelRequested = true;
+        void sendInterruptIfPending(runtime, threadId, active);
+        active.failFastTimer = setTimeout(() => {
+          active.failFastTimer = null;
+          if (session.activeTurn !== active) return;
+          session.activeTurn = null;
+          const usage = diffCodexTokenUsage(session.threadTotals, active.startTotals);
+          runtime.sessions.delete(threadId);
+          void runtime.rpc
+            .request("thread/unsubscribe", { threadId }, 5_000)
+            .catch(() => {});
+          if (active.userCancelRequested) {
+            active.resolve({ stopReason: "cancelled", ...(usage ? { usage } : {}) });
+          } else {
+            active.reject(attachAcpUsage(normalized, usage));
+          }
+        }, FAIL_FAST_INTERRUPT_GRACE_MS);
+        active.failFastTimer.unref?.();
+      }
+      return;
+    }
+
     if (method === "turn/completed") {
       const active = session.activeTurn;
       if (!active) return;
       const turn = params.turn && typeof params.turn === "object" ? (params.turn as Record<string, unknown>) : null;
       const completedId = typeof turn?.id === "string" ? turn.id : null;
       if (active.turnId && completedId && active.turnId !== completedId) return;
+      clearFailFastTimer(active);
       session.activeTurn = null;
 
       const status = typeof turn?.status === "string" ? turn.status : "completed";
       const usage = diffCodexTokenUsage(session.threadTotals, active.startTotals);
-      if (status === "failed") {
-        active.reject(attachAcpUsage(normalizeCodexTurnError(turn?.error), usage));
+      if (active.failFastError && !active.userCancelRequested) {
+        active.reject(attachAcpUsage(active.failFastError, usage));
+      } else if (status === "failed") {
+        const err =
+          turn?.error != null
+            ? normalizeCodexTurnError(turn.error)
+            : (active.lastError ?? normalizeCodexTurnError(turn?.error));
+        active.reject(attachAcpUsage(err, usage));
       } else if (status === "interrupted") {
         active.resolve({ stopReason: "cancelled", ...(usage ? { usage } : {}) });
       } else {
@@ -717,12 +920,24 @@ export function wireCodexAppServerHandlers(
   });
 
   void runtime.rpc.closed.then(() => {
+    runtime.pendingThreadTotals?.clear();
     for (const session of runtime.sessions.values()) {
       if (session.activeTurn) {
         const active = session.activeTurn;
+        clearFailFastTimer(active);
         session.activeTurn = null;
         const usage = diffCodexTokenUsage(session.threadTotals, active.startTotals);
-        active.reject(attachAcpUsage(new Error("Codex app-server closed during turn"), usage));
+        const lastErr = active.failFastError ?? active.lastError;
+        const closeErr = lastErr
+          ? Object.assign(
+              new Error(`${lastErr.message} (Codex app-server closed during turn)`),
+              {
+                ...(lastErr.status !== undefined ? { status: lastErr.status } : {}),
+                ...(lastErr.code !== undefined ? { code: lastErr.code } : {})
+              }
+            )
+          : new Error("Codex app-server closed during turn");
+        active.reject(attachAcpUsage(closeErr, usage));
       }
     }
   });
@@ -739,7 +954,11 @@ async function readInheritedCodexConfig(
   rpc: CodexJsonRpcConnection,
   cwd: string,
   signal?: AbortSignal
-): Promise<{ inheritedMcpServers: string[]; configuredEffort: string | null }> {
+): Promise<{
+  inheritedMcpServers: string[];
+  configuredEffort: string | null;
+  configuredContextWindow: number | null;
+}> {
   try {
     const res = await rpc.request<{ config?: Record<string, unknown> }>(
       "config/read",
@@ -757,12 +976,18 @@ async function readInheritedCodexConfig(
       typeof cfg.model_reasoning_effort === "string" && cfg.model_reasoning_effort.trim()
         ? cfg.model_reasoning_effort.trim()
         : null;
-    return { inheritedMcpServers, configuredEffort };
+    const configuredContextWindow =
+      typeof cfg.model_context_window === "number" &&
+      Number.isFinite(cfg.model_context_window) &&
+      cfg.model_context_window > 0
+        ? Math.floor(cfg.model_context_window)
+        : null;
+    return { inheritedMcpServers, configuredEffort, configuredContextWindow };
   } catch (err) {
     if (err instanceof WakeCanceledError || signal?.aborted) throw err;
     const code = (err as { code?: unknown })?.code;
     if (code === -32601) {
-      return { inheritedMcpServers: [], configuredEffort: null };
+      return { inheritedMcpServers: [], configuredEffort: null, configuredContextWindow: null };
     }
     throw err;
   }
@@ -859,6 +1084,130 @@ export async function needsCodexSessionResetForEffort(
   return defaultEffort === null;
 }
 
+interface CodexThreadSetup {
+  modelProvider: string;
+  configuredEffort: string | null;
+  threadConfig: Record<string, unknown>;
+  dynamicToolNames: Map<string, string>;
+  dynamicTools: Array<{
+    type: "function";
+    name: string;
+    description: string;
+    inputSchema: Record<string, unknown>;
+  }>;
+  initialModel: string | undefined;
+}
+
+async function prepareCodexThreadSetup(
+  runtime: CodexAppServerRuntime,
+  config: AcpProviderConfig,
+  input: {
+    cwd: string;
+    model?: string;
+    contextWindowTokens?: number;
+    dynamicTools?: SessionToolDefinition[];
+  },
+  signal?: AbortSignal
+): Promise<CodexThreadSetup> {
+  const modelProvider = effectiveCodexModelProvider(config);
+  const { inheritedMcpServers, configuredEffort, configuredContextWindow } = await readInheritedCodexConfig(
+    runtime.rpc,
+    input.cwd,
+    signal
+  );
+  const threadConfig: Record<string, unknown> = {
+    features: Object.fromEntries(CODEX_THREAD_DISABLED_FEATURES.map((flag) => [flag, false]))
+  };
+  if (inheritedMcpServers.length > 0) {
+    threadConfig.mcp_servers = Object.fromEntries(
+      inheritedMcpServers.map((name) => [name, { enabled: false }])
+    );
+  }
+  const requestedContextWindow =
+    typeof input.contextWindowTokens === "number" &&
+    Number.isFinite(input.contextWindowTokens) &&
+    input.contextWindowTokens >= CODEX_CONTEXT_WINDOW_MIN_TOKENS
+      ? Math.floor(input.contextWindowTokens)
+      : null;
+  if (
+    requestedContextWindow !== null &&
+    configuredContextWindow === null &&
+    !hasCodexConfigOverride(config.args, "model_context_window")
+  ) {
+    threadConfig.model_context_window = requestedContextWindow;
+  }
+  const dynamicToolNames = new Map<string, string>();
+  const dynamicTools = (input.dynamicTools ?? []).map((t) => {
+    const exposedName = `${CODEX_DYNAMIC_TOOL_PREFIX}${t.name}`;
+    dynamicToolNames.set(exposedName, t.name);
+    return {
+      type: "function" as const,
+      name: exposedName,
+      description: t.description,
+      inputSchema: t.inputSchema
+    };
+  });
+  const initialModel = input.model?.trim() || undefined;
+  return {
+    modelProvider,
+    configuredEffort,
+    threadConfig,
+    dynamicToolNames,
+    dynamicTools,
+    initialModel
+  };
+}
+
+function registerCodexSession(
+  runtime: CodexAppServerRuntime,
+  setup: CodexThreadSetup,
+  res: { thread?: { id?: unknown }; model?: unknown; reasoningEffort?: unknown } | undefined,
+  opts: {
+    opLabel: string;
+    invokeTool?: CodexToolInvoker;
+    fallbackThreadId?: string;
+    previousModel?: string | null;
+    previousThoughtLevel?: string | null;
+  }
+): CodexSessionRuntime {
+  const returnedId = typeof res?.thread?.id === "string" ? res.thread.id.trim() : "";
+  const threadId = returnedId || opts.fallbackThreadId || "";
+  if (!threadId) {
+    throw new Error(`Codex app-server ${opts.opLabel} returned no thread id`);
+  }
+  const threadDefaultEffort =
+    typeof res?.reasoningEffort === "string" && res.reasoningEffort.trim()
+      ? res.reasoningEffort.trim()
+      : null;
+  const resolvedInitialModel =
+    typeof res?.model === "string" && res.model.trim()
+      ? res.model.trim()
+      : (opts.previousModel ?? setup.initialModel ?? null);
+  const hasStickyEffort = Boolean(
+    opts.previousThoughtLevel && opts.previousThoughtLevel !== "provider-default"
+  );
+  const restoredTotals = runtime.pendingThreadTotals?.get(threadId);
+  runtime.pendingThreadTotals?.delete(threadId);
+  const session: CodexSessionRuntime = {
+    threadId,
+    modelProvider: setup.modelProvider,
+    initialModel: resolvedInitialModel,
+    desiredModel: resolvedInitialModel,
+    desiredEffort: "provider-default",
+    desiredServiceTier: "",
+    configuredEffort: setup.configuredEffort,
+    threadDefaultEffort,
+    hasStickyEffort,
+    lastTurnModel: opts.previousModel ?? null,
+    threadTotals: restoredTotals ? { ...restoredTotals } : { ...ZERO_TOTALS },
+    dynamicToolNames: setup.dynamicToolNames,
+    invokeTool: opts.invokeTool ?? null,
+    activeTurn: null
+  };
+  runtime.sessions.set(threadId, session);
+  return session;
+}
+
 export async function createCodexSession(
   runtime: CodexAppServerRuntime,
   config: AcpProviderConfig,
@@ -866,33 +1215,14 @@ export async function createCodexSession(
     cwd: string;
     model?: string;
     systemPrompt?: string;
+    contextWindowTokens?: number;
+    ephemeral?: boolean;
     dynamicTools?: SessionToolDefinition[];
     invokeTool?: CodexToolInvoker;
   },
   signal?: AbortSignal
 ): Promise<CodexSessionRuntime> {
-  const modelProvider = effectiveCodexModelProvider(config);
-  const { inheritedMcpServers, configuredEffort } = await readInheritedCodexConfig(
-    runtime.rpc,
-    input.cwd,
-    signal
-  );
-  const disabledMcpServers =
-    inheritedMcpServers.length > 0
-      ? Object.fromEntries(inheritedMcpServers.map((name) => [name, { enabled: false }]))
-      : null;
-  const dynamicToolNames = new Map<string, string>();
-  const dynamicTools = (input.dynamicTools ?? []).map((t) => {
-    const exposedName = `${CODEX_DYNAMIC_TOOL_PREFIX}${t.name}`;
-    dynamicToolNames.set(exposedName, t.name);
-    return {
-      type: "function",
-      name: exposedName,
-      description: t.description,
-      inputSchema: t.inputSchema
-    };
-  });
-  const initialModel = input.model?.trim() || undefined;
+  const setup = await prepareCodexThreadSetup(runtime, config, input, signal);
   const res = await runtime.rpc.request<{
     thread?: { id?: unknown };
     model?: unknown;
@@ -900,47 +1230,140 @@ export async function createCodexSession(
   }>(
     "thread/start",
     {
-      ephemeral: true,
-      modelProvider,
-      ...(initialModel ? { model: initialModel } : {}),
+      ephemeral: input.ephemeral ?? true,
+      modelProvider: setup.modelProvider,
+      ...(setup.initialModel ? { model: setup.initialModel } : {}),
       cwd: input.cwd,
       approvalPolicy: "untrusted",
+      approvalsReviewer: "user",
       sandbox: "read-only",
-      ...(disabledMcpServers ? { config: { mcp_servers: disabledMcpServers } } : {}),
+      ...(Object.keys(setup.threadConfig).length > 0 ? { config: setup.threadConfig } : {}),
       ...(input.systemPrompt ? { baseInstructions: input.systemPrompt } : {}),
-      ...(dynamicTools.length > 0 ? { dynamicTools } : {})
+      ...(setup.dynamicTools.length > 0 ? { dynamicTools: setup.dynamicTools } : {})
     },
     SESSION_OP_TIMEOUT_MS,
     signal
   );
-  const threadId = typeof res?.thread?.id === "string" ? res.thread.id.trim() : "";
-  if (!threadId) {
-    throw new Error("Codex app-server thread/start returned no thread id");
+  return registerCodexSession(runtime, setup, res, {
+    opLabel: "thread/start",
+    invokeTool: input.invokeTool
+  });
+}
+
+export async function resumeCodexSession(
+  runtime: CodexAppServerRuntime,
+  config: AcpProviderConfig,
+  input: {
+    threadId: string;
+    cwd: string;
+    model?: string;
+    systemPrompt?: string;
+    contextWindowTokens?: number;
+    dynamicTools?: SessionToolDefinition[];
+    invokeTool?: CodexToolInvoker;
+    previousModel?: string | null;
+    previousThoughtLevel?: string | null;
+  },
+  signal?: AbortSignal
+): Promise<CodexSessionRuntime> {
+  const setup = await prepareCodexThreadSetup(runtime, config, input, signal);
+  // Omit `excludeTurns: true`: upstream Codex skips replaying the restored
+  // `thread/tokenUsage/updated` notification when `excludeTurns` is true,
+  // which would leave `threadTotals` at zero and double-count historical usage.
+  const res = await runtime.rpc.request<{
+    thread?: { id?: unknown };
+    model?: unknown;
+    reasoningEffort?: unknown;
+  }>(
+    "thread/resume",
+    {
+      threadId: input.threadId,
+      modelProvider: setup.modelProvider,
+      ...(setup.initialModel ? { model: setup.initialModel } : {}),
+      cwd: input.cwd,
+      approvalPolicy: "untrusted",
+      approvalsReviewer: "user",
+      sandbox: "read-only",
+      ...(Object.keys(setup.threadConfig).length > 0 ? { config: setup.threadConfig } : {}),
+      ...(input.systemPrompt ? { baseInstructions: input.systemPrompt } : {})
+    },
+    SESSION_OP_TIMEOUT_MS,
+    signal
+  );
+  return registerCodexSession(runtime, setup, res, {
+    opLabel: "thread/resume",
+    invokeTool: input.invokeTool,
+    fallbackThreadId: input.threadId,
+    previousModel: input.previousModel,
+    previousThoughtLevel: input.previousThoughtLevel
+  });
+}
+
+export async function forkCodexSession(
+  runtime: CodexAppServerRuntime,
+  config: AcpProviderConfig,
+  input: {
+    sourceThreadId: string;
+    cwd: string;
+    model?: string;
+    systemPrompt?: string;
+    contextWindowTokens?: number;
+    ephemeral?: boolean;
+    dynamicTools?: SessionToolDefinition[];
+    invokeTool?: CodexToolInvoker;
+    previousModel?: string | null;
+    previousThoughtLevel?: string | null;
+  },
+  signal?: AbortSignal
+): Promise<CodexSessionRuntime> {
+  const setup = await prepareCodexThreadSetup(runtime, config, input, signal);
+  // Omit `excludeTurns: true` so Codex replays the forked thread's restored
+  // `thread/tokenUsage/updated` baseline right after the fork response.
+  const res = await runtime.rpc.request<{
+    thread?: { id?: unknown };
+    model?: unknown;
+    reasoningEffort?: unknown;
+  }>(
+    "thread/fork",
+    {
+      threadId: input.sourceThreadId,
+      ephemeral: input.ephemeral ?? false,
+      modelProvider: setup.modelProvider,
+      ...(setup.initialModel ? { model: setup.initialModel } : {}),
+      cwd: input.cwd,
+      approvalPolicy: "untrusted",
+      approvalsReviewer: "user",
+      sandbox: "read-only",
+      ...(Object.keys(setup.threadConfig).length > 0 ? { config: setup.threadConfig } : {}),
+      ...(input.systemPrompt ? { baseInstructions: input.systemPrompt } : {})
+    },
+    SESSION_OP_TIMEOUT_MS,
+    signal
+  );
+  const session = registerCodexSession(runtime, setup, res, {
+    opLabel: "thread/fork",
+    invokeTool: input.invokeTool,
+    previousModel: input.previousModel,
+    previousThoughtLevel: input.previousThoughtLevel
+  });
+  if (session.threadId === input.sourceThreadId) {
+    runtime.sessions.delete(session.threadId);
+    throw new Error("Codex app-server thread/fork returned the source thread id");
   }
-  const threadDefaultEffort =
-    typeof res?.reasoningEffort === "string" && res.reasoningEffort.trim()
-      ? res.reasoningEffort.trim()
-      : null;
-  const resolvedInitialModel =
-    typeof res?.model === "string" && res.model.trim() ? res.model.trim() : (initialModel ?? null);
-  const session: CodexSessionRuntime = {
-    threadId,
-    modelProvider,
-    initialModel: resolvedInitialModel,
-    desiredModel: resolvedInitialModel,
-    desiredEffort: "provider-default",
-    desiredServiceTier: "",
-    configuredEffort,
-    threadDefaultEffort,
-    hasStickyEffort: false,
-    lastTurnModel: null,
-    threadTotals: { ...ZERO_TOTALS },
-    dynamicToolNames,
-    invokeTool: input.invokeTool ?? null,
-    activeTurn: null
-  };
-  runtime.sessions.set(threadId, session);
   return session;
+}
+
+const STEER_TIMEOUT_MS = 5_000;
+
+function notifyTurnReady(active: ActiveCodexTurn): void {
+  const cb = active.onTurnReady;
+  if (!cb) return;
+  active.onTurnReady = undefined;
+  try {
+    cb();
+  } catch {
+    // Steer callbacks handle their own errors; never disrupt turn lifecycle.
+  }
 }
 
 function sendInterruptIfPending(
@@ -961,7 +1384,8 @@ function sendInterruptIfPending(
 export async function runCodexTurn(
   runtime: CodexAppServerRuntime,
   sessionId: string,
-  blocks: readonly acp.ContentBlock[]
+  blocks: readonly acp.ContentBlock[],
+  opts?: { onTurnReady?: () => void }
 ): Promise<AcpPromptResult> {
   const session = runtime.sessions.get(sessionId);
   if (!session) {
@@ -987,10 +1411,16 @@ export async function runCodexTurn(
 
   const active: ActiveCodexTurn = {
     turnId: null,
+    turnStartDispatched: false,
     cancelRequested: false,
+    userCancelRequested: false,
     interruptSent: false,
+    ...(opts?.onTurnReady ? { onTurnReady: opts.onTurnReady } : {}),
     startTotals: { ...session.threadTotals },
     streamedMessageItemIds: new Set(),
+    lastError: null,
+    failFastError: null,
+    failFastTimer: null,
     resolve: resolveTurn,
     reject: rejectTurn
   };
@@ -1019,6 +1449,10 @@ export async function runCodexTurn(
     }
     const serviceTier = mapServiceTierForCodex(session.desiredServiceTier);
 
+    // Refresh baseline right before dispatching turn/start so any restored
+    // thread/tokenUsage/updated received after registration is excluded.
+    active.startTotals = { ...session.threadTotals };
+    active.turnStartDispatched = true;
     const startRes = await runtime.rpc.request<{ turn?: { id?: unknown } }>(
       "turn/start",
       {
@@ -1039,9 +1473,11 @@ export async function runCodexTurn(
     const turnId = typeof startRes?.turn?.id === "string" ? startRes.turn.id : null;
     if (turnId && !active.turnId) {
       active.turnId = turnId;
+      notifyTurnReady(active);
     }
     void sendInterruptIfPending(runtime, sessionId, active);
   } catch (err) {
+    clearFailFastTimer(active);
     if (session.activeTurn === active) {
       session.activeTurn = null;
     }
@@ -1049,6 +1485,66 @@ export async function runCodexTurn(
   }
 
   return turnPromise;
+}
+
+/** Sends a mid-turn `turn/steer` RPC into an active Codex app-server turn.
+ *  Returns `{ steered: false }` cleanly if the turn has no active `turnId` yet,
+ *  is cancelling, or Codex rejects steering (e.g. turn just completed or
+ *  `activeTurnNotSteerable`), leaving queued messages intact for the next turn.
+ *  When `opts.onAccepted` is provided, it runs synchronously upon receiving the
+ *  JSON-RPC success line before subsequent stdout notifications in the same
+ *  chunk (preserving pre-steer vs post-steer assistant output boundaries). */
+export async function steerCodexTurn(
+  runtime: CodexAppServerRuntime,
+  sessionId: string,
+  blocks: readonly acp.ContentBlock[],
+  opts?: { onAccepted?: () => void }
+): Promise<{ steered: boolean; turnId?: string; indeterminate?: boolean }> {
+  const session = runtime.sessions.get(sessionId);
+  const active = session?.activeTurn;
+  if (!active || !active.turnId || active.cancelRequested) {
+    return { steered: false };
+  }
+  const input = mapPromptBlocksToCodexInput(blocks);
+  if (input.length === 0) {
+    return { steered: false };
+  }
+  const expectedTurnId = active.turnId;
+  let acceptedFired = false;
+  const fireAccepted = () => {
+    if (acceptedFired) return;
+    acceptedFired = true;
+    try {
+      opts?.onAccepted?.();
+    } catch {
+      // Steer callbacks handle their own errors; never disrupt RPC resolution.
+    }
+  };
+  try {
+    const res = await runtime.rpc.request<{ turnId?: unknown }>(
+      "turn/steer",
+      {
+        threadId: sessionId,
+        expectedTurnId,
+        input
+      },
+      STEER_TIMEOUT_MS,
+      undefined,
+      fireAccepted
+    );
+    fireAccepted();
+    const turnId = typeof res?.turnId === "string" ? res.turnId : expectedTurnId;
+    return { steered: true, turnId };
+  } catch (err) {
+    // An explicit JSON-RPC error response (numeric `code`) proves Codex rejected
+    // the steer; timeouts or transport errors leave acceptance indeterminate so
+    // the caller must disable further steering on this turn and invalidate.
+    const explicitRpcRejection =
+      Boolean(err) &&
+      typeof err === "object" &&
+      typeof (err as { code?: unknown }).code === "number";
+    return explicitRpcRejection ? { steered: false } : { steered: false, indeterminate: true };
+  }
 }
 
 export async function cancelCodexTurn(
@@ -1059,6 +1555,7 @@ export async function cancelCodexTurn(
   const active = session?.activeTurn;
   if (!active) return;
   active.cancelRequested = true;
+  active.userCancelRequested = true;
   await sendInterruptIfPending(runtime, sessionId, active);
 }
 
@@ -1071,11 +1568,13 @@ export function releaseCodexSession(
   sessionId: string,
   unsubscribeRemote = true
 ): void {
+  runtime.pendingThreadTotals?.delete(sessionId);
   const session = runtime.sessions.get(sessionId);
   if (!session) return;
   runtime.sessions.delete(sessionId);
   if (session.activeTurn) {
     const active = session.activeTurn;
+    clearFailFastTimer(active);
     session.activeTurn = null;
     const usage = diffCodexTokenUsage(session.threadTotals, active.startTotals);
     active.reject(attachAcpUsage(new Error("Codex app-server session released during turn"), usage));

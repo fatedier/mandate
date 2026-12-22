@@ -15,9 +15,12 @@ const PURPOSE_ROLES: Record<string, string> = {
   skill_review: "skill_review",
   // The call after a finished piece of work that may ask for a review.
   skill_review_nudge: "skill_review",
-  // The weekly tidy of all learned skills, on the Skill review route.
+  // The weekly tidy of all learned skills, on the Dream & Skills route.
   skill_tidy: "skill_review",
   agent_compression: "compaction",
+  // Fast-model digest of budget-omitted ACP replay history (grouped under Compaction
+  // in Activity Overview while staying distinct from `agent_compression` window anchors).
+  acp_replay_digest: "compaction",
   agent_cache_seal: "cache_seal",
   memory_extraction: "memory_extraction",
   memory_repeat_check: "memory_repeat_check",
@@ -25,6 +28,8 @@ const PURPOSE_ROLES: Record<string, string> = {
   manager_stop_check: "manager_stop_check",
   web_search: "web_search",
   tool_review: "tool_review",
+  monitor_check: "monitor_check",
+  fallback_judge: "fallback_judge",
   side_chat: "side_chat",
   voice_assistant: "voice_assistant"
 };

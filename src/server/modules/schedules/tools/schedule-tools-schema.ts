@@ -2,14 +2,14 @@ import { z } from "zod";
 
 // Fixed wording the model reads: change it deliberately.
 
-const NAME = "Short name the user sees: the service and what is checked.";
-const CRON = 'When it is due, as a standard 5-field cron expression (minute hour day-of-month month day-of-week), e.g. "0 9 * * *" for every day at 09:00. A due time less than 1 minute after the last run is skipped.';
-const TIMEZONE = 'IANA time zone for the cron, e.g. "America/New_York". Defaults to this machine\'s.';
-const CHECK = 'The check, a bash script of at most 64 KB. It reads its previous state from the file named by $MANDATE_CHECK_STATE, and gets $MANDATE_DUE_AT and $MANDATE_LAST_RUN_AT. Its last line of output must be one JSON object: {"wake": true|false, "message"?: string, "state"?: object, "items"?: [{"id": string, "title"?: string, "version"?: string}]}. An item already delivered wakes nothing again unless its version changes. A non-zero exit, a timeout, or any other last line is a failed run. "state" is at most 16 KB and is kept only when a run succeeds: keep what has already been reported in "state" or "items", not in files the check writes itself, or a failed run loses it.';
-const CHECK_TIMEOUT = 'How long one run may take: "60s" (the default) up to "10m".';
-const BRIEF = "What the duty thread is for and how to act on what the check finds, written for that thread (at most 4000 characters). It is shown to the thread every time it wakes.";
-const LEVEL = '"investigate" (the default): investigate and recommend, with no code changes unless the user\'s own words ask for them. "fix_for_review": workers may fix what is found and open a branch or PR for the user to review. Deploying is part of neither. The level applies to every schedule of the duty thread.';
-const THREAD = '{"newTitle": "..."} opens a new duty thread with that title; {"threadId": "..."} adds the schedule to an existing duty thread.';
+const NAME = "Short user-visible name (<=80 chars; service + what is checked).";
+const CRON = '5-field cron (min hour dom mon dow, e.g. "0 9 * * *"); ticks <1m apart are skipped.';
+const TIMEZONE = 'IANA time zone (e.g. "America/New_York"); defaults to machine zone.';
+const CHECK = 'Bash script (<=64 KB) run in an isolated per-schedule scratch cwd. Env: $MANDATE_CHECK_STATE (prior state file), $MANDATE_DUE_AT, $MANDATE_LAST_RUN_AT. Last stdout line must be JSON: {"wake": true|false, "message"?: string, "state"?: object, "items"?: [{"id": string, "title"?: string, "version"?: string}]}. Omit "items" when waking without items ("items": [] suppresses wake). Already-delivered items re-wake only if version changes. Non-zero exit/timeout/bad JSON fails. "state" (<=16 KB) persists only on success — keep dedup state there, not in ad-hoc files.';
+const CHECK_TIMEOUT = 'Per-run timeout: "1s" to "10m" (default "60s").';
+const BRIEF = "Duty thread instructions (<=4000 chars), shown on every wake.";
+const LEVEL = '"investigate" (default: no code changes unless user asks) or "fix_for_review" (fix on branch/PR for review; no deploy). Shared across the duty thread.';
+const THREAD = '{"newTitle": "..."} for a new duty thread, or {"threadId": "..."} to attach to an existing one.';
 
 // "" is a model's way of giving no value: it means no level.
 const level = z.enum(["investigate", "fix_for_review", ""]);
@@ -18,13 +18,11 @@ const level = z.enum(["investigate", "fix_for_review", ""]);
  *  `resume`, `run_now`, `delete`). Every field besides `action` is nullable and
  *  optional because models fill fields they do not mean. */
 export const schedulesParams = z.object({
-  action: z.enum(["list", "create", "update", "pause", "resume", "run_now", "delete"]).describe(
-    "What to do: list, create, update, pause, resume, run_now or delete."
-  ),
-  id: z.string().nullable().optional().describe("The schedule, for update, pause, resume, run_now or delete."),
-  all: z.boolean().nullable().optional().describe("With pause or resume: every schedule instead of one."),
-  paused: z.boolean().nullable().optional().describe("Create only: save it paused; nothing runs until you resume it. Give reason too."),
-  reason: z.string().nullable().optional().describe("With pause, or with a paused create: why, in a few words; the user sees it."),
+  action: z.enum(["list", "create", "update", "pause", "resume", "run_now", "delete"]),
+  id: z.string().nullable().optional().describe("Schedule id (update/pause/resume/run_now/delete). With pause/resume, give either id or all: true, not both."),
+  all: z.boolean().nullable().optional().describe("With pause/resume: target all schedules (mutually exclusive with id)."),
+  paused: z.boolean().nullable().optional().describe("Create only: save paused (requires reason)."),
+  reason: z.string().nullable().optional().describe("Short user-visible reason (pause or paused create)."),
   name: z.string().nullable().optional().describe(NAME),
   cron: z.string().nullable().optional().describe(CRON),
   timezone: z.string().nullable().optional().describe(TIMEZONE),
@@ -36,5 +34,5 @@ export const schedulesParams = z.object({
     newTitle: z.string().nullable().optional(),
     threadId: z.string().nullable().optional()
   }).nullable().optional().describe(`Create only: ${THREAD}`),
-  resetState: z.boolean().nullable().optional().describe("Update only: start the check from an empty state, as if new.")
+  resetState: z.boolean().nullable().optional().describe("Update only: clear saved state so next run is a baseline.")
 });

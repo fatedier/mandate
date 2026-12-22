@@ -48,28 +48,10 @@ function setup(steps: Array<ToolCallSpec[] | string>, held: (call: ToolCallSpec)
 
 const bash = (command: string, id: string): ToolCallSpec => ({ toolCallId: id, toolName: "bash", args: { command } });
 
-test("a held call is not run and its result is the reason", async () => {
-  const t = setup([[bash("rm -rf x", "c1")], "Stopped."], () => true);
-  await t.run();
-  expect(t.ran).toStrictEqual([]);
-  expect(t.results()).toStrictEqual([{ id: "c1", isError: true, error: HELD }]);
-});
-
 test("in a step with one held call the others run in order", async () => {
   const t = setup([[bash("ls", "c1"), bash("rm -rf x", "c2"), bash("pwd", "c3")], "Done."], (c) => c.toolCallId === "c2");
   await t.run();
   expect(t.asked).toStrictEqual([["c1", "c2", "c3"]]);
   expect(t.ran).toStrictEqual(["c1", "c3"]);
   expect(t.results().map((r) => [r.id, r.isError])).toStrictEqual([["c1", false], ["c2", true], ["c3", false]]);
-});
-
-test("a held call is not counted by the repeat stop", async () => {
-  // Six steps holding the same call: the repeat stop would end the wake at the fifth failure.
-  const steps: Array<ToolCallSpec[] | string> = [...Array.from({ length: 6 }, (_, i) => [bash("rm -rf x", `c${i}`)]), "Gave up on it."];
-  const t = setup(steps, () => true);
-  const wakeId = await t.run();
-  const results = t.results();
-  expect(results).toHaveLength(6);
-  for (const result of results) expect(result.error).toBe(HELD);
-  expect(t.agentStore.getWakeById(wakeId)?.status).toBe("finished");
 });

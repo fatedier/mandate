@@ -13,35 +13,24 @@ import { managerMonitorParams, managerPane, params, personalMonitorParams, worke
 type MonitorParams = z.infer<ReturnType<typeof params>> & { pane?: z.infer<typeof managerPane> | null };
 
 const COMMAND_GUIDANCE =
-  "  Prefer wakeWhen 'succeeds' with the condition written into the command: it exits 0 when CI finished, the PR is approved, there are more than N comments. " +
-  "Under 'succeeds' a check that cannot run looks like one still waiting: make sure the first run's output says what you expect. " +
-  "A non-zero exit that also writes to stderr counts as a failed run; send stderr to /dev/null if the command writes there normally while you wait. " +
-  "Use 'changed' only when you cannot say in advance what you are waiting for, and print only what you wait on — ids, counts, states — never times or durations: " +
-  "output that differs between two runs 3s apart is refused. Under 'changed' any non-zero exit is a failed run; append `|| true` if the command can exit non-zero normally.\n";
+  "  Prefer `wakeWhen: \"succeeds\"` (exit 0 on any terminal state, including crashes/failures). " +
+  "Keep stderr visible so real errors auto-stop after 5 failures (redirect `2>/dev/null` only for known harmless noise). " +
+  "Print a short live status on stdout so the first probe verifies the query. " +
+  "Use `\"changed\"` only for unknown future changes and print stable fields only (no times/durations — output changing within 3s is refused; add `|| true` if non-zero is normal).\n";
 
 const DESCRIPTION =
-  "Ask Mandate to wake you when something happens, at no cost while you wait, or list/cancel pending monitors on YOUR OWN thread. Actions:\n" +
-  "- register: register a monitor with `note` and exactly one source:\n" +
-  "  - pane: wakes you when a tmux pane's screen has stayed unchanged for 30s. Use it after starting long-running work in a pane: " +
-  "a program at work keeps its screen changing, so this suits long work too.\n" +
-  "  - command: Mandate runs `run` every `every` and wakes you once; give a short plain-language `description` for the chat label. Use it to wait on something outside a pane — a PR review, a CI run, a deploy — instead of scheduling wakes to check.\n" +
+  "Zero-cost background monitors on YOUR OWN thread. Actions:\n" +
+  "- `register`: `note` + exactly one of `pane` (wakes after 30s unchanged screen) or `command` (runs immediately, then every `1m`..`6h`, for CI/PRs/deploys).\n" +
   COMMAND_GUIDANCE +
-  "  Registering a command monitor runs it at once and returns what it read. A monitor fires once and ends; register again to keep waiting. " +
-  "Registering the same pane, or the same command in the same directory, again updates it instead of adding another. " +
-  "Registering a monitor is an action: then stop and wait — do not re-read a watched pane or re-run the command yourself in the meantime.\n" +
-  "- list: list the monitors waiting on YOUR OWN thread, pane and command, each with the `monitorId` `cancel` takes. A monitor leaves this list once it fires or is cancelled.\n" +
-  "- cancel: cancel a monitor on YOUR OWN thread by `monitorId`, when what it waits on is no longer worth waiting for.";
+  "  One-shot: re-registering same pane updates `timeout` only; same command+cwd updates in place (including `note`) when `every`/`timeout`/`wakeWhen` change, else returns `already_registered` (cancel + re-register to change only `note`). Stop and wait after registering.\n" +
+  "- `list` / `cancel`: list pending monitors or cancel by `monitorId`.";
 
 const PERSONAL_DESCRIPTION =
-  "Ask Mandate to wake you when a command's output changes or it succeeds, at no cost while you wait, or list/cancel pending command monitors on YOUR OWN thread. Actions:\n" +
-  "- register: register a command monitor with `command` (including a short plain-language `description`) and `note`. " +
-  "Mandate runs `command.run` every `command.every` and wakes you once. Use it to wait on something outside a thread — a PR review, a CI run, a deploy, an external check — instead of keeping a background polling command running or scheduling repeated wakes.\n" +
+  "Zero-cost background command monitors on YOUR OWN thread. Actions:\n" +
+  "- `register`: `command` (runs immediately, then every `1m`..`6h`, for CI/PRs/deploys) + `note`.\n" +
   COMMAND_GUIDANCE +
-  "  Registering a command monitor runs it at once and returns what it read. A monitor fires once and ends; register again to keep waiting. " +
-  "Registering the same command in the same directory again updates it instead of adding another. " +
-  "Registering a monitor is an action: then stop and wait — do not re-run the command yourself in the meantime.\n" +
-  "- list: list the command monitors waiting on YOUR OWN thread, each with the `monitorId` `cancel` takes. A monitor leaves this list once it fires or is cancelled.\n" +
-  "- cancel: cancel a monitor on YOUR OWN thread by `monitorId`, when what it waits on is no longer worth waiting for.";
+  "  One-shot: re-registering same command+cwd updates in place (including `note`) when `every`/`timeout`/`wakeWhen` change, else returns `already_registered` (cancel + re-register to change only `note`). Stop and wait after registering.\n" +
+  "- `list` / `cancel`: list pending monitors or cancel by `monitorId`.";
 
 const given = (value: string | null | undefined): string | undefined =>
   typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
@@ -132,8 +121,16 @@ async function handleRegister(
   if (!deps.commandMonitorManager) return { error: "command monitors are not available here" };
   const description = given(cmd.description);
   if (!description) throw new Error("command.description is required for action 'register'");
-  const everyMs = parseDurationMs(cmd.every);
+  let everyMs = parseDurationMs(cmd.every);
   if (everyMs === null) return { error: "every must be a duration like '5m'" };
+  // Out-of-range intervals are run at the nearest bound, not refused: models
+  // often ask for seconds-level polling, which the 1m floor exists to stop.
+  const L = COMMAND_MONITOR_LIMITS;
+  const requestedEveryMs = everyMs;
+  everyMs = Math.min(Math.max(everyMs, L.minEveryMs), L.maxEveryMs);
+  const everyAdjusted = everyMs !== requestedEveryMs
+    ? { everyAdjusted: `every ${cmd.every.trim()} is outside ${formatDurationShort(L.minEveryMs)}..${formatDurationShort(L.maxEveryMs)}; runs every ${formatDurationShort(everyMs)}` }
+    : {};
   const timeoutMs = timeout ? parseDurationMs(timeout) : COMMAND_MONITOR_LIMITS.defaultTimeoutMs;
   if (timeoutMs === null) return { error: "timeout must be a duration like '24h'" };
   const wakeWhen = cmd.wakeWhen ?? "changed";
@@ -149,10 +146,10 @@ async function handleRegister(
       description
     });
     if (result.status === "already_satisfied") {
-      return { status: result.status, kind: "command", exitCode: 0, output: result.output, ...notesOf(result), note: "The condition already holds; nothing was registered." };
+      return { status: result.status, kind: "command", exitCode: 0, output: result.output, ...notesOf(result), ...everyAdjusted, note: "The condition already holds; nothing was registered." };
     }
     return {
-      status: result.status, monitorId: result.monitorId, kind: "command", every: formatDurationShort(everyMs), wakeWhen,
+      status: result.status, monitorId: result.monitorId, kind: "command", every: formatDurationShort(everyMs), ...everyAdjusted, wakeWhen,
       timeoutAt: result.timeoutAt, nextRunAt: result.nextRunAt, exitCode: result.exitCode, output: result.output, ...notesOf(result)
     };
   } catch (err) {

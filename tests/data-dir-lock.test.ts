@@ -30,12 +30,15 @@ test("a data directory held by one server is refused to a second, and free again
   again!.release();
 });
 
-test("two data directories are held apart, and a missing one is made", async () => {
+test("two data directories are held apart, and a missing one is made with 0700 permissions", async () => {
   const a = await lockDataDir(freshDir(), { waitMs: 0 });
   const missing = path.join(freshDir(), "nested", "data");
   const b = await lockDataDir(missing, { waitMs: 0 });
   expect(a === null || b === null).toBe(false);
   expect(fs.existsSync(missing)).toBe(true);
+  if (process.platform !== "win32") {
+    expect(fs.statSync(missing).mode & 0o777).toBe(0o700);
+  }
   a!.release();
   b!.release();
 });

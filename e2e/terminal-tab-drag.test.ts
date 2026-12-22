@@ -217,14 +217,17 @@ test("a press on an open tab's × carried 20px drags the tab and leaves it open;
   }
 }, 60_000);
 
-test("Move right in ⋯ moves the shown pin one place, on the server", async () => {
+test("Terminal actions ⋯ omits Move left and Move right", async () => {
   await pinOnly(0, 1);
   const { page, close } = await openPage(DESKTOP, [], href(0));
   try {
     await page.getByRole("button", { name: "Terminal actions" }).click();
-    await page.getByRole("menuitem", { name: "Move right" }).click();
-    await waitUntil(async () => JSON.stringify(await pinIds()) === JSON.stringify([panes[1]![0], panes[0]![0]]) || null, { label: "the pins in the new order" });
-    await expectOrder(page, [1, 0]);
+    const menu = page.locator('[role="menu"][data-state="open"]');
+    await waitFor(menu);
+    const items = await menu.getByRole("menuitem").allTextContents();
+    expect(items).not.toContain("Move left");
+    expect(items).not.toContain("Move right");
+    expect(items).toContain("Unpin");
   } finally {
     await close();
   }

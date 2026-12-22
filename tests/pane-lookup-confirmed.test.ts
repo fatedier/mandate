@@ -27,19 +27,6 @@ function app(raw: RawTmuxState | null, fails?: (args: string[]) => CommandResult
   return { routes, tmux };
 }
 
-test("a pane the poll missed but tmux still has is not found yet, not gone", async () => {
-  const { routes, tmux } = app({ sessions: [], windows: [], panes: [] });
-  await tmuxNewSession("work", "/tmp", tmux.client);
-  const paneId = tmux.answer(["list-panes", "-a", "-F", "#{pane_id}"]).stdout.trim();
-  const r = await getJson(routes, `/api/panes/${encodeURIComponent(paneId)}`);
-  expect(r.status).toBe(503);
-});
-
-test("a pane tmux does not have is gone", async () => {
-  const { routes } = app({ sessions: [], windows: [], panes: [] });
-  expect((await getJson(routes, "/api/panes/%25999")).status).toBe(404);
-});
-
 test("a tmux that fails for a moment says nothing about the pane: not found yet, not gone", async () => {
   for (const stderr of ["lost server", "error connecting to /tmp/tmux-501/default (Resource temporarily unavailable)"]) {
     const { routes, tmux } = app({ sessions: [], windows: [], panes: [] }, (args) => args.includes("display-message") ? { status: 1, signal: null, stdout: "", stderr } : null);

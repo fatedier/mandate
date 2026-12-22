@@ -21,7 +21,7 @@ export function workerPath(tab?: "chat" | "plan" | "changes" | "canvases" | "ter
 // Typed, so a field the page comes to read is not left out here unnoticed.
 export const managerThread: ManagerThreadDto = {
   id: THREAD_ID, title: "project-1 3.21 release", named: true, createdAt: now, lastActivityAt: now,
-  lastVisibleSeq: 0, seenSeq: 0, running: false, failed: false, stopReason: null, questions: [], archivedAt: null, duty: null, labels: [], projects: []
+  lastVisibleSeq: 0, seenSeq: 0, running: false, failed: false, stopReason: null, questions: [], archivedAt: null, duty: null, longLived: false, labels: [], projects: []
 };
 const project: ProjectStateDto = {
   id: "zoom-project", name: "Zoom project", workingDir: "/tmp/zoom-fixture",
@@ -243,6 +243,12 @@ export function startWorkspaceFixture(
         ok: true, models: { default: { model: "fixture/model" }, providers: {} },
         agent: { preferences: "Fixture preferences" }
       });
+      if (request.method === "GET" && route === API_ROUTES.settingsAcpQuotas) {
+        return Response.json({ ok: true, providers: [] });
+      }
+      if (request.method === "GET" && route === API_ROUTES.settingsPinnedModels) {
+        return Response.json({ ok: true, pinned: [] });
+      }
       if (route === "/__test/message" && request.method === "POST") {
         appendMessage(await request.text());
         return Response.json({ ok: true });

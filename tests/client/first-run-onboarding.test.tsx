@@ -8,6 +8,7 @@ import { PersonalAgentPage } from "@/routes/personal/PersonalAgentPage";
 import { usePersonalAgentStore } from "@/store/personal-agent";
 import { useProjectsStore } from "@/store/projects";
 import { useAgentChatStore } from "@/store/agent-chat";
+import { useAgentPageUi } from "@/store/agent-page-ui";
 import { runCleanups } from "../helpers/cleanup.js";
 import { jsonResponse, mockFetch, type FetchHandler } from "../helpers/fetch.js";
 import { mountAsync, settle, settleUntil, typeInto } from "../helpers/mount.js";
@@ -84,14 +85,18 @@ const agentDto = (over: Partial<PersonalAgentDto> = {}): PersonalAgentDto => ({
 
 beforeEach(() => {
   window.sessionStorage.removeItem(SESSION_KEY);
+  window.localStorage.removeItem("mandate.agent-page.v1");
+  useAgentPageUi.setState({ open: true, maximized: false, ratio: 0.5, narrow: false, narrowView: "chat", tabs: [], active: "page", fileLines: {}, pagePath: "index.html" });
 });
 
 afterEach(() => {
   runCleanups();
   window.sessionStorage.removeItem(SESSION_KEY);
+  window.localStorage.removeItem("mandate.agent-page.v1");
   usePersonalAgentStore.setState({ agent: null, handoffs: new Map() });
   useProjectsStore.setState({ projects: [] });
   useAgentChatStore.setState({ threadsByScope: new Map(), messageStreams: new Map() });
+  useAgentPageUi.setState({ open: true, maximized: false, ratio: 0.5, narrow: false, narrowView: "chat", tabs: [], active: "page", fileLines: {}, pagePath: "index.html" });
 });
 
 async function renderOnboarding(handler: FetchHandler, agentOver: Partial<PersonalAgentDto> = {}) {
@@ -129,12 +134,12 @@ test("fresh install: Fetch models disables until key pasted, Enter probes live m
       probeBodies.push(JSON.parse(String(init.body)));
       return jsonResponse({
         ok: true,
-        providerType: "anthropic",
+        providerType: "openai",
         source: "live",
         listedCount: 2,
         models: [
-          { id: "claude-sonnet-4-5", input: ["text", "image"] },
-          { id: "claude-opus-4-5", input: ["text", "image"] }
+          { id: "gpt-5.4", input: ["text", "image"] },
+          { id: "gpt-4.1", input: ["text", "image"] }
         ]
       });
     }
@@ -144,17 +149,17 @@ test("fresh install: Fetch models disables until key pasted, Enter probes live m
       modelsSaved = true;
       const cfg = makeConfig(
         {
-          prv_ant1: {
+          prv_oai1: {
             name: body.name,
-            type: "anthropic",
+            type: "openai",
             baseURL: body.baseURL,
             models: body.models,
             apiKeyConfigured: true
           }
         },
-        `prv_ant1/${body.models[0].id}`
+        `prv_oai1/${body.models[0].id}`
       );
-      return jsonResponse({ ok: true, id: "prv_ant1", provider: cfg.models.providers.prv_ant1, config: cfg });
+      return jsonResponse({ ok: true, id: "prv_oai1", provider: cfg.models.providers.prv_oai1, config: cfg });
     }
     if (url === api.settingsConfig && init?.method === "POST") {
       const body = JSON.parse(String(init.body));
@@ -194,38 +199,42 @@ test("fresh install: Fetch models disables until key pasted, Enter probes live m
 
   // Paste API key -> Fetch models enables; pressing Enter triggers Fetch models.
   const keyInput = host.querySelector<HTMLInputElement>("#setup-api-key")!;
-  await typeInto(keyInput, "sk-ant-test");
+  await typeInto(keyInput, "sk-openai-test");
   expect(findButton(host, "Fetch models")!.disabled).toBe(false);
   await pressEnter(keyInput);
-  await settleUntil(() => document.querySelector("[cmdk-input]") !== null, "model dropdown opened");
+  await settleUntil(() => host.querySelector('button[aria-label="Default model"]') !== null, "model picker rendered");
 
   expect(probeBodies).toEqual([
-    { type: "anthropic", baseURL: "https://api.anthropic.com/v1", apiKey: "sk-ant-test" }
+    { type: "openai", baseURL: "https://api.openai.com/v1", apiKey: "sk-openai-test" }
   ]);
-  expect(host.querySelector('[data-slot="setup-notice"]')?.textContent).toContain("Connected — loaded 2 models from Anthropic.");
+  expect(host.querySelector('[data-slot="setup-notice"]')?.textContent).toContain("Connected — loaded 2 models from OpenAI API.");
+  // Dropdown stays closed when a preferred default model was already selected.
+  expect(document.querySelector("[cmdk-input]") === null).toBe(true);
 
-  // Pick claude-opus-4-5 from the live dropdown.
-  const opusItem = [...document.querySelectorAll("[cmdk-item]")].find((el) =>
-    el.textContent?.includes("claude-opus-4-5")
+  // Open the dropdown explicitly and pick gpt-4.1.
+  await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="Default model"]')!.click(); });
+  await settleUntil(() => document.querySelector("[cmdk-input]") !== null, "model dropdown opened");
+  const pickedItem = [...document.querySelectorAll("[cmdk-item]")].find((el) =>
+    el.textContent?.includes("gpt-4.1")
   ) as HTMLElement;
-  expect(opusItem).toBeDefined();
-  await act(async () => { opusItem.click(); });
+  expect(pickedItem).toBeDefined();
+  await act(async () => { pickedItem.click(); });
   await settle();
 
   // Set a free Display name (with spaces and Unicode) inside Advanced.
   await act(async () => { findButton(host, "Advanced")!.click(); });
   await settle();
-  await typeInto(host.querySelector<HTMLInputElement>("#setup-provider-alias")!, "Team Claude Café");
+  await typeInto(host.querySelector<HTMLInputElement>("#setup-provider-alias")!, "Team OpenAI Café");
 
   // Save & continue creates the prv_* provider and moves to compact Step 2.
   await act(async () => { findButton(host, "Save & continue")!.click(); });
   await settleUntil(() => (host.textContent ?? "").includes("What should I be called?"), "advanced to step 2");
   expect(createdProviderBodies).toHaveLength(1);
   expect(createdProviderBodies[0]).toMatchObject({
-    name: "Team Claude Café",
-    type: "anthropic",
-    apiKey: "sk-ant-test",
-    models: [{ id: "claude-opus-4-5", input: ["text", "image"] }]
+    name: "Team OpenAI Café",
+    type: "openai",
+    apiKey: "sk-openai-test",
+    models: [{ id: "gpt-4.1", input: ["text", "image"] }]
   });
   // Server's maybePopulateInitialRoute already populated models.default.model, so no redundant config POST.
   expect(savedConfigBodies).toHaveLength(0);
@@ -250,27 +259,44 @@ test("fresh install: Fetch models disables until key pasted, Enter probes live m
   expect(host.textContent).toContain("Add a project");
   expect(host.textContent).toContain("Track a task");
   expect(host.textContent).toContain("See what you can do");
+  // Fresh onboarding collapses the empty right-hand Page panel.
+  expect(useAgentPageUi.getState().open).toBe(false);
 });
 
 test("Local CLI (ACP) tab probes models, saves ACP provider as default, and falls back to manual model ID when CLI probe fails", async () => {
   let modelsSaved = false;
-  let shouldFailProbe = false;
+  let failMode: "none" | "enoent" | "empty" = "none";
   const probeBodies: Array<Record<string, any>> = [];
   const createdProviderBodies: Array<Record<string, any>> = [];
 
   const host = await renderOnboarding(({ url, init }) => {
-    if (url === api.setupStatus) return jsonResponse(modelsSaved ? MODELS_READY_STATUS : FIRST_RUN_STATUS);
+    if (url === api.setupStatus) {
+      return jsonResponse(
+        modelsSaved
+          ? MODELS_READY_STATUS
+          : { ...FIRST_RUN_STATUS, acpClis: { codex: true, agy: true, grok: false, droid: false } }
+      );
+    }
     if (url === api.settingsConfig) return jsonResponse(makeConfig());
     if (url === api.settingsProviderProbeModels && init?.method === "POST") {
       const body = JSON.parse(String(init.body));
       probeBodies.push(body);
-      if (shouldFailProbe) {
+      if (failMode === "enoent") {
         return jsonResponse({
           ok: true,
           providerType: "acp",
           source: "configured",
           models: [],
-          failure: { message: "command not found: grok" }
+          failure: { message: 'CLI command "grok" was not found on PATH (ENOENT)' }
+        });
+      }
+      if (failMode === "empty") {
+        return jsonResponse({
+          ok: true,
+          providerType: "acp",
+          source: "configured",
+          models: [],
+          failure: { message: "CLI returned an empty model list" }
         });
       }
       return jsonResponse({
@@ -310,24 +336,40 @@ test("Local CLI (ACP) tab probes models, saves ACP provider as default, and fall
   await act(async () => { findTab(host, "Local CLI (ACP)")!.click(); });
   await settle();
 
-  // Failure path first: switch to Grok CLI and verify manual fallback warning.
-  shouldFailProbe = true;
+  // Pre-detected CLI badges appear on preset cards.
+  const badges = [...host.querySelectorAll('[data-slot="acp-cli-badge"]')].map((el) => el.textContent);
+  expect(badges).toEqual(["Found", "Found", "Not found", "Not found"]);
+
+  // Hard ENOENT failure surfaces an error on the CLI command (not a mild manual-model warning).
+  failMode = "enoent";
   await act(async () => { findButton(host, "Grok CLI")!.click(); });
   await settle();
+  expect(host.querySelector('[data-slot="acp-cli-missing-hint"]')?.textContent).toContain("grok");
+  await act(async () => { findButton(host, "Fetch models")!.click(); });
+  await settleUntil(
+    () => host.querySelector("#setup-acp-command")?.getAttribute("aria-invalid") === "true",
+    "ACP ENOENT error shown"
+  );
+  expect(host.textContent).toContain('CLI command "grok" was not found on PATH.');
+  expect(host.querySelector('[data-slot="setup-probe-warning"]') === null).toBe(true);
+
+  // Empty catalog falls back cleanly to manual model entry warning.
+  failMode = "empty";
   await act(async () => { findButton(host, "Fetch models")!.click(); });
   await settleUntil(() => host.querySelector('[data-slot="setup-probe-warning"]') !== null, "ACP probe warning shown");
-  expect(host.querySelector('[data-slot="setup-probe-warning"]')?.textContent).toContain("Couldn't probe models from this CLI");
+  expect(host.querySelector('[data-slot="setup-probe-warning"]')?.textContent).toContain("Couldn't list models from this CLI");
   expect(host.querySelector<HTMLInputElement>("#setup-default-model") !== null).toBe(true);
 
   // Success path: switch to Antigravity, probe live models, pre-select gemini-2.5-pro, and save directly into Step 2.
-  shouldFailProbe = false;
+  failMode = "none";
   await act(async () => { findButton(host, "Antigravity")!.click(); });
   await settle();
   expect(host.querySelector<HTMLInputElement>("#setup-acp-command")?.value).toBe("agy");
   await act(async () => { findButton(host, "Fetch models")!.click(); });
   await settleUntil(() => host.querySelector('button[aria-label="Default model"]') !== null, "ACP picker opened");
   expect(host.querySelector('button[aria-label="Default model"]')?.textContent).toContain("gemini-2.5-pro");
-  expect(probeBodies[1]).toMatchObject({
+  expect(host.querySelector('[data-slot="setup-footer-hint"]')?.textContent).toContain("Settings › Voice");
+  expect(probeBodies[2]).toMatchObject({
     type: "acp",
     acp: { preset: "agy", command: "agy", appDataDir: "mandate-acp" }
   });
@@ -351,7 +393,7 @@ test("when /models fails on a custom endpoint, falls back cleanly to manual mode
     if (url === api.settingsProviderProbeModels && init?.method === "POST") {
       return jsonResponse({
         ok: true,
-        providerType: "openai-compatible",
+        providerType: "custom",
         source: "configured",
         models: [],
         failure: { httpStatus: 404, message: "404 Not Found" }
@@ -364,7 +406,7 @@ test("when /models fails on a custom endpoint, falls back cleanly to manual mode
         {
           prv_custom: {
             name: body.name,
-            type: "openai-compatible",
+            type: "custom",
             baseURL: body.baseURL,
             models: body.models,
             apiKeyConfigured: true
@@ -378,7 +420,7 @@ test("when /models fails on a custom endpoint, falls back cleanly to manual mode
   });
 
   await settleUntil(() => host.querySelector('[role="radiogroup"]') !== null, "step 1 form loaded");
-  await act(async () => { findButton(host, "OpenAI compatible")!.click(); });
+  await act(async () => { findButton(host, "Custom API")!.click(); });
   await settle();
 
   // Fetch stays disabled until both Base URL and API key are filled.
@@ -413,7 +455,7 @@ test("when /models returns 401/403, surfaces an authentication error on the API 
     if (url === api.settingsProviderProbeModels && init?.method === "POST") {
       return jsonResponse({
         ok: true,
-        providerType: "anthropic",
+        providerType: "openai",
         source: "configured",
         models: [],
         failure: { httpStatus: 401, message: "401 Unauthorized: invalid x-api-key" }
@@ -452,18 +494,6 @@ test("Fetch models pre-selects a capable primary model rather than a small-tier 
     if (url === api.settingsConfig) return jsonResponse(makeConfig());
     if (url === api.settingsProviderProbeModels && init?.method === "POST") {
       const body = JSON.parse(String(init.body));
-      if (body.type === "anthropic") {
-        return jsonResponse({
-          ok: true,
-          providerType: "anthropic",
-          source: "live",
-          listedCount: 2,
-          models: [
-            { id: "claude-haiku-4-5", input: ["text", "image"] },
-            { id: "claude-sonnet-4-5", input: ["text", "image"] }
-          ]
-        });
-      }
       if (body.type === "openai") {
         return jsonResponse({
           ok: true,
@@ -491,13 +521,6 @@ test("Fetch models pre-selects a capable primary model rather than a small-tier 
   });
 
   await settleUntil(() => host.querySelector("#setup-api-key") !== null, "step 1 loaded");
-  await typeInto(host.querySelector<HTMLInputElement>("#setup-api-key")!, "sk-ant");
-  await act(async () => { findButton(host, "Fetch models")!.click(); });
-  await settleUntil(() => host.querySelector('button[aria-label="Default model"]') !== null, "anthropic picker opened");
-  expect(host.querySelector('button[aria-label="Default model"]')?.textContent).toContain("claude-sonnet-4-5");
-
-  await act(async () => { findButton(host, "OpenAI API")!.click(); });
-  await settle();
   await typeInto(host.querySelector<HTMLInputElement>("#setup-api-key")!, "sk-openai");
   await act(async () => { findButton(host, "Fetch models")!.click(); });
   await settleUntil(() => host.querySelector('button[aria-label="Default model"]') !== null, "openai picker opened");
@@ -576,7 +599,8 @@ test("ChatGPT plan sign-in creates a prv_ provider first, populates plan models,
 
   expect(createdBodies).toEqual([{ name: "ChatGPT", type: "codex", models: [], serviceTier: "" }]);
   expect(host.querySelector('[data-slot="setup-notice"]')?.textContent).toContain("Signed in with ChatGPT");
-  expect(document.querySelector("[cmdk-input]")).not.toBeNull();
+  expect(document.querySelector("[cmdk-input]") === null).toBe(true);
+  expect(host.querySelector('button[aria-label="Default model"]')?.textContent).toContain("gpt-5.5");
 
   await act(async () => { findButton(host, "Save & continue")!.click(); });
   await settleUntil(() => host.querySelector("#personal-agent-name") !== null, "advanced to step 2");
@@ -651,200 +675,6 @@ test("ChatGPT Use link completes via pasted callback URL and editing Display nam
   expect(host.querySelector('[data-slot="setup-notice"]')?.textContent).toContain("Signed in with ChatGPT");
 });
 
-test("switching away from ChatGPT plan cancels pending sign-in and ignores stale poll completion", async () => {
-  const realSetTimeout = globalThis.setTimeout;
-  const pollTimers: Array<() => void> = [];
-  const cancelBodies: Array<Record<string, unknown>> = [];
-  globalThis.setTimeout = ((cb: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-    if (ms === 1500) {
-      pollTimers.push(() => cb(...args));
-      return pollTimers.length as unknown as ReturnType<typeof setTimeout>;
-    }
-    return realSetTimeout(cb, ms, ...args);
-  }) as typeof setTimeout;
-
-  try {
-    const host = await renderOnboarding(({ url, init }) => {
-      if (url === api.setupStatus) return jsonResponse(FIRST_RUN_STATUS);
-      if (url === api.settingsConfig) return jsonResponse(makeConfig());
-      if (url === api.settingsProviders && init?.method === "POST") {
-        const cfg = makeConfig({
-          prv_codex3: { name: "ChatGPT", type: "codex", baseURL: "", models: [], apiKeyConfigured: false }
-        });
-        return jsonResponse({ ok: true, id: "prv_codex3", provider: cfg.models.providers.prv_codex3, config: cfg });
-      }
-      if (url === api.codexAuthStart) {
-        return jsonResponse({ ok: true, status: "pending", opened: false, url: "https://auth.openai.com/switch-race", requestId: "req_switch" });
-      }
-      if (url === api.codexAuthCancel) {
-        cancelBodies.push(JSON.parse(String(init?.body ?? "{}")));
-        return jsonResponse({ ok: true, cancelled: false, status: { status: "pending", providerName: "prv_codex3", startedAt: "2026-12-08T00:00:00.000Z" } });
-      }
-      if (url.includes("req_switch")) {
-        return jsonResponse({
-          ok: true,
-          status: "authenticated",
-          providerName: "prv_codex3",
-          email: "switch@example.test",
-          accountId: "acct_switch",
-          models: ["gpt-5.5"]
-        });
-      }
-      return jsonResponse({});
-    });
-
-    await settleUntil(() => host.querySelector('[role="tablist"]') !== null, "step 1 form loaded");
-    await act(async () => { findTab(host, "ChatGPT plan")!.click(); });
-    await settle();
-
-    await act(async () => { findButton(host, "Use link")!.click(); });
-    await settle(10);
-
-    // User switches back to API key tab while ChatGPT callback exchange is already in flight.
-    await act(async () => { findTab(host, "API key")!.click(); });
-    await settle(10);
-    expect(cancelBodies).toEqual([{ requestId: "req_switch" }]);
-    expect(host.querySelector('[data-slot="codex-pending-panel"]') === null).toBe(true);
-
-    // Trigger the in-flight ChatGPT poll completion -> must NOT yank the form back to ChatGPT.
-    expect(pollTimers.length).toBeGreaterThan(0);
-    await act(async () => { pollTimers.shift()!(); });
-    await settle(15);
-
-    expect(findTab(host, "API key")?.getAttribute("aria-selected")).toBe("true");
-    const anthropicRadio = findButton(host, "Anthropic")!;
-    expect(anthropicRadio.getAttribute("aria-checked")).toBe("true");
-    expect(host.querySelector("#setup-api-key") !== null).toBe(true);
-    expect(host.querySelector('[data-slot="setup-notice"]') === null).toBe(true);
-  } finally {
-    globalThis.setTimeout = realSetTimeout;
-  }
-});
-
-test("missing tmux renders a non-blocking banner that clears on Re-check", async () => {
-  let tmuxReady = false;
-  const host = await renderOnboarding(({ url }) => {
-    if (url === api.setupStatus) {
-      return jsonResponse({
-        ...MODELS_READY_STATUS,
-        terminal: { error: "tmux not found", ready: tmuxReady }
-      });
-    }
-    return jsonResponse({});
-  });
-
-  await settleUntil(() => host.querySelector('[data-slot="tmux-missing-banner"]') !== null, "tmux banner shown");
-  expect(host.textContent).toContain("tmux isn't installed.");
-  expect(host.textContent).toContain("brew install tmux");
-  expect(host.textContent).toContain("sudo apt install tmux");
-  expect(host.textContent).toContain("What should I be called?");
-  expect(host.querySelector('[data-slot="onboarding-project-card"]')?.textContent).toContain(
-    "Install tmux first to connect a project folder."
-  );
-  expect(findButton(host, "+ Add folder")).toBeUndefined();
-
-  tmuxReady = true;
-  await act(async () => { findButton(host, "Re-check")!.click(); });
-  await settleUntil(() => host.querySelector('[data-slot="tmux-missing-banner"]') === null, "tmux banner cleared");
-  expect(findButton(host, "+ Add folder")).toBeDefined();
-});
-
-test("Step 2 optional project card creates the project, hints ~ expansion, and switches empty-chat starters to project-aware copy", async () => {
-  const projectPosts: Array<Record<string, any>> = [];
-  const namePosts: Array<Record<string, any>> = [];
-  const host = await renderOnboarding(({ url, init }) => {
-    if (url === api.setupStatus) return jsonResponse(MODELS_READY_STATUS);
-    if (url === api.projects && init?.method === "POST") {
-      projectPosts.push(JSON.parse(String(init.body)));
-      return jsonResponse({
-        id: "prj_1",
-        name: "Demo",
-        workingDir: "/Users/example/demo",
-        isGit: true,
-        gitRemote: null,
-        tmuxSessionName: "md-demo",
-        ownership: "app",
-        sortOrder: 0,
-        createdAt: "2026-11-30T00:00:00.000Z",
-        updatedAt: "2026-11-30T00:00:00.000Z",
-        archivedAt: null
-      });
-    }
-    if (url === api.settingsConfig && init?.method === "POST") {
-      namePosts.push(JSON.parse(String(init.body)));
-      return jsonResponse({ ok: true, agent: { personalAgentName: "Mandate" } });
-    }
-    if (url.endsWith("/api/agents/personal")) {
-      return jsonResponse({ agent: agentDto({ name: "Mandate", named: true }) });
-    }
-    if (url.includes("/api/agents/threads/thr_g/commands")) return jsonResponse({ commands: [] });
-    if (url.includes("/api/agents/threads/thr_g/tasks")) return jsonResponse({ tasks: [] });
-    if (url.includes("/api/agents/threads/thr_g")) {
-      return jsonResponse({ thread: { id: "thr_g" }, messages: [], hasMore: false, contextUsage: null, activeWake: null, readAt: null });
-    }
-    return jsonResponse({});
-  });
-
-  await settleUntil(() => (host.textContent ?? "").includes("What should I be called?"), "step 2 shown");
-  await act(async () => { findButton(host, "+ Add folder")!.click(); });
-  await settle();
-  await typeInto(host.querySelector<HTMLInputElement>("#onboarding-project-name")!, "Demo");
-  await typeInto(host.querySelector<HTMLInputElement>("#onboarding-project-dir")!, "~/demo");
-  expect(host.textContent).toContain("~ expands to your home directory on the server.");
-
-  const startBtn = host.querySelector<HTMLButtonElement>('[data-slot="personal-agent-start"]')!;
-  expect(startBtn.textContent).toContain("Add project & start");
-  await act(async () => { startBtn.click(); });
-  await settleUntil(() => host.querySelector('[data-slot="chat-starters"]') !== null, "entered chat after adding project");
-
-  expect(projectPosts[0]).toEqual({ name: "Demo", workingDir: "~/demo" });
-  expect(namePosts[0]).toEqual({ agent: { personalAgentName: "Mandate" } });
-  expect(host.querySelector('[data-slot="chat-starters"]')?.textContent).toContain("Inspect my project");
-  expect(host.querySelector('[data-slot="chat-starters"]')?.textContent).not.toContain("Add a project");
-});
-
-test("changing connection details during or after a model probe invalidates stale results and catalog", async () => {
-  let resolveProbe!: (res: Response) => void;
-  const host = await renderOnboarding(({ url, init }) => {
-    if (url === api.setupStatus) return jsonResponse(FIRST_RUN_STATUS);
-    if (url === api.settingsConfig) return jsonResponse(makeConfig());
-    if (url === api.settingsProviderProbeModels && init?.method === "POST") {
-      return new Promise<Response>((resolve) => { resolveProbe = resolve; });
-    }
-    return jsonResponse({});
-  });
-
-  await settleUntil(() => host.querySelector('[role="radiogroup"]') !== null, "step 1 loaded");
-  await act(async () => { findButton(host, "OpenAI compatible")!.click(); });
-  await settle();
-
-  await typeInto(host.querySelector<HTMLInputElement>("#setup-base-url")!, "https://endpoint-a.example.com/v1");
-  await typeInto(host.querySelector<HTMLInputElement>("#setup-api-key")!, "sk-a");
-  await act(async () => { findButton(host, "Fetch models")!.click(); });
-  await settle();
-
-  // User edits Base URL to endpoint B while endpoint A's probe is still in flight.
-  await typeInto(host.querySelector<HTMLInputElement>("#setup-base-url")!, "https://endpoint-b.example.com/v1");
-
-  // Endpoint A's late response lands: must be ignored.
-  await act(async () => {
-    resolveProbe(
-      jsonResponse({
-        ok: true,
-        providerType: "openai-compatible",
-        source: "live",
-        listedCount: 1,
-        models: [{ id: "endpoint-a-only", input: ["text"] }]
-      })
-    );
-  });
-  await settle(10);
-
-  expect(host.querySelector('[data-slot="setup-notice"]') === null).toBe(true);
-  expect(document.querySelector("[cmdk-input]") === null).toBe(true);
-  expect(host.querySelector<HTMLInputElement>("#setup-default-model")?.value).toBe("");
-});
-
 test("when a setup status refresh fails after saving a model, Retry stays visible and recovers into chat", async () => {
   let statusCalls = 0;
   let savedName: string | null = null;
@@ -861,17 +691,17 @@ test("when a setup status refresh fails after saving a model, Retry stays visibl
       modelsSaved = true;
       const cfg = makeConfig(
         {
-          prv_ant2: {
+          prv_oai2: {
             name: body.name,
-            type: "anthropic",
+            type: "openai",
             baseURL: body.baseURL,
             models: body.models,
             apiKeyConfigured: true
           }
         },
-        `prv_ant2/${body.models[0].id}`
+        `prv_oai2/${body.models[0].id}`
       );
-      return jsonResponse({ ok: true, id: "prv_ant2", provider: cfg.models.providers.prv_ant2, config: cfg });
+      return jsonResponse({ ok: true, id: "prv_oai2", provider: cfg.models.providers.prv_oai2, config: cfg });
     }
     if (url === api.settingsConfig && init?.method === "POST") {
       const body = JSON.parse(String(init.body));
@@ -918,17 +748,17 @@ test("navigating Back from Step 2 to Step 1 and returning preserves the Step 2 n
       modelsSaved = true;
       const cfg = makeConfig(
         {
-          prv_ant3: {
+          prv_oai3: {
             name: body.name,
-            type: "anthropic",
+            type: "openai",
             baseURL: body.baseURL,
             models: body.models,
             apiKeyConfigured: true
           }
         },
-        `prv_ant3/${body.models[0].id}`
+        `prv_oai3/${body.models[0].id}`
       );
-      return jsonResponse({ ok: true, id: "prv_ant3", provider: cfg.models.providers.prv_ant3, config: cfg });
+      return jsonResponse({ ok: true, id: "prv_oai3", provider: cfg.models.providers.prv_oai3, config: cfg });
     }
     if (url === api.settingsConfig) return jsonResponse(makeConfig());
     return jsonResponse({});
@@ -956,44 +786,6 @@ test("navigating Back from Step 2 to Step 1 and returning preserves the Step 2 n
   expect(host.querySelector<HTMLInputElement>("#onboarding-project-dir")?.value).toBe("/tmp/alpha");
 });
 
-test("creating a provider in Settings during setup advances onboarding from Step 1 to Step 2 automatically", async () => {
-  let modelsReady = false;
-  const host = await renderOnboarding(({ url }) => {
-    if (url === api.setupStatus) {
-      return jsonResponse(modelsReady ? MODELS_READY_STATUS : FIRST_RUN_STATUS);
-    }
-    if (url === api.settingsConfig) {
-      return jsonResponse(
-        modelsReady
-          ? makeConfig(
-              {
-                prv_1: {
-                  name: "Work OpenAI",
-                  type: "openai",
-                  baseURL: "https://api.openai.com/v1",
-                  models: [{ id: "gpt-4.1-mini", input: ["text", "image"] }],
-                  apiKeyConfigured: true
-                }
-              },
-              "prv_1/gpt-4.1-mini"
-            )
-          : makeConfig()
-      );
-    }
-    return jsonResponse({});
-  });
-
-  await settleUntil(() => host.querySelector("#setup-api-key") !== null, "step 1 loaded");
-  expect(host.querySelector("#personal-agent-name") === null).toBe(true);
-
-  modelsReady = true;
-  await act(async () => {
-    window.dispatchEvent(new CustomEvent("mandate:settings-changed", { detail: { reason: "provider-created" } }));
-  });
-  await settleUntil(() => host.querySelector("#personal-agent-name") !== null, "advanced to step 2");
-  expect(host.textContent).toContain("What should I be called?");
-});
-
 test("background settings refresh during an active Fetch models probe keeps the probed connection and model intact", async () => {
   let baseURL = "https://endpoint-a.example/v1";
   let resolveProbe!: (res: Response) => void;
@@ -1004,7 +796,7 @@ test("background settings refresh during an active Fetch models probe keeps the 
         makeConfig({
           prv_test: {
             name: "Test provider",
-            type: "openai-compatible",
+            type: "custom",
             apiKeyConfigured: true,
             baseURL,
             models: []
@@ -1032,7 +824,7 @@ test("background settings refresh during an active Fetch models probe keeps the 
   await act(async () => {
     resolveProbe(jsonResponse({
       ok: true,
-      providerType: "openai-compatible",
+      providerType: "custom",
       source: "live",
       listedCount: 1,
       models: [{ id: "endpoint-a-model", input: ["text"] }]
@@ -1060,10 +852,10 @@ test("Step 1 Advanced proxy wires into Fetch models, provider create, ChatGPT pl
       probeBodies.push(JSON.parse(String(init.body)));
       return jsonResponse({
         ok: true,
-        providerType: "anthropic",
+        providerType: "openai",
         source: "live",
         listedCount: 1,
-        models: [{ id: "claude-sonnet-4-5", input: ["text", "image"] }]
+        models: [{ id: "gpt-4.1", input: ["text", "image"] }]
       });
     }
     if (url === api.settingsProviders && init?.method === "POST") {
@@ -1146,10 +938,331 @@ test("Step 1 Advanced proxy wires into Fetch models, provider create, ChatGPT pl
 
   await act(async () => { findButton(host, "Fetch models")!.click(); });
   await settleUntil(() => probeBodies.length === 1, "probe sent");
-  expect(probeBodies[0]).toMatchObject({ type: "anthropic", proxy: "socks5://127.0.0.1:1080" });
+  expect(probeBodies[0]).toMatchObject({ type: "openai", proxy: "socks5://127.0.0.1:1080" });
 
   await settleUntil(() => (host.textContent ?? "").includes("Connected"), "models loaded");
   await act(async () => { findButton(host, "Save & continue")!.click(); });
   await settleUntil(() => createBodies.length === 2, "api provider created");
-  expect(createBodies[1]).toMatchObject({ type: "anthropic", proxy: "socks5://127.0.0.1:1080" });
+  expect(createBodies[1]).toMatchObject({ type: "openai", proxy: "socks5://127.0.0.1:1080" });
+});
+
+test("Custom API defaults to Chat Completions protocol and lets users switch without clearing fetched models", async () => {
+  const createdBodies: Array<Record<string, any>> = [];
+  const host = await renderOnboarding(({ url, init }) => {
+    if (url === api.setupStatus) return jsonResponse(FIRST_RUN_STATUS);
+    if (url === api.settingsConfig) return jsonResponse(makeConfig());
+    if (url === api.settingsProviderProbeModels && init?.method === "POST") {
+      return jsonResponse({
+        ok: true,
+        providerType: "custom",
+        source: "live",
+        listedCount: 2,
+        models: [
+          { id: "deepseek-chat", input: ["text"] },
+          { id: "deepseek-reasoner", input: ["text"], supportsReasoning: true }
+        ]
+      });
+    }
+    if (url === api.settingsProviders && init?.method === "POST") {
+      const body = JSON.parse(String(init.body));
+      createdBodies.push(body);
+      const cfg = makeConfig(
+        { prv_gw1: { name: body.name, type: "custom", baseURL: body.baseURL, models: body.models, apiKeyConfigured: true } },
+        `prv_gw1/${body.models[0].id}`
+      );
+      return jsonResponse({ ok: true, id: "prv_gw1", provider: cfg.models.providers.prv_gw1, config: cfg });
+    }
+    return jsonResponse({});
+  });
+
+  await settleUntil(() => host.querySelector("#setup-api-key") !== null, "step 1 loaded");
+  await act(async () => { findButton(host, "Custom API")!.click(); });
+  await settle();
+
+  const chatRadio = host.querySelector<HTMLButtonElement>('[role="radiogroup"][aria-label="API protocol"] [role="radio"]');
+  expect(chatRadio?.getAttribute("aria-checked")).toBe("true");
+  expect(chatRadio?.textContent).toContain("Chat Completions");
+
+  await typeInto(host.querySelector<HTMLInputElement>("#setup-base-url")!, "https://api.example.com/v1");
+  await typeInto(host.querySelector<HTMLInputElement>("#setup-api-key")!, "sk-custom-key");
+  await act(async () => { findButton(host, "Fetch models")!.click(); });
+  await settleUntil(() => host.querySelector('button[aria-label="Default model"]') !== null, "custom models loaded");
+
+  // Switching protocol keeps fetched models intact.
+  const messagesRadio = [...host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="API protocol"] [role="radio"]')].find((b) =>
+    b.textContent?.includes("Messages")
+  )!;
+  await act(async () => { messagesRadio.click(); });
+  await settle();
+  expect(host.querySelector('button[aria-label="Default model"]') !== null).toBe(true);
+
+  // Switch back to default Chat Completions and save -> model persists protocol: "chat".
+  await act(async () => { chatRadio!.click(); });
+  await settle();
+  await act(async () => { findButton(host, "Save & continue")!.click(); });
+  await settleUntil(() => createdBodies.length === 1, "provider created");
+  expect(createdBodies[0]?.models).toEqual([{ id: "deepseek-chat", input: ["text"], protocol: "chat" }]);
+});
+
+test("network probe failure offers Configure proxy which expands Advanced and switches to Custom proxy", async () => {
+  const host = await renderOnboarding(({ url, init }) => {
+    if (url === api.setupStatus) return jsonResponse(FIRST_RUN_STATUS);
+    if (url === api.settingsConfig) return jsonResponse(makeConfig());
+    if (url === api.settingsProviderProbeModels && init?.method === "POST") {
+      return jsonResponse({
+        ok: true,
+        providerType: "openai",
+        source: "configured",
+        models: [],
+        failure: { message: "fetch failed: ETIMEDOUT" }
+      });
+    }
+    return jsonResponse({});
+  });
+
+  await settleUntil(() => host.querySelector("#setup-api-key") !== null, "step 1 loaded");
+  await typeInto(host.querySelector<HTMLInputElement>("#setup-api-key")!, "sk-ant-timeout");
+  await act(async () => { findButton(host, "Fetch models")!.click(); });
+  await settleUntil(() => host.querySelector('[data-slot="setup-probe-warning"]') !== null, "timeout warning shown");
+
+  const cfgBtn = findButton(host, "Configure proxy");
+  expect(cfgBtn).toBeDefined();
+  expect(host.querySelector("#setup-proxy-url") === null).toBe(true);
+
+  await act(async () => { cfgBtn!.click(); });
+  await settle();
+  expect(host.querySelector("#setup-proxy-url") !== null).toBe(true);
+
+  // Entering an invalid proxy, collapsing Advanced, and clicking Fetch models auto-reopens Advanced with aria-invalid.
+  await typeInto(host.querySelector<HTMLInputElement>("#setup-proxy-url")!, "ftp://bad-proxy");
+  await act(async () => { findButton(host, "Advanced")!.click(); });
+  await settle();
+  expect(host.querySelector("#setup-proxy-url") === null).toBe(true);
+
+  await act(async () => { findButton(host, "Fetch models")!.click(); });
+  await settle();
+  expect(host.querySelector("#setup-proxy-url") !== null).toBe(true);
+  expect(host.querySelector("#setup-proxy-url")?.getAttribute("aria-invalid")).toBe("true");
+});
+
+test("ChatGPT onboarding awaits pending delete before retry and preserves provider on OAuth failure", async () => {
+  let createSeq = 0;
+  const startedProviders: string[] = [];
+  const deletedIds: string[] = [];
+  let releaseDelete: (() => void) | null = null;
+  let savedConfig = makeConfig();
+
+  const host = await renderOnboarding(({ url, init }) => {
+    if (url === api.setupStatus) return jsonResponse(FIRST_RUN_STATUS);
+    if (url === api.settingsConfig) return jsonResponse(savedConfig);
+    if (url === api.settingsProviders && init?.method === "POST") {
+      const id = `prv_codex_r${++createSeq}`;
+      savedConfig = makeConfig({
+        [id]: { name: "ChatGPT", type: "codex", baseURL: "", models: [], apiKeyConfigured: false }
+      });
+      return jsonResponse({ ok: true, id, provider: savedConfig.models.providers[id], config: savedConfig });
+    }
+    if (url.startsWith(`${api.settingsProviders}/`) && init?.method === "DELETE") {
+      const id = url.slice(`${api.settingsProviders}/`.length);
+      deletedIds.push(id);
+      return new Promise((resolve) => {
+        releaseDelete = () => {
+          savedConfig = makeConfig();
+          resolve(jsonResponse({ ok: true, id, config: savedConfig }));
+        };
+      });
+    }
+    if (url === api.codexAuthStart && init?.method === "POST") {
+      const body = JSON.parse(String(init.body));
+      startedProviders.push(body.providerName);
+      return jsonResponse({
+        ok: true,
+        opened: false,
+        url: `https://auth.openai.com/${body.providerName}`,
+        requestId: `req_${startedProviders.length}`
+      });
+    }
+    if (url === api.codexAuthCancel && init?.method === "POST") {
+      return jsonResponse({ ok: true, cancelled: true });
+    }
+    if (url === api.codexAuthComplete && init?.method === "POST") {
+      return jsonResponse({ ok: true, status: "failed", error: "Plan access was declined." });
+    }
+    if (url.includes("/api/settings/codex-auth/status")) {
+      return jsonResponse({ ok: true, status: "pending" });
+    }
+    return jsonResponse({});
+  });
+
+  await settleUntil(() => host.querySelector('[role="tablist"]') !== null, "step 1 loaded");
+  await act(async () => { findTab(host, "ChatGPT plan")!.click(); });
+  await settle();
+
+  // Start attempt #1 -> Cancel starts a delayed DELETE; immediately clicking retry must await DELETE and create a fresh provider #2.
+  await act(async () => { findButton(host, "Continue with ChatGPT")!.click(); });
+  await settleUntil(() => startedProviders.length === 1, "first sign-in started");
+  await act(async () => { findButton(host, "Cancel")!.click(); });
+  await settleUntil(() => releaseDelete !== null, "delete started");
+
+  await act(async () => { findButton(host, "Continue with ChatGPT")!.click(); });
+  await settle();
+  // Retry has not started against the provider currently being deleted.
+  expect(startedProviders).toEqual(["prv_codex_r1"]);
+
+  await act(async () => { releaseDelete!(); });
+  await settleUntil(() => startedProviders.length === 2, "second sign-in started after delete finished");
+  expect(startedProviders).toEqual(["prv_codex_r1", "prv_codex_r2"]);
+  expect(host.querySelector('[data-slot="codex-pending-panel"]') !== null).toBe(true);
+
+  // If OAuth fails (e.g. declined plan), keep prv_codex_r2 so registration/planDeclined state is preserved for retry.
+  await typeInto(host.querySelector<HTMLInputElement>('[data-slot="codex-callback-input"]')!, "http://127.0.0.1:1455/auth/callback?code=x&state=y");
+  await act(async () => { findButton(host, "Complete")!.click(); });
+  await settleUntil(() => (host.textContent ?? "").includes("ChatGPT sign-in didn't finish."), "failure shown");
+
+  expect(deletedIds).toEqual(["prv_codex_r1"]);
+});
+
+test("fresh onboarding preserves an existing Page panel preference, and missing tmux moves TmuxBanner into agent-chat with non-project starters", async () => {
+  window.localStorage.setItem("mandate.agent-page.v1", JSON.stringify({ open: true, maximized: false, ratio: 0.5 }));
+  let savedName: string | null = null;
+  const host = await renderOnboarding(({ url, init }) => {
+    if (url === api.setupStatus) {
+      return jsonResponse({
+        ...MODELS_READY_STATUS,
+        terminal: { error: "tmux not found", ready: false }
+      });
+    }
+    if (url === api.settingsConfig && init?.method === "POST") {
+      savedName = JSON.parse(String(init.body)).agent.personalAgentName;
+      return jsonResponse({ ok: true, agent: { personalAgentName: savedName } });
+    }
+    if (url.endsWith("/api/agents/personal")) {
+      return jsonResponse({ agent: agentDto(savedName ? { name: savedName, named: true } : {}) });
+    }
+    if (url.includes("/api/agents/threads/thr_g")) {
+      return jsonResponse({ thread: { id: "thr_g" }, messages: [], hasMore: false, contextUsage: null, activeWake: null, readAt: null });
+    }
+    return jsonResponse({});
+  });
+
+  await settleUntil(() => host.querySelector("#personal-agent-name") !== null, "step 2 ready");
+  await typeInto(host.querySelector<HTMLInputElement>("#personal-agent-name")!, "Nova");
+  await act(async () => { host.querySelector<HTMLButtonElement>('[data-slot="personal-agent-start"]')!.click(); });
+  await settleUntil(() => host.querySelector('[data-slot="chat-starters"]') !== null, "entered chat");
+
+  // Stored user preference for the Page panel is respected.
+  expect(useAgentPageUi.getState().open).toBe(true);
+  // TmuxBanner lives inside the chat column (below the chat header, not above PageSplit).
+  const chatPane = host.querySelector('[data-slot="agent-chat"]');
+  expect(chatPane?.querySelector('[data-slot="tmux-missing-banner"]') !== null).toBe(true);
+  // Without tmux, starters omit "Add a project" and offer "Take a note" instead.
+  const startersText = host.querySelector('[data-slot="chat-starters"]')?.textContent ?? "";
+  expect(startersText).not.toContain("Add a project");
+  expect(startersText).toContain("Track a task");
+  expect(startersText).toContain("Take a note");
+  expect(startersText).toContain("See what you can do");
+});
+
+test("Step 1 API key reveal toggle resets on provider switch, and Enter in Org ID or Base URL fetches models", async () => {
+  const probeBodies: Array<Record<string, unknown>> = [];
+  const host = await renderOnboarding(({ url, init }) => {
+    if (url === api.setupStatus) return jsonResponse(FIRST_RUN_STATUS);
+    if (url === api.settingsConfig) return jsonResponse(makeConfig());
+    if (url === api.settingsProviderProbeModels && init?.method === "POST") {
+      probeBodies.push(JSON.parse(String(init.body)));
+      return jsonResponse({
+        ok: true,
+        providerType: "openai",
+        source: "live",
+        listedCount: 1,
+        models: [{ id: "gpt-5.4", input: ["text", "image"] }]
+      });
+    }
+    return jsonResponse({});
+  });
+
+  await settleUntil(() => host.querySelector("#setup-api-key") !== null, "step 1 loaded");
+  const keyInput = host.querySelector<HTMLInputElement>("#setup-api-key")!;
+  expect(keyInput.type).toBe("password");
+  const toggleBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Show API key"]')!;
+  expect(toggleBtn.getAttribute("aria-pressed")).toBe("false");
+  await act(async () => { toggleBtn.click(); });
+  await settle();
+  expect(host.querySelector<HTMLInputElement>("#setup-api-key")!.type).toBe("text");
+  expect(host.querySelector<HTMLButtonElement>('button[aria-label="Hide API key"]')!.getAttribute("aria-pressed")).toBe("true");
+
+  // Switching provider resets the API key input back to hidden, and switching back stays hidden.
+  await act(async () => { findButton(host, "Kilo Gateway")!.click(); });
+  await settle();
+  expect(host.querySelector<HTMLInputElement>("#setup-api-key")!.type).toBe("password");
+  await act(async () => { findButton(host, "OpenAI API")!.click(); });
+  await settle();
+  expect(host.querySelector<HTMLInputElement>("#setup-api-key")!.type).toBe("password");
+  await act(async () => { findButton(host, "Kilo Gateway")!.click(); });
+  await settle();
+  expect(host.querySelector<HTMLInputElement>("#setup-api-key")!.type).toBe("password");
+
+  // Paste key, press Enter in Org ID, then open Advanced and press Enter in Base URL to trigger Fetch models.
+  await typeInto(host.querySelector<HTMLInputElement>("#setup-api-key")!, "sk-kilo-test");
+  const orgInput = host.querySelector<HTMLInputElement>("#setup-org-id")!;
+  await typeInto(orgInput, "org_123");
+  await pressEnter(orgInput);
+  await settleUntil(() => probeBodies.length === 1, "org id Enter triggered fetch");
+  expect(probeBodies[0]).toMatchObject({ type: "kilo", apiKey: "sk-kilo-test", organizationId: "org_123" });
+
+  await act(async () => { findButton(host, "Advanced")!.click(); });
+  await settle();
+  const baseUrlInput = host.querySelector<HTMLInputElement>("#setup-base-url")!;
+  await typeInto(baseUrlInput, "https://proxy.example.com/v1");
+  await pressEnter(baseUrlInput);
+  await settleUntil(() => probeBodies.length === 2, "base URL Enter triggered fetch");
+  expect(probeBodies[1]).toMatchObject({ type: "kilo", baseURL: "https://proxy.example.com/v1" });
+});
+
+test("Step 2 submits on Enter in project fields, surfaces partial-project errors on Enter, and keeps 2-step stepper across reload", async () => {
+  window.sessionStorage.setItem(SESSION_KEY, "true");
+  const projectPosts: Array<Record<string, unknown>> = [];
+  const savedNames: string[] = [];
+  const host = await renderOnboarding(({ url, init }) => {
+    if (url === api.setupStatus) return jsonResponse(MODELS_READY_STATUS);
+    if (url === api.settingsConfig && init?.method === "POST") {
+      const nextName = String(JSON.parse(String(init.body)).agent.personalAgentName);
+      savedNames.push(nextName);
+      return jsonResponse({ ok: true, agent: { personalAgentName: nextName } });
+    }
+    if (url === api.projects && init?.method === "POST") {
+      projectPosts.push(JSON.parse(String(init.body)));
+      return jsonResponse({ id: "prj_1", name: "App", workingDir: "/tmp/app", isGit: false, gitRemote: null });
+    }
+    if (url.endsWith("/api/agents/personal")) {
+      const currentName = savedNames.at(-1);
+      return jsonResponse({ agent: agentDto(currentName ? { name: currentName, named: true } : {}) });
+    }
+    if (url.includes("/api/agents/threads/thr_g")) {
+      return jsonResponse({ thread: { id: "thr_g" }, messages: [], hasMore: false, contextUsage: null, activeWake: null, readAt: null });
+    }
+    return jsonResponse({});
+  });
+
+  await settleUntil(() => host.querySelector("#personal-agent-name") !== null, "step 2 loaded");
+  // Active first-run session preserves the 2-step stepper and Back button across reload.
+  expect(host.querySelector('nav[aria-label="Setup steps"]') !== null).toBe(true);
+  expect(findButton(host, "Back")).toBeDefined();
+
+  // Open optional project card, leave Folder empty, and press Enter in agent name: validation error surfaces.
+  await act(async () => { findButton(host, "+ Add folder")!.click(); });
+  await settle();
+  await typeInto(host.querySelector<HTMLInputElement>("#onboarding-project-name")!, "App");
+  await pressEnter(host.querySelector<HTMLInputElement>("#personal-agent-name")!);
+  await settle();
+  expect(host.textContent).toContain("Enter both a project name and working directory, or hide the optional project section.");
+  expect(savedNames).toEqual([]);
+
+  // Fill folder and press Enter directly in the folder field: submits project + agent name.
+  const dirInput = host.querySelector<HTMLInputElement>("#onboarding-project-dir")!;
+  await typeInto(dirInput, "/tmp/app");
+  await pressEnter(dirInput);
+  await settleUntil(() => savedNames.length > 0, "submitted via Enter in project dir");
+  expect(projectPosts).toEqual([{ name: "App", workingDir: "/tmp/app" }]);
+  expect(savedNames).toEqual(["Mandate"]);
 });

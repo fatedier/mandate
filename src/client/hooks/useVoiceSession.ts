@@ -71,6 +71,7 @@ export function useVoiceSession() {
   const setConnectionState = useVoiceStore((s) => s.setConnectionState);
   const setCallMeta = useVoiceStore((s) => s.setCallMeta);
   const setAssistantState = useVoiceStore((s) => s.setAssistantState);
+  const setLiveActivity = useVoiceStore((s) => s.setLiveActivity);
   const appendCallEntry = useVoiceStore((s) => s.appendCallEntry);
   const mergeCallEntries = useVoiceStore((s) => s.mergeCallEntries);
   const setError = useVoiceStore((s) => s.setError);
@@ -224,8 +225,9 @@ export function useVoiceSession() {
           refs.current.reconnectStep = 0;
           refs.current.serverOutputActive = false;
           setError(null);
-          setCallMeta({ callId: msg.callId, model: msg.model });
+          setCallMeta({ callId: msg.callId, model: msg.model, startedAtMs: msg.startedAtMs });
           setAssistantState(msg.assistantState ?? "idle");
+          setLiveActivity(msg.liveActivity ?? null);
           setConnectionState("listening");
           startMicCapture();
           if (ws.readyState === WebSocket.OPEN) {
@@ -270,6 +272,9 @@ export function useVoiceSession() {
           break;
         case VOICE_SERVER_MESSAGES.assistantState:
           setAssistantState(msg.state);
+          break;
+        case VOICE_SERVER_MESSAGES.liveActivity:
+          setLiveActivity(msg.activity);
           break;
         case VOICE_SERVER_MESSAGES.callEntry:
           appendCallEntry(msg.entry);
@@ -388,6 +393,7 @@ export function useVoiceSession() {
     setConnectionState,
     setCallMeta,
     setAssistantState,
+    setLiveActivity,
     appendCallEntry,
     mergeCallEntries,
     setError,

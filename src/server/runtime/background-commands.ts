@@ -112,6 +112,7 @@ interface Running {
   lastLine: string;
   lastLiveAt: number;
   liveTimer: ReturnType<typeof setTimeout> | null;
+  timeoutTimer: ReturnType<typeof setTimeout> | null;
   stopBy: BackgroundTaskStoppedBy | null;
   startedAt: number;
 }
@@ -139,6 +140,16 @@ interface Pending {
 
 export function createBackgroundCommandService(deps: BackgroundCommandDeps): BackgroundCommandService {
   const limits: CommandLimits = { ...COMMAND_LIMITS, ...deps.limits };
+  const mailTailLimits = (status: End["status"]) => ({
+    tailMaxLines: Math.min(
+      limits.tailMaxLines,
+      status === "finished" ? limits.mailSuccessTailMaxLines : limits.mailFailureTailMaxLines
+    ),
+    tailMaxBytes: Math.min(
+      limits.tailMaxBytes,
+      status === "finished" ? limits.mailSuccessTailMaxBytes : limits.mailFailureTailMaxBytes
+    )
+  });
   const running = new Map<string, Running>();
   const pending = new Set<Pending>();
   const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -188,6 +199,7 @@ export function createBackgroundCommandService(deps: BackgroundCommandDeps): Bac
     // After the server's end, at once: nothing is left to send the SIGKILL.
     if (disposed) {
       if (child.pid) killGroup(child.pid);
+      else child.kill();
       return;
     }
     child.kill();
@@ -279,7 +291,8 @@ export function createBackgroundCommandService(deps: BackgroundCommandDeps): Bac
     input: { parentThreadId: string; command: string; title: string; owner: ResourceOwner; startedAt?: string },
     slot: Pending,
     child: ShellProcess,
-    soFar: Buffer | null
+    soFar: Buffer | null,
+    maxRunMs?: number
   ): Promise<BackgroundTaskDto> => {
     let r: Running | null = null;
     try {
@@ -290,7 +303,7 @@ export function createBackgroundCommandService(deps: BackgroundCommandDeps): Bac
       r = {
         id, parentThreadId: input.parentThreadId, outputPath: path.join(dir, `${id}.log`), recorded: false, exit: null,
         process: child, fd: null, bytes: 0, newlines: 0, unfinished: false, partial: Buffer.alloc(0),
-        lastFinished: "", lastLine: "", lastLiveAt: 0, liveTimer: null, stopBy: null, startedAt: startedAt.getTime()
+        lastFinished: "", lastLine: "", lastLiveAt: 0, liveTimer: null, timeoutTimer: null, stopBy: null, startedAt: startedAt.getTime()
       };
       takeOver(r, child, soFar);
       for (let attempt = 1; ; attempt++) {
@@ -318,8 +331,22 @@ export function createBackgroundCommandService(deps: BackgroundCommandDeps): Bac
         pending.delete(slot);
         changed(task);
         // It ended, or printed, while its row was written.
-        if (r.exit) ended(r, r.exit);
-        else if (r.bytes > 0) live(r);
+        if (r.exit) {
+          ended(r, r.exit);
+        } else {
+          if (r.bytes > 0) live(r);
+          if (!r.stopBy && maxRunMs !== undefined && maxRunMs > 0) {
+            const entry = r;
+            const remainingMs = Math.max(0, entry.startedAt + maxRunMs - now().getTime());
+            entry.timeoutTimer = setTimeout(() => {
+              entry.timeoutTimer = null;
+              if (running.get(entry.id) !== entry || disposed || entry.stopBy) return;
+              entry.stopBy = "timeout";
+              kill(entry.process);
+            }, remainingMs);
+            entry.timeoutTimer.unref?.();
+          }
+        }
         return task;
       }
     } catch (err) {
@@ -403,11 +430,19 @@ export function createBackgroundCommandService(deps: BackgroundCommandDeps): Bac
     if (running.get(r.id) !== r) return;
     running.delete(r.id);
     if (r.liveTimer) clearTimeout(r.liveTimer);
+    if (r.timeoutTimer) {
+      clearTimeout(r.timeoutTimer);
+      r.timeoutTimer = null;
+    }
     closeFd(r);
     if (disposed) return;
     const by = r.stopBy;
     const status = by ? "stopped" : exit.code === 0 ? "finished" : "failed";
-    const outcome: CommandOutcome = by === "output" ? "output" : by ? "user" : exit.code !== null ? "exited" : "signal";
+    const outcome: CommandOutcome =
+      by === "output" ? "output" :
+      by === "timeout" ? "timeout" :
+      by ? "user" :
+      exit.code !== null ? "exited" : "signal";
     const totalLines = r.newlines + (r.unfinished ? 1 : 0);
     record({
       taskId: r.id,
@@ -419,9 +454,9 @@ export function createBackgroundCommandService(deps: BackgroundCommandDeps): Bac
       outcome,
       signal: exit.signal,
       // Its own agent stopped it and knows; an archive leaves nobody to tell.
-      tell: !by || by === "user" || by === "output",
+      tell: !by || by === "user" || by === "output" || by === "timeout",
       // An output that cannot be read keeps what is known of it.
-      tail: readOutputTail(r.outputPath, limits, totalLines) ?? { text: "", shownLines: 0, totalLines, bytes: r.bytes },
+      tail: readOutputTail(r.outputPath, mailTailLimits(status), totalLines) ?? { text: "", shownLines: 0, totalLines, bytes: r.bytes },
       durationMs: Math.max(0, now().getTime() - r.startedAt)
     });
   };
@@ -433,6 +468,10 @@ export function createBackgroundCommandService(deps: BackgroundCommandDeps): Bac
     // archive silences whatever came before: nobody is left to tell.
     if (by === "archive") r.stopBy = "archive";
     else r.stopBy ??= by;
+    if (r.timeoutTimer) {
+      clearTimeout(r.timeoutTimer);
+      r.timeoutTimer = null;
+    }
     kill(r.process);
     return deps.tasks.get(taskId);
   };
@@ -459,7 +498,7 @@ export function createBackgroundCommandService(deps: BackgroundCommandDeps): Bac
         throw err;
       }
       try {
-        return await begin(input, slot, input.process, input.soFar);
+        return await begin(input, slot, input.process, input.soFar, limits.adoptedMaxMs);
       } finally {
         pending.delete(slot);
       }
@@ -517,7 +556,7 @@ export function createBackgroundCommandService(deps: BackgroundCommandDeps): Bac
           const pid = deps.tasks.pidOf(task.id);
           // Never pid 1 or below: such a group id reaches every process of the user.
           if (pid !== null && pid > 1 && startedAt > booted) killGroup(pid);
-          const tail = readOutputTail(task.outputPath, limits, null) ?? EMPTY_TAIL;
+          const tail = readOutputTail(task.outputPath, mailTailLimits("interrupted"), null) ?? EMPTY_TAIL;
           record({
             taskId: task.id, parentThreadId: task.parentThreadId, status: "interrupted", stoppedBy: null, exitCode: null, error: null, outcome: "interrupted", signal: null,
             tell: true, tail, durationMs: Math.max(0, now().getTime() - startedAt)
@@ -538,10 +577,16 @@ export function createBackgroundCommandService(deps: BackgroundCommandDeps): Bac
       for (const slot of pending) {
         slot.cancelled = true;
         if (slot.child?.pid) killGroup(slot.child.pid);
+        else slot.child?.kill();
       }
       for (const r of running.values()) {
         if (r.liveTimer) clearTimeout(r.liveTimer);
+        if (r.timeoutTimer) {
+          clearTimeout(r.timeoutTimer);
+          r.timeoutTimer = null;
+        }
         if (r.process.pid) killGroup(r.process.pid);
+        else r.process.kill();
       }
       for (const [pid, since] of dying) if (at - since < DYING_MS) killGroup(pid);
       dying.clear();

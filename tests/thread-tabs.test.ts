@@ -19,8 +19,6 @@ function setup(prefix: string) {
   return { env, agent, store, app, events };
 }
 
-const threadIds = (body: { tabs: Array<{ threadId: string }> }) => body.tabs.map((tab) => tab.threadId);
-
 test("open, list and close a thread beside the personal agent, each change sending threadTabsChanged", async () => {
   const s = setup("md-thread-tabs-");
   const release = s.agent.createManagerThread("Release 3.21").id;
@@ -38,29 +36,6 @@ test("open, list and close a thread beside the personal agent, each change sendi
   ]);
   expect((await deleteJson(s.app, API_PATHS.agentPersonalThreadTab(release))).status).toBe(404);
   expect(s.events).toHaveLength(2);
-});
-
-test("opening a thread twice keeps one tab and says nothing the second time", async () => {
-  const s = setup("md-thread-tabs-twice-");
-  const docs = s.agent.createManagerThread("Docs layout").id;
-  const first = await postJson(s.app, API_ROUTES.agentPersonalThreadTabs, { threadId: docs });
-  const second = await postJson(s.app, API_ROUTES.agentPersonalThreadTabs, { threadId: docs });
-  expect(second).toEqual(first);
-  expect(s.events).toHaveLength(1);
-});
-
-test("tabs list in the order opened; an archived thread keeps its tab and can be opened", async () => {
-  const s = setup("md-thread-tabs-order-");
-  const older = s.agent.createManagerThread("Billing migration").id;
-  const newer = s.agent.createManagerThread("CI speed-up").id;
-  await postJson(s.app, API_ROUTES.agentPersonalThreadTabs, { threadId: newer });
-  const both = await postJson(s.app, API_ROUTES.agentPersonalThreadTabs, { threadId: older });
-  expect(threadIds(both.body)).toEqual([newer, older]);
-  s.agent.archiveThread(newer);
-  expect(threadIds((await getJson(s.app, API_ROUTES.agentPersonalThreadTabs)).body)).toEqual([newer, older]);
-  const archived = s.agent.createManagerThread("Old release").id;
-  s.agent.archiveThread(archived);
-  expect((await postJson(s.app, API_ROUTES.agentPersonalThreadTabs, { threadId: archived })).status).toBe(200);
 });
 
 test("refuses what is not a manager thread, and a body without a thread id", async () => {

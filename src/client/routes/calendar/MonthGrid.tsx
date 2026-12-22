@@ -51,7 +51,7 @@ export function MonthGrid({ days, month, times, entries, now, phone, picked, onP
   const pickedTimes = ofDay(picked);
 
   return (
-    <div data-slot="calendar-month" className={cn("flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain", phone ? "px-2 pb-4" : "px-3.5 pb-3")}>
+    <div data-slot="calendar-month" className={cn("flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain", phone ? "px-2 pt-2.5 pb-4" : "px-4 pt-2.5 pb-3")}>
       <div
         ref={gridRef}
         className={cn("grid grid-cols-7 border-l border-t border-border-soft", !phone && "flex-1")}
@@ -78,7 +78,7 @@ export function MonthGrid({ days, month, times, entries, now, phone, picked, onP
                 onClick={() => onPick(day)}
                 className={cn("flex min-h-[52px] min-w-0 flex-col items-center gap-1 border-b border-r border-border-soft pt-1", sameDay(day, picked) && "bg-sel", out && "text-faint")}
               >
-                <span className={cn("inline-flex min-w-5 items-center justify-center rounded-full px-1 text-[11.5px] leading-5 tabular-nums", today && "bg-status-review font-semibold text-background", out && !today && "opacity-50")}>{cellText}</span>
+                <span className={cn("inline-flex min-w-5 items-center justify-center rounded-full px-1 text-2xs leading-5 tabular-nums", today && "bg-status-review font-semibold text-background", out && !today && "opacity-50")}>{cellText}</span>
                 <span data-slot="calendar-dots" className="flex gap-[3px]">
                   {mine.slice(0, 4).map((t) => {
                     const tone = entryTone(t);
@@ -111,7 +111,7 @@ export function MonthGrid({ days, month, times, entries, now, phone, picked, onP
               }}
               className={cn(
                 "flex min-w-0 cursor-pointer flex-col gap-0.5 border-b border-r border-border-soft p-[3px] hover:bg-sel/50",
-                out ? "bg-panel/40" : weekend && "bg-panel/60"
+                out ? "bg-sidebar/40" : weekend && "bg-sidebar/60"
               )}
             >
               <button
@@ -119,7 +119,7 @@ export function MonthGrid({ days, month, times, entries, now, phone, picked, onP
                 aria-label={label}
                 onClick={(event) => { event.stopPropagation(); onOpenDay(day); }}
                 className={cn(
-                  "ml-0.5 inline-flex h-5 min-w-5 self-start items-center justify-center rounded-full px-1 text-[11.5px] tabular-nums text-muted-foreground",
+                  "ml-0.5 inline-flex h-5 min-w-5 self-start items-center justify-center rounded-full px-1 text-2xs tabular-nums text-muted-foreground",
                   today && "bg-status-review font-semibold text-background",
                   out && !today && "opacity-50"
                 )}
@@ -146,7 +146,7 @@ export function MonthGrid({ days, month, times, entries, now, phone, picked, onP
                     title={`${clock} ${time.title}`}
                     onClick={(event) => onOpen(time, event.currentTarget)}
                     className={cn(
-                      "flex w-full min-w-0 items-center gap-1 rounded-[4px] px-1 text-left text-[10.5px] leading-normal transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                      "flex w-full min-w-0 items-center gap-1 rounded-[4px] px-1 text-left text-2xs leading-normal transition-colors focus-visible:outline-2 focus-visible:outline-ring",
                       paused
                         ? "bg-[repeating-linear-gradient(135deg,var(--sel)_0_6px,transparent_6px_12px)] text-muted-foreground shadow-[inset_0_0_0_1px_var(--border)]"
                         : repeating
@@ -166,7 +166,7 @@ export function MonthGrid({ days, month, times, entries, now, phone, picked, onP
                   type="button"
                   data-slot="calendar-more"
                   onClick={(event) => { event.stopPropagation(); onOpenMore(day, mine, event.currentTarget); }}
-                  className="pl-1 text-left text-[10.5px] font-medium text-faint hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                  className="pl-1 text-left text-2xs font-medium text-faint hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
                 >
                   +{mine.length - shown.length} more
                 </button>
@@ -178,7 +178,7 @@ export function MonthGrid({ days, month, times, entries, now, phone, picked, onP
       {phone ? (
         <section data-slot="calendar-picked-day" className="mt-3 px-1">
           <h3 className={cn("m-0 mb-1 text-xs font-semibold", sameDay(picked, now) ? "text-status-review" : "text-muted-foreground")}>{dayName(picked, now)}</h3>
-          {pickedTimes.length === 0 ? <p className="text-[13px] text-muted-foreground">Nothing in these days.</p> : null}
+          {pickedTimes.length === 0 ? <p className="text-[13px] text-muted-foreground">Nothing scheduled for this day.</p> : null}
           {pickedTimes.map((time) => <CalendarRow key={timeKey(time)} time={time} entry={entries.get(time.entryId)} phone now={now} onOpen={onOpen} />)}
         </section>
       ) : null}

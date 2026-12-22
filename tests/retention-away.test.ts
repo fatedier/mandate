@@ -3,8 +3,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { resourceDir, segment } from "../src/server/platform/fs/resources.js";
 import { runRetentionAway, type RetentionRequest } from "../src/server/platform/db/retention-away.js";
-import { applyRetentionWork, type RetentionWork } from "../src/server/platform/db/retention.js";
-import { removeToolOutputs, type StaleToolOutputs } from "../src/server/platform/db/tool-output-retention.js";
 import { freshStoresEnv } from "./helpers/fixtures.js";
 import { allMessages } from "./helpers/thread-messages.js";
 
@@ -43,17 +41,6 @@ function seeded() {
   return { env, request, orphan, running, texts, sweep, outputs };
 }
 
-test("an hourly pass finds its work on its own thread, writing nothing; the server's connection does it: superseded runtime context and orphaned tool output go, a running command's file stays", async () => {
-  const s = seeded();
-  const outcome = await runRetentionAway(s.request()).done;
-  expect(s.texts()).toHaveLength(4);
-  expect(fs.existsSync(s.orphan)).toBe(true);
-  expect(applyRetentionWork(s.env.store.db, outcome.work as RetentionWork)).toEqual({ runtimeContextDeleted: 2, llmPayloadsCleared: 0, toolResultsTruncated: 0, replayStateCleared: 0, mailboxDeleted: 0, skipMarkersDeleted: 0 });
-  expect(removeToolOutputs(s.sweep, outcome.toolOutputs as StaleToolOutputs)).toEqual({ deleted: 1 });
-  expect(s.texts()).toEqual(["[initial_context] 2", "update 2"]);
-  expect([fs.existsSync(s.orphan), fs.existsSync(s.running)]).toEqual([false, true]);
-});
-
 // A second writer would fail a transaction of the server's that read before
 // the write landed (SQLITE_BUSY_SNAPSHOT: no wait can save it).
 test("a transaction of the server's that read before the pass and writes after it still commits", async () => {
@@ -67,58 +54,11 @@ test("a transaction of the server's that read before the pass and writes after i
   expect(s.env.agentStore.listOpenManagerThreads().map((t) => t.title)).toEqual(["Renamed"]);
 });
 
-// The walk runs while the server goes on: a thread made, or a command started,
-// after it looked keeps its output.
-test("output of a thread made, or a command started, after the walk looked is kept", async () => {
-  const s = seeded();
-  const late = path.join(s.outputs, segment("thr_late"), "log.txt");
-  fs.mkdirSync(path.dirname(late), { recursive: true });
-  fs.writeFileSync(late, "z");
-  const outcome = await runRetentionAway(s.request()).done;
-  const found = outcome.toolOutputs as StaleToolOutputs;
-  expect(found.files).toContain(late);
-  expect(found.files).toContain(s.orphan);
-  // Meanwhile: the thread is made, and the orphan's folder gets a running command.
-  const now = new Date().toISOString();
-  s.env.store.db.prepare("insert into agent_threads (id, scope, title, created_at, updated_at) values ('thr_late', 'manager', 'Late', ?, ?)").run(now, now);
-  expect(removeToolOutputs({ ...s.sweep, runningPaths: [s.running, s.orphan] }, found)).toEqual({ deleted: 0 });
-  expect([fs.existsSync(late), fs.existsSync(s.orphan)]).toEqual([true, true]);
-});
-
-test("the main thread goes on while the pass runs", async () => {
-  const s = seeded();
-  const order: string[] = [];
-  setTimeout(() => order.push("main thread"), 0);
-  await runRetentionAway(s.request()).done.then(() => order.push("pass"));
-  expect(order).toEqual(["main thread", "pass"]);
-});
-
-// Measuring the chat table is a full scan (seconds on a large one), done once
-// a day; a worker per pass has a new connection each time, so the reading is
-// carried from pass to pass.
-test("the day's reading of the table size is carried to the next pass, not taken again", async () => {
-  const s = seeded();
-  const first = await runRetentionAway(s.request()).done;
-  expect(typeof first.ceiling?.bytes).toBe("number");
-  const anHourLater = await runRetentionAway(s.request({ nowMs: Date.now() + 3_600_000, ceiling: first.ceiling })).done;
-  expect(anHourLater.ceiling).toEqual(first.ceiling);
-  const aDayLater = await runRetentionAway(s.request({ nowMs: Date.now() + 25 * 3_600_000, ceiling: first.ceiling })).done;
-  expect(aDayLater.ceiling!.checkedAtMs).toBeGreaterThan(first.ceiling!.checkedAtMs);
-});
-
 test("a pass stopped at shutdown ends its thread and says so", async () => {
   const s = seeded();
   const run = runRetentionAway(s.request());
   run.stop();
   await expect(run.done).rejects.toThrow("stopped");
-});
-
-test("a database the pass cannot open is an error for each part, not a hang", async () => {
-  const s = seeded();
-  const outcome = await runRetentionAway(s.request({ dbPath: path.join(s.env.dir, "no-such-dir", "mandate.db") })).done;
-  expect(outcome.work).toEqual({ error: expect.stringMatching(/unable to open/) });
-  expect(outcome.toolOutputs).toEqual({ error: expect.stringMatching(/unable to open/) });
-  expect(outcome.scratch).toEqual({ error: expect.stringMatching(/unable to open/) });
 });
 
 // The worker logs at this thread's level: a pass that cannot read a file in

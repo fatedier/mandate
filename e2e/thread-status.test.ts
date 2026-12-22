@@ -73,9 +73,7 @@ beforeAll(async () => {
       seedStubProvider(dataDir, stub.port, (config) => {
         config.agent = {
           ...config.agent,
-          decisionsEnabled: true,
-          decisionsModel: { model: "openai/gpt-5.5", reasoningEffort: "provider-default" },
-          managerStopCheckEnabled: true,
+          judgementLlmModel: { model: "openai/gpt-5.5", reasoningEffort: "provider-default" },
           // Named, so its page is its chat rather than the first-run intro.
           personalAgentName: "Atlas"
         };
@@ -203,7 +201,7 @@ test("the user's own round in a thread the personal agent sent a request: a deci
 
 test("with the manager stop check off, the same stop asks it nothing and the thread does not turn blue", async () => {
   const saved = await fetch(`${server.baseUrl}/api/settings/config`, {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agent: { managerStopCheckEnabled: false } })
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agent: { decisionModel: null, judgementLlmModel: null, judgementLlmModelFallbacks: null } })
   });
   expect(saved.status).toBe(200);
   const before = calls.managerStopChecks;

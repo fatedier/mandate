@@ -1,6 +1,7 @@
 import { X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ImageViewer } from "@/components/ImageViewer";
+import { useScrollEdges } from "@/hooks/useScrollEdges";
 import { cn } from "@/lib/utils";
 import type { PendingMessage } from "@/store/agent-chat";
 import type { AgentMessageAttachment } from "@shared/agent-message-types";
@@ -14,12 +15,20 @@ export function QueuedMessageLine({
   message: PendingMessage;
   onDelete?: (localId: string) => void;
 }) {
-  const attachmentCount = message.attachments?.length ?? 0;
+  const attachmentCount = message.attachments?.length ?? message.attachmentCount ?? 0;
   // An answer says what it answers after its words: they stay in sight.
   const answerTo = message.answers?.[0]?.question;
   return (
-    <div className="flex min-w-0 items-center gap-1 rounded-md bg-background/70 px-2 py-1 text-xs text-foreground/90 pointer-coarse:min-h-11 pointer-coarse:py-0 pointer-coarse:pr-0">
+    <div className="flex min-w-0 items-center gap-1 rounded-md bg-background/70 px-2 py-1 text-xs text-foreground/90 pointer-coarse:min-h-9 pointer-coarse:py-0.5 pointer-coarse:pr-1">
       <div data-slot="queued-message" title={answerTo} className="min-w-0 flex-1 truncate">
+        {message.sideChat && (
+          <span
+            data-slot="queued-side-chat-badge"
+            className="mr-1.5 inline-flex items-center rounded bg-muted px-1 py-0.5 text-2xs font-medium text-muted-foreground"
+          >
+            Side chat
+          </span>
+        )}
         {/* No words: what it quotes, else its image. */}
         {message.content || message.pageQuotes?.[0]?.text || "(image)"}
         {answerTo && <span data-slot="queued-answer-to" className="text-muted-foreground">{` · answer to “${answerTo}”`}</span>}
@@ -34,7 +43,7 @@ export function QueuedMessageLine({
           type="button"
           aria-label="Remove queued message"
           title="Remove queued message"
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 pointer-coarse:size-11"
+          className="hit relative flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           onClick={() => onDelete(message.localId)}
         >
           <X className="h-3.5 w-3.5" />
@@ -50,7 +59,7 @@ export function QuoteChips({ quotes, onRemove }: { quotes: readonly PageQuote[];
   return (
     <div data-slot="composer-quotes" className="flex flex-col gap-1 px-1">
       {quotes.map((quote) => (
-        <div key={`${quote.path}\n${quote.text}`} data-slot="composer-quote" className="flex items-start gap-2 rounded-r-md border-l-2 border-chrome/50 bg-panel py-1 pl-2.5 pr-1 text-xs leading-[1.5]">
+        <div key={`${quote.path}\n${quote.text}`} data-slot="composer-quote" className="flex items-start gap-2 rounded-r-md border border-border-soft border-l-2 border-l-chrome/50 bg-composer-bg py-1 pl-2.5 pr-1 text-xs leading-[1.5]">
           <div className="min-w-0 flex-1 py-0.5">
             <div className="text-2xs text-faint">From the page</div>
             <div title={quote.text} className="line-clamp-2 break-words text-foreground">{quote.text}</div>
@@ -78,8 +87,15 @@ export function AttachmentThumbnails({ attachments, onRemove, disabled = false }
   onRemove: (id: string) => void;
   disabled?: boolean;
 }) {
+  const { ref, more, onFocus } = useScrollEdges<HTMLDivElement>(attachments.map((a) => a.id).join(","));
   return (
-    <div className="flex max-h-28 gap-2 overflow-x-auto px-1 pb-1">
+    <div
+      ref={ref}
+      data-slot="attachment-thumbnails"
+      data-more={more === "none" ? undefined : more}
+      onFocus={onFocus}
+      className="scroll-x-edges relative flex max-h-28 gap-2 px-1 pb-1"
+    >
       {attachments.map((attachment) => (
         // 96px on a touch screen: the remove button's 44px corner then leaves
         // the thumbnail a 44px strip of its own, its middle included.
@@ -114,7 +130,7 @@ export function AttachmentThumbnails({ attachments, onRemove, disabled = false }
                 if (!disabled) onRemove(attachment.id);
               }}
               className={cn(
-                "absolute right-1 top-1 rounded-full focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none pointer-coarse:right-0 pointer-coarse:top-0 pointer-coarse:flex pointer-coarse:size-11 pointer-coarse:items-start pointer-coarse:justify-end pointer-coarse:p-1",
+                "absolute right-1 top-1 rounded-full focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none pointer-coarse:right-0 pointer-coarse:top-0 pointer-coarse:flex pointer-coarse:size-9 pointer-coarse:items-start pointer-coarse:justify-end pointer-coarse:p-1",
                 disabled && "opacity-40"
               )}
             >

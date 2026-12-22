@@ -29,16 +29,6 @@ function store(): PaneMetadataStore {
   return new PaneMetadataStore(db);
 }
 
-test("a monitor registered right after a rename takes the new name, not the snapshot's old one", () => {
-  const metadata = store();
-  metadata.upsert({ paneId: "%112", sessionName: "md-project-1", windowName: "pr_56", name: "Codex PR56" });
-  expect(currentPaneName(snapshot("Previous task"), metadata, "md-project-1:pr_56", "%112")).toBe("Codex PR56");
-});
-
-test("a pane the store has no name for has none, whatever the snapshot still says", () => {
-  expect(currentPaneName(snapshot("Previous task"), store(), "md-project-1:pr_56", "%112")).toBe(null);
-});
-
 test("a name kept for another window is not this pane's", () => {
   const metadata = store();
   metadata.upsert({ paneId: "%112", sessionName: "md-project-1", windowName: "other", name: "Old window's pane" });

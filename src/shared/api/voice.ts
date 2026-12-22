@@ -10,6 +10,7 @@ export const VOICE_SERVER_MESSAGES = {
   transcript: "transcript",
   outputActive: "output-active",
   assistantState: "assistant-state",
+  liveActivity: "live-activity",
   callEntry: "call-entry",
   error: "error",
   superseded: "superseded",
@@ -21,8 +22,35 @@ export const VOICE_SERVER_MESSAGES = {
 
 export type VoiceSpeaker = "user" | "assistant";
 export type VoiceAssistantState = "idle" | "checking" | "handing-off";
+export type VoiceDelegationPhase = "thinking" | "web-search" | "tool" | "handoff" | "responding";
+export type VoiceLiveStepStatus = "running" | "done" | "error";
 export type VoiceCallEntryKind = "user" | "assistant" | "tool" | "handoff" | "update" | "notice";
 export type VoiceCallStatus = "active" | "ended" | "error";
+
+export interface VoiceLiveActivityStepDto {
+  id: string;
+  phase: VoiceDelegationPhase;
+  label: string;
+  detail?: string;
+  reasoning?: string;
+  status: VoiceLiveStepStatus;
+  startedAtMs: number;
+  finishedAtMs?: number;
+}
+
+export interface VoiceLiveActivityDto {
+  delegationId: string;
+  mode: "client" | "responses";
+  model?: string;
+  phase: VoiceDelegationPhase;
+  label: string;
+  detail?: string;
+  active: boolean;
+  failed?: boolean;
+  startedAtMs: number;
+  finishedAtMs?: number;
+  steps: VoiceLiveActivityStepDto[];
+}
 
 export interface VoiceCallDto {
   id: string;
@@ -84,7 +112,9 @@ export type VoiceServerMessage =
       type: typeof VOICE_SERVER_MESSAGES.ready;
       callId?: string;
       model?: string;
+      startedAtMs?: number;
       assistantState?: VoiceAssistantState;
+      liveActivity?: VoiceLiveActivityDto | null;
     }
   | {
       type: typeof VOICE_SERVER_MESSAGES.audio;
@@ -100,6 +130,7 @@ export type VoiceServerMessage =
     }
   | { type: typeof VOICE_SERVER_MESSAGES.outputActive; speaking: boolean }
   | { type: typeof VOICE_SERVER_MESSAGES.assistantState; state: VoiceAssistantState }
+  | { type: typeof VOICE_SERVER_MESSAGES.liveActivity; activity: VoiceLiveActivityDto | null }
   | { type: typeof VOICE_SERVER_MESSAGES.callEntry; entry: VoiceCallEntryDto }
   | { type: typeof VOICE_SERVER_MESSAGES.error; message: string; recoverable?: boolean }
   | { type: typeof VOICE_SERVER_MESSAGES.superseded }

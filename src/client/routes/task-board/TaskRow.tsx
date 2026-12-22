@@ -1,5 +1,6 @@
-import { useState, type KeyboardEvent, type MouseEvent } from "react";
+import { memo, useCallback, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { formatRelativeTime } from "@/lib/format";
+import { clearDocumentSelection, NO_NATIVE_CALLOUT_CLASS, useTouchContextMenuGuard } from "@/lib/touch-callout-guard";
 import { cn } from "@/lib/utils";
 import type { TaskDto } from "@shared/api/task-board";
 import { TaskDue, TaskLabels, TaskMarks, TaskNote, TaskThreads } from "./TaskCard";
@@ -10,22 +11,27 @@ import { TaskActionsButton } from "./TaskActions";
 /** A task as a row of the List and Due views: the same facts as a card, on
  *  two lines, and the same "⋯" at its end (a right-click opens it too). A
  *  focusable element, not a button: a button cannot hold the "⋯". */
-export function TaskRow({ task, agentName, now, selected, onOpen }: {
+export const TaskRow = memo(function TaskRow({ task, agentName, now, selected, onOpen }: {
   task: TaskDto;
   agentName: string;
   now: number;
   selected: boolean;
-  onOpen: () => void;
+  onOpen: (id: string) => void;
 }) {
   const quiet = task.threads.length === 0 && !taskNote(task, agentName) && isOpen(task);
   const [actions, setActions] = useState(false);
+  const touchGuard = useTouchContextMenuGuard();
+  const handleOpen = useCallback(() => onOpen(task.id), [onOpen, task.id]);
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    touchGuard.onKeyDown();
     if (event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
-    onOpen();
+    handleOpen();
   };
   const onContextMenu = (event: MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
+    clearDocumentSelection();
+    if (touchGuard.isTouchContextMenu(event)) return;
     setActions(true);
   };
   return (
@@ -35,11 +41,15 @@ export function TaskRow({ task, agentName, now, selected, onOpen }: {
       data-slot="task-row"
       data-task-id={task.id}
       aria-current={selected ? "true" : undefined}
-      onClick={onOpen}
+      onClick={handleOpen}
       onKeyDown={onKeyDown}
+      onPointerDown={touchGuard.onPointerDown}
+      onPointerUp={touchGuard.onPointerUp}
+      onPointerCancel={touchGuard.onPointerCancel}
       onContextMenu={onContextMenu}
       className={cn(
         "group flex w-full cursor-pointer items-start gap-2.5 border-t border-border-soft px-3.5 py-2.5 text-left transition-colors first:border-t-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60",
+        NO_NATIVE_CALLOUT_CLASS,
         selected ? "bg-sel" : "hover:bg-sel/50"
       )}
     >
@@ -64,7 +74,7 @@ export function TaskRow({ task, agentName, now, selected, onOpen }: {
           </span>
         )}
       </span>
-      <TaskActionsButton task={task} agentName={agentName} now={now} onOpen={onOpen} open={actions} onOpenChange={setActions} place="row" />
+      <TaskActionsButton task={task} agentName={agentName} now={now} onOpen={handleOpen} open={actions} onOpenChange={setActions} place="row" />
     </div>
   );
-}
+});

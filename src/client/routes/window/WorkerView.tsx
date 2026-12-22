@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { useSnapshotStore } from "@/store/snapshot";
 import type { ProjectWorker, Project } from "@/store/projects";
 import { useAgentChatStore } from "@/store/agent-chat";
+import { usePinChatScope } from "@/hooks/useAgentChat";
 import { useWorkerPlan, useWorkerPlansStore } from "@/store/worker-plans";
 import { api } from "@/lib/api-paths";
 import { cn } from "@/lib/utils";
@@ -53,9 +54,13 @@ export function WorkerView({ project, worker, tab, onTabChange, actions }: {
     [canvasState.canvases]
   );
   const workerScope = useMemo(() => ({ type: "worker" as const, workerId: worker.id }), [worker.id]);
+  const tabsRef = useRef<HTMLDivElement>(null);
   const sendMessage = useAgentChatStore((s) => s.sendMessage);
-  // Its conversation is read whichever tab is open: the menu beside the tabs
-  // says how full the worker's context is, and that comes with the read.
+  // Its conversation is read and pinned whichever tab is open: the menu beside
+  // the tabs says how full the worker's context is, and that comes with the
+  // read. Pinning keeps LRU eviction from dropping metadata on non-chat tabs
+  // or while hidden inside a KeptPage Activity.
+  usePinChatScope(workerScope, tabsRef);
   useEffect(() => {
     void useAgentChatStore.getState().ensureThreadLoaded(workerScope).catch(() => {});
   }, [workerScope]);
@@ -74,7 +79,6 @@ export function WorkerView({ project, worker, tab, onTabChange, actions }: {
   const hasChanges = project.isGit;
   const shown: WorkerTab = tab === "changes" && !hasChanges ? "plan" : tab;
   // What the tab chosen next shows, under the pinned tabs, fades in.
-  const tabsRef = useRef<HTMLDivElement>(null);
   useTabFade(tabsRef, shown);
   const { ref: tablistRef, more, onFocus: revealTab } = useScrollEdges<HTMLDivElement>(shown);
   // Chat's question is the plan's, which the startup burst or a disconnect
@@ -166,7 +170,7 @@ export function WorkerView({ project, worker, tab, onTabChange, actions }: {
             canvasTitles={canvasTitles}
           />
           {hasChanges && (
-            <ChangesSummaryLine workerId={worker.id} />
+            <ChangesSummaryLine workerId={worker.id} onOpenChanges={() => onTabChange("changes")} />
           )}
         </>
       )}

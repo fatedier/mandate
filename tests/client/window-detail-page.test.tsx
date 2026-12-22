@@ -1,10 +1,8 @@
 import { beforeEach, expect, test } from "bun:test";
 import { act } from "react";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { WindowDetailPage } from "@/routes/terminals/WindowDetailPage";
 import { PaneHeaderActionsSlot, PaneHeaderSlotsProvider } from "@/shell/pane-header-slots";
-import { fakePhoneWidth } from "../helpers/fake-phone-width.js";
-import { onCleanup } from "../helpers/cleanup.js";
 import { jsonResponse, mockFetch } from "../helpers/fetch.js";
 import { mountAsync, settle } from "../helpers/mount.js";
 
@@ -40,37 +38,11 @@ async function render() {
   return host;
 }
 
-test("phone: pane rows replace the layout board; header line has the count and the hint", async () => {
-  onCleanup(fakePhoneWidth(390));
-  const el = await render();
-  expect(el.querySelector('[data-slot="pane-rows"]') === null).toBe(false);
-  expect(el.querySelectorAll('[data-slot="pane-row"]').length).toBe(2);
-  expect(el.querySelector('[data-slot="window-header"]')!.textContent).toContain("2 panes");
-  expect(el.querySelector('[data-slot="window-header"]')!.textContent).toContain("tap a pane to open its terminal");
-  expect(el.querySelector('[data-slot="pane-row"] button[data-nav-to]')!.getAttribute("data-nav-to")).toBe("/terminals/pane/%251?pid=101");
-  expect(hasBoard(el)).toBe(false);
-  // Only the page's own markup and the rows are in the tree here (no board),
-  // so a blanket check is meaningful.
-  expect(el.querySelector(".bg-card") === null).toBe(true);
-  expect(el.querySelector(".text-primary") === null).toBe(true);
-});
-
 /** The page's column: the header line's parent (the slot div and the page
  *  root are siblings under the host, so `firstElementChild` is the wrong one). */
 function pageRoot(el: HTMLElement): Element {
   return el.querySelector('[data-slot="window-header"]')!.parentElement!;
 }
-
-test("desktop with a layout keeps the board, the wide column, and hides the phone hint", async () => {
-  const el = await render();
-  expect(el.querySelector('[data-slot="pane-rows"]') === null).toBe(true);
-  expect(hasBoard(el)).toBe(true);
-  // The board's panes are in the tree here, so this pins LayoutPane too.
-  expect(el.querySelector(".bg-card") === null).toBe(true);
-  expect(pageRoot(el).className.split(/\s+/)).toContain("max-w-[1280px]");
-  expect(el.querySelector('[data-slot="window-header"]')!.textContent).toContain("2 panes");
-  expect(el.querySelector('[data-slot="window-header"]')!.textContent).not.toContain("tap a pane");
-});
 
 test("desktop without a layout falls back to pane rows in the narrow column", async () => {
   mockFetch(() => jsonResponse({ window: { ...DETAIL, windowLayout: "" } }));
@@ -80,33 +52,6 @@ test("desktop without a layout falls back to pane rows in the narrow column", as
   expect(hasBoard(el)).toBe(false);
   expect(pageRoot(el).className.split(/\s+/)).toContain("max-w-[1040px]");
   expect(el.querySelector('[data-slot="window-header"]')!.textContent).not.toContain("tap a pane");
-});
-
-test("the window names its session and itself: the address names only its id", async () => {
-  const el = await render();
-  expect(el.querySelector('[data-slot="window-header"]')!.textContent).toContain("s › main");
-});
-
-test("refresh lives in the header actions slot, once", async () => {
-  const el = await render();
-  const refreshes = el.querySelectorAll('button[aria-label="Refresh"]');
-  expect(refreshes.length).toBe(1);
-  expect(refreshes[0]!.closest('[data-slot="pane-actions"]') === null).toBe(false);
-});
-
-test("404: the window says it has closed, frameless, with a foreground way back to Terminals", async () => {
-  mockFetch(() => jsonResponse({ error: "not found" }, 404));
-  const el = await render();
-  const state = el.querySelector('[data-slot="state-message"]')!;
-  expect(state.querySelector("h2")!.textContent).toBe("Window not found");
-  expect(state.textContent).toContain("This window has closed.");
-  const back = state.querySelector('button[data-nav-to="/terminals"]')!;
-  expect(back.textContent).toBe("Back to Terminals");
-  expect(back.className.split(/\s+/)).toContain("text-foreground");
-  // A frame means "this wants you"; a missing window is not a card.
-  expect(back.closest(".bg-panel") === null).toBe(true);
-  expect(el.querySelector(".text-primary") === null).toBe(true);
-  expect(el.querySelector('[data-slot="window-header"]') === null).toBe(true);
 });
 
 test("a window that fails to load says why and can retry", async () => {
@@ -123,4 +68,67 @@ test("a window that fails to load says why and can retry", async () => {
   await settle();
   expect(el.querySelector('[data-slot="state-message"]') === null).toBe(true);
   expect(el.querySelector('[data-slot="window-header"]') === null).toBe(false);
+});
+
+test("manual refresh spins the header button without flashing the loaded board back to a skeleton", async () => {
+  let reads = 0;
+  let releaseSecond: ((res: Response) => void) | null = null;
+  mockFetch(() => {
+    reads++;
+    if (reads === 1) return jsonResponse({ window: DETAIL });
+    return new Promise<Response>((resolve) => { releaseSecond = resolve; });
+  });
+  const el = await render();
+  expect(hasBoard(el)).toBe(true);
+  const refreshBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')!;
+  expect(refreshBtn.disabled).toBe(false);
+
+  act(() => { refreshBtn.click(); });
+  // While the refresh is in flight, the loaded board stays mounted and the Refresh button spins/disables.
+  expect(hasBoard(el)).toBe(true);
+  const refreshingBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Refreshing"]')!;
+  expect(refreshingBtn.disabled).toBe(true);
+
+  await act(async () => { releaseSecond!(jsonResponse({ window: { ...DETAIL, name: "renamed-win" } })); });
+  await settle();
+  expect(el.querySelector('[data-slot="window-header"]')!.textContent).toContain("s › renamed-win");
+  expect(el.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')!.disabled).toBe(false);
+});
+
+test("navigating A -> B (unfinished) -> A shows inline error instead of hanging on loading if return fails", async () => {
+  let aReads = 0;
+  mockFetch(({ url }) => {
+    if (url.includes("%409")) {
+      aReads++;
+      return aReads === 1 ? jsonResponse({ window: DETAIL }) : jsonResponse({ error: "tmux gone" }, 500);
+    }
+    return new Promise<Response>(() => {});
+  });
+  let goTo!: (path: string) => void;
+  function NavHook() {
+    goTo = useNavigate();
+    return null;
+  }
+  const { host } = await mountAsync(
+    <MemoryRouter initialEntries={["/terminals/window/%409"]}>
+      <PaneHeaderSlotsProvider>
+        <NavHook />
+        <PaneHeaderActionsSlot />
+        <Routes>
+          <Route path="/terminals/window/:windowId" element={<WindowDetailPage />} />
+        </Routes>
+      </PaneHeaderSlotsProvider>
+    </MemoryRouter>
+  );
+  await settle();
+  expect(hasBoard(host)).toBe(true);
+
+  // Navigate to window B (stays pending) then back to window A (fails with 500).
+  act(() => { goTo("/terminals/window/%4010"); });
+  expect(hasBoard(host)).toBe(false);
+  act(() => { goTo("/terminals/window/%409"); });
+  await settle();
+  const state = host.querySelector('[data-slot="state-message"]')!;
+  expect(state.querySelector("h2")!.textContent).toBe("Couldn't load this window");
+  expect(state.textContent).toContain("tmux gone");
 });

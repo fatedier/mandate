@@ -5,10 +5,11 @@ import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { cn } from "@/lib/utils";
 
 /** The browser's own full screen, as an icon button: "Full screen" / "Exit
- *  full screen", following the real state. One toggle for the phone's drawer
- *  (beside its close) and the desktop layout's sidebar (beside Collapse, and
- *  on the collapsed rail): an icon beside the close, not a row of its own.
- *  Absent where the page may not ask; with `touchOnly`, absent for a
+ *  full screen", following the real state. One toggle anchored in the footer
+ *  beside Settings — in both the phone's drawer and the desktop sidebar (and
+ *  above Settings in the collapsed rail) — so top headers keep only high-use
+ *  navigation controls and the brand label stays unclipped on narrow touch
+ *  screens. Absent where the page may not ask; with `touchOnly`, absent for a
  *  mouse too (the browser and the desktop shell have their own full screen). */
 export function FullscreenToggle({ size, touchOnly = false, onToggle, className }: {
   size: "icon-xs" | "icon-sm";

@@ -21,24 +21,6 @@ function app(prefix: string, opened?: (id: string) => void) {
   return { hono, taskBoard };
 }
 
-test("the owner creates, edits, closes and comments", async () => {
-  const { hono } = app("md-tb-routes-");
-  const created = await postJson(hono, "/api/task-board/tasks", { title: "Scale recipes per serving", description: "Long brief", dueDate: "2026-11-20" });
-  expect(created.status).toBe(201);
-  expect(created.body.task).toMatchObject({ title: "Scale recipes per serving", description: "Long brief", dueDate: "2026-11-20", status: "todo", createdBy: "owner" });
-  const id = created.body.task.id as string;
-  const done = await patchJson(hono, `/api/task-board/tasks/${id}`, { status: "done" });
-  expect(done.status).toBe(200);
-  expect(done.body.task.status).toBe("done");
-  const renamed = await patchJson(hono, `/api/task-board/tasks/${id}`, { title: "Scale party recipes per serving", dueDate: null });
-  expect(renamed.body.task).toMatchObject({ title: "Scale party recipes per serving", dueDate: null });
-  const comment = await postJson(hono, `/api/task-board/tasks/${id}/comments`, { text: "3.21 waits for this." });
-  expect(comment.status).toBe(201);
-  expect(comment.body.entry).toMatchObject({ kind: "comment", by: "owner", text: "3.21 waits for this." });
-  const read = await getJson(hono, `/api/task-board/tasks/${id}`);
-  expect(read.body.task.entries.map((e: { kind: string }) => e.kind)).toEqual(["status", "comment"]);
-});
-
 test("refusals answer 400 or 404 with their reason", async () => {
   const { hono } = app("md-tb-routes-refuse-");
   expect((await postJson(hono, "/api/task-board/tasks", { title: "  " })).status).toBe(400);

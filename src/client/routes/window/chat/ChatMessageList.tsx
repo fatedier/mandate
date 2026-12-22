@@ -1,5 +1,6 @@
 import {
   Fragment,
+  memo,
   useCallback,
   useContext,
   useEffect,
@@ -44,6 +45,7 @@ import type { VoiceTranscriptLine } from "@/store/voice";
 import { datedRows, dividerSeedFor, liveRunRow, openFoldPausesFollow, openRunPausesFollow, transcriptItems, wakeReasonOf, type TranscriptRow } from "./transcript-rows";
 import { rowActions, unansweredOwnMessages } from "./row-actions";
 import { AssistantReplyGroup, ChatDateSeparator, EphemeralAssistantBubble, NewRepliesLine, RowFrame } from "./TranscriptRowFrame";
+import { ChatThreadIdContext } from "./chat-thread-context";
 import { reachesBack, readSince, useSeenNewLines } from "./new-replies";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useThreadWorkers } from "@/hooks/useThreadWorkers";
@@ -56,11 +58,14 @@ import { CHAT_COLUMN_MAX_PX, CHAT_GUTTER_CLASS } from "./chat-column";
 import { RevealExpandedContext, useTranscriptViewport, type ApplyOlder, type TranscriptPlace } from "./useTranscriptViewport";
 import { useArrivingRows, type ShownRow } from "./arriving-rows";
 import { ShareBeginContext, ShareSelectionContext } from "./share-selection-state";
-import { pickedRuns, shareableRows, shareKeyOf, shareText } from "./share-selection";
+import { pickedRuns, shareableRows, shareKeyOf, shareMentions, shareText } from "./share-selection";
 import { ShareRow } from "./ShareRow";
 import { secretRequestStates } from "@shared/secrets";
 import { renderTranscriptItem, type TranscriptItemRenderContext } from "./ChatTranscriptItem";
+import { findLatestStickySwitchId } from "@shared/model-switch";
+import { selectFreshThreadModel, useThreadModelsStore } from "@/store/thread-models";
 import { JumpToQuestionContext } from "./question-jump-context";
+import { createToolRunScrollCache, ToolRunScrollCacheContext } from "./tool-run-scroll-context";
 
 /** Rows that are not the user's own words, though the server stores them as
  *  the user's: each is drawn as something else (renderTranscriptItem). */
@@ -151,13 +156,58 @@ export interface ChatMessageListProps {
    *  the view a bar says how many replies are new and goes to it. Null or
    *  absent, none. */
   newSince?: number | null;
+  /** True when this thread has a live model switcher (false for subagent,
+   *  history, and archived read-only transcripts). */
+  canSwitchModel?: boolean;
+  /** True when the transcript is read-only (hides destructive row actions like delete). */
+  readOnly?: boolean;
 }
 
 /** Pages loaded at most to reach the read point: what came since may be
  *  long, and then the line waits for the reader to scroll up to it. */
 const READ_POINT_PAGES = 5;
 
-export function ChatMessageList({
+/** Compares ChatMessageList props while ignoring ThreadState fields the list
+ *  never reads (notably `contextUsage`, which updates after every tool step). */
+function areChatMessageListPropsEqual(prev: ChatMessageListProps, next: ChatMessageListProps): boolean {
+  if (
+    prev.onLoadOlder !== next.onLoadOlder ||
+    prev.onRetryFailed !== next.onRetryFailed ||
+    prev.onRetryWake !== next.onRetryWake ||
+    prev.onContinue !== next.onContinue ||
+    prev.hideQueuedPending !== next.hideQueuedPending ||
+    prev.emptyHelp !== next.emptyHelp ||
+    prev.emptyState !== next.emptyState ||
+    prev.inProgressLines !== next.inProgressLines ||
+    prev.onOpenWorker !== next.onOpenWorker ||
+    prev.openQuestionIds !== next.openQuestionIds ||
+    prev.view !== next.view ||
+    prev.startAt !== next.startAt ||
+    prev.onPlace !== next.onPlace ||
+    prev.offerReadBeside !== next.offerReadBeside ||
+    prev.holdKey !== next.holdKey ||
+    prev.newSince !== next.newSince ||
+    prev.canSwitchModel !== next.canSwitchModel ||
+    prev.readOnly !== next.readOnly
+  ) {
+    return false;
+  }
+  const a = prev.thread;
+  const b = next.thread;
+  return (
+    a === b ||
+    (a.threadId === b.threadId &&
+      a.messages === b.messages &&
+      a.pendingUserMessages === b.pendingUserMessages &&
+      a.wakePhase === b.wakePhase &&
+      a.compressionPhase === b.compressionPhase &&
+      a.monitors === b.monitors &&
+      a.hasMoreOlder === b.hasMoreOlder &&
+      a.wakeReasonsById === b.wakeReasonsById)
+  );
+}
+
+export const ChatMessageList = memo(function ChatMessageList({
   thread,
   onLoadOlder,
   onRetryFailed,
@@ -174,13 +224,16 @@ export function ChatMessageList({
   onPlace,
   offerReadBeside,
   holdKey,
-  newSince = null
+  newSince = null,
+  canSwitchModel = false,
+  readOnly = false
 }: ChatMessageListProps) {
   // Relayed messages say who passed them on: the personal agent, by its name.
   const agentName = usePersonalAgentStore((s) => displayPersonalAgentName(s.agent?.name ?? ""));
   // Who a duty thread's reports go to, as the page calls it.
   const reportTo = usePersonalAgentStore((s) => personalAgentLabel(s.agent));
   const liveMarks = useAgentChatStore((s) => s.dutyMarks);
+  const threadModel = useThreadModelsStore((s) => selectFreshThreadModel(s, thread.threadId));
   // A reply sent as the report, or kept back: its mark (other outcomes have none).
   // Memoized per reportTo so AssistantMessage keeps referential equality across renders.
   const sentDutyMark = useMemo(() => ({ outcome: "sent" as const, to: reportTo }), [reportTo]);
@@ -192,6 +245,10 @@ export function ChatMessageList({
   // What the reader opened in this transcript: runs and their calls, long
   // messages unfolded, and what a card says was sent (foldOpenKey).
   const [expandedToolIds, setExpandedToolIds] = useState<Set<string>>(() => new Set());
+  // Per-transcript scroll cache for open multi-call runs so two transcripts
+  // showing the same thread (e.g. main chat and HistoryTab) never overwrite
+  // or clear each other's saved reading positions.
+  const [toolRunScrollCache] = useState(createToolRunScrollCache);
   const [workingMounted, setWorkingMounted] = useState(false);
   const isMobile = useIsMobile();
   // Subscribe only to stream lifecycle primitives so per-token deltas update
@@ -257,8 +314,17 @@ export function ChatMessageList({
 
   const activeWakeId = thread.wakePhase.phase === "idle" ? null : thread.wakePhase.wakeId;
   // The one failure row that offers Retry or Continue (see actionableFailureId).
-  const pendingSend = [...thread.pendingUserMessages.values()].some((p) => p.status !== "sent");
-  const actionable = actionableFailureId(thread.messages, pendingSend, thread.wakePhase.phase === "idle" && !thread.compressionPhase);
+  const isIdleForActionable = thread.wakePhase.phase === "idle" && !thread.compressionPhase;
+  const actionable = useMemo(() => {
+    let pendingSend = false;
+    for (const pending of thread.pendingUserMessages.values()) {
+      if (pending.status !== "sent") {
+        pendingSend = true;
+        break;
+      }
+    }
+    return actionableFailureId(thread.messages, pendingSend, isIdleForActionable);
+  }, [thread.messages, thread.pendingUserMessages, isIdleForActionable]);
   const failureAction = (message: AgentMessage): (() => Promise<void>) | undefined => {
     if (message.id !== actionable || message.content.type !== "wake_failure" || !message.wakeId) return undefined;
     const wakeId = message.wakeId;
@@ -609,7 +675,10 @@ export function ChatMessageList({
   const endingCalls = useMemo(() => callsShownAsEndings(endings), [endings]);
   // Which of the owner's messages can be deleted: read over the stored
   // messages, as the server reads them, not the rows drawn.
-  const unanswered = useMemo(() => unansweredOwnMessages(thread.messages, activeWakeId !== null), [thread.messages, activeWakeId]);
+  const unanswered = useMemo(
+    () => (readOnly ? NO_CALLS : unansweredOwnMessages(thread.messages, activeWakeId !== null)),
+    [readOnly, thread.messages, activeWakeId]
+  );
   const actionsByRow = useMemo(() => rowActions(causedItems, {
     loaded: renderItems,
     loadedFrom,
@@ -775,6 +844,11 @@ export function ChatMessageList({
     );
   }
 
+  const activeStickyRef = threadModel === undefined ? undefined : (threadModel.stickyFallback?.ref ?? null);
+  const latestStickySwitchId = useMemo(
+    () => findLatestStickySwitchId(thread.messages, activeStickyRef),
+    [thread.messages, activeStickyRef]
+  );
   const itemRenderContext: TranscriptItemRenderContext = {
     agentName,
     reportTo,
@@ -795,7 +869,9 @@ export function ChatMessageList({
     questionMarks,
     secretStates,
     wakeReasonsById: thread.wakeReasonsById,
-    renderedWakeProvenanceIds
+    renderedWakeProvenanceIds,
+    canSwitchModel: canSwitchModel && view !== "history",
+    latestStickySwitchId
   };
 
   // The rows as drawn, and what each is for telling what arrived (the
@@ -845,6 +921,7 @@ export function ChatMessageList({
             rowKey={key}
             side={isUserBubble(entry.item) ? "user" : "agent"}
             text={shareText(entry.item)}
+            mentions={shareMentions(entry.item)}
             selected={share.selected.has(key)}
             joinedAbove={runs?.get(key)?.above ?? false}
             joinedBelow={runs?.get(key)?.below ?? false}
@@ -878,14 +955,17 @@ export function ChatMessageList({
   const sideChatEmptyAfter = Boolean(
     emptyState && renderItems.length > 0 && renderItems.every(isSideChatStart) && hiddenQueuedCount === 0 && streamWakeId === null
   );
-  const hasTrailing = sideChatEmptyAfter || (!selecting && (
+  const hasLiveTail = !selecting && (
     streamWakeId !== null
     || Boolean(inProgressLines?.user)
     || Boolean(inProgressLines?.assistant)
     || working !== null
     || workingMounted
     || (!turnRunning && waiting.length > 0)
-  )) || jumpShown;
+  );
+  const showingEmpty = renderItems.length === 0 && hiddenQueuedCount === 0 && streamWakeId === null;
+  const hasTrailing = sideChatEmptyAfter || hasLiveTail || jumpShown;
+  const centerEmpty = (showingEmpty || sideChatEmptyAfter) && !hasLiveTail && !jumpShown && !thread.hasMoreOlder;
   const transcriptRows: ReactNode[] = builtEntries.map((entry, idx) => (
     entry.kind === "node"
       ? entry.node
@@ -917,9 +997,11 @@ export function ChatMessageList({
        on this wrapper and not on the scroller below: `@container` implies
        `contain: layout inline-size`, and the scroller owns scroll position and
        stick-to-bottom. Same inline size, none of the risk. */
+    <ChatThreadIdContext.Provider value={thread.threadId}>
     <ShareBeginContext.Provider value={shareBegin}>
     <JumpToQuestionContext.Provider value={jumpToQuestion}>
     <RevealExpandedContext.Provider value={revealExpanded}>
+    <ToolRunScrollCacheContext.Provider value={toolRunScrollCache}>
     <ToolNamesContext.Provider value={toolNames}>
     <PendingMonitorsContext.Provider value={pendingMonitorIds}>
     {/* Clips: pressed to nothing by what stands above the composer on a
@@ -970,7 +1052,11 @@ export function ChatMessageList({
           ref={columnRef}
           data-slot="transcript-column"
           data-filling={filling || undefined}
-          className={cn("mx-auto flex w-full min-w-0 flex-col gap-4", filling && "[&>*:not([data-slot=older-slot])]:invisible")}
+          className={cn(
+            "mx-auto flex w-full min-w-0 flex-col gap-4",
+            centerEmpty && "flex-1",
+            filling && "[&>*:not([data-slot=older-slot])]:invisible"
+          )}
           style={{ maxWidth: CHAT_COLUMN_MAX_PX }}
         >
           {thread.hasMoreOlder && olderError !== null && (
@@ -985,20 +1071,17 @@ export function ChatMessageList({
             <div data-slot="older-slot" className="h-5 shrink-0">{loadingOlder && <LoadingLine />}</div>
           )}
 
-          {renderItems.length === 0 && hiddenQueuedCount === 0 && streamWakeId === null && (emptyState ?? (
-            <div className="flex flex-col items-center justify-center text-center text-sm text-muted-foreground py-8 px-3">
+          {showingEmpty && (emptyState ?? (
+            <div className="my-auto flex flex-col items-center justify-center gap-1.5 px-3 py-8 text-center text-sm text-muted-foreground">
               <p className="font-medium text-foreground">No messages yet</p>
-              {emptyHelp && (
-                <p className="mt-2 text-xs">
-                  The agent has access to bash, file editing, and your tmux panes.
+              {emptyHelp === "manager" && (
+                <p className="text-xs">
+                  Activity and messages for this thread will appear here.
                 </p>
               )}
               {emptyHelp === "worker" && (
-                <p className="mt-2 text-xs italic">
-                  Try:{" "}
-                  <span className="font-mono not-italic">
-                    "what's running in your panes right now?"
-                  </span>
+                <p className="text-xs">
+                  Worker updates and messages will appear here.
                 </p>
               )}
             </div>
@@ -1065,7 +1148,7 @@ export function ChatMessageList({
           {jumpShown && fresh !== null && (
             <Button
               variant="outline"
-              className="h-9 gap-1.5 rounded-full bg-panel px-3.5 shadow-md"
+              className="h-9 gap-1.5 rounded-full border-border-popover bg-popover px-3.5 text-popover-foreground shadow-popover hover:bg-sel"
               aria-label="Jump to the first new reply"
               onClick={jumpToNew}
             >
@@ -1077,7 +1160,7 @@ export function ChatMessageList({
             <Button
               variant="outline"
               size="icon"
-              className="h-9 w-9 rounded-full shadow-md bg-panel"
+              className="h-9 w-9 rounded-full border-border-popover bg-popover text-popover-foreground shadow-popover hover:bg-sel"
               aria-label="Scroll to latest message"
               onClick={scrollToLatest}
             >
@@ -1089,11 +1172,13 @@ export function ChatMessageList({
     </div>
     </PendingMonitorsContext.Provider>
     </ToolNamesContext.Provider>
+    </ToolRunScrollCacheContext.Provider>
     </RevealExpandedContext.Provider>
     </JumpToQuestionContext.Provider>
     </ShareBeginContext.Provider>
+    </ChatThreadIdContext.Provider>
   );
-}
+}, areChatMessageListPropsEqual);
 
 /** When the newest message this page is sending (or sent, queued or failed)
  *  was written, null with none: the last one added, as the store keeps them

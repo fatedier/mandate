@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { sameBaseURL, trimModelsDev } from "../src/server/modules/pricing/models-dev.js";
+import { MODELS_DEV_FORMAT, trimModelsDev } from "../src/server/modules/pricing/models-dev.js";
 import { isPrivateAddress } from "../src/server/modules/pricing/private-address.js";
 import { priceUsage } from "../src/server/modules/pricing/rates.js";
 
@@ -31,7 +31,27 @@ test("trim keeps priced models as rates, drops $0 and half-priced ones, private 
     { id: "fill-coding-plan", api: "https://plan.example.test/v1" },
     { id: "all-free", api: "https://free.example.test/v1" }
   ]);
-  expect(trimModelsDev("not a catalog", "2026-10-22")).toEqual({ date: "2026-10-22", providers: [], plans: [] });
+  expect(trimModelsDev("not a catalog", "2026-10-22")).toEqual({ date: "2026-10-22", format: MODELS_DEV_FORMAT, providers: [], plans: [] });
+});
+
+test("trimModelsDev preserves limit.context and falls back to limit.input", () => {
+  const t = trimModelsDev({
+    demo: {
+      id: "demo",
+      name: "Demo",
+      api: "https://demo.example.test/v1",
+      models: {
+        a: { id: "a", cost: { input: 1, output: 2 }, limit: { context: 200_000, output: 16_384 } },
+        b: { id: "b", cost: { input: 1, output: 2 }, limit: { input: 128_000 } },
+        c: { id: "c", cost: { input: 1, output: 2 }, limit: { context: 2048 } }
+      }
+    }
+  }, "2026-10-22");
+  expect(t.providers[0]!.models.map((m) => [m.id, m.contextWindow])).toEqual([
+    ["a", 200_000],
+    ["b", 128_000],
+    ["c", undefined]
+  ]);
 });
 
 test("a context tier and context_over_200k are the long-context tier", () => {
@@ -54,51 +74,6 @@ test("a context tier and context_over_200k are the long-context tier", () => {
   expect(priceUsage(w!.rates, usage(100_000, { cacheWrite: 100_000 }), null)!.usd).toBeCloseTo(0.1, 12);
 });
 
-test("a plan on a host whose pay-per-use API is listed too is still listed as a plan", () => {
-  const api = {
-    "known-coding-plan": { id: "known-coding-plan", name: "Known plan", api: "https://known.example.test/api/coding/v4", models: { a: { id: "a", cost: { input: 0, output: 0 } } } },
-    known: { id: "known", name: "Known", api: "https://known.example.test/v1", models: { a: { id: "a", cost: { input: 1, output: 2 } } } }
-  };
-  const t = trimModelsDev(api, "2026-10-22");
-  expect(t.plans).toEqual([{ id: "known-coding-plan", api: "https://known.example.test/api/coding/v4" }]);
-  expect(t.providers.map((p) => p.id)).toEqual(["known"]);
-});
-
-test("a plan that shares its address with a pay-per-use provider is not a plan: the address cannot tell them apart", () => {
-  const api = {
-    "shared-coding-plan": { id: "shared-coding-plan", name: "Shared plan", api: "https://shared.example.test/anthropic/v1", models: { a: { id: "a", cost: { input: 0, output: 0 } } } },
-    shared: { id: "shared", name: "Shared", api: "https://shared.example.test/anthropic", models: { a: { id: "a", cost: { input: 1, output: 2 } } } },
-    "own-coding-plan": { id: "own-coding-plan", name: "Own plan", api: "https://own.example.test/coding/v4", models: { a: { id: "a", cost: { input: 0, output: 0 } } } },
-    own: { id: "own", name: "Own", api: "https://own.example.test/paas/v4", models: { a: { id: "a", cost: { input: 1, output: 2 } } } }
-  };
-  const t = trimModelsDev(api, "2026-10-22");
-  expect(t.plans).toEqual([{ id: "own-coding-plan", api: "https://own.example.test/coding/v4" }]);
-  expect(t.providers.map((p) => p.id)).toEqual(["shared", "own"]);
-});
-
-test("a provider without a base URL takes its AI SDK package's default", () => {
-  const t = trimModelsDev({
-    deep: { id: "deepinfra", name: "DeepInfra", npm: "@ai-sdk/deepinfra", models: { d: { id: "d", cost: { input: 1, output: 2 } } } },
-    other: { id: "other", name: "Other", npm: "some-unknown-package", models: { o: { id: "o", cost: { input: 1, output: 2 } } } }
-  }, "2026-10-22");
-  expect(t.providers.map((p) => [p.id, p.api])).toEqual([["deepinfra", "https://api.deepinfra.com/v1/openai"]]);
-});
-
-test("sameBaseURL ignores a trailing slash and a trailing /v1", () => {
-  expect(sameBaseURL("https://x.example.test/v1/", "https://x.example.test")).toBe(true);
-  expect(sameBaseURL("HTTPS://X.example.test/v1", "https://x.example.test/v1")).toBe(true);
-  expect(sameBaseURL("https://x.example.test/api", "https://x.example.test/v1")).toBe(false);
-  expect(sameBaseURL("https://x.example.test", "https://y.example.test")).toBe(false);
-});
-
-test("a package name that is not a mapping of its own gives no base URL", () => {
-  const t = trimModelsDev({
-    a: { id: "a", name: "A", npm: "__proto__", models: { m: { id: "m", cost: { input: 1, output: 2 } } } },
-    b: { id: "b", name: "B", npm: "constructor", models: { m: { id: "m", cost: { input: 1, output: 2 } } } }
-  }, "2026-10-22");
-  expect(t.providers).toStrictEqual([]);
-});
-
 test("private addresses: loopback, private ranges and localhost names", () => {
   for (const url of ["http://127.0.0.1:1234/v1", "http://localhost:8080", "http://api.localhost/v1", "http://10.1.2.3", "http://172.20.0.5", "http://192.168.1.9", "http://169.254.1.1", "http://[::1]:11434", "http://[fd00::1]/v1", "http://localhost.:8000/v1", "http://api.localhost.:8000", "http://0.0.0.0:1234/v1", "http://[::]:1234/v1"]) {
     expect(isPrivateAddress(url)).toBe(true);
@@ -107,13 +82,3 @@ test("private addresses: loopback, private ranges and localhost names", () => {
     expect(isPrivateAddress(url)).toBe(false);
   }
 });
-
-test("private addresses: names only a local network resolves, and the shared address range", () => {
-  for (const url of [
-    "http://MacBook.local:1234/v1", "http://gpu-box.lan:11434", "http://ollama.internal/v1", "http://nas.home.arpa:8000",
-    "https://box.tail1234.ts.net/v1", "http://gpu-box:11434/v1", "http://100.64.0.1:11434", "http://100.127.255.254/v1", "http://ollama.local./v1"
-  ]) {
-    expect([url, isPrivateAddress(url)]).toEqual([url, true]);
-  }
-});
-

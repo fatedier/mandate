@@ -1,11 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { act, type ReactNode } from "react";
-import { Sidebar } from "@/shell/Sidebar";
+import { type ReactNode } from "react";
 import { SettingsPage } from "@/routes/settings/SettingsPage";
 import { useUIStore } from "@/store/ui";
-import { useSettingsSearchStore } from "@/store/settings-search";
 import type { SettingsConfigResponse } from "@shared/settings";
-import { onCleanup, runCleanups } from "./helpers/cleanup.js";
+import { runCleanups } from "./helpers/cleanup.js";
 import { jsonResponse, withFetch } from "./helpers/fetch.js";
 import { mount, type Mounted, settleRounds } from "./helpers/mount.js";
 
@@ -53,40 +51,6 @@ function mockConfig(): SettingsConfigResponse {
 async function withConfigFetch(run: () => Promise<void>, status = 200): Promise<void> {
   await withFetch(() => (status === 200 ? jsonResponse(mockConfig()) : jsonResponse({ ok: false }, status)), run);
 }
-
-function sectionLinks(scope: HTMLElement): HTMLButtonElement[] {
-  return Array.from(scope.querySelectorAll("button[data-nav-to*='tab=']"));
-}
-
-test("Sidebar on /settings shows the section groups with a back link", () => {
-  const el = render(<Sidebar />, "/settings?tab=providers");
-  expect(Array.from(el.querySelectorAll("button[data-nav-to]")).some((a) => /back/i.test(a.textContent ?? ""))).toBe(true);
-  const links = sectionLinks(el);
-  const labels = links.map((a) => a.textContent?.trim());
-  expect(labels).toContain("General");
-  expect(labels).toContain("Providers");
-  expect(labels).toContain("Skills");
-  const active = links.find((a) => a.getAttribute("aria-current") === "page");
-  expect(active?.textContent?.trim()).toBe("Providers");
-});
-
-// While a search shows its matches, which span sections, no section is
-// current: it read "General" beside matches from four.
-test("Sidebar on /settings marks no section while a search is open", () => {
-  act(() => useSettingsSearchStore.setState({ query: "model" }));
-  onCleanup(() => useSettingsSearchStore.setState({ query: "" }));
-  const el = render(<Sidebar />, "/settings?tab=general");
-  expect(sectionLinks(el).some((a) => a.getAttribute("aria-current") === "page")).toBe(false);
-});
-
-test("Sidebar off /settings keeps the main nav and no section links", () => {
-  const el = render(<Sidebar />, "/activity");
-  const labels = Array.from(el.querySelectorAll("button[data-nav-to]")).map((a) => a.textContent?.trim());
-  expect(el.querySelector('[data-slot="personal-agent"]') === null).toBe(false);
-  expect(labels).toContain("Projects");
-  expect(labels).not.toContain("New thread");
-  expect(sectionLinks(el).length).toBe(0);
-});
 
 test("Settings frame width is identical across form and wide sections", async () => {
   await withConfigFetch(async () => {

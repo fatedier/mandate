@@ -1,4 +1,4 @@
-import type { ActivityCacheKind, CacheSealPauseDto, CacheVerdictDto, JudgementNotUsed, JudgementSubjectDto, LlmCallLedgerDto } from "@shared/api-contracts";
+import type { ActivityCacheKind, CacheVerdictDto, JudgementNotUsed, JudgementSubjectDto, LlmCallLedgerDto } from "@shared/api-contracts";
 import { formatCalendarDate, formatClockMinutes, formatDuration } from "@/lib/format";
 import { formatUsd } from "./money";
 
@@ -44,6 +44,8 @@ const ROLE_LABELS: Record<string, string> = {
   manager_stop_check: "Manager stop check",
   web_search: "Web search",
   tool_review: "Tool-call review",
+  monitor_check: "Monitor check",
+  fallback_judge: "Fallback judge",
   side_chat: "Side chats",
   voice_assistant: "Voice assistant"
 };
@@ -121,7 +123,7 @@ function monthDay(date: string): string {
 }
 
 export function estimateFootnote(date: string): string {
-  return `~ marks an estimate at list prices (LiteLLM, models.dev and OpenRouter, ${monthDay(date)}), not a bill.`;
+  return `~ Estimated at list prices (${monthDay(date)}), not billed.`;
 }
 
 /** The Logs presets, in order. */
@@ -142,7 +144,7 @@ export const PAID_ON_TOP = "paid on top of a cache read";
  *  fixed-lifetime cache protocol. */
 export function cacheExpiryUnavailableText(protocols: readonly string[]): string {
   const used = protocols.join(", ");
-  return `Cache expiry is only tracked for Anthropic-protocol calls, which have a fixed cache lifetime. Calls in this filter use ${used}, so expiry cannot be determined.`;
+  return `Cache expiry is only tracked for Anthropic-protocol calls (current filter: ${used}).`;
 }
 
 const SINGULAR: Record<string, string> = { managers: "Manager", workers: "Worker", subagents: "Subagent" };
@@ -162,36 +164,6 @@ export function threadLine(ledger: LlmCallLedgerDto): string {
   const singular = own(SINGULAR, ledger.role);
   if (singular) return ledger.threadTitle ? `${singular} · ${ledger.threadTitle}` : singular;
   return roleLabel(ledger.role);
-}
-
-/** A row's third line: how long the thread sat, what woke it, what it cost on top. */
-export function rowVerdictLine(verdict: CacheVerdictDto, wakeKey: string | null): string {
-  return [
-    `idle ${formatDuration(verdict.idleMs)} before`,
-    wakeKey ? wakeLabel(wakeKey) : "",
-    verdict.extraMicros !== null ? `${formatUsd(verdict.extraMicros, true)} extra` : ""
-  ].filter(Boolean).join(" · ");
-}
-
-/** Why a paused model's cache seal stopped. */
-const SEAL_PAUSE_REASONS: Record<CacheSealPauseDto["failure"], (pause: CacheSealPauseDto) => string> = {
-  short_write: () => "the seal's cache was written for 5 minutes, not 1 hour.",
-  rewrote: () => "the seal rewrote the prompt's cache instead of renewing it.",
-  not_read: () => "the next step did not read the sealed prompt.",
-  prefix_changed: () => "the next step did not read the sealed prompt.",
-  output: (pause) => `the seal produced ${pause.outputTokens ?? 0} output tokens, not 1.`,
-  errors: () => "the seal request failed 3 times in a row."
-};
-
-/** A model whose cache seal is paused: until when, and why. A try already due waits for the model's next seal, so it
- *  names no time; a time on another day names its date. */
-export function cacheSealPauseNote(pause: CacheSealPauseDto, nowMs: number = Date.now()): string {
-  const reason = SEAL_PAUSE_REASONS[pause.failure](pause);
-  const at = Date.parse(pause.nextTryAt);
-  if (at <= nowMs) return `Cache seal paused for ${pause.model}, retrying with its next seal — ${reason}`;
-  const today = new Date(at).toDateString() === new Date(nowMs).toDateString();
-  const time = formatClockMinutes(pause.nextTryAt);
-  return `Cache seal paused for ${pause.model} until ${today ? time : `${formatCalendarDate(pause.nextTryAt, nowMs)}, ${time}`} — ${reason}`;
 }
 
 /** The sentence in a call's detail that explains its verdict. */

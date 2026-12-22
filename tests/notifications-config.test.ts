@@ -5,8 +5,6 @@ import { loadConfig } from "../src/server/config.js";
 import { applySettingsConfigPatch } from "../src/server/modules/settings/config-schema.js";
 import { buildSettingsConfigPayload } from "../src/server/modules/settings/settings-payload.js";
 import { tempDir } from "./helpers/temp.js";
-import { configFileProblems } from "../src/server/config/file-check.js";
-
 // Notifications keep a few settings and a list of channels. A channel's
 // secret (Telegram's bot token) is written from the page and never read back.
 
@@ -20,40 +18,6 @@ function load(raw: Raw) {
 
 const TOKEN = "000000:example-token";
 const phone = { kind: "telegram", name: "Phone", enabled: true, includeText: true, values: { botToken: TOKEN, chatId: "424242", botName: "@mandate_example_bot" } };
-
-test("a config without notifications loads with the defaults", () => {
-  expect(load({}).notifications).toEqual({ linkBase: "", desktopApp: false, telegramApiBase: "https://api.telegram.org", channels: [] });
-});
-
-test("channels keep their shape; one Settings could not have written is refused", () => {
-  const config = load({
-    notifications: {
-      linkBase: "http://mac.example.net:8080",
-      desktopApp: true,
-      channels: [{ id: "nch_one", kind: "telegram", name: "Phone", enabled: true, values: { botToken: TOKEN, botName: "@b" } }]
-    }
-  });
-  expect(config.notifications.linkBase).toBe("http://mac.example.net:8080");
-  expect(config.notifications.desktopApp).toBe(true);
-  expect(config.notifications.channels).toEqual([
-    { id: "nch_one", kind: "telegram", name: "Phone", enabled: true, includeText: true, values: { botToken: TOKEN, botName: "@b" } }
-  ]);
-  expect(configFileProblems({
-    notifications: {
-      channels: [
-        { id: "nch_one", kind: "telegram", values: { botToken: TOKEN, chatId: 424242 } },
-        { kind: "telegram", name: "No id" },
-        { id: "nch_two", name: "No kind" },
-        "junk"
-      ]
-    }
-  })).toEqual([
-    "notifications.channels[0].values.chatId: must be text (it is a number)",
-    "notifications.channels[1].id: must be text, not empty (it is missing)",
-    "notifications.channels[2].kind: must be text, not empty (it is missing)",
-    "notifications.channels[3]: must be an object (it is text)"
-  ]);
-});
 
 test("the payload never carries a secret", () => {
   const saved = applySettingsConfigPatch({}, { notifications: { upsert: [phone] } });

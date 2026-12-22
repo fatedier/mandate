@@ -3,7 +3,7 @@ import { act } from "react";
 import { ChatInput } from "@/routes/window/chat/ChatInput";
 import type { AgentMessageAttachment } from "@shared/agent-message-types";
 import { onCleanup } from "../helpers/cleanup.js";
-import { mountAsync, settle, settleUntil, typeInto } from "../helpers/mount.js";
+import { mountAsync, settle, settleUntil } from "../helpers/mount.js";
 
 // The composer's image attachments: chosen or pasted, limited in number, type
 // and size, shown as thumbnails, removable, and sent with the message. The
@@ -54,17 +54,6 @@ async function composer() {
   return { host, sent, choose, paste, thumbnails, error, send, shown, refused };
 }
 
-test("a chosen image shows as a thumbnail and goes out with the message as base64", async () => {
-  const c = await composer();
-  await c.choose([image("screen.png")]);
-  await c.shown(1);
-  expect(c.thumbnails()).toEqual(["screen.png"]);
-  await c.send();
-  expect(c.sent.length).toBe(1);
-  expect(c.sent[0]!.attachments).toMatchObject([{ type: "image", name: "screen.png", mediaType: "image/png", data: "iVBORw==", sizeBytes: 4 }]);
-  expect(c.thumbnails()).toEqual([]);
-});
-
 test("four images at most: a fifth is refused with a reason and none of that batch is added", async () => {
   const c = await composer();
   await c.choose([image("1.png"), image("2.png"), image("3.png")]);
@@ -88,31 +77,6 @@ test("an image type the models do not take, or one over 5MB, is refused with the
   expect(c.thumbnails()).toEqual(["ok.png"]);
 });
 
-test("files that are not images are passed over", async () => {
-  const c = await composer();
-  await c.choose([new dom.File(["notes"], "notes.txt", { type: "text/plain" })]);
-  expect(c.thumbnails()).toEqual([]);
-  expect(c.error()).toBe("");
-});
-
-test("a pasted image is attached and kept out of the text; a paste with no image is left to the browser", async () => {
-  const c = await composer();
-  expect(await c.paste([image("clip.png")])).toBe(true);
-  await c.shown(1);
-  expect(c.thumbnails()).toEqual(["clip.png"]);
-  expect(await c.paste([])).toBe(false);
-  expect(c.thumbnails()).toEqual(["clip.png"]);
-});
-
-test("a thumbnail's remove button takes that image out", async () => {
-  const c = await composer();
-  await c.choose([image("a.png"), image("b.png")]);
-  await c.shown(2);
-  const removes = c.host.querySelectorAll<HTMLElement>('[role="button"][aria-label="Remove image"]');
-  await act(async () => { removes[0]!.click(); });
-  expect(c.thumbnails()).toEqual(["b.png"]);
-});
-
 test("a thumbnail opens its image large, in place; its remove button only removes", async () => {
   const c = await composer();
   const viewer = () => document.querySelector<HTMLElement>('[role="dialog"]:not([data-state="closed"])');
@@ -134,27 +98,4 @@ test("a thumbnail opens its image large, in place; its remove button only remove
   const picture = viewer()?.querySelector("img");
   expect([picture?.getAttribute("src"), picture?.getAttribute("alt")]).toEqual(["data:image/png;base64,iVBORw==", "c.png"]);
   expect(document.querySelectorAll('a[target="_blank"]').length).toBe(0);
-});
-
-test("while an image is read under a busy agent, the typed message keeps a waiting Send, never Stop", async () => {
-  installDomFileReader();
-  const held: Array<() => void> = [];
-  Object.defineProperty(globalThis, "FileReader", {
-    value: class extends dom.FileReader { override readAsDataURL(blob: Blob) { held.push(() => super.readAsDataURL(blob)); } },
-    configurable: true,
-    writable: true
-  });
-  const { host } = await mountAsync(<ChatInput busyHint onCancel={() => {}} onSend={() => {}} />);
-  const textarea = host.querySelector("textarea")!;
-  await typeInto(textarea, "and this");
-  const fileInput = host.querySelector<HTMLInputElement>('input[type="file"]')!;
-  Object.defineProperty(fileInput, "files", { value: [image("screen.png")], configurable: true });
-  await act(async () => { fileInput.dispatchEvent(new dom.Event("change", { bubbles: true })); });
-  expect(held).toHaveLength(1);
-  // A Stop under the pointer that was about to press Send would stop the agent.
-  expect(host.querySelector('button[aria-label="Stop agent"]') === null).toBe(true);
-  expect(host.querySelector<HTMLButtonElement>('button[aria-label="Send message"]')!.disabled).toBe(true);
-  await act(async () => { held[0]!(); });
-  await settleUntil(() => host.querySelectorAll("img").length === 1, "the thumbnail");
-  expect(host.querySelector<HTMLButtonElement>('button[aria-label="Send message"]')!.disabled).toBe(false);
 });

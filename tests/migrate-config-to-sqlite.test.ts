@@ -61,7 +61,7 @@ function seedLegacyDataDir(dataDir: string): void {
           ]
         },
         Work: {
-          type: "openai-compatible",
+          type: "custom",
           baseURL: "https://case-collide.example/v1",
           apiKey: "sk-collide",
           models: [{ id: "gpt-5", input: ["text"] }]
@@ -90,7 +90,7 @@ function seedLegacyDataDir(dataDir: string): void {
           models: [{ id: "gpt-5.4", input: ["text", "image"] }]
         },
         proxy: {
-          type: "openai-compatible",
+          type: "custom",
           baseURL: "https://proxy.example/v1",
           apiKey: "sk-proxy-secret",
           models: [
@@ -114,17 +114,13 @@ function seedLegacyDataDir(dataDir: string): void {
         page: { model: "kilo/anthropic/claude-sonnet-4-5" },
         skillReview: { model: "codex/gpt-5.4" }
       },
-      decisions: { enabled: true, model: "proxy/judge-1", fallbacks: [{ model: "work/gpt-5" }] },
-      checks: {
-        managerRequest: { enabled: true, model: "proxy/judge-1" },
-        managerStop: { enabled: true, model: "proxy/judge-1" },
-        memoryRepeat: { enabled: true, model: "proxy/judge-1" }
+      quickJudgements: {
+        decision: { model: "proxy/judge-1" },
+        llm: { model: "work/gpt-5" }
       },
       toolReview: {
         enabled: true,
-        rules: "Ask before rm",
-        screen: { model: "proxy/judge-1" },
-        secondLook: { model: "work/gpt-5" }
+        rules: "Ask before rm"
       },
       compaction: {
         thresholdTokens: 180000,
@@ -299,11 +295,11 @@ describe("migrateDataDirToSqlite", () => {
     expect(result.backupDir).toBeNull();
     expect(result.providers).toEqual([
       { oldId: "work", newId: "prv_00000001", displayName: "work", type: "openai" },
-      { oldId: "Work", newId: "prv_00000002", displayName: "Work (2)", type: "openai-compatible" },
+      { oldId: "Work", newId: "prv_00000002", displayName: "Work (2)", type: "custom" },
       { oldId: "kilo", newId: "prv_00000003", displayName: "kilo", type: "kilo" },
       { oldId: "codex", newId: "prv_00000004", displayName: "codex", type: "codex" },
       { oldId: "codex-cli", newId: "prv_00000005", displayName: "codex-cli", type: "acp" },
-      { oldId: "proxy", newId: "prv_00000006", displayName: "proxy", type: "openai-compatible" }
+      { oldId: "proxy", newId: "prv_00000006", displayName: "proxy", type: "custom" }
     ]);
     expect(result.tables).toEqual({
       agentThreads: 1,
@@ -404,14 +400,13 @@ describe("migrateDataDirToSqlite", () => {
       expect(loaded.agent.workerModel.model).toBe(`${acpId}/gpt-5.4`);
       expect(loaded.agent.workerModelFallbacks.map((f) => f.model)).toEqual([`${codexId}/gpt-5.4`]);
       expect(loaded.agent.personalModel.model).toBe(`${workCaseId}/gpt-5`);
-      expect(loaded.agent.decisionsModel.model).toBe(`${proxyId}/judge-1`);
-      expect(loaded.agent.toolReviewSecondLookModel.model).toBe(`${workId}/gpt-5`);
+      expect(loaded.agent.decisionModel.model).toBe(`${proxyId}/judge-1`);
+      expect(loaded.agent.judgementLlmModel.model).toBe(`${workId}/gpt-5`);
       expect(loaded.voice.provider).toBe("openai");
       expect(loaded.voice.providerName).toBe("");
       expect(loaded.memory.embedding.model).toBe(`${workId}/text-embedding-3-small`);
       expect(loaded.webSearch.kinds.model?.model).toBe(`${workId}/gpt-5`);
       expect(loaded.webSearch.kinds.tavily?.apiKey).toBe("tvly-secret");
-      expect(loaded.logging).toEqual({ level: "info", stacks: false, streamTrace: true });
       expect(loaded.schedules).toEqual({ enabled: true });
       expect(loaded.skills).toEqual({ extraDirs: ["/tmp/extra-skills"] });
 
@@ -495,8 +490,8 @@ describe("migrateDataDirToSqlite", () => {
       providerStore.create({
         id: "prv_keep0001",
         name: "Already Modern",
-        type: "anthropic",
-        config: { baseURL: "https://api.anthropic.com/v1", apiKey: "sk-ant", models: [{ id: "claude-sonnet-4-5", input: ["text"] }] },
+        type: "google",
+        config: { baseURL: "https://generativelanguage.googleapis.com/v1beta", apiKey: "sk-google", models: [{ id: "gemini-2.5-pro", input: ["text"] }] },
         sortOrder: 0
       });
       providerStore.create({
@@ -509,7 +504,7 @@ describe("migrateDataDirToSqlite", () => {
       appSettingsStore.setSection("models_default", {
         model: "legacy/gpt-5",
         reasoningEffort: "provider-default",
-        modelFallbacks: [{ model: "prv_keep0001/claude-sonnet-4-5", reasoningEffort: "provider-default" }]
+        modelFallbacks: [{ model: "prv_keep0001/gemini-2.5-pro", reasoningEffort: "provider-default" }]
       });
     } finally {
       store.db.close();
@@ -518,7 +513,7 @@ describe("migrateDataDirToSqlite", () => {
     const result = await migrateDataDirToSqlite({ dataDir, backup: false, generateId: deterministicIds() });
     expect(result.alreadyMigrated).toBe(false);
     expect(result.providers).toEqual([
-      { oldId: "prv_keep0001", newId: "prv_keep0001", displayName: "Already Modern", type: "anthropic" },
+      { oldId: "prv_keep0001", newId: "prv_keep0001", displayName: "Already Modern", type: "google" },
       { oldId: "legacy", newId: "prv_00000001", displayName: "Legacy Name", type: "openai" }
     ]);
 
@@ -528,7 +523,7 @@ describe("migrateDataDirToSqlite", () => {
       expect(appSettingsStore.getSection("models_default")).toEqual({
         model: "prv_00000001/gpt-5",
         reasoningEffort: "provider-default",
-        modelFallbacks: [{ model: "prv_keep0001/claude-sonnet-4-5", reasoningEffort: "provider-default" }]
+        modelFallbacks: [{ model: "prv_keep0001/gemini-2.5-pro", reasoningEffort: "provider-default" }]
       });
     } finally {
       verifyStore.db.close();
@@ -649,7 +644,6 @@ describe("migrateDataDirToSqlite", () => {
     const stripStore = new MandateStore(dataDir);
     try {
       const appSettingsStore = new AppSettingsStore(stripStore.db);
-      appSettingsStore.deleteSection("logging");
       appSettingsStore.deleteSection("schedules");
       appSettingsStore.deleteSection("skills");
     } finally {
@@ -658,7 +652,7 @@ describe("migrateDataDirToSqlite", () => {
 
     const recovered = await migrateDataDirToSqlite({ dataDir, backup: false });
     expect(recovered.files.configJsonTrimmed).toBe(true);
-    expect(recovered.files.appSectionsWritten.sort()).toEqual(["logging", "schedules", "skills"]);
+    expect(recovered.files.appSectionsWritten.sort()).toEqual(["schedules", "skills"]);
 
     const checkStore = new MandateStore(dataDir);
     try {
@@ -666,8 +660,6 @@ describe("migrateDataDirToSqlite", () => {
         dbOverlay: new AppSettingsStore(checkStore.db).toFlatOverlay(new ProviderStore(checkStore.db).toConfigRecord()),
         dbProvidersAuthoritative: true
       });
-      expect(loaded.logging.level).toBe("debug");
-      expect(loaded.logging.streamTrace).toBe(false);
       expect(loaded.schedules.enabled).toBe(false);
       expect(loaded.skills.extraDirs).toEqual(["~/legacy-skills"]);
     } finally {
@@ -1016,5 +1008,35 @@ describe("migrateDataDirToSqlite", () => {
     expect(emptyExit).toBe(1);
     expect(emptyOut).toEqual([]);
     expect(emptyErr.join("\n")).toContain("--data-dir requires a non-empty directory path");
+  });
+
+  test("upgrades stored SQLite and config.json openai-compatible providers to custom without losing them during migration", async () => {
+    const dir = makeTempDir();
+    const initial = new MandateStore(dir);
+    try {
+      new AppSettingsStore(initial.db).markProvidersManaged();
+      initial.db.prepare(`
+        insert into model_providers (id, name, name_key, type, config_json, sort_order, created_at, updated_at)
+        values ('prv_legacy1', 'llm-proxy', 'llm-proxy', 'openai-compatible', ?, 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+      `).run(JSON.stringify({ baseURL: "https://proxy.example/v1", apiKey: "sk-1", models: [{ id: "m1", input: ["text"] }] }));
+    } finally {
+      initial.db.close();
+    }
+    // Config file still carries an app section + legacy type, exercising both read-only planning and config check.
+    fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+      models: { default: { model: "prv_legacy1/m1" }, providers: { legacyFile: { type: "openai-compatible", baseURL: "https://f.example/v1", apiKey: "sk-f" } } }
+    }));
+    const migrated = await migrateDataDirToSqlite({ dataDir: dir, backup: false, generateId: deterministicIds() });
+    expect(migrated.providers).toEqual([
+      { oldId: "prv_legacy1", newId: "prv_legacy1", displayName: "llm-proxy", type: "custom" }
+    ]);
+    const reopened = new MandateStore(dir);
+    try {
+      const row = new ProviderStore(reopened.db).getById("prv_legacy1");
+      expect(row?.type).toBe("custom");
+      expect(row?.config.baseURL).toBe("https://proxy.example/v1");
+    } finally {
+      reopened.db.close();
+    }
   });
 });

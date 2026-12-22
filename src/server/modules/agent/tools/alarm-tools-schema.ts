@@ -8,16 +8,16 @@ import { z } from "zod";
 export const alarmsParams = z.object({
   action: z.enum(["schedule", "list", "cancel"]),
   when: z.string().nullable().optional().describe(
-    "For schedule (required): when to wake. Use a relative duration like '30m', '2h', '1d', or an absolute ISO time with timezone like '2026-05-22T10:30:00+08:00'. Range: 1 second to 30 days from now."
+    "Schedule (required): relative ('30m', '2h', '1d') or ISO time with timezone ('2026-05-22T10:30:00+08:00'); 1s..30d from now."
   ),
   note: z.string().max(600).nullable().optional().describe(
-    "For schedule (required): why you're scheduling this wake — included in the alarm message so future-you knows what to do."
+    "Schedule (required, <=600 chars): what to do when woken."
   ),
   includeFired: z.boolean().nullable().optional().describe(
-    "For list: include fired/canceled alarms in addition to pending ones (default false)."
+    "List: include fired/canceled alarms (default false)."
   ),
   alarmId: z.string().nullable().optional().describe(
-    "For cancel (required): id of the pending alarm to cancel (from schedule or list)."
+    "Cancel (required): pending alarmId."
   )
 }).superRefine((data, ctx) => {
   if (data.action === "schedule") {

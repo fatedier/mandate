@@ -1,13 +1,15 @@
-import { createContext, useContext, useRef, type ComponentProps, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ComponentProps, type PointerEvent, type ReactNode } from "react";
 import { ArrowUpRight, AtSign } from "lucide-react";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { DropdownMenuContent, DropdownMenuItem } from "@/components/ui/dropdown-menu";
+import { attachSelectStartGuard, clearDocumentSelection, NO_NATIVE_CALLOUT_CLASS, NO_TOUCH_CALLOUT_ONLY_CLASS } from "@/lib/touch-callout-guard";
+import { BookmarkContextMenuItem } from "@/routes/bookmarks/BookmarkControls";
 import type { Mention } from "@shared/mentions";
 import { mentionSourceOf } from "./mention-sources";
 import { ComposerMention, type ComposerMentionTarget } from "./composer-mention-target";
 import { preventMentionTriggerFocus } from "./composer-mention-focus";
 
-type UseMention = (id: string, excludeId: string | null) => Mention | null;
+type UseMention = (id: string, excludeId: string | null, enabled?: boolean) => Mention | null;
 
 /** Set only when this menu's close is a Mention being chosen. */
 const MentionChosen = createContext<(() => void) | null>(null);
@@ -31,41 +33,102 @@ export function MentionDropdownMenuContent({ onCloseAutoFocus, ...props }: Compo
 }
 
 /**
- * A chip's menu, on a right-click or a long press on a touch screen: Mention
- * writes the chip into the conversation's composer as the @ list writes it,
- * and Open does what a click on the chip does. Only inside a conversation
- * whose composer takes it; elsewhere, and for a thing that composer could not
- * name, the chip keeps the browser's menu, or `fallback` when the chip has a
- * menu of its own then. `children` is the chip's element: it takes the
- * menu's trigger props, so it is a DOM element, not a component.
+ * A chip's menu, on a right-click or a long press on a touch screen: offers
+ * Mention (where the surrounding conversation's composer accepts it), Open,
+ * Bookmark (for live tasks, threads, and canvases — including in read-only or
+ * worker conversations), and any kind-specific extras such as task status.
+ * For gone resources or kinds without actions, keeps the browser's menu or
+ * `fallback`. `children` is the chip's DOM element.
  */
 export function ChipMenu({ kind, id, children, fallback }: { kind: string; id: string; children: ReactNode; fallback?: ReactNode }) {
   const target = useContext(ComposerMention);
-  const useMention = mentionSourceOf(kind)?.useMention;
-  if (!target || !useMention) return <>{fallback ?? children}</>;
-  return <SourceChipMenu useMention={useMention} target={target} id={id} fallback={fallback}>{children}</SourceChipMenu>;
+  const source = mentionSourceOf(kind);
+  const useMention = source?.useMention;
+  if (!source || (!useMention && !source.bookmarkKind)) return <>{fallback ?? children}</>;
+  return (
+    <SourceChipMenu
+      useMention={useMention}
+      useExists={source.useExists}
+      bookmarkKind={source.bookmarkKind}
+      MenuItems={source.MenuItems}
+      target={target}
+      id={id}
+      fallback={fallback}
+    >
+      {children}
+    </SourceChipMenu>
+  );
 }
 
+const useNoMention: UseMention = () => null;
+const useNoExists = () => false;
+
 /** One hook per chip: a chip's kind never changes. */
-function SourceChipMenu({ useMention, target, id, children, fallback }: {
-  useMention: UseMention;
-  target: ComposerMentionTarget;
+function SourceChipMenu({ useMention = useNoMention, useExists, bookmarkKind, MenuItems, target, id, children, fallback }: {
+  useMention?: UseMention;
+  useExists?: (id: string) => boolean;
+  bookmarkKind?: "task" | "thread" | "canvas";
+  MenuItems?: (props: { id: string }) => ReactNode;
+  target: ComposerMentionTarget | null;
   id: string;
   children: ReactNode;
   fallback?: ReactNode;
 }) {
-  const mention = useMention(id, target.excludeId);
+  const mention = useMention(id, target?.excludeId ?? null, Boolean(target));
+  const useCheckExists = useExists ?? useNoExists;
+  const existsFromHook = useCheckExists(id);
+  const exists = useExists ? existsFromHook : mention !== null;
+  const canMention = Boolean(target && mention);
+  const canBookmark = Boolean(bookmarkKind && exists);
+  const canOpen = target?.excludeId !== id;
   const trigger = useRef<HTMLElement>(null);
   const open = useRef(false);
-  if (!mention) return <>{fallback ?? children}</>;
+  const [touchHolding, setTouchHolding] = useState(false);
+  const detachSelectGuardRef = useRef<(() => void) | null>(null);
+
+  const clearSelectGuard = useCallback(() => {
+    detachSelectGuardRef.current?.();
+    detachSelectGuardRef.current = null;
+    setTouchHolding(false);
+  }, []);
+
+  useEffect(() => clearSelectGuard, [clearSelectGuard]);
+
+  if (!canMention && !canBookmark) return <>{fallback ?? children}</>;
+
+  const onTriggerPointerDown = (event: PointerEvent<HTMLElement>) => {
+    clearSelectGuard();
+    if (event.pointerType === "mouse") return;
+    clearDocumentSelection();
+    setTouchHolding(true);
+    detachSelectGuardRef.current = attachSelectStartGuard(event.currentTarget, () => {
+      detachSelectGuardRef.current = null;
+      setTouchHolding(false);
+    });
+  };
+
   return (
     // Not modal: a modal menu's focus trap takes the cursor back from the
     // composer it has just been put in, and gives it to the chip on closing.
     // A non-modal one leaves focus that went outside it where it went.
-    <ContextMenu modal={false} onOpenChange={(next) => { open.current = next; }}>
+    <ContextMenu
+      modal={false}
+      onOpenChange={(next) => {
+        open.current = next;
+        if (next) clearDocumentSelection();
+      }}
+    >
       <ContextMenuTrigger
         asChild
         ref={trigger}
+        // Keep inline chips selectable at rest so copying surrounding prose
+        // preserves referenced task/thread/canvas titles; suppress selection
+        // only while a touch hold directly on the chip is in progress.
+        className={touchHolding ? NO_NATIVE_CALLOUT_CLASS : NO_TOUCH_CALLOUT_ONLY_CLASS}
+        onPointerDown={onTriggerPointerDown}
+        onPointerUp={clearSelectGuard}
+        onPointerCancel={clearSelectGuard}
+        onContextMenu={() => { clearDocumentSelection(); }}
         // A click on the chip while its menu is open is the long press's
         // finger coming up, which a browser may take for a tap: it opens
         // nothing. (A mouse's click outside the menu closes it first.)
@@ -85,16 +148,24 @@ function SourceChipMenu({ useMention, target, id, children, fallback }: {
           if (event.target instanceof Node && trigger.current?.contains(event.target)) event.preventDefault();
         }}
       >
-        <ContextMenuItem onSelect={() => target.insert(mention)}>
-          <AtSign />
-          <span>Mention</span>
-        </ContextMenuItem>
+        {canMention && mention && (
+          <ContextMenuItem onSelect={() => target!.insert(mention)}>
+            <AtSign />
+            <span>Mention</span>
+          </ContextMenuItem>
+        )}
         {/* The chip's own click: it opens where a click opens it. The menu
             is closing; its click is not a finger coming up. */}
-        <ContextMenuItem onSelect={() => { open.current = false; trigger.current?.click(); }}>
-          <ArrowUpRight />
-          <span>Open</span>
-        </ContextMenuItem>
+        {canOpen && (
+          <ContextMenuItem onSelect={() => { open.current = false; trigger.current?.click(); }}>
+            <ArrowUpRight />
+            <span>Open</span>
+          </ContextMenuItem>
+        )}
+        {canBookmark && bookmarkKind && (
+          <BookmarkContextMenuItem body={{ kind: bookmarkKind, targetId: id }} />
+        )}
+        {MenuItems && <MenuItems id={id} />}
       </ContextMenuContent>
     </ContextMenu>
   );

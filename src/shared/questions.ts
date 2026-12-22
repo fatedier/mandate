@@ -1,5 +1,6 @@
 import type { AgentMessageDto } from "./api/agents.js";
 import type { AgentMessageContent } from "./agent-message-types.js";
+import { CALL_TOOL_NAME } from "./deferred-tools.js";
 
 /** The questions a manager or the personal agent asks the user, read from the
  *  conversation they are asked in. Nothing else records them: a question is
@@ -175,7 +176,7 @@ export function optionsOf(raw: unknown): QuestionOption[] {
 
 /** The question a row asked, or null: only what the ask tool accepted. */
 export function askedOf(content: AgentMessageContent, createdAt: string): OpenQuestion | null {
-  const result = resultOf(content, isQuestionAskToolName);
+  const result = resultOf(content, (name) => isQuestionAskToolName(name) || name === CALL_TOOL_NAME);
   if (!result || result.asked !== true) return null;
   const { questionId, question, options } = result;
   if (typeof questionId !== "string" || !questionId || typeof question !== "string") return null;
@@ -189,7 +190,7 @@ export function askedOf(content: AgentMessageContent, createdAt: string): OpenQu
 
 /** The id a row took back, or null: only a withdrawal that went through. */
 export function withdrawnOf(content: AgentMessageContent): string | null {
-  const result = resultOf(content, isQuestionWithdrawToolName);
+  const result = resultOf(content, (name) => isQuestionWithdrawToolName(name) || name === CALL_TOOL_NAME);
   return result && result.withdrawn === true && typeof result.questionId === "string" ? result.questionId : null;
 }
 

@@ -1,12 +1,11 @@
 import { embed } from "ai";
+import { orderedProviderEntries, providerSupportsEmbedding } from "../../../shared/settings.js";
 import type { Config, ProviderConfig } from "../../config.js";
 import { resolveBunProxyOption } from "../../platform/http/proxy-bridge.js";
 import { createAiSdkEmbeddingModel } from "../llm/ai-sdk-model-factory.js";
 import type { MemoryEmbedder } from "./local-provider.js";
 
 type EmbedModel = Parameters<typeof embed>[0]["model"];
-
-const EMBEDDING_PROVIDER_TYPES = new Set(["openai", "openai-compatible", "google"]);
 
 /** An embedding that does not answer by then fails: memory extractions run
  *  one at a time, and one waiting on it held up every one after it. */
@@ -52,6 +51,7 @@ function createEmbeddingModel(
     model: modelId,
     apiKey: provider.apiKey,
     baseURL: provider.baseURL,
+    ...(provider.organizationId ? { organizationId: provider.organizationId } : {}),
     ...(proxy !== undefined ? { proxy } : {}),
     fetch: options.fetch
   });
@@ -65,14 +65,14 @@ export function resolveEmbeddingModel(config: Config, modelRef: string): {
   const explicit = parseModelRef(modelRef);
   if (explicit) {
     const provider = config.models.providers[explicit.providerName];
-    if (!provider || !EMBEDDING_PROVIDER_TYPES.has(provider.type)) return null;
+    if (!provider || !providerSupportsEmbedding(provider.type)) return null;
     return { providerName: explicit.providerName, provider, model: explicit.model };
   }
 
   const model = modelRef.trim();
   if (!model) return null;
-  for (const [providerName, provider] of Object.entries(config.models.providers)) {
-    if (EMBEDDING_PROVIDER_TYPES.has(provider.type)) {
+  for (const [providerName, provider] of orderedProviderEntries(config.models.providers, config.models.providerOrder)) {
+    if (providerSupportsEmbedding(provider.type)) {
       return { providerName, provider, model };
     }
   }

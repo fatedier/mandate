@@ -31,32 +31,21 @@ export const ROUTES: ReadonlyArray<readonly [string, Path]> = [
   ["personal", ["routes", "personal"]],
   ["voiceAssistant", ["routes", "voiceAssistant"]],
   ["dream", ["routes", "dream"]],
-  ["extraction", ["routes", "extraction"]],
-  ["subagent", ["routes", "subagent"]],
-  ["page", ["routes", "page"]],
-  ["skillReview", ["routes", "skillReview"]],
-  ["decisions", ["decisions"]],
-  ["managerRequestCheck", ["checks", "managerRequest"]],
-  ["managerStopCheck", ["checks", "managerStop"]],
-  ["memoryRepeatCheck", ["checks", "memoryRepeat"]],
-  ["toolReviewScreen", ["toolReview", "screen"]],
-  ["toolReviewSecondLook", ["toolReview", "secondLook"]]
+  ["fast", ["routes", "fast"]],
+  ["decision", ["quickJudgements", "decision"]],
+  ["judgementLlm", ["quickJudgements", "llm"]]
 ];
 
 /** Other flat `agent` keys that live in a group, under `agent`. */
 export const AGENT: ReadonlyArray<readonly [string, Path]> = [
-  ["decisionsEnabled", ["decisions", "enabled"]],
-  ["managerRequestCheckEnabled", ["checks", "managerRequest", "enabled"]],
-  ["managerStopCheckEnabled", ["checks", "managerStop", "enabled"]],
-  ["memoryRepeatCheckEnabled", ["checks", "memoryRepeat", "enabled"]],
+  ["judgementLlmFollowFast", ["quickJudgements", "followFast"]],
   ["toolReviewEnabled", ["toolReview", "enabled"]],
   ["toolReviewRules", ["toolReview", "rules"]],
   ["compressionThresholdTokens", ["compaction", "thresholdTokens"]],
   ["idleCompactionEnabled", ["compaction", "idle", "enabled"]],
-  ["idleCompactionLeadMinutes", ["compaction", "idle", "leadMinutes"]],
   ["idleCompactionMinTokens", ["compaction", "idle", "minTokens"]]
 ];
-const AGENT_GROUPS = ["routes", "decisions", "checks", "toolReview", "compaction"];
+const AGENT_GROUPS = ["routes", "quickJudgements", "toolReview", "compaction"];
 
 /** The flat agent keys the table places in a group. */
 const AGENT_FLAT_KEYS = new Set([
@@ -141,11 +130,15 @@ export function fileFromFlat(flat: JsonObject): JsonObject {
   for (const [key, path] of TOP) {
     if (flat[key] !== undefined) set(file, path, flat[key]);
   }
-  if (isObject(flat.models) && isObject(flat.models.default)) {
-    const flatDefault = flat.models.default;
-    const fileDefault = without(flatDefault, ["modelFallbacks"]);
-    if (flatDefault.modelFallbacks !== undefined) fileDefault.fallbacks = fallbacksOf(flatDefault.modelFallbacks);
-    file.models = { ...flat.models, default: fileDefault };
+  if (isObject(flat.models)) {
+    const flatModels = without(flat.models, ["providerOrder"]);
+    if (isObject(flatModels.default)) {
+      const flatDefault = flatModels.default;
+      const fileDefault = without(flatDefault, ["modelFallbacks"]);
+      if (flatDefault.modelFallbacks !== undefined) fileDefault.fallbacks = fallbacksOf(flatDefault.modelFallbacks);
+      flatModels.default = fileDefault;
+    }
+    file.models = flatModels;
   }
   if (isObject(flat.agent)) {
     const flatAgent = flat.agent;

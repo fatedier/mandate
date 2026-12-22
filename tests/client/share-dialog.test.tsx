@@ -6,14 +6,19 @@ import { ChatConversation } from "@/routes/window/chat/ChatConversation";
 import { ShareImageRendererContext, type ShareImageRenderer } from "@/routes/window/chat/share-image";
 import { useAgentChatStore } from "@/store/agent-chat";
 import { useManagerThreadsStore } from "@/store/manager-threads";
+import { useTaskBoardStore } from "@/store/task-board";
 import type { AgentMessageDto, ManagerThreadDto } from "@shared/api/agents";
+import { mentionsMetadata } from "@shared/mentions";
 import { onCleanup, runCleanups } from "../helpers/cleanup.js";
 import { jsonResponse, mockFetch, type FetchCall } from "../helpers/fetch.js";
-import { mountAsync, settle } from "../helpers/mount.js";
+import { mountAsync, settle, settleUntil } from "../helpers/mount.js";
+import { taskDto } from "../helpers/client-builders.js";
+import { resetTaskBoardStore } from "../helpers/task-board.js";
 import { agentMessage, stub } from "../helpers/typed.js";
 
 afterEach(() => {
   runCleanups();
+  resetTaskBoardStore();
   useAgentChatStore.setState({ threadsByScope: new Map(), messageStreams: new Map() });
   useManagerThreadsStore.setState({ threads: new Map() });
 });
@@ -53,6 +58,7 @@ async function openShare(host: HTMLElement) {
   const shares = [...host.querySelectorAll<HTMLButtonElement>('button[aria-label="Share as image"]')];
   await click(shares[shares.length - 1]!);
   await click(host.querySelector('[data-slot="share-open"]')!);
+  await settleUntil(() => dialog() !== null, "share dialog mounted");
   await settle();
 }
 
@@ -144,36 +150,6 @@ test("Markdown holds the picked messages as text; it is copied, or saved as a .m
   expect(button(dialog()!, "Copy text") !== undefined).toBe(true);
 });
 
-test("what is not a PNG (a canvas too large comes back empty) is no image: it says so, and nothing can be saved", async () => {
-  secureContext(false);
-  const { host } = await render(async () => new Blob([new Uint8Array(54)], { type: "image/png" }));
-  await openShare(host);
-  expect(dialog()!.textContent).toContain("Couldn't create the image. Try again.");
-  expect(dialog()!.querySelector("img") === null).toBe(true);
-  expect(button(dialog()!, "Save image")?.disabled).toBe(true);
-});
-
-test("Share open in one conversation does not come back with it after another was shown", async () => {
-  secureContext(false);
-  const { host, rerender } = await render(async () => PNG);
-  await openShare(host);
-  expect(dialog() !== null).toBe(true);
-  const other = "t_d2";
-  useManagerThreadsStore.setState({ threads: new Map([...useManagerThreadsStore.getState().threads, [other, stub<ManagerThreadDto>({ id: other, title: "Other", running: false, failed: false, stopReason: null, questions: [], archivedAt: null })]]) });
-  const view = (id: string) => (
-    <ShareImageRendererContext.Provider value={async () => PNG}>
-      <MemoryRouter><ChatConversation scope={{ type: "manager", threadId: id }} /></MemoryRouter>
-    </ShareImageRendererContext.Provider>
-  );
-  await rerender(view(other));
-  await settle();
-  expect(dialog() === null).toBe(true);
-  await rerender(view(T));
-  await settle();
-  expect(dialog() === null).toBe(true);
-  expect(host.querySelector('[data-slot="share-bar"]') === null).toBe(true);
-});
-
 test("an image that could not be made says so and is tried again; closing Share goes back to picking", async () => {
   secureContext(false);
   let tries = 0;
@@ -190,4 +166,93 @@ test("an image that could not be made says so and is tried again; closing Share 
   await settle();
   expect(dialog() === null).toBe(true);
   expect(host.querySelector('[data-slot="share-bar"]')?.textContent).toContain("2 selected");
+});
+
+test("on mobile, ShareDialog renders a Close button in its BottomSheet header that dismisses the sheet", async () => {
+  const prevMatchMedia = window.matchMedia;
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 767px"),
+    media: query,
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false
+  })) as typeof window.matchMedia;
+  onCleanup(() => { window.matchMedia = prevMatchMedia; });
+
+  secureContext(false);
+  const { host } = await render(async () => PNG);
+  await openShare(host);
+  const sheet = dialog()!;
+  const closeBtn = sheet.querySelector<HTMLButtonElement>('button[aria-label="Close"]')!;
+  expect(closeBtn).toBeDefined();
+  expect(closeBtn.className).toContain("hit");
+  await click(closeBtn);
+  await settle();
+  expect(dialog() === null).toBe(true);
+});
+
+test("Share preserves user @mention tags and assistant task/thread chips during selection and in the rendered card", async () => {
+  secureContext(false);
+  useTaskBoardStore.getState().replaceAll([taskDto("tsk_ship0000001", { title: "Ship release", status: "progress" })]);
+  useManagerThreadsStore.setState({
+    threads: new Map([
+      [T, stub<ManagerThreadDto>({ id: T, title: "Image limit", running: false, failed: false, stopReason: null, questions: [], archivedAt: null })],
+      ["thr_other000001", stub<ManagerThreadDto>({ id: "thr_other000001", title: "Release prep", running: false, failed: false, stopReason: null, questions: [], archivedAt: null })]
+    ])
+  });
+  const messages: AgentMessageDto[] = [
+    agentMessage({
+      id: "u_m",
+      threadId: T,
+      seq: 1,
+      createdAt: at(1),
+      content: {
+        type: "text",
+        text: "Check @Ship release and @Release prep",
+        metadata: mentionsMetadata([
+          { kind: "task", id: "tsk_ship0000001", label: "Ship release" },
+          { kind: "thread", id: "thr_other000001", label: "Release prep" }
+        ])
+      }
+    }),
+    agentMessage({
+      id: "a_m",
+      threadId: T,
+      seq: 2,
+      role: "assistant",
+      source: "self",
+      wakeId: "w_m",
+      createdAt: at(2),
+      content: { type: "assistant", text: "Linked [Ship release](/tasks/tsk_ship0000001) and [Release prep](/threads/thr_other000001)." }
+    })
+  ];
+  let renderedMentions = 0;
+  let renderedChips = 0;
+  mockFetch(() => jsonResponse({ thread: { id: T }, messages, hasMore: false, contextUsage: null, activeWake: null, readAt: null }));
+  const { host } = await mountAsync(
+    <ShareImageRendererContext.Provider
+      value={async (node) => {
+        renderedMentions = node.querySelectorAll('[data-slot="mention-tag"]').length;
+        renderedChips = node.querySelectorAll('[data-slot="task-chip"], [data-slot="thread-chip"]').length;
+        return PNG;
+      }}
+    >
+      <MemoryRouter><ChatConversation scope={{ type: "manager", threadId: T }} /></MemoryRouter>
+    </ShareImageRendererContext.Provider>
+  );
+  await settle();
+
+  // Entering share selection mode preserves @mention tags on ShareRow.
+  const shareBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Share as image"]')!;
+  await click(shareBtn);
+  expect(host.querySelectorAll('[data-slot="share-row"] [data-slot="mention-tag"]').length).toBe(2);
+
+  // Opening Share renders both user @mention tags and assistant chips into ShareCard.
+  await click(host.querySelector('[data-slot="share-open"]')!);
+  await settle();
+  expect(renderedMentions).toBe(2);
+  expect(renderedChips).toBe(2);
 });

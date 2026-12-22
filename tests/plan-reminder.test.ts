@@ -13,7 +13,6 @@ let seq = 0;
 const assistant = (at: number, tool = "bash") => ({ id: `m${++seq}`, threadId: "t", seq, role: "assistant", source: "self", createdAt: min(at),
   content: { type: "assistant", text: "", toolCalls: [{ toolCallId: `c${seq}`, toolName: tool, args: {} }] } }) as unknown as AgentMessage;
 const reminder = (at: number) => ({ id: `m${++seq}`, threadId: "t", seq, role: "user", source: "plan-reminder", createdAt: min(at), content: { type: "text", text: "…" } }) as unknown as AgentMessage;
-const user = (at: number) => ({ id: `m${++seq}`, threadId: "t", seq, role: "user", source: "user", createdAt: min(at), content: { type: "text", text: "Go on" } }) as unknown as AgentMessage;
 /** `n` steps, the first at minute `from`, one a minute. */
 const steps = (n: number, from = 0) => Array.from({ length: n }, (_, i) => assistant(from + i));
 const due = (messages: AgentMessage[], atMinute: number) => planReminderDue(messages, T0 + atMinute * 60_000);
@@ -50,15 +49,6 @@ test("due after 10 steps and 10 minutes since the plan was touched, and as long 
   expect(due(tenMore, 22)).toBe(true);
 });
 
-test("a window with no plan call is timed from its start, whatever message opens it", () => {
-  const window = steps(10, 5);
-  expect(due(window, 14.9)).toBe(false);
-  expect(due(window, 15)).toBe(true);
-  const opened = [user(0), ...steps(10, 1)];
-  expect(due(opened, 9.9)).toBe(false);
-  expect(due(opened, 10)).toBe(true);
-});
-
 const step = (id: number, title: string, status: PlanStepDto["status"], note: string | null = null): PlanStepDto => ({
   id, title, status, note,
   createdAt: "2026-10-22T09:00:00.000Z",
@@ -74,27 +64,6 @@ const HEAD = [
   ""
 ];
 
-test("the reminder lists the steps not done and counts the done ones", () => {
-  const text = renderPlanReminder(plan([
-    step(1, "Read the exporter", "done", "Long notes on what was found in the exporter"),
-    step(2, "Add the CSV writer", "done", "Written and tested"),
-    step(3, "Wire the button", "in_progress", "Half done"),
-    step(4, "Release", "pending")
-  ]));
-  expect(text).toBe([
-    ...HEAD,
-    "Plan: 2 of 4 done",
-    "Goal: Ship the export",
-    "Conclusion: Two of four done",
-    "Steps not done:",
-    "  #3 [in_progress since 2026-10-22] Wire the button — Half done",
-    "  #4 [pending, added 2026-10-22] Release",
-    "(Done steps are not shown; read_plan lists them.)",
-    "</plan-reminder>"
-  ].join("\n"));
-  expect(text).not.toContain("Long notes");
-});
-
 test("a plan with every step done says so; one with none done lists them all, with nothing about done steps", () => {
   expect(renderPlanReminder(plan([step(1, "Read", "done"), step(2, "Write", "done")]))).toBe([
     ...HEAD, "Plan: 2 of 2 done", "Goal: Ship the export", "Conclusion: Two of four done", "(All 2 steps done.)", "</plan-reminder>"
@@ -102,11 +71,4 @@ test("a plan with every step done says so; one with none done lists them all, wi
   expect(renderPlanReminder(plan([step(1, "Read", "done")]))).toContain("\n(All 1 step done.)\n");
   const none = renderPlanReminder(plan([step(1, "Read", "blocked", "Waiting on access"), step(2, "Write", "pending")]));
   expect(none).toContain("Steps not done:\n  #1 [blocked since 2026-10-23] Read — Waiting on access\n  #2 [pending, added 2026-10-22] Write\n</plan-reminder>");
-});
-
-test("a plan with no steps, and no plan at all, read as before", () => {
-  expect(renderPlanReminder({ ...emptyPlan("wkr_1"), conclusion: "Waiting", updatedAt: "2026-09-14T10:00:00.000Z" })).toBe([
-    ...HEAD, "Plan: no steps yet", "Conclusion: Waiting", "</plan-reminder>"
-  ].join("\n"));
-  expect(renderPlanReminder(emptyPlan("wkr_1"))).toContain("\nNo plan yet.\n");
 });

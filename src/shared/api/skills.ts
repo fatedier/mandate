@@ -39,6 +39,21 @@ export interface LearnedSkillReferencePatchDto {
   content: string;
 }
 
+/** Activity-aware idle lifecycle state for an available learned skill:
+ *  - `active`: used or edited within 30 days.
+ *  - `tidy_review`: idle 30+ days across active work (reviewed by Skill tidy;
+ *    auto-archives at 60 days if still unused across active work).
+ *  - `dormant_paused`: 30+ days since last activity, but the skill's scope
+ *    (e.g. a paused project) has been dormant so automatic archival is paused. */
+export interface LearnedSkillIdleLifecycleDto {
+  state: "active" | "tidy_review" | "dormant_paused";
+  idleDays: number;
+  /** Remaining days until the 60-day auto-archive rule applies, or null while paused. */
+  daysUntilArchive: number | null;
+  /** Distinct active days observed in the skill's scope since its last activity. */
+  scopeActiveDays: number;
+}
+
 /** A learned skill in a list: everything but its text. */
 export interface LearnedSkillSummaryDto {
   id: string;
@@ -56,6 +71,7 @@ export interface LearnedSkillSummaryDto {
   lastUsedAt: string | null;
   uses30: number;
   uses90: number;
+  idleLifecycle?: LearnedSkillIdleLifecycleDto;
   createdBy: LearnedSkillAuthorDto;
   lastChange: LearnedSkillAuthorDto & { at: string; reason: string | null; change: LearnedSkillChangeDto };
 }

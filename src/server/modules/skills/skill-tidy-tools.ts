@@ -51,12 +51,12 @@ const skillsOf = (change: TidyChange): string[] => (change.kind === "merge" ? [c
 export function buildTidyTools(deps: TidyToolsDeps, state: TidyState): ToolDefinition[] {
   /** A skill this tidy may change now: read here at the revision it is at,
    *  available, not touched by another change of this tidy (`others`). */
-  const current = (name: string, revision: number | undefined, others: readonly TidyChange[]): LearnedSkill | { error: string } => {
+  const current = (name: string, revision: number | null | undefined, others: readonly TidyChange[]): LearnedSkill | { error: string } => {
     const skill = deps.store.getByName(name);
     if (!skill) return { error: TIDY_TOOL_ERRORS.unknown(name) };
     const read = state.readRevisions.get(skill.id);
     if (read === undefined) return { error: REVIEW_TOOL_ERRORS.notRead };
-    if (read !== skill.revision || (revision !== undefined && revision !== skill.revision)) return { error: REVIEW_TOOL_ERRORS.stale };
+    if (read !== skill.revision || (revision != null && revision !== skill.revision)) return { error: REVIEW_TOOL_ERRORS.stale };
     if (skill.status !== "available") return { error: TIDY_TOOL_ERRORS.notAvailable };
     if (others.some((c) => skillsOf(c).includes(skill.id))) return { error: TIDY_TOOL_ERRORS.once };
     return skill;

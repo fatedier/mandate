@@ -11,7 +11,10 @@ import * as path from "node:path";
 import * as readline from "node:readline";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
-import { recordDroidSessionStartSentinel } from "../../src/server/modules/acp/droid-gate.js";
+import {
+  recordDroidSessionStartSentinel,
+  resolveDroidSessionSettingsPath
+} from "../../src/server/modules/acp/droid-gate.js";
 
 interface StoredSession {
   sessionId: string;
@@ -39,6 +42,16 @@ type McpServerSpec =
     };
 
 const DROID_MODE = process.env.MOCK_ACP_DROID_MODE === "1";
+
+function mockAvailableCommands(): Array<{ name: string; description: string }> {
+  const raw = process.env.MOCK_ACP_AVAILABLE_COMMANDS?.trim();
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((name) => ({ name, description: `Mock command ${name}` }));
+}
 
 function readArgSettings(): Record<string, unknown> | null {
   for (let i = 2; i < process.argv.length; i++) {
@@ -363,7 +376,7 @@ const agentApp = acp
         : { _meta: { antigravity: { systemPrompt: { append: true } } } })
     }
   }))
-  .onRequest(acp.methods.agent.session.new, (ctx) => {
+  .onRequest(acp.methods.agent.session.new, async (ctx) => {
     const params = ctx.params as unknown as Record<string, unknown>;
     const cwd = String(params.cwd ?? process.cwd());
     const sessionId = `mock_sess_${Date.now()}_${++nextSessionSeq}`;
@@ -380,12 +393,22 @@ const agentApp = acp
     saveSession(session);
     sessionMcp.set(sessionId, (params.mcpServers as McpServerSpec[] | undefined) ?? []);
     runMockDroidSessionStartHooks(sessionId);
+    const availableCommands = mockAvailableCommands();
+    if (availableCommands.length > 0) {
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands
+        } as acp.SessionUpdate
+      });
+    }
     return {
       sessionId,
       configOptions: sessionConfigOptions(session)
     } as unknown as acp.NewSessionResponse;
   })
-  .onRequest(acp.methods.agent.session.load, (ctx) => {
+  .onRequest(acp.methods.agent.session.load, async (ctx) => {
     const params = ctx.params as unknown as Record<string, unknown>;
     const sessionId = String(params.sessionId ?? "");
     const cwd = String(params.cwd ?? process.cwd());
@@ -400,6 +423,16 @@ const agentApp = acp
     }
     sessionMcp.set(sessionId, (params.mcpServers as McpServerSpec[] | undefined) ?? []);
     runMockDroidSessionStartHooks(sessionId);
+    const availableCommands = mockAvailableCommands();
+    if (availableCommands.length > 0) {
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands
+        } as acp.SessionUpdate
+      });
+    }
     return {
       sessionId,
       configOptions: sessionConfigOptions(found)
@@ -767,19 +800,93 @@ const agentApp = acp
       });
     }
 
+    const omitWireUsage = DROID_MODE && process.env.MOCK_ACP_DROID_OMIT_WIRE_USAGE === "1";
+    if (omitWireUsage) {
+      const settingsPath = resolveDroidSessionSettingsPath({
+        cwd: s.cwd,
+        sessionId,
+        env: process.env
+      });
+      if (settingsPath) {
+        fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+        let prev = {
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheCreationTokens: 0,
+          cacheReadTokens: 0,
+          thinkingTokens: 0
+        };
+        try {
+          const existing = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as {
+            tokenUsage?: Partial<typeof prev>;
+          };
+          if (existing.tokenUsage) {
+            prev = {
+              inputTokens: existing.tokenUsage.inputTokens ?? 0,
+              outputTokens: existing.tokenUsage.outputTokens ?? 0,
+              cacheCreationTokens: existing.tokenUsage.cacheCreationTokens ?? 0,
+              cacheReadTokens: existing.tokenUsage.cacheReadTokens ?? 0,
+              thinkingTokens: existing.tokenUsage.thinkingTokens ?? 0
+            };
+          }
+        } catch {
+          // fresh session settings file
+        }
+        const turnNum = s.history.length;
+        const freshDelta = 200 * turnNum;
+        const writeDelta = 500 * turnNum;
+        const readDelta = 9_300 * turnNum;
+        const outDelta = 400 * turnNum;
+        const thinkDelta = 120 * turnNum;
+        const nextUsage = {
+          inputTokens: prev.inputTokens + freshDelta,
+          outputTokens: prev.outputTokens + outDelta,
+          cacheCreationTokens: prev.cacheCreationTokens + writeDelta,
+          cacheReadTokens: prev.cacheReadTokens + readDelta,
+          thinkingTokens: prev.thinkingTokens + thinkDelta,
+          factoryCredits: 0,
+          tokenCountsScope: "byok_only"
+        };
+        const payload = JSON.stringify(
+          {
+            tokenUsage: nextUsage,
+            lastCallTokenUsage: {
+              inputTokens: freshDelta + writeDelta,
+              outputTokens: outDelta,
+              cacheReadTokens: readDelta
+            }
+          },
+          null,
+          2
+        );
+        const delayMs = Number(process.env.MOCK_ACP_DROID_USAGE_DELAY_MS ?? "0");
+        if (delayMs > 0) {
+          setTimeout(() => {
+            fs.writeFileSync(settingsPath, payload, "utf8");
+          }, delayMs);
+        } else {
+          fs.writeFileSync(settingsPath, payload, "utf8");
+        }
+      }
+    }
+
     return {
       stopReason: text.includes("TEST_COMPACT_REFUSAL")
         ? "refusal"
         : lastBlock.includes("TEST_MAX_TOKENS")
           ? "max_tokens"
           : "end_turn",
-      usage: {
-        inputTokens: 500,
-        outputTokens: 42,
-        cachedReadTokens: 200,
-        thoughtTokens: 15,
-        totalTokens: 742
-      }
+      ...(omitWireUsage
+        ? {}
+        : {
+            usage: {
+              inputTokens: 500,
+              outputTokens: 42,
+              cachedReadTokens: 200,
+              thoughtTokens: 15,
+              totalTokens: 742
+            }
+          })
     } as unknown as acp.PromptResponse;
   });
 

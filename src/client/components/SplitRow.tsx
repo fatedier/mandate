@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { motionAllowed } from "@/lib/motion";
 import { cn } from "@/lib/utils";
 import { shouldIgnoreGlobalEscape } from "@/lib/keyboard-targets";
@@ -80,7 +80,7 @@ export function SplitRow(props: SplitRowProps) {
   const width = getSidePanelWidth(rowWidth, ratio);
   // Unmeasured (0) is not narrow: a row that cannot be measured keeps both.
   const narrow = rowWidth > 0 && (alwaysNarrow || rowWidth < SPLIT_ROW_MIN_WIDTH);
-  const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const dragRef = useRef<{ startX: number; startWidth: number; currentRatio: number | null } | null>(null);
   // Handlers read the owner's latest state, as a store's getState() would.
   const latest = useRef(props);
   useLayoutEffect(() => {
@@ -122,7 +122,7 @@ export function SplitRow(props: SplitRowProps) {
       const giveBack = () => (narrow ? p.onNarrowView("chat") : p.onMaximized(false));
       if (e.key === "Escape" && sideHasRow && !shouldIgnoreGlobalEscape(e)) {
         giveBack();
-      } else if (e.key === "Enter" && e.shiftKey && (e.metaKey || e.ctrlKey)) {
+      } else if (e.key === "Enter" && e.shiftKey && (e.metaKey || e.ctrlKey) && !e.isComposing && !shouldIgnoreGlobalEscape(e)) {
         e.preventDefault();
         if (sideHasRow) giveBack();
         else if (narrow) {
@@ -139,16 +139,25 @@ export function SplitRow(props: SplitRowProps) {
     if (rowWidth <= 0) return;
     onRatio(getSidePanelWidth(rowWidth, next / rowWidth) / rowWidth);
   };
-  const endDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
+  const [dragging, setDragging] = useState(false);
+  const clearDrag = useCallback(() => {
     if (!dragRef.current) return;
     dragRef.current = null;
+    setDragging(false);
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+  }, []);
+  const endDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const finalRatio = drag.currentRatio;
+    clearDrag();
+    if (finalRatio !== null) onRatio(finalRatio);
     try {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
       // Some pointer sources reject pointer capture; the drag still ended.
     }
-    document.body.style.cursor = "";
-    document.body.style.userSelect = "";
   };
 
   const sideHidden = !open || (narrow && narrowView === "chat");
@@ -207,6 +216,18 @@ export function SplitRow(props: SplitRowProps) {
   }, [motion]);
 
   const layout = motion ? (motion.kind === "push" ? "split" : "over") : shown;
+  const dividerShown = layout === "split" && !motion;
+  // If the divider unmounts mid-drag (e.g. maximize shortcut, close, narrow,
+  // or component unmount), clear pointer-events lock and body drag styles.
+  useEffect(() => {
+    if (!dividerShown) clearDrag();
+  }, [dividerShown, clearDrag]);
+  useEffect(() => () => {
+    if (!dragRef.current) return;
+    dragRef.current = null;
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+  }, []);
   // While it pushes, the side's content keeps the width it will end at (or
   // had), so it moves with the edge instead of being laid out every frame;
   // only its width: it keeps the side's height, so a scroller in it keeps
@@ -221,7 +242,7 @@ export function SplitRow(props: SplitRowProps) {
         data-slot={slots.chat}
         inert={chatHidden}
         aria-hidden={chatHidden || undefined}
-        className={cn("relative flex min-h-0 min-w-0 flex-1 flex-col", layout === "side" && "hidden", motion && "overflow-hidden")}
+        className={cn("relative flex min-h-0 min-w-0 flex-1 flex-col", layout === "side" && "hidden", motion && "overflow-hidden", dragging && "pointer-events-none")}
       >
         {chat}
       </div>
@@ -243,7 +264,7 @@ export function SplitRow(props: SplitRowProps) {
             motion && "overflow-hidden"
           )}
         >
-          {layout === "split" && !motion && (
+          {dividerShown && (
             <div
               role="separator"
               aria-orientation="vertical"
@@ -256,7 +277,8 @@ export function SplitRow(props: SplitRowProps) {
               onPointerDown={(e) => {
                 if (e.button !== 0) return;
                 e.preventDefault();
-                dragRef.current = { startX: e.clientX, startWidth: width };
+                dragRef.current = { startX: e.clientX, startWidth: width, currentRatio: null };
+                setDragging(true);
                 try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* see endDrag */ }
                 document.body.style.cursor = "col-resize";
                 document.body.style.userSelect = "none";
@@ -264,7 +286,16 @@ export function SplitRow(props: SplitRowProps) {
               onPointerMove={(e) => {
                 const drag = dragRef.current;
                 // Anchored to the right edge: dragging left grows the side.
-                if (drag) resize(drag.startWidth + (drag.startX - e.clientX));
+                // Apply width directly during drag and commit `onRatio` once on
+                // pointerup to avoid per-pixel persisted store writes and re-renders.
+                if (!drag || rowWidth <= 0) return;
+                const rawWidth = drag.startWidth + (drag.startX - e.clientX);
+                const clampedWidth = getSidePanelWidth(rowWidth, rawWidth / rowWidth);
+                const nextRatio = clampedWidth / rowWidth;
+                drag.currentRatio = nextRatio;
+                if (sideRef.current) sideRef.current.style.width = `${clampedWidth}px`;
+                e.currentTarget.setAttribute("aria-valuenow", String(Math.round(clampedWidth)));
+                e.currentTarget.setAttribute("aria-valuetext", `${Math.round(nextRatio * 100)}% ${labels.valueSuffix}`);
               }}
               onPointerUp={endDrag}
               onPointerCancel={endDrag}
@@ -273,26 +304,27 @@ export function SplitRow(props: SplitRowProps) {
               onKeyDown={(event) => {
                 if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
                   event.preventDefault();
-                  resize(width + (event.key === "ArrowLeft" ? 20 : -20));
+                  const step = event.shiftKey ? 80 : 20;
+                  resize(width + (event.key === "ArrowLeft" ? step : -step));
                 } else if (event.key === "Enter" || event.key === "Home") {
                   event.preventDefault();
                   onRatio(0.5);
                 }
               }}
               title="Drag to resize · double-click for equal split"
-              className="group absolute inset-y-0 left-0 z-[1] flex w-2 cursor-col-resize touch-none select-none items-stretch"
+              className="group absolute inset-y-0 -left-[5px] z-[1] flex w-2.5 cursor-col-resize touch-none select-none items-stretch justify-center outline-none"
             >
-              <div className="w-px bg-transparent transition-colors group-hover:bg-border group-active:bg-border" />
+              <div className="w-px bg-transparent transition-colors group-hover:bg-border group-focus-visible:bg-border group-active:bg-border" />
               <span
                 aria-hidden
                 data-slot="pane-grip"
-                className="pointer-events-none absolute left-1/2 top-1/2 h-9 w-[5px] -translate-x-1/2 -translate-y-1/2 rounded-[3px] bg-faint opacity-0 transition-opacity group-hover:opacity-100 group-active:opacity-100"
+                className="pointer-events-none absolute left-1/2 top-1/2 h-9 w-[5px] -translate-x-1/2 -translate-y-1/2 rounded-[3px] bg-faint opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 group-active:opacity-100"
               />
             </div>
           )}
           <div
             data-slot="split-side-body"
-            className="flex min-h-0 min-w-0 flex-1 flex-col"
+            className={cn("flex min-h-0 min-w-0 flex-1 flex-col", dragging && "pointer-events-none")}
             style={bodyWidth !== null ? { width: bodyWidth } : undefined}
           >
             {side}

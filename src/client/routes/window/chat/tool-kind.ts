@@ -1,11 +1,12 @@
 import { isRecord } from "@shared/guards";
+import { unwrapDeferredToolCall } from "@shared/deferred-tools";
 
 /** What kind of work a tool does, for the icon its calls are drawn with (the
  *  kind, faint, and no mark for success). */
 export type ToolKind =
   | "terminal" | "file" | "edit" | "write" | "pane" | "memory" | "skill"
   | "plan" | "canvas" | "worker" | "alarm" | "search" | "history" | "link" | "monitor" | "question"
-  | "schedule" | "notify" | "task" | "note" | "calendar" | "secret" | "tool";
+  | "schedule" | "notify" | "task" | "note" | "bookmark" | "calendar" | "secret" | "settings" | "mcp" | "tool";
 
 /** A Map, not an object: a tool name is whatever the model sent, and a name
  *  like `constructor` must not find what every object inherits. */
@@ -69,8 +70,11 @@ const KINDS = new Map<string, ToolKind>(Object.entries({
   read_thread: "history",
   task_board: "plan",
   sticky_notes: "note",
+  bookmarks: "bookmark",
   calendar: "calendar",
   secrets: "secret",
+  settings: "settings",
+  mcp: "mcp",
   await_stop: "monitor",
   waiting_on_you: "worker",
   questions: "question",
@@ -94,7 +98,8 @@ const KINDS = new Map<string, ToolKind>(Object.entries({
 /** A monitor is drawn by what it waits on: a pane like a pane read,
  *  a command as a monitor of its own. `threads` uses worker for send/archive
  *  and history for read/list/rename/label. */
-export function toolKind(toolName: string, args?: unknown): ToolKind {
+export function toolKind(rawToolName: string, rawArgs?: unknown): ToolKind {
+  const { toolName, args } = unwrapDeferredToolCall({ toolName: rawToolName, args: rawArgs });
   if (toolName === "monitor") {
     const action = isRecord(args) ? args.action : null;
     if (action === "list" || action === "cancel") return "alarm";
@@ -110,7 +115,13 @@ export function toolKind(toolName: string, args?: unknown): ToolKind {
   }
   if (toolName === "threads") {
     const action = isRecord(args) ? args.action : null;
+    if (action === "await_stop") return "monitor";
     return action === "send" || action === "archive" ? "worker" : "history";
+  }
+  if (toolName === "workers") {
+    const action = isRecord(args) ? args.action : null;
+    if (action === "plan") return "plan";
+    return "worker";
   }
   if (toolName === "skill") {
     const action = isRecord(args) ? args.action : undefined;

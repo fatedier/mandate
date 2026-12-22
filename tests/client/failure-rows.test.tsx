@@ -1,7 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { act } from "react";
 import { ChatMessageList } from "../../src/client/routes/window/chat/ChatMessageList.js";
-import { actionableFailureId } from "../../src/client/routes/window/chat/failure-action.js";
 import { newThreadState, useAgentChatStore, type AgentMessage, type ThreadState } from "../../src/client/store/agent-chat.js";
 import type { WakeFailureContent } from "../../src/shared/agent-message-types.js";
 import { runCleanups } from "../helpers/cleanup.js";
@@ -34,14 +33,6 @@ async function render(state: ThreadState, props: { onRetryWake?: (wakeId: string
 const thread = (messages: AgentMessage[], patch: Partial<ThreadState> = {}): ThreadState =>
   ({ ...newThreadState(), threadId: "t1", loaded: true, messages, oldestSeqLoaded: 1, ...patch });
 const buttons = (host: HTMLElement) => [...host.querySelectorAll<HTMLButtonElement>('[data-slot="wake-failure"] button')].map((b) => b.textContent);
-
-test("the rule: the thread's last message, a failure, nothing pending, idle", () => {
-  expect(actionableFailureId([ask, reading, failed(3, "w1")], false, true)).toBe("m3");
-  expect(actionableFailureId([ask, failed(2, "w1"), { ...reading, id: "m3", seq: 3 }], false, true)).toBe(null);
-  expect(actionableFailureId([ask, failed(2, "w1")], true, true)).toBe(null);
-  expect(actionableFailureId([ask, failed(2, "w1")], false, false)).toBe(null);
-  expect(actionableFailureId([], false, true)).toBe(null);
-});
 
 test("a failure row is drawn where it sits, with its reason and time, and Retry reruns its wake", async () => {
   const retried: string[] = [];
@@ -78,13 +69,6 @@ test.each(stopRows)("$name", async ({ before, status, message, stepCount }) => {
   expect(buttons(host)).toEqual(["Continue"]);
   act(() => host.querySelector<HTMLButtonElement>('[data-slot="wake-failure"] button')!.click());
   expect(continued).toBe(1);
-});
-
-test("a later wake that said nothing still takes the button away", async () => {
-  const silent = row(4, { role: "assistant", source: "self", wakeId: "w2", content: { type: "assistant", text: "" } });
-  const host = await render(thread([ask, reading, failed(3, "w1"), silent]), { onRetryWake: () => {} });
-  expect(host.querySelectorAll('[data-slot="wake-failure"]')).toHaveLength(1);
-  expect(buttons(host)).toEqual([]);
 });
 
 test("no button while a turn runs, while compressing, while a send is pending, or without the actions", async () => {

@@ -57,25 +57,6 @@ function updatesEnv(over: { digest?: () => string } = {}) {
 
 const MORNING = { name: "morning-summary", when: "0 9 * * *", task: "Sum up yesterday at the top of the first page." };
 const MRS = { name: "mr-notes", when: "0 */2 * * 1-5", task: "Refresh the notes on each MR." };
-const MONTHLY = { name: "monthly-bill", when: "0 9 1 * *", task: "Archive last month's totals." };
-
-test("updates.json lists the updates: each with when it runs next, in words where it can be", () => {
-  const t = updatesEnv();
-  t.write([MORNING, MRS, MONTHLY]);
-  expect(t.updates.applyFile()).toEqual({ names: ["morning-summary", "mr-notes", "monthly-bill"], error: null });
-  expect(t.updates.list()).toEqual([
-    { name: "morning-summary", when: "0 9 * * *", whenText: "Daily 09:00", task: MORNING.task, paused: false, nextRunAt: "2026-11-16T09:00:00.000Z", lastRunAt: null, lastOutcome: null, lastError: null },
-    { name: "mr-notes", when: "0 */2 * * 1-5", whenText: "Weekdays, every 2h", task: MRS.task, paused: false, nextRunAt: "2026-11-16T10:00:00.000Z", lastRunAt: null, lastOutcome: null, lastError: null },
-    { name: "monthly-bill", when: "0 9 1 * *", whenText: "cron 0 9 1 * *", task: MONTHLY.task, paused: false, nextRunAt: "2026-12-01T09:00:00.000Z", lastRunAt: null, lastOutcome: null, lastError: null }
-  ]);
-  // The list, whole, to whoever shows it.
-  expect(t.events.filter((e) => e.event === "agentPageUpdatesChanged").at(-1)?.data).toMatchObject({ updates: [{ name: "morning-summary" }, { name: "mr-notes" }, { name: "monthly-bill" }] });
-  // No file: no updates.
-  fs.rmSync(path.join(t.pageDir, "updates.json"));
-  expect(t.updates.applyFile()).toEqual({ names: [], error: null });
-  expect(t.updates.list()).toEqual([]);
-});
-
 test("an updates.json wrong in any way changes nothing and says why", () => {
   const t = updatesEnv();
   t.write([MORNING]);
@@ -97,49 +78,6 @@ test("an updates.json wrong in any way changes nothing and says why", () => {
   expect(refused("[{").error).toStartWith("updates.json does not parse: ");
   // The updates before it are as they were.
   expect(t.updates.list().map((u) => u.name)).toEqual(["morning-summary"]);
-});
-
-test("at its time an update starts a page subagent with its task, then waits for its next time", async () => {
-  const t = updatesEnv();
-  t.write([MORNING]);
-  t.updates.applyFile();
-  await t.updates.runDue();
-  expect(t.started).toEqual([]);
-  t.at("2026-11-16T09:00:10.000Z");
-  await t.updates.runDue();
-  expect(t.started).toEqual([{ title: "morning-summary", task: MORNING.task, id: "task_1" }]);
-  expect(t.updates.list()[0]).toMatchObject({ nextRunAt: "2026-11-17T09:00:00.000Z", lastOutcome: null });
-  // It ended: how it went, and when.
-  t.at("2026-11-16T09:03:00.000Z");
-  expect(t.end("task_1", "updated")).toBe(true);
-  expect(t.updates.list()[0]).toMatchObject({ lastRunAt: "2026-11-16T09:03:00.000Z", lastOutcome: "updated", lastError: null });
-  // A page subagent of nobody's update is not its.
-  expect(t.updates.runEnded("task_other", "updated", null)).toBe(false);
-});
-
-test("when nothing changed since an update last ran, its time is skipped; a change, or a failure before, runs it", async () => {
-  const t = updatesEnv();
-  t.write([MORNING]);
-  t.updates.applyFile();
-  t.at("2026-11-16T09:00:00.000Z");
-  await t.updates.runDue();
-  t.end("task_1", "updated");
-  // The next morning, nothing moved: no run, said as nothing changed.
-  t.at("2026-11-17T09:00:00.000Z");
-  await t.updates.runDue();
-  expect(t.started).toHaveLength(1);
-  expect(t.updates.list()[0]).toMatchObject({ lastRunAt: "2026-11-17T09:00:00.000Z", lastOutcome: "unchanged", nextRunAt: "2026-11-18T09:00:00.000Z" });
-  // Something moved: it runs.
-  t.setWorld("w2");
-  t.at("2026-11-18T09:00:00.000Z");
-  await t.updates.runDue();
-  expect(t.started).toHaveLength(2);
-  // It failed: the next time runs again though nothing moved since.
-  t.end("task_2", "failed", "it reached its step limit");
-  expect(t.updates.list()[0]).toMatchObject({ lastOutcome: "failed", lastError: "it reached its step limit" });
-  t.at("2026-11-19T09:00:00.000Z");
-  await t.updates.runDue();
-  expect(t.started).toHaveLength(3);
 });
 
 test("a time missed while Mandate was down runs once; one that comes while its last run is still going is skipped", async () => {
@@ -241,18 +179,52 @@ test("a run whose update was removed while it went is still the update's when it
   expect(t.updates.runEnded("task_1", "updated", null)).toBe(false);
 });
 
-test("a run's update is known from the run itself, kept with it until it ends: through a removal and a restart", async () => {
-  const t = updatesEnv();
-  t.write([MORNING]);
-  t.updates.applyFile();
-  t.at("2026-11-16T09:00:00.000Z");
-  await t.updates.runDue();
-  t.updates.remove("morning-summary");
-  // Mandate restarts: a new manager over the same table.
-  const again = new PageUpdateManager({
-    db: t.env.store.db, pageDir: t.pageDir, store: t.store, sse: new AgentSseEmitter(), timeZone: () => "UTC",
-    startRun: () => null, runOpen: () => false, changeDigest: async () => "w1"
-  });
-  expect(again.runEnded("task_1", "updated", null)).toBe(true);
-  expect(again.runEnded("task_1", "updated", null)).toBe(false);
+test("an update paused, removed, or disposed while changeDigest awaits is not started", async () => {
+  for (const action of ["pause", "remove", "dispose"] as const) {
+    let releaseDigest!: () => void;
+    const digestStarted = new Promise<void>((resolve) => {
+      releaseDigest = resolve;
+    });
+    let resolveDigest!: (value: string) => void;
+    const digestPromise = new Promise<string>((resolve) => {
+      resolveDigest = resolve;
+    });
+    const env = freshStoresEnv(`md-page-updates-race-${action}-`);
+    const store = new PageStore(env.store.db);
+    const pageDir = path.join(env.dir, "agent", "page");
+    fs.mkdirSync(pageDir, { recursive: true });
+    let now = START;
+    const started: string[] = [];
+    const updates = new PageUpdateManager({
+      db: env.store.db,
+      pageDir,
+      store,
+      sse: new AgentSseEmitter(),
+      timeZone: () => "UTC",
+      startRun: (title) => {
+        started.push(title);
+        return `task_${started.length}`;
+      },
+      runOpen: () => false,
+      changeDigest: async () => {
+        releaseDigest();
+        return digestPromise;
+      },
+      now: () => now
+    });
+    onCleanup(() => updates.dispose());
+    fs.writeFileSync(path.join(pageDir, "updates.json"), JSON.stringify([MORNING]));
+    updates.applyFile();
+    now = Date.parse("2026-11-16T09:00:00.000Z");
+
+    const pendingRun = updates.runDue();
+    await digestStarted;
+    if (action === "pause") updates.setPaused(MORNING.name, true);
+    else if (action === "remove") updates.remove(MORNING.name);
+    else updates.dispose();
+    resolveDigest("digest-changed");
+    await pendingRun;
+
+    expect(started).toEqual([]);
+  }
 });

@@ -44,7 +44,7 @@ const screenText = (page: Page) =>
   page.locator(".xterm-rows").evaluate((el) => el.textContent ?? "");
 const waitForScreen = (page: Page, text: string) =>
   page.waitForFunction((t) => (document.querySelector(".xterm-rows")?.textContent ?? "").includes(t), text);
-const connected = (page: Page) => waitFor(page.locator('[aria-label="connected"]').first());
+const connected = (page: Page) => waitFor(page.locator('[data-terminal-status="connected"]').first());
 const statusPill = (page: Page, status: string) =>
   waitFor(page.getByText(status, { exact: true }).first());
 

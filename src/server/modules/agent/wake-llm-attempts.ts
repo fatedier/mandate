@@ -1,7 +1,7 @@
 import { type LanguageModel, type ModelMessage, type SystemModelMessage, type TimeoutConfiguration, type ToolSet } from "ai";
 import type { JSONObject, SharedV4ProviderOptions } from "@ai-sdk/provider";
 import type { AiSdkAssistantMessage } from "../../../shared/agent-message-types.js";
-import type { ReasoningEffort } from "../../../shared/settings.js";
+import { isOpenCodeProviderType, type ReasoningEffort } from "../../../shared/settings.js";
 import { SSE_EVENTS } from "../../../shared/api-contracts.js";
 import type { AgentLlmCallRecorder } from "../activity/llm-call-recorder.js";
 import type { AgentProviderSnapshot } from "./llm-provider.js";
@@ -9,7 +9,7 @@ import type { HostDiagnostics, ModelCallHost } from "./model-call-host.js";
 import type { OfferedToolSpec } from "./tool-set.js";
 import { isOpenResponsesModel, OPEN_RESPONSES_NAME } from "../llm/open-responses-model.js";
 import { isReasoningSummaryRefusal, providerOptionsWithReasoningForAiSdk, reasoningForAiSdk, reasoningOn } from "../llm/reasoning.js";
-import { isChatGptPlanRefusal, isCyberPolicyLlmError, isInputRejectedLlmError, isNonFallbackLlmError, isRetryableLlmError, isTimeoutLlmError } from "../llm/retry-policy.js";
+import { errorMessage, isChatGptPlanRefusal, isCyberPolicyLlmError, isInputRejectedLlmError, isNonFallbackLlmError, isRetryableLlmError, isTimeoutLlmError } from "../llm/retry-policy.js";
 import type { ModelPauses } from "../llm/model-pauses.js";
 import { llmAttemptMetadata, runLlmCandidates } from "../llm/run-candidates.js";
 import { openAttemptStreamState, requestBodyOf, streamModelOnce, summaryInBody, type AttemptStreamState, type ModelStreamHooks, type ModelStreamOutput } from "./model-stream.js";
@@ -68,6 +68,8 @@ type WakeLlmResult = Awaited<ReturnType<typeof collectStream>> & {
   /** The candidate that answered itself (never stored): told apart from one
    *  of the same model on the same connection at another effort. */
   answeredBy?: WakeLlmCandidate;
+  /** First candidate in this segment that failed before a later candidate answered. */
+  fallbackFrom?: { ref: string; reason: string };
 };
 
 interface WakeLlmAttemptsDeps {
@@ -124,10 +126,23 @@ export class WakeLlmAttempts {
     /** The history a candidate gets, when it is not streamArgs.messages for every one. */
     messagesFor?: (candidate: WakeLlmCandidate) => ModelMessage[];
     signal: AbortSignal;
-    /** Each failed attempt's candidate, as it fails: the last one is the one thrown. */
-    onAttemptFailed: (candidate: WakeLlmCandidate) => void;
+    /** Each failed attempt's candidate and error, as it fails: the last one is the one thrown. */
+    onAttemptFailed: (candidate: WakeLlmCandidate, error?: unknown) => void;
     /** Each attempt's candidate, as its call starts (a retry's too). */
     onAttemptStart?: (candidate: WakeLlmCandidate) => void;
+    /** Optional async hook run before a fallback candidate's first attempt
+     *  (e.g. rechecking a smaller model's context window and rebuilding the
+     *  prompt if history was compacted). */
+    beforeAttempt?: (
+      candidate: WakeLlmCandidate,
+      at: { candidateIndex: number; attempt: number }
+    ) => Promise<{
+      messages?: ModelMessage[];
+      messagesFor?: (candidate: WakeLlmCandidate) => ModelMessage[];
+      system?: string | SystemModelMessage | SystemModelMessage[];
+      metadata?: Record<string, unknown>;
+      metadataFor?: (candidate: WakeLlmCandidate) => Record<string, unknown>;
+    } | null>;
     /** Original route indices for each candidate in `candidates` (preserves
      *  Activity fallback attribution across mixed ACP/native segments and
      *  multi-step wakes when earlier candidates failed). */
@@ -140,14 +155,22 @@ export class WakeLlmAttempts {
     hasUnpausedAfterSegment?: boolean;
     /** Notified when a paused candidate is skipped inside this segment. */
     onCandidateSkipped?: (skipped: { model: string; until: string }, candidate: WakeLlmCandidate, candidateIndex: number) => void;
+    /** True when an outer mixed-route switch already owns switch event recording. */
+    suppressFallbackEvent?: boolean;
   }): Promise<WakeLlmResult> {
     // Per attempt, read by onFailure: attempts run one at a time, so the flag
     // always describes the attempt that just failed.
     let emittedText = false;
+    let firstFailed: { ref: string; reason: string } | null = null;
+    const preparedCandidates = new Set<number>();
+    let activeStreamArgs = input.streamArgs;
+    let activeMessagesFor = input.messagesFor;
+    let activeMetadata = input.metadata;
+    let activeMetadataFor = input.metadataFor;
     const pauses = this.deps.modelPauses;
     const candidateIndices = input.candidateIndices;
     const initialSkipped = input.initialSkipped ?? [];
-    return runLlmCandidates({
+    const result = await runLlmCandidates({
       candidates: input.candidates,
       signal: input.signal,
       wait: (ms) => (this.deps.retryWait ?? sleep)(ms, input.signal),
@@ -157,7 +180,10 @@ export class WakeLlmAttempts {
             pauses: {
               record: pauses,
               modelOf: wakeCandidateRef,
-              ...(input.hasUnpausedAfterSegment ? { hasExternalUnpaused: true } : {})
+              ...(input.hasUnpausedAfterSegment ? { hasExternalUnpaused: true } : {}),
+              fallbackScope: input.suppressFallbackEvent
+                ? false
+                : { scopeType: "agent_thread", scopeId: input.threadId }
             }
           }
         : {}),
@@ -168,6 +194,11 @@ export class WakeLlmAttempts {
         input.onCandidateSkipped?.(skipped, candidate, candidateIndex);
       },
       onFailure: (failure) => {
+        const failedCandidate = input.candidates[failure.candidateIndex];
+        const failedRef = failedCandidate ? wakeCandidateRef(failedCandidate) : null;
+        if (!firstFailed && failedRef) {
+          firstFailed = { ref: failedRef, reason: errorMessage(failure.error) || "provider error" };
+        }
         if (!emittedText) return;
         // The user has already seen part of this reply. Sending the same
         // request to the same model would stream it again; only a different
@@ -187,6 +218,17 @@ export class WakeLlmAttempts {
       },
       attempt: async (candidate, at) => {
         const { candidateIndex, attempt } = at;
+        if (candidateIndex > 0 && !preparedCandidates.has(candidateIndex) && input.beforeAttempt) {
+          const refreshed = await input.beforeAttempt(candidate, at);
+          preparedCandidates.add(candidateIndex);
+          if (refreshed) {
+            if (refreshed.messages !== undefined) activeStreamArgs = { ...activeStreamArgs, messages: refreshed.messages };
+            if (refreshed.system !== undefined) activeStreamArgs = { ...activeStreamArgs, system: refreshed.system };
+            if (refreshed.messagesFor !== undefined) activeMessagesFor = refreshed.messagesFor;
+            if (refreshed.metadata !== undefined) activeMetadata = refreshed.metadata;
+            if (refreshed.metadataFor !== undefined) activeMetadataFor = refreshed.metadataFor;
+          }
+        }
         const effectiveIndex = candidateIndices?.[candidateIndex] ?? candidateIndex;
         const effectiveSkipped = [...initialSkipped, ...(at.skipped ?? [])];
         const effectiveAt = {
@@ -198,8 +240,8 @@ export class WakeLlmAttempts {
         const recorder = candidate.llmCallRecorder;
         const startedAt = Date.now();
         const callMetadata = {
-          ...input.metadata,
-          ...input.metadataFor?.(candidate),
+          ...activeMetadata,
+          ...activeMetadataFor?.(candidate),
           ...llmAttemptMetadata(effectiveAt, {
             provider: candidate.meta?.provider,
             model: candidate.meta?.model,
@@ -256,8 +298,8 @@ export class WakeLlmAttempts {
         // Any reasoning heard proves the summary request was taken.
         let reasoningSeen = false;
         const streamOnce = async (askSummary: boolean): Promise<WakeLlmResult> => {
-          const { model, ...callOptions } = candidateCallOptions(candidate, input.threadId, { providerOptions: input.streamArgs.providerOptions, askSummary });
-          const messages = input.messagesFor?.(candidate) ?? input.streamArgs.messages;
+          const { model, ...callOptions } = candidateCallOptions(candidate, input.threadId, { providerOptions: activeStreamArgs.providerOptions, askSummary });
+          const messages = activeMessagesFor?.(candidate) ?? activeStreamArgs.messages;
           const hooks: ModelStreamHooks = {
             onReasoning: () => { reasoningSeen = true; },
             onSummaryInBody: (sent) => {
@@ -278,8 +320,8 @@ export class WakeLlmAttempts {
           };
           const streamInput = {
             model,
-            ...(input.streamArgs.tools ? { tools: input.streamArgs.tools } : {}),
-            ...(input.streamArgs.system !== undefined ? { system: input.streamArgs.system } : {}),
+            ...(activeStreamArgs.tools ? { tools: activeStreamArgs.tools } : {}),
+            ...(activeStreamArgs.system !== undefined ? { system: activeStreamArgs.system } : {}),
             messages,
             callOptions,
             askSummary
@@ -292,7 +334,7 @@ export class WakeLlmAttempts {
               wakeId: input.wakeId,
               candidate,
               tools: toolSpecs!,
-              ...(input.streamArgs.system !== undefined ? { system: input.streamArgs.system } : {}),
+              ...(activeStreamArgs.system !== undefined ? { system: activeStreamArgs.system } : {}),
               messages,
               callOptions,
               askSummary,
@@ -392,7 +434,7 @@ export class WakeLlmAttempts {
             ttftMs: diagnostics.ttftMs,
             latencyMs: Date.now() - startedAt
           });
-          input.onAttemptFailed(candidate);
+          input.onAttemptFailed(candidate, err);
           if (input.signal.aborted) throw new WakeCanceledError();
           throw err;
         } finally {
@@ -405,6 +447,7 @@ export class WakeLlmAttempts {
         }
       }
     });
+    return firstFailed ? { ...result, fallbackFrom: firstFailed } : result;
   }
 }
 
@@ -434,8 +477,20 @@ export function candidateCallOptions(
  * and x-session-affinity). Other providers get none.
  */
 function sessionAffinityHeaders(candidate: WakeLlmCandidate, threadId: string): Record<string, string> | undefined {
+  const providerType = candidate.meta?.providerType;
+  if (isOpenCodeProviderType(providerType)) {
+    return {
+      "x-opencode-session": threadId,
+      "x-session-id": threadId,
+      "x-session-affinity": threadId
+    };
+  }
   // Kilo's own client sends the same two (its gateway may not read them yet).
-  if (candidate.meta?.providerType !== "openai-compatible" && candidate.meta?.providerType !== "kilo") return undefined;
+  if (
+    providerType !== "custom" &&
+    providerType !== "kilo" &&
+    providerType !== "cindy"
+  ) return undefined;
   return { "x-session-id": threadId, "x-session-affinity": threadId };
 }
 

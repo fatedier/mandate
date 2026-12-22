@@ -15,7 +15,6 @@ export const APP_SETTINGS_SECTIONS = [
   "web_search",
   "notifications",
   "retention",
-  "logging",
   "schedules",
   "skills"
 ] as const;
@@ -25,6 +24,29 @@ export type AppSettingsSection = (typeof APP_SETTINGS_SECTIONS)[number];
 /** Marker row persisted in `app_settings` once SQLite owns `model_providers`
  *  so deleting the last provider never resurrects stale entries from config.json. */
 export const PROVIDERS_MANAGED_SECTION = "providers_managed";
+
+/** UI preference row persisted in `app_settings` for model picker pins.
+ *  Intentionally outside `APP_SETTINGS_SECTIONS` so it stays out of `config.json`
+ *  and does not trigger config reload. */
+export const PINNED_MODELS_SECTION = "pinned_models";
+
+export const MAX_PINNED_MODELS = 200;
+
+function parsePinnedRefs(raw: string): string[] {
+  const parsed = parseSectionJson(raw);
+  const refs = parsed?.refs;
+  if (!Array.isArray(refs)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of refs) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
 
 const SECTION_SET: ReadonlySet<string> = new Set(APP_SETTINGS_SECTIONS);
 
@@ -102,16 +124,85 @@ export class AppSettingsStore {
     return parsed?.enabled === true;
   }
 
+  /** Reads model picker pinned refs from SQLite. */
+  getPinnedModels(): string[] {
+    const row = this.db.prepare(
+      "select value_json from app_settings where section = ?"
+    ).get(PINNED_MODELS_SECTION) as { value_json: string } | undefined;
+    return row ? parsePinnedRefs(row.value_json) : [];
+  }
+
+  /** Atomically pins or unpins one model ref and returns the updated list. */
+  setPinnedModel(ref: string, pinned: boolean): { pinned: string[]; changed: boolean } {
+    return this.db.transaction(() => {
+      const current = this.getPinnedModels();
+      const has = current.includes(ref);
+      let next: string[];
+      if (pinned) {
+        if (has) {
+          next = current;
+        } else {
+          if (current.length >= MAX_PINNED_MODELS) {
+            throw new Error(`at most ${MAX_PINNED_MODELS} models can be pinned`);
+          }
+          next = [...current, ref];
+        }
+      } else {
+        next = has ? current.filter((item) => item !== ref) : current;
+      }
+      const changed = next.length !== current.length || next.some((v, i) => v !== current[i]);
+      if (changed) {
+        this.writePinnedModels(next);
+      }
+      return { pinned: next, changed };
+    })();
+  }
+
+  /** Atomically replaces pinned model refs. */
+  setPinnedModels(refs: readonly string[]): { pinned: string[]; changed: boolean } {
+    return this.db.transaction(() => {
+      const current = this.getPinnedModels();
+      const seen = new Set<string>();
+      const next: string[] = [];
+      for (const item of refs) {
+        const trimmed = item.trim();
+        if (!trimmed || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        next.push(trimmed);
+      }
+      if (next.length > MAX_PINNED_MODELS) {
+        throw new Error(`at most ${MAX_PINNED_MODELS} models can be pinned`);
+      }
+      const changed = next.length !== current.length || next.some((v, i) => v !== current[i]);
+      if (changed) {
+        this.writePinnedModels(next);
+      }
+      return { pinned: next, changed };
+    })();
+  }
+
+  private writePinnedModels(refs: readonly string[]): void {
+    const now = nowIso();
+    this.db.prepare(`
+      insert into app_settings (section, value_json, updated_at)
+      values (?, ?, ?)
+      on conflict (section) do update set value_json = excluded.value_json, updated_at = excluded.updated_at
+    `).run(PINNED_MODELS_SECTION, JSON.stringify({ refs }), now);
+  }
+
   /** Builds a flat config overlay matching the shape `loadConfig` merges over
    *  `DEFAULT_CONFIG` and file bootstrap settings. */
-  toFlatOverlay(providers?: Record<string, ProviderConfig>): JsonObject {
+  toFlatOverlay(providers?: Record<string, ProviderConfig>, providerOrder?: readonly string[]): JsonObject {
     const sections = this.getAll();
     const out: JsonObject = {};
 
     const models: JsonObject = {};
     if (sections.models_default) models.default = sections.models_default;
     if (sections.models_prices) models.prices = sections.models_prices;
-    if (providers !== undefined) models.providers = providers;
+    if (providers !== undefined) {
+      models.providers = providers;
+      if (providerOrder !== undefined) models.providerOrder = [...providerOrder];
+    }
     if (Object.keys(models).length > 0) out.models = models;
 
     if (sections.agent) out.agent = sections.agent;
@@ -120,7 +211,6 @@ export class AppSettingsStore {
     if (sections.web_search) out.webSearch = sections.web_search;
     if (sections.notifications) out.notifications = sections.notifications;
     if (sections.retention) out.retention = sections.retention;
-    if (sections.logging) out.logging = sections.logging;
     if (sections.schedules) out.schedules = sections.schedules;
     if (sections.skills) out.skills = sections.skills;
 

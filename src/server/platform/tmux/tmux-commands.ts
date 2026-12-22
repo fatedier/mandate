@@ -18,6 +18,35 @@ export interface TmuxClient {
 
 export const DEFAULT_TMUX: TmuxClient = { socketArgs: [] };
 
+export class TmuxNotInstalledError extends Error {
+  constructor(message = "tmux is not installed. Install tmux to create a project workspace.") {
+    super(message);
+    this.name = "TmuxNotInstalledError";
+  }
+}
+
+export function isTmuxNotInstalled(result: Pick<CommandResult, "error">): boolean {
+  const err = result.error as NodeJS.ErrnoException | undefined;
+  if (!err) return false;
+  return err.code === "ENOENT" || /Executable not found in \$PATH/i.test(err.message);
+}
+
+export interface TmuxProbeResult {
+  ok: boolean;
+  notInstalled?: boolean;
+  error?: string | null;
+}
+
+export async function probeTmux(client: TmuxClient = DEFAULT_TMUX): Promise<TmuxProbeResult> {
+  const result = await tmuxCommand(client, ["-V"], { timeout: 1500 });
+  if (result.status === 0) return { ok: true };
+  return {
+    ok: false,
+    ...(isTmuxNotInstalled(result) ? { notInstalled: true } : {}),
+    error: commandFailureMessage(result, `tmux -V failed (status ${result.status ?? "unknown"})`)
+  };
+}
+
 /** tmux without holding the server's thread while it runs. */
 export function tmuxCommand(
   client: TmuxClient,
@@ -35,6 +64,7 @@ export async function tmuxHasSession(name: string, client: TmuxClient = DEFAULT_
 
 export async function tmuxNewSession(name: string, cwd: string, client: TmuxClient = DEFAULT_TMUX): Promise<void> {
   const r = await tmuxCommand(client, ["new-session", "-d", "-s", name, "-c", cwd], { timeout: 2500 });
+  if (isTmuxNotInstalled(r)) throw new TmuxNotInstalledError();
   if (r.status !== 0) throw new Error(commandFailureMessage(r, `tmux new-session failed (status ${r.status})`));
 }
 

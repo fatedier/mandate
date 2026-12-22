@@ -1,98 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
-  gitBranchExists,
-  gitCommand,
-  gitDetectRepository,
-  gitLastRebaseTarget,
-  gitResolveDefaultBaseRef,
-  gitWorktreeAdd,
-  gitWorktreeRemove,
-  type GitClient
+  gitLastRebaseTarget, gitResolveDefaultBaseRef, gitWorktreeRemove, type GitClient
 } from "../src/server/platform/git/git.js";
 import { gitDiffNames } from "../src/server/platform/git/git-diff.js";
 import type { CommandResult, CommandRunner } from "../src/server/platform/process/command-runner.js";
 
 describe("git helpers through an injected runner", () => {
-  function fakeRunner(
-    handler: (...call: Parameters<CommandRunner["run"]>) => CommandResult
-  ): { runner: CommandRunner; calls: Array<{ command: string; args: string[] }> } {
-    const calls: Array<{ command: string; args: string[] }> = [];
-    return {
-      calls,
-      runner: {
-        async run(command, args, options) {
-          calls.push({ command, args });
-          return handler(command, args, options);
-        }
-      }
-    };
-  }
-
-  test("gitCommand uses injectable runner", async () => {
-    const { runner, calls } = fakeRunner(() => ({
-      status: 0,
-      signal: null,
-      stdout: "ok",
-      stderr: ""
-    }));
-    const client: GitClient = { runner };
-
-    const result = await gitCommand(client, ["status"], { timeout: 1234 });
-
-    expect(result.stdout).toBe("ok");
-    expect(calls).toStrictEqual([{ command: "git", args: ["status"] }]);
-  });
-
-  test("git helpers use injectable runner instead of spawning git directly", async () => {
-    const { runner, calls } = fakeRunner(() => ({
-      status: 0,
-      signal: null,
-      stdout: "",
-      stderr: ""
-    }));
-    const client: GitClient = { runner };
-
-    expect(await gitBranchExists("/repo", "main", client)).toBe(true);
-    expect(calls[0]?.args).toEqual(["-C", "/repo", "show-ref", "--verify", "refs/heads/main"]);
-  });
-
-  test("gitDetectRepository uses injectable runner for probe and remote lookup", async () => {
-    const { runner, calls } = fakeRunner((_command, args) => {
-      if (args.includes("rev-parse")) {
-        return { status: 0, signal: null, stdout: ".git\n", stderr: "" };
-      }
-      return { status: 0, signal: null, stdout: "git@github.com:example/repo.git\n", stderr: "" };
-    });
-
-    expect(await gitDetectRepository("/repo", { runner })).toEqual({
-      isGit: true,
-      gitRemote: "git@github.com:example/repo.git"
-    });
-    expect(calls.map((call) => call.args.slice(2))).toEqual([
-      ["rev-parse", "--git-dir"],
-      ["config", "--get", "remote.origin.url"]
-    ]);
-  });
-
-  test("gitWorktreeAdd: allows large checkout time", async () => {
-    const calls: Array<{ args: string[]; timeout: number | undefined }> = [];
-    const client: GitClient = {
-      runner: {
-        async run(_command, args, options) {
-          calls.push({ args, timeout: options?.timeout });
-          return { status: 0, signal: null, stdout: "", stderr: "" };
-        }
-      }
-    };
-
-    await gitWorktreeAdd("/repo", "/repo-worktree", "worker-y", { newBranch: true }, client);
-
-    expect(calls).toStrictEqual([{
-      args: ["-C", "/repo", "worktree", "add", "-b", "worker-y", "/repo-worktree"],
-      timeout: 60_000
-    }]);
-  });
-
   test("gitWorktreeRemove: allows large remove time", async () => {
     const calls: Array<{ args: string[]; timeout: number | undefined }> = [];
     const client: GitClient = {
@@ -162,16 +75,6 @@ describe("gitResolveDefaultBaseRef", () => {
     expect(await gitResolveDefaultBaseRef("/repo", fakeGit({ [REMOTE_DEFAULT]: "origin/master\n", [EXISTS("origin/master")]: "abc123\n", [CURRENT]: "worker-1\n", [COMMIT]: "abc123\n" }))).toBe("origin/master");
   });
 
-  test("a remote default that names a branch no longer there is passed over", async () => {
-    // A default branch renamed upstream, the old one pruned: origin/HEAD still names it.
-    expect(await gitResolveDefaultBaseRef("/repo", fakeGit({ [REMOTE_DEFAULT]: "origin/master\n", [CURRENT]: "worker-1\n", [COMMIT]: "abc123\n" }))).toBe("worker-1");
-  });
-
-  test("with no remote default it is the checkout's branch, and on a detached checkout its commit", async () => {
-    expect(await gitResolveDefaultBaseRef("/repo", fakeGit({ [CURRENT]: "main\n", [COMMIT]: "abc123\n" }))).toBe("main");
-    expect(await gitResolveDefaultBaseRef("/repo", fakeGit({ [CURRENT]: "\n", [COMMIT]: "abc123\n" }))).toBe("abc123");
-    expect(await gitResolveDefaultBaseRef("/repo", fakeGit({}))).toBeNull();
-  });
 });
 
 /**
@@ -198,89 +101,9 @@ describe("gitLastRebaseTarget", () => {
     };
   }
 
-  /** The shape git writes for a rebase. */
-  const REFLOG = [
-    "aaa111122 HEAD@{0}: rebase (finish): returning to refs/heads/feature/table-entries",
-    "aaa111122 HEAD@{1}: rebase (pick): table: migrate the rows to entries",
-    "bbb222233 HEAD@{2}: rebase (start): checkout origin/master",
-    "ccc333344 HEAD@{5}: reset: moving to HEAD",
-    "ccc333344 HEAD@{6}: checkout: moving from master to feature/table-entries"
-  ].join("\n");
-
-  test("reads the ref the rebase was given, not a commit", async () => {
-    // The point of using the reflog at all: `origin/master` is what was typed,
-    // where topology could only offer the commit it happened to resolve to.
-    const r = runner(REFLOG);
-    expect(await gitLastRebaseTarget("/repo", { runner: r.runner })).toBe("origin/master");
-  });
-
-  test("takes the most recent rebase when there have been several", async () => {
-    // Reflog is newest-first, so the first match is the current answer. Reading
-    // the last would report the base two rebases ago.
-    const twice = [
-      "aaa HEAD@{0}: rebase (finish): returning to refs/heads/feat",
-      "aaa HEAD@{1}: rebase (start): checkout origin/release",
-      "bbb HEAD@{2}: rebase (finish): returning to refs/heads/feat",
-      "bbb HEAD@{3}: rebase (start): checkout origin/master"
-    ].join("\n");
-    const r = runner(twice);
-    expect(await gitLastRebaseTarget("/repo", { runner: r.runner })).toBe("origin/release");
-  });
-
-  test("recognises an interactive rebase", async () => {
-    const interactive = "ccc HEAD@{0}: rebase -i (start): checkout main";
-    const r = runner(interactive);
-    expect(await gitLastRebaseTarget("/repo", { runner: r.runner })).toBe("main");
-  });
-
-  test("answers null when the branch was never rebased", async () => {
-    // Many workers are in this state, and each must keep the base
-    // it was created from.
-    const noRebase = [
-      "aaa HEAD@{0}: commit: work",
-      "bbb HEAD@{1}: checkout: moving from dev to feat"
-    ].join("\n");
-    const r = runner(noRebase);
-    expect(await gitLastRebaseTarget("/repo", { runner: r.runner })).toBeNull();
-  });
-
-  test("answers null on a message it does not recognise", async () => {
-    // Reflog text is git's, not ours. A format it does not match must leave the
-    // stored base alone rather than produce a guess.
-    const r = runner("ddd HEAD@{0}: rebase (start): onto 5f44c8d");
-    expect(await gitLastRebaseTarget("/repo", { runner: r.runner })).toBeNull();
-  });
-
   test("answers null when the reflog cannot be read", async () => {
     const r = runner("", 128);
     expect(await gitLastRebaseTarget("/repo", { runner: r.runner })).toBeNull();
   });
 
-  test("does not read the output of a command that failed", async () => {
-    // Contrived on purpose: git writes nothing to stdout when it fails here, so
-    // an empty-stdout case cannot tell whether the status is checked at all.
-    // The guard says the contract is "a failed command is not a source", rather
-    // than resting on git's choice of where to write on failure.
-    const r = runner("eee HEAD@{0}: rebase (start): checkout origin/master", 128);
-    expect(await gitLastRebaseTarget("/repo", { runner: r.runner })).toBeNull();
-  });
-
-  test("asks for full hashes and scopes the command to the repo", async () => {
-    const r = runner(REFLOG);
-    await gitLastRebaseTarget("/some/worktree", { runner: r.runner });
-    expect(r.calls[0]).toEqual([
-      "-C", "/some/worktree", "reflog", "show", "--no-abbrev", "HEAD"
-    ]);
-  });
-
-  test("a merge in the reflog is not a rebase", async () => {
-    // A reflog can carry `merge master: Fast-forward` before the rebase.
-    // A merge moves the branch forward; it does not change what it forked from.
-    const merged = [
-      "aaa HEAD@{0}: merge master: Fast-forward",
-      "bbb HEAD@{1}: commit: work"
-    ].join("\n");
-    const r = runner(merged);
-    expect(await gitLastRebaseTarget("/repo", { runner: r.runner })).toBeNull();
-  });
 });

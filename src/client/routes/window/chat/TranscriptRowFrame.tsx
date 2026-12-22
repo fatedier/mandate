@@ -1,8 +1,9 @@
-import { memo, useContext } from "react";
-import { Share } from "lucide-react";
+import { memo, useContext, useRef, useState } from "react";
+import { Bookmark, MoreHorizontal, Share } from "lucide-react";
 import type { ReactNode, Ref } from "react";
 import { cn } from "@/lib/utils";
 import { CopyButton } from "@/components/CopyButton";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { formatClockMinutes, formatDateTimeTitle, formatDuration } from "@/lib/format";
 import { VoiceMarkerHeader } from "./VoiceMarkerHeader";
 import { ChatProvenanceLine } from "./ChatProvenanceLine";
@@ -12,13 +13,17 @@ import { OpenInPanelButton } from "@/routes/reply-tabs/OpenInPanelButton";
 import { useReplyHasTab } from "@/routes/reply-tabs/reply-tab-target";
 import { ShareBeginContext } from "./share-selection-state";
 import { DeleteMessageButton } from "./DeleteMessageButton";
+import { useBookmarkFor } from "@/store/bookmarks";
+import { BookmarkDropdownMenuItem } from "@/routes/bookmarks/BookmarkControls";
+import { toggleBookmarkAction } from "@/routes/bookmarks/bookmark-actions";
+import { ChatThreadIdContext } from "./chat-thread-context";
 
 export function EphemeralAssistantBubble({ text }: { text: string }) {
   return (
     <div className="flex flex-col gap-1 opacity-70">
       <VoiceMarkerHeader ephemeral />
       {text && (
-        <div className="text-sm leading-[1.6] whitespace-pre-wrap break-words">{text}</div>
+        <div data-chat-prose="text" className="text-sm leading-[1.6] whitespace-pre-wrap break-words">{text}</div>
       )}
     </div>
   );
@@ -50,7 +55,7 @@ export function AssistantReplyGroup({
  *
  *  Every row is framed, with or without either: a turn's last reply gains its
  *  line when the turn ends, and a frame appearing then would remount the row. */
-export function RowFrame({ rowKey, holds, at, actions, actionsFollowed = false, noticeMember = false, shareable = false, children }: {
+export const RowFrame = memo(function RowFrame({ rowKey, holds, at, actions, actionsFollowed = false, noticeMember = false, shareable = false, children }: {
   /** Its key, for telling what arrived (arriving-rows). */
   rowKey: string;
   /** The messages it stands for folded (a run of notices): a reader's place
@@ -84,7 +89,7 @@ export function RowFrame({ rowKey, holds, at, actions, actionsFollowed = false, 
       {at && <RowTime at={at} />}
     </div>
   );
-}
+});
 
 /** The line under a message that holds its Copy and its time.
  *
@@ -104,26 +109,125 @@ export function RowFrame({ rowKey, holds, at, actions, actionsFollowed = false, 
  *  per delta, and the line formats a time. */
 const RowActionLine = memo(function RowActionLine({ side, copy, at, label, workedMs, latest, messageId, deleteId, rowKey, shareable }: RowActions & { rowKey: string; shareable: boolean }) {
   const inPanel = useReplyHasTab(messageId);
+  const threadId = useContext(ChatThreadIdContext);
+  const bookmark = useBookmarkFor("reply", side === "start" ? messageId : null);
+  const [menuMounted, setMenuMounted] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const openedByKeyboardRef = useRef(false);
   // Where a conversation can share: a row that can be shared offers it.
   const beginShare = useContext(ShareBeginContext);
+  const canBookmarkReply = side === "start" && copy !== null && messageId !== null && threadId !== null;
+  const canShare = copy !== null && shareable && beginShare !== null;
+  const hasReplyOverflow = side === "start" && (canBookmarkReply || canShare);
   return (
     <div
       data-slot="row-actions"
       data-side={side}
       className={cn(
-        "-mt-3 flex h-6 items-center gap-0.5 transition-opacity duration-150 ease-(--ease-ui) pointer-coarse:-mt-1.5",
+        "-mt-3 flex h-6 min-w-0 items-center gap-0.5 transition-opacity duration-150 ease-(--ease-ui) pointer-coarse:-mt-1.5",
         // The button's own 5px inset puts the icon on the message's edge.
         side === "end" ? "-mr-[5px] justify-end" : "-ml-[5px]",
-        !latest && !inPanel && "opacity-0 group-hover/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 pointer-coarse:opacity-100"
+        !latest && !inPanel && !bookmark && !menuOpen && "opacity-0 group-hover/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 pointer-coarse:opacity-100"
       )}
     >
       {side === "end" && <RowStamp at={at} label={null} workedMs={null} />}
       {copy !== null && <CopyButton text={copy} label="Copy message" />}
-      {copy !== null && shareable && beginShare && <ShareButton onClick={() => beginShare(rowKey)} />}
+      {side === "end" && canShare && <ShareButton onClick={() => beginShare(rowKey)} />}
       {copy !== null && messageId !== null && <OpenInPanelButton messageId={messageId} text={copy} />}
+      {hasReplyOverflow && (
+        menuMounted ? (
+          <DropdownMenu
+            open={menuOpen}
+            onOpenChange={(next) => {
+              if (!next) openedByKeyboardRef.current = false;
+              setMenuOpen(next);
+            }}
+          >
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                data-slot="reply-more-actions"
+                aria-label="More actions"
+                title="More actions"
+                className="hit relative inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-chrome transition-colors hover:bg-foreground/10 hover:text-foreground data-[state=open]:bg-foreground/10 data-[state=open]:text-foreground pointer-coarse:ml-4.5"
+              >
+                <MoreHorizontal className="h-3.5 w-3.5" aria-hidden />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              align="start"
+              onFocus={(event) => {
+                if (!openedByKeyboardRef.current) return;
+                openedByKeyboardRef.current = false;
+                if (event.target !== event.currentTarget) return;
+                // On the first keyboard open, Radix's document keydown listener
+                // was not mounted yet when the trigger key fired, so Radix's
+                // RovingFocusGroup skips entry focus and leaves focus on
+                // [role="menu"] instead of the first enabled menuitem.
+                const firstItem = event.currentTarget.querySelector<HTMLElement>(
+                  '[role="menuitem"]:not([data-disabled]):not([aria-disabled="true"]), [role="menuitemcheckbox"]:not([data-disabled]):not([aria-disabled="true"]), [role="menuitemradio"]:not([data-disabled]):not([aria-disabled="true"])'
+                );
+                firstItem?.focus({ preventScroll: true });
+              }}
+            >
+              {canBookmarkReply && (
+                <BookmarkDropdownMenuItem
+                  body={{ kind: "reply", targetId: messageId, threadId, text: copy }}
+                  addLabel="Bookmark reply"
+                />
+              )}
+              {canShare && (
+                <DropdownMenuItem onSelect={() => beginShare(rowKey)}>
+                  <Share className="h-4 w-4" aria-hidden />
+                  <span>Share as image</span>
+                </DropdownMenuItem>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ) : (
+          <button
+            type="button"
+            data-slot="reply-more-actions"
+            aria-label="More actions"
+            aria-haspopup="menu"
+            aria-expanded={false}
+            title="More actions"
+            onKeyDown={(event) => {
+              if (event.repeat) return;
+              if (event.key === "ArrowDown" || event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                openedByKeyboardRef.current = true;
+                setMenuMounted(true);
+                setMenuOpen(true);
+              }
+            }}
+            onClick={(event) => {
+              openedByKeyboardRef.current = event.detail === 0;
+              setMenuMounted(true);
+              setMenuOpen(true);
+            }}
+            className="hit relative inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-chrome transition-colors hover:bg-foreground/10 hover:text-foreground pointer-coarse:ml-4.5"
+          >
+            <MoreHorizontal className="h-3.5 w-3.5" aria-hidden />
+          </button>
+        )
+      )}
       {/* Last on the line: the one that takes something away. */}
       {deleteId !== null && <DeleteMessageButton messageId={deleteId} />}
       {side === "start" && <RowStamp at={at} label={label} workedMs={workedMs} />}
+      {side === "start" && bookmark && (
+        <button
+          type="button"
+          data-slot="reply-bookmarked"
+          onClick={() => { void toggleBookmarkAction({ kind: "reply", targetId: bookmark.targetId }, bookmark); }}
+          aria-label="Remove bookmark"
+          title="Bookmarked — click to remove"
+          className="hit relative inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-1 text-2xs font-medium text-status-input-fg transition-colors hover:bg-sel"
+        >
+          <Bookmark className="size-3 fill-current" aria-hidden />
+          <span className="hidden @[24rem]:inline">Saved</span>
+        </button>
+      )}
     </div>
   );
 });
@@ -139,7 +243,7 @@ function RowStamp({ at, label, workedMs }: { at: string; label: string | null; w
   const clock = formatClockMinutes(at);
   if (!clock) return null;
   return (
-    <span className="whitespace-nowrap px-[5px] text-2xs tabular-nums text-faint">
+    <span className="min-w-0 truncate whitespace-nowrap px-[5px] text-2xs tabular-nums text-faint">
       {label !== null && <span data-slot="row-label">{label}{" · "}</span>}
       <time data-slot="row-stamp" dateTime={at} title={formatDateTimeTitle(at) || undefined}>{clock}</time>
       {workedMs !== null && (

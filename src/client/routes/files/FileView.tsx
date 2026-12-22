@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Download, X } from "lucide-react";
+import { Download, ExternalLink, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { NavButton } from "@/components/NavButton";
 import { ImageViewer } from "@/components/ImageViewer";
 import { MarkdownView } from "@/components/MarkdownView";
 import { LoadingLine, StateAction, StateMessage } from "@/components/ViewState";
 import { CopyButton } from "@/components/CopyButton";
-import { fileNameOf, type FileTarget } from "@/lib/file-link";
+import { fileNameOf, fileRoute, type FileTarget } from "@/lib/file-link";
 import { formatJson, isJsonName, JSON_COLOR_MAX_CHARS, jsonRuns, type JsonRun, type JsonTokenKind } from "@/lib/json-format";
 import { formatByteSize, formatCalendarDate, formatClockMinutes } from "@/lib/format";
 import { normalizeExternalHttpUrl, openExternalHttpUrl } from "@/lib/open-external";
@@ -107,11 +108,21 @@ export function FileView({ target, presentation, onClose, shown = true, opened }
             ))}
           </span>
         )}
-        <span className="flex shrink-0 items-center">
+        <span className="flex shrink-0 items-center pointer-coarse:gap-1.5">
           {/* It says Copied itself, as every copy button does: a notice would be louder than the copy.
-              Sized for touch as its neighbours are, with no wider area over Download's edge. */}
+              Sized for touch via ICON_BUTTON's hit area, spaced apart on coarse pointers so neighbours never overlap. */}
           <CopyButton text={path} label="Copy path" className={ICON_BUTTON} iconClassName="size-4" touchArea={false} />
           {dto && <DownloadFile path={dto.path} name={dto.name} />}
+          {presentation === "panel" && (
+            <NavButton
+              to={fileRoute(target)}
+              aria-label="Open file full page"
+              title="Open full page"
+              className={ICON_BUTTON}
+            >
+              <ExternalLink className="size-3.5" aria-hidden />
+            </NavButton>
+          )}
           {onClose && (
             <button type="button" aria-label="Close file" onClick={onClose} className={ICON_BUTTON}>
               <X className="size-4" />
@@ -132,7 +143,7 @@ export function FileView({ target, presentation, onClose, shown = true, opened }
 }
 
 /** The header's icon buttons: named on hover and to a screen reader. */
-const ICON_BUTTON = "flex size-7 shrink-0 items-center justify-center rounded-md text-chrome hover:bg-sel hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:size-11";
+const ICON_BUTTON = "hit relative flex size-7 shrink-0 items-center justify-center rounded-md text-chrome hover:bg-sel hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:size-8";
 
 /** The file as it is, to keep: a download under its own name; in the desktop
  *  app, whose webview downloads nothing, a copy the server puts in Downloads. */
@@ -233,7 +244,7 @@ function CodeLines({ text, firstLine, line, end, opened, runs }: { text: string;
     if (marked && scroller.current) scroller.current.scrollTop = Math.max(0, (from - 3) * LINE_PX);
   }, [marked, from, text, opened]);
   return (
-    <div ref={scroller} data-slot="file-code" className="relative min-h-0 flex-1 overflow-auto bg-code-bg font-mono text-xs" style={{ lineHeight: `${LINE_PX}px` }}>
+    <div ref={scroller} data-slot="file-code" className="scrollbar-drag relative min-h-0 flex-1 overflow-auto bg-code-bg font-mono text-xs" style={{ lineHeight: `${LINE_PX}px` }}>
       <div className="relative flex min-w-max py-2">
         {marked && (
           <div

@@ -37,7 +37,12 @@ export function renderStickyNoteLine(note: StickyNoteDto, clock: StickyNoteTextC
 export function renderStickyNotesSection(open: readonly StickyNoteDto[], doneLately: readonly StickyNoteDto[], clock: StickyNoteTextClock): string {
   const lines = open.length > 0 ? open.map((note) => `- ${renderStickyNoteLine(note, clock)}`) : ["None open."];
   const done = doneLately.slice(0, DONE_LATELY.max);
-  if (done.length > 0) lines.push(`Done by the user lately: ${done.map((note) => `"${note.title}" (done ${when(note.doneAt!, clock)})`).join(", ")}`);
+  if (done.length > 0) {
+    lines.push("Done by the user lately:");
+    for (const note of done) {
+      lines.push(`- "${note.title}" (done ${when(note.doneAt!, clock)})`);
+    }
+  }
   return lines.join("\n");
 }
 

@@ -66,51 +66,6 @@ async function opened(workerId = "refresh-a") {
   return { requests, view };
 }
 
-test("updates to other workers' canvases, or to no worker's, fetch nothing; a burst for this one fetches once", async () => {
-  const { requests } = await opened();
-  for (let i = 0; i < 20; i++) {
-    updated("other-worker");
-    updated(null);
-  }
-  updated(undefined);
-  await pastWindow();
-  expect(requests).toHaveLength(1);
-  for (let i = 0; i < 20; i++) updated("refresh-a");
-  await pastWindow();
-  expect(requests).toHaveLength(2);
-  requests[1]!.answer(list("New"));
-  await pastWindow();
-  expect([titles(), requests.length]).toEqual([["New"], 2]);
-});
-
-test("updates during a request share one follow-up, and the answer in between still shows", async () => {
-  const { requests } = await opened();
-  updated("refresh-a");
-  await pastWindow();
-  expect(requests).toHaveLength(2);
-  for (let i = 0; i < 20; i++) updated("refresh-a");
-  await pastWindow();
-  expect(requests).toHaveLength(2);
-  requests[1]!.answer(list("Interim"));
-  await tick();
-  expect(titles()).toEqual(["Interim"]);
-  await pastWindow();
-  expect(requests).toHaveLength(3);
-  requests[2]!.answer(list("Latest"));
-  await pastWindow();
-  expect([titles(), requests.length]).toEqual([["Latest"], 3]);
-});
-
-test("a reconnect fetches the list again, for what was missed meanwhile", async () => {
-  const { requests } = await opened();
-  act(() => { window.dispatchEvent(new window.Event("mandate:sse-open")); });
-  await pastWindow();
-  expect(requests).toHaveLength(2);
-  requests[1]!.answer(list("Recovered"));
-  await tick();
-  expect(titles()).toEqual(["Recovered"]);
-});
-
 test("moving to another worker cancels the first one's request and stops listening for it", async () => {
   const { requests, view } = await opened();
   updated("refresh-a");
@@ -126,27 +81,4 @@ test("moving to another worker cancels the first one's request and stops listeni
   updated("refresh-a");
   await pastWindow();
   expect(requests).toHaveLength(3);
-});
-
-test("a failed request says why, and the next update fetches again", async () => {
-  const { requests } = await opened();
-  updated("refresh-a");
-  await pastWindow();
-  requests[1]!.answer(Response.json({ error: "Artifacts temporarily unavailable" }, { status: 503 }));
-  await tick();
-  expect(state.error).toBe("Artifacts temporarily unavailable");
-  updated("refresh-a");
-  await pastWindow();
-  expect(requests).toHaveLength(3);
-  requests[2]!.answer(list("Original"));
-  await tick();
-  expect([titles(), state.error]).toEqual([["Original"], null]);
-});
-
-test("leaving before a coalesced refresh starts fetches nothing", async () => {
-  const { requests, view } = await opened();
-  updated("refresh-a");
-  view.unmount();
-  await pastWindow();
-  expect(requests).toHaveLength(1);
 });

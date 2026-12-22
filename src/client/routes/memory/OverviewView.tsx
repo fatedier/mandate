@@ -67,8 +67,6 @@ export function OverviewView({
           Couldn't refresh memory. Showing the last loaded figures.
         </InlineError>
       )}
-      {briefs && <BriefsSection briefs={briefs} stats={stats} />}
-
       {collisions.length > 0 && (
         <Section title="Project names">
           {collisions.map((collision) => (
@@ -84,6 +82,8 @@ export function OverviewView({
         <MemoriesSection stats={stats} />
         <LastDreamSection lastDream={lastDream} running={running} onRunDream={onRunDream} dreamError={dreamError} resolveProject={resolveProject} />
       </div>
+
+      {briefs && <BriefsSection briefs={briefs} stats={stats} />}
 
       <Section
         title="Just learned"
@@ -160,20 +160,6 @@ function duplicateProjectNames(stats: MemoryStatsResponse): NameCollision[] {
     .map(([name, projects]) => ({ name, projects }));
 }
 
-/** A count that opens the memories it counts. */
-function CountLink({ value, label, href }: { value: number; label: string; href: string }) {
-  return (
-    <NavButton
-      to={href}
-      className="hit relative inline-flex items-center gap-1.5 text-faint transition-colors hover:text-foreground"
-    >
-      <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-faint/60" />
-      <span className="num text-foreground">{value}</span>
-      <span>{label}</span>
-    </NavButton>
-  );
-}
-
 /**
  * One name, and a way into each project holding it.
  *
@@ -242,38 +228,111 @@ function Attention({
   );
 }
 
-/** The store's size: what kinds of memory it holds, and where. */
+/** The store's size: live/archived totals and clickable proportional doorways
+ *  by type and scope, balancing visual weight beside Last dream. */
 function MemoriesSection({ stats }: { stats: MemoryStatsResponse }) {
   const { available, archived, total } = stats.totals;
   const projects = stats.byProject.filter((project) => project.count > 0).length;
+  const typeTotal = stats.byType.preference + stats.byType.knowledge;
+  const scopeTotal = stats.byScope.user + stats.byScope.project;
+  const pct = (value: number, whole: number) => (whole > 0 ? Math.round((value / whole) * 100) : 0);
+
+  const facets: Array<{
+    key: string;
+    label: string;
+    value: number;
+    share: number;
+    href: string;
+    primary: boolean;
+  }> = [
+    {
+      key: "preference",
+      label: "Preferences",
+      value: stats.byType.preference,
+      share: pct(stats.byType.preference, typeTotal),
+      href: browseHref({ type: "preference" }),
+      primary: true
+    },
+    {
+      key: "knowledge",
+      label: "Knowledge",
+      value: stats.byType.knowledge,
+      share: pct(stats.byType.knowledge, typeTotal),
+      href: browseHref({ type: "knowledge" }),
+      primary: true
+    },
+    {
+      key: "user",
+      label: "Yours",
+      value: stats.byScope.user,
+      share: pct(stats.byScope.user, scopeTotal),
+      href: browseHref({ scope: "user" }),
+      primary: false
+    },
+    {
+      key: "project",
+      label: `In ${projects} ${projects === 1 ? "project" : "projects"}`,
+      value: stats.byScope.project,
+      share: pct(stats.byScope.project, scopeTotal),
+      href: browseHref({ scope: "project" }),
+      primary: false
+    }
+  ];
+
   return (
-    <Section title="Memories" meta={`${available} live · ${archived} archived · ${total} ever learned`}>
-      {/* Wrapped on a narrow phone, the keys' 44px touch areas need 28px
-          between their 16px lines, and 14px inside the panel's edge. */}
-      <div className="flex flex-col gap-2 px-3.5 py-3.5 pointer-coarse:gap-7 text-2xs">
-        <KeyLine label="By type">
-          <CountLink value={stats.byType.preference} label="preferences" href={browseHref({ type: "preference" })} />
-          <CountLink value={stats.byType.knowledge} label="knowledge" href={browseHref({ type: "knowledge" })} />
-        </KeyLine>
-        <KeyLine label="By scope">
-          <CountLink value={stats.byScope.user} label="yours" href={browseHref({ scope: "user" })} />
-          <CountLink
-            value={stats.byScope.project}
-            label={`in ${projects} ${projects === 1 ? "project" : "projects"}`}
-            href={browseHref({ scope: "project" })}
-          />
-        </KeyLine>
+    <Section
+      title="Memories"
+      trailing={<SectionLink to="/memory?view=browse">Browse all</SectionLink>}
+    >
+      <div
+        data-slot="memory-overview-kpi"
+        className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 bg-sel/25 px-3.5 py-3"
+      >
+        <div className="flex items-baseline gap-1.5">
+          <span className="num text-xl font-semibold leading-none text-foreground">
+            {available.toLocaleString()}
+          </span>{" "}
+          <span className="text-2xs text-faint">live</span>
+        </div>
+        <span className="num text-2xs text-faint">
+          {archived.toLocaleString()} archived · {total.toLocaleString()} ever learned
+        </span>
+      </div>
+      <div
+        data-slot="memory-overview-facets"
+        className="grid grid-cols-2 border-t border-border-soft"
+      >
+        {facets.map((facet, idx) => (
+          <NavButton
+            key={facet.key}
+            to={facet.href}
+            className={
+              "flex min-w-0 flex-col gap-1.5 px-3 py-2.5 text-left transition-colors hover:bg-sel pointer-coarse:min-h-12 " +
+              (idx % 2 === 0 ? "border-r border-border-soft " : "") +
+              (idx < 2 ? "border-b border-border-soft" : "")
+            }
+          >
+            <span className="flex min-w-0 items-baseline justify-between gap-1.5">
+              <span className="min-w-0 truncate text-2xs text-muted-foreground">{facet.label}</span>{" "}
+              <span className="num shrink-0 text-xs font-semibold text-foreground">
+                {facet.value.toLocaleString()}{" "}
+                <span className="ml-0.5 text-[10.5px] font-normal text-faint">{facet.share}%</span>
+              </span>
+            </span>
+            <span aria-hidden className="block h-1 w-full overflow-hidden rounded-full bg-sel">
+              <span
+                style={{ width: `${facet.share}%` }}
+                className={
+                  facet.primary
+                    ? "block h-full rounded-full bg-primary/70"
+                    : "block h-full rounded-full bg-chrome/50"
+                }
+              />
+            </span>
+          </NavButton>
+        ))}
       </div>
     </Section>
-  );
-}
-
-function KeyLine({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pointer-coarse:gap-y-7">
-      <span className="w-14 shrink-0 text-chrome">{label}</span>
-      {children}
-    </div>
   );
 }
 
@@ -305,8 +364,16 @@ function LastDreamSection({ lastDream, running, onRunDream, dreamError, resolveP
       ) : (
         <EmptyRow>No maintenance has run yet.</EmptyRow>
       )}
-      {dreamError && <EmptyRow>{dreamError}</EmptyRow>}
-      {runDialog.error && <EmptyRow>{runDialog.error}</EmptyRow>}
+      {dreamError && (
+        <SectionRow>
+          <span className="text-2xs text-destructive">{dreamError}</span>
+        </SectionRow>
+      )}
+      {runDialog.error && (
+        <SectionRow>
+          <span className="text-2xs text-destructive">{runDialog.error}</span>
+        </SectionRow>
+      )}
       {runDialog.dialog}
     </Section>
   );

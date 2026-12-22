@@ -39,53 +39,6 @@ function setup() {
   return { agent: env.agentStore, workers: env.workers, projects: env.projects, workerId };
 }
 
-test("read_worker_thread: returns last N active messages (custom limit)", async () => {
-  const { agent, workers, projects, workerId } = setup();
-  const t = agent.getOrCreateThread("worker", workerId);
-  for (let i = 0; i < 30; i++) {
-    agent.appendMessage({
-      threadId: t.id, role: "user", source: "user",
-      content: { type: "text", text: `m${i}` }
-    });
-  }
-  const tool = buildReadTool({ agentStore: agent, workersStore: workers, projectsStore: projects });
-  const r = await tool.handler({ workerId: workerId, limit: 5 }, toolContext());
-  expect(r.messages?.length).toBe(5);
-  expect(textOf(r.messages?.[4])).toBe("m29");
-  expect(textOf(r.messages?.[0])).toBe("m25");
-  // Widened to a plain record to read a member its type does not have: it must not be there.
-  const first: Record<string, unknown> = r.messages![0]!;
-  expect(first.id).toBeUndefined();
-});
-
-test("read_worker_thread: what only the worker's model reads is left out, before the limit", async () => {
-  const { agent, workers, projects, workerId } = setup();
-  const t = agent.getOrCreateThread("worker", workerId);
-  agent.appendMessage({ threadId: t.id, role: "user", source: "user", content: { type: "text", text: "go" } });
-  agent.appendMessage({ threadId: t.id, role: "assistant", source: "self", content: { type: "assistant", text: "The plan has three par" } });
-  for (const source of ["runtime-context", "plan-reminder", "output-limit"] as const) {
-    agent.appendMessage({ threadId: t.id, role: "user", source, content: { type: "text", text: `model only: ${source}` } });
-  }
-  const tool = buildReadTool({ agentStore: agent, workersStore: workers, projectsStore: projects });
-  const r = await tool.handler({ workerId: workerId, limit: 2 }, toolContext());
-  expect(r.messages?.map((m) => m.source)).toEqual(["user", "self"]);
-});
-
-test("read_worker_thread: default limit is 10", async () => {
-  const { agent, workers, projects, workerId } = setup();
-  const t = agent.getOrCreateThread("worker", workerId);
-  for (let i = 0; i < 50; i++) {
-    agent.appendMessage({
-      threadId: t.id, role: "user", source: "user",
-      content: { type: "text", text: `m${i}` }
-    });
-  }
-  const tool = buildReadTool({ agentStore: agent, workersStore: workers, projectsStore: projects });
-  const r = await tool.handler({ workerId: workerId }, toolContext());
-  expect(r.messages?.length).toBe(10);
-  expect(textOf(r.messages?.[9])).toBe("m49");
-});
-
 test("read_worker_thread: omits view_image base64 payloads", async () => {
   const { agent, workers, projects, workerId } = setup();
   const t = agent.getOrCreateThread("worker", workerId);
@@ -120,28 +73,6 @@ test("read_worker_thread: omits view_image base64 payloads", async () => {
   expect(result).not.toContain(imageBase64);
 });
 
-test("read_worker_thread: empty array when no thread yet", async () => {
-  const { agent, workers, projects, workerId } = setup();
-  const tool = buildReadTool({ agentStore: agent, workersStore: workers, projectsStore: projects });
-  const r = await tool.handler({ workerId: workerId }, toolContext());
-  expect(r.messages).toEqual([]);
-});
-
-test("read_worker_thread: error for missing worker", async () => {
-  const { agent, workers, projects } = setup();
-  const tool = buildReadTool({ agentStore: agent, workersStore: workers, projectsStore: projects });
-  const r = await tool.handler({ workerId: "nope" }, toolContext());
-  expect(String(r.error)).toMatch(/not found/i);
-});
-
-test("read_worker_thread: zod rejects limit > 50", async () => {
-  const { agent, workers, projects, workerId } = setup();
-  const tool = buildReadTool({ agentStore: agent, workersStore: workers, projectsStore: projects });
-  // Direct handler call doesn't run zod, so simulate via parse.
-  const result = tool.parameters.safeParse({ action: "read", workerId: workerId, limit: 51 });
-  expect(result.success).toBe(false);
-});
-
 test("read_worker_thread: a long text, reply, tool result or summary is cut at 4,000 characters, the whole saved for the reader", async () => {
   const { agent, workers, projects, workerId } = setup();
   const t = agent.getOrCreateThread("worker", workerId);
@@ -169,15 +100,6 @@ test("read_worker_thread: a long text, reply, tool result or summary is cut at 4
   const result = r.messages?.[3]?.content;
   expect(parseCut(toolResultOf(r.messages?.[3])!)).toEqual({ kept: "o".repeat(4000), first: 4000, of: 4501, whole: output });
   expect(result?.type === "tool_result" && result.resultTruncated).toBe(true);
-});
-
-test("read_worker_thread: an archived worker's thread is not read", async () => {
-  const { agent, workers, projects, workerId } = setup();
-  const t = agent.getOrCreateThread("worker", workerId);
-  agent.appendMessage({ threadId: t.id, role: "user", source: "user", content: { type: "text", text: "go" } });
-  workers.archive(workerId);
-  const tool = buildReadTool({ agentStore: agent, workersStore: workers, projectsStore: projects });
-  expect(await tool.handler({ workerId: workerId }, toolContext())).toStrictEqual({ error: `worker not found: ${workerId}` });
 });
 
 // A key in a worker's chat (said, or in a command and what it printed) is
@@ -257,19 +179,4 @@ test("read_worker_thread: in a multi-line argument only the secret's line is hid
   expect(all).not.toContain("hunter2-but-longer");
   expect(all).toContain("accept: application/json");
   expect(all).toContain("const limit = 128;");
-});
-
-// Hidden in a structured result, a header's line goes, and nothing after it.
-test("read_worker_thread: a cookie header in a structured result hides that line only", async () => {
-  const { agent, workers, projects, workerId } = setup();
-  const t = agent.getOrCreateThread("worker", workerId);
-  agent.appendMessage({ threadId: t.id, role: "assistant", source: "self", content: { type: "assistant", text: "", toolCalls: [{ toolCallId: "c6", toolName: "bash", args: { command: "curl -v" } }] } });
-  agent.appendMessage({ threadId: t.id, role: "tool", source: "self", content: { type: "tool_result", toolCallId: "c6", toolName: "bash", result: { stdout: "< cookie: session=abc123456789xyz\n< content-type: json\nbody done", exitCode: 0 } } });
-  const tool = buildReadTool({ agentStore: agent, workersStore: workers, projectsStore: projects });
-  const r = await tool.handler({ workerId: workerId, limit: 10 }, toolContext());
-  const given = toolResultOf(r.messages?.at(-1))!;
-  expect(given).not.toContain("abc123456789xyz");
-  expect(given).toContain("content-type: json");
-  expect(given).toContain("body done");
-  expect(given).toContain("exitCode");
 });

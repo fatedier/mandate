@@ -1,4 +1,9 @@
-import { contentSimilarity, SIMILAR_MEMORY_THRESHOLD } from "./content-similarity.js";
+import {
+  contentSimilarity,
+  isPreparedContentSimilar,
+  SIMILAR_MEMORY_THRESHOLD,
+  type PreparedContent
+} from "./content-similarity.js";
 import { cosineSimilarity } from "./local-provider-helpers.js";
 import type { MemoryEntry, MemoryListFilter } from "./types.js";
 
@@ -21,6 +26,24 @@ export function arePossibleDuplicates(
 ): boolean {
   if (a.scope !== b.scope || a.projectId !== b.projectId) return false;
   if (contentSimilarity(a.content, b.content) >= SIMILAR_MEMORY_THRESHOLD) return true;
+  const vectorA = vectors?.get(a.id);
+  const vectorB = vectors?.get(b.id);
+  return vectorA !== undefined
+    && vectorB !== undefined
+    && cosineSimilarity(vectorA, vectorB) >= SIMILAR_MEMORY_VECTOR_THRESHOLD;
+}
+
+/** Same predicate as `arePossibleDuplicates`, reusing pre-normalized text features
+ *  so repeated `read_entry` scans avoid rebuilding token/bigram sets on every pair. */
+export function arePossibleDuplicatesPrepared(
+  a: MemoryEntry,
+  b: MemoryEntry,
+  preparedA: PreparedContent,
+  preparedB: PreparedContent,
+  vectors: ReadonlyMap<string, ArrayLike<number>> | null
+): boolean {
+  if (a.scope !== b.scope || a.projectId !== b.projectId) return false;
+  if (isPreparedContentSimilar(preparedA, preparedB, SIMILAR_MEMORY_THRESHOLD)) return true;
   const vectorA = vectors?.get(a.id);
   const vectorB = vectors?.get(b.id);
   return vectorA !== undefined

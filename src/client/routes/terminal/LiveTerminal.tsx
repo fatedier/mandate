@@ -1,6 +1,20 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent as ReactChangeEvent,
+  type ClipboardEvent as ReactClipboardEvent,
+  type DragEvent as ReactDragEvent,
+  type ReactNode
+} from "react";
+import type { Terminal } from "@xterm/xterm";
 import { toast } from "sonner";
+import { TERMINAL_IMAGE_MAX_BYTES, type TerminalImageResponse, type TerminalRestoreHintDto } from "@shared/api/sessions";
+import { api } from "@/lib/api-paths";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { useMediaQuery } from "@/hooks/useMediaQuery";
+import { canReadClipboardText, readTextFromClipboard } from "@/lib/clipboard";
 import { useTerminalSession } from "@/hooks/useTerminalSession";
 import { useTerminalGeometry } from "@/hooks/useTerminalGeometry";
 import { useVisualViewport } from "@/hooks/useVisualViewport";
@@ -10,15 +24,63 @@ import { useMobileTerminalModifiers } from "./useMobileTerminalModifiers";
 import { useTerminalMobileKeyboardLayout } from "./useTerminalMobileKeyboardLayout";
 import { useSelectionPlacement } from "./useSelectionPlacement";
 import { createPortal } from "react-dom";
-import { TerminalControls, TerminalHeader, type TerminalControlProps, type TerminalHeaderProps, type TerminalTabMove } from "./TerminalHeader";
+import { TerminalControls, TerminalHeader, type TerminalControlProps, type TerminalHeaderProps } from "./TerminalHeader";
 import { useTerminalControlsSlot } from "./terminal-controls-slot-context";
 import { TerminalShell } from "./TerminalShell";
+import { TerminalRestoreHintBar } from "./TerminalRestoreHintBar";
 import { useSyncTerminalFitLease, useTerminalFitLease } from "./useTerminalFitLease";
 
 type TerminalPane = NonNullable<Parameters<typeof useTerminalSession>[0]>;
 
 /** How long the Copy button says Copied in its place, as the app's other copy buttons do. */
 const COPIED_MS = 1500;
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|heic|heif|bmp|tiff?)$/i;
+const SAFE_UNQUOTED_PATH_RE = /^[A-Za-z0-9_./:@+-]+$/;
+
+function formatTerminalImagePath(filePath: string): string {
+  if (SAFE_UNQUOTED_PATH_RE.test(filePath)) return filePath;
+  return `'${filePath.replace(/'/g, "'\\''")}'`;
+}
+
+function isLikelyImageFile(file: File): boolean {
+  if (file.type.startsWith("image/")) return true;
+  return !file.type && IMAGE_EXT_RE.test(file.name);
+}
+
+function extractClipboardImageFiles(data: DataTransfer | null): File[] {
+  if (!data) return [];
+  const files: File[] = [];
+  if (data.items && data.items.length > 0) {
+    for (const item of Array.from(data.items)) {
+      if (item.kind !== "file") continue;
+      const file = item.getAsFile();
+      if (file && isLikelyImageFile(file)) files.push(file);
+    }
+    if (files.length > 0) return files;
+  }
+  for (const file of Array.from(data.files ?? [])) {
+    if (isLikelyImageFile(file)) files.push(file);
+  }
+  return files;
+}
+
+function dataTransferHasFiles(data: DataTransfer | null): boolean {
+  if (!data) return false;
+  return Array.from(data.types ?? []).includes("Files");
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => { window.setTimeout(resolve, ms); });
+}
+
+function isSelectionNearCursor(terminal: Terminal | null): boolean {
+  if (!terminal) return false;
+  const pos = terminal.getSelectionPosition();
+  const buffer = terminal.buffer?.active;
+  if (!pos || !buffer) return false;
+  const cursorRow = buffer.baseY + buffer.cursorY;
+  return pos.start.y <= cursorRow + 1 && pos.end.y >= cursorRow - 1;
+}
 
 /** In place of the terminal when its pane is gone, or its id now names
  *  another pane. */
@@ -38,8 +100,6 @@ interface LiveTerminalProps {
   header: Pick<TerminalHeaderProps, "titleText" | "path" | "switcher"> & {
     /** Pin or Unpin, in the controls' ⋯ in a tab row. */
     pin?: { pinned: boolean; onToggle: () => void };
-    /** Move left / Move right, there too: the Terminals page's tabs only. */
-    move?: TerminalTabMove;
   };
   /** Laid over the terminal (the worker route's switcher sheet). */
   children?: ReactNode;
@@ -49,6 +109,9 @@ interface LiveTerminalProps {
   /** Bumped after paused pane metadata polling resumes; lets an unfitted
    *  terminal request an authoritative repaint once resized to fresh bounds. */
   refreshEpoch?: number;
+  /** Optional passive recovery hint from a recent tmux restore. */
+  restoreHint?: TerminalRestoreHintDto | null;
+  onDismissRestoreHint?: () => void;
 }
 
 /** A pane's live terminal with its header: the worker route, the Terminals
@@ -62,21 +125,38 @@ export function LiveTerminal(props: LiveTerminalProps) {
   return <PaneTerminal key={`${props.pane.paneId ?? ""}:${props.expectPid ?? ""}`} {...props} />;
 }
 
-function PaneTerminal({ pane, windowZoomed, expectPid = null, header, children, shown = true, refreshEpoch = 0 }: LiveTerminalProps) {
+function PaneTerminal({
+  pane,
+  windowZoomed,
+  expectPid = null,
+  header,
+  children,
+  shown = true,
+  refreshEpoch = 0,
+  restoreHint = null,
+  onDismissRestoreHint
+}: LiveTerminalProps) {
   const isMobile = useIsMobile();
+  const isCoarsePointer = useMediaQuery("(pointer: coarse)");
+  const canPaste = (isMobile || isCoarsePointer) && canReadClipboardText();
   const { keyboardOffset, keyboardHeight } = useVisualViewport(isMobile && shown);
   const keyboardOpen = isMobile && keyboardHeight > 50;
   const keyboardLift = isMobile && keyboardOffset > 50 ? keyboardOffset : 0;
   const terminalShellRef = useRef<HTMLDivElement | null>(null);
   const terminalViewportRef = useRef<HTMLDivElement | null>(null);
   const mobileInputBarRef = useRef<HTMLDivElement | null>(null);
+  const selectionBarRef = useRef<HTMLDivElement | null>(null);
   const copyButtonRef = useRef<HTMLButtonElement | null>(null);
+  const loupeRef = useRef<HTMLDivElement | null>(null);
   const {
-    ctrlActive: mobileCtrlActive,
-    altActive: mobileAltActive,
+    ctrlState: mobileCtrlState,
+    altState: mobileAltState,
+    shiftState: mobileShiftState,
     clear: clearMobileModifiers,
+    consumeOneshot: consumeMobileOneshotModifiers,
     toggleCtrl: toggleMobileCtrl,
     toggleAlt: toggleMobileAlt,
+    toggleShift: toggleMobileShift,
     transformInput: transformMobileInput
   } = useMobileTerminalModifiers();
 
@@ -95,6 +175,7 @@ function PaneTerminal({ pane, windowZoomed, expectPid = null, header, children, 
     requestWebFit: fitBrowser && shown,
     requestAuto: auto,
     shown,
+    allowBlankPaste: canPaste,
     onActivity: lease.onActivity,
     onControl: lease.onControl,
     expectPid
@@ -152,17 +233,74 @@ function PaneTerminal({ pane, windowZoomed, expectPid = null, header, children, 
     if (!fitBrowser) sendRefresh();
   }, [refreshEpoch, shown, fitBrowser, sendRefresh]);
 
-  const { selectionHandles, copyPlace, beginSelectionHandleDrag } = useSelectionPlacement({
+  // Track cursor and selection row changes (including full-scrollback trimming,
+  // where xterm shifts selection coordinates without emitting onSelectionChange)
+  // so Paste eligibility stays accurate while a selection toolbar is open.
+  const [, setPasteEligibilityTick] = useState(0);
+  useEffect(() => {
+    if (!canPaste || !session.hasSelection) return;
+    const terminal = session.terminalRef.current;
+    if (!terminal) return;
+    let lastNear = isSelectionNearCursor(terminal);
+    const syncNear = () => {
+      const nextNear = isSelectionNearCursor(terminal);
+      if (nextNear === lastNear) return;
+      lastNear = nextNear;
+      setPasteEligibilityTick((n) => n + 1);
+    };
+    const onCursor = terminal.onCursorMove(syncNear);
+    const onWrite = terminal.onWriteParsed(syncNear);
+    const onScroll = terminal.onScroll(syncNear);
+    const onBuffer = terminal.buffer.onBufferChange(syncNear);
+    return () => {
+      onCursor.dispose();
+      onWrite.dispose();
+      onScroll.dispose();
+      onBuffer.dispose();
+    };
+  }, [canPaste, session.hasSelection, session.selectionPosition, session.terminalRef]);
+
+  const pasteOnly = canPaste && !session.hasSelection && session.pasteAnchor !== null;
+  const showPaste = canPaste && (
+    pasteOnly ||
+    (session.hasSelection && isSelectionNearCursor(session.terminalRef.current))
+  );
+
+  // Dismiss a blank-space Paste popover when tapping anywhere outside the bar.
+  const clearPasteAnchor = session.clearPasteAnchor;
+  useEffect(() => {
+    if (!pasteOnly) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && selectionBarRef.current?.contains(event.target)) return;
+      clearPasteAnchor();
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [pasteOnly, clearPasteAnchor]);
+
+  const { selectionHandles, copyPlace, loupeSlice, beginSelectionHandleDrag } = useSelectionPlacement({
     isMobile,
     terminalRef: session.terminalRef,
     selectionPosition: session.selectionPosition,
     hasSelection: session.hasSelection,
+    pasteAnchor: pasteOnly ? session.pasteAnchor : null,
     terminalShellRef,
     terminalViewportRef,
     terminalContainerRef,
-    copyButtonRef,
+    selectionBarRef,
+    loupeRef,
     mobileInputBarRef,
-    layout: { fitBrowser, fitWidth, keyboardOpen, keysVisible, lift: terminalLift }
+    layout: {
+      fitBrowser,
+      fitWidth,
+      keyboardOpen,
+      keysVisible,
+      lift: terminalLift,
+      nextExpandLabel: session.nextExpandLabel,
+      showPaste
+    }
   });
 
   const terminalShellStyle = {
@@ -181,12 +319,28 @@ function PaneTerminal({ pane, windowZoomed, expectPid = null, header, children, 
   // again takes the place back at once.
   const [copiedPlace, setCopiedPlace] = useState<{ left: number; top: number } | null>(null);
   const copiedTimer = useRef<number | null>(null);
-  if (copiedPlace && session.hasSelection) setCopiedPlace(null);
+  if (copiedPlace && (session.hasSelection || pasteOnly)) setCopiedPlace(null);
   useEffect(() => () => {
     if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
   }, []);
+  const handleExpandSelection = () => {
+    session.expandSelection();
+    if (!isMobile) session.focusTerminal();
+  };
+  const copyButtonPlaceNow = (): { left: number; top: number } | null => {
+    const button = copyButtonRef.current;
+    const shell = terminalShellRef.current;
+    if (!button || !shell) return copyPlace;
+    const buttonRect = button.getBoundingClientRect();
+    const shellRect = shell.getBoundingClientRect();
+    if (buttonRect.width === 0 && buttonRect.height === 0) return copyPlace;
+    return {
+      left: buttonRect.left - shellRect.left,
+      top: buttonRect.top - shellRect.top
+    };
+  };
   const handleCopySelection = async () => {
-    const place = copyPlace;
+    const place = copyButtonPlaceNow();
     const text = await session.copySelection({ restoreFocus: !isMobile });
     if (!text) {
       toast.error("Couldn't copy — clipboard permission denied?");
@@ -199,10 +353,165 @@ function PaneTerminal({ pane, windowZoomed, expectPid = null, header, children, 
       setCopiedPlace(null);
     }, COPIED_MS);
   };
+  const handlePasteFromClipboard = async () => {
+    const result = await readTextFromClipboard();
+    if (result.status === "empty") {
+      toast("Clipboard is empty.");
+      session.clearPasteAnchor();
+      return;
+    }
+    if (result.status !== "ok") {
+      toast.error("Couldn't read clipboard — browser blocked paste?");
+      return;
+    }
+    clearMobileModifiers();
+    if (!session.pasteText(result.text)) {
+      toast.error("Terminal is not connected.");
+    }
+  };
 
-  // On a desktop Show keys or Hide keys leaves the terminal focused, from
-  // the header's button or once the ⋯ menu has closed (it gives the focus
-  // back to its own button otherwise). A phone keeps its keyboard closed.
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+  const uploadingRef = useRef(false);
+  const [uploadingImage, setUploadingImage] = useState(false);
+  const dragDepthRef = useRef(0);
+  const [dragOverImage, setDragOverImage] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const clearDrag = () => {
+      dragDepthRef.current = 0;
+      setDragOverImage(false);
+    };
+    window.addEventListener("dragend", clearDrag);
+    window.addEventListener("blur", clearDrag);
+    return () => {
+      mountedRef.current = false;
+      window.removeEventListener("dragend", clearDrag);
+      window.removeEventListener("blur", clearDrag);
+    };
+  }, []);
+
+  const uploadAndPasteImages = useCallback(async (files: File[]) => {
+    if (files.length === 0) return;
+    if (session.status !== "connected") {
+      toast.error("Terminal is not connected.");
+      return;
+    }
+    if (uploadingRef.current) return;
+    uploadingRef.current = true;
+    setUploadingImage(true);
+    try {
+      const paths: string[] = [];
+      for (const file of files) {
+        if (file.size === 0) {
+          toast.error("Image is empty.");
+          continue;
+        }
+        if (file.size > TERMINAL_IMAGE_MAX_BYTES) {
+          toast.error(`Image exceeds ${Math.round(TERMINAL_IMAGE_MAX_BYTES / (1024 * 1024))} MB limit.`);
+          continue;
+        }
+        try {
+          const res = await fetch(api.terminalImages, {
+            method: "POST",
+            headers: { "content-type": file.type || "application/octet-stream" },
+            body: file
+          });
+          const payload = await res.json().catch(() => null) as TerminalImageResponse | null;
+          if (!mountedRef.current) return;
+          if (!res.ok || !payload || "error" in payload) {
+            toast.error((payload && "error" in payload && payload.error) || "Couldn't upload image.");
+            continue;
+          }
+          paths.push(payload.path);
+        } catch {
+          if (!mountedRef.current) return;
+          toast.error("Couldn't upload image.");
+        }
+      }
+      if (!mountedRef.current || paths.length === 0) return;
+      clearMobileModifiers();
+      for (let i = 0; i < paths.length; i += 1) {
+        if (!mountedRef.current) return;
+        if (i > 0) {
+          await sleep(80);
+          if (!mountedRef.current) return;
+          session.sendInput(" ");
+          await sleep(20);
+          if (!mountedRef.current) return;
+        }
+        if (!session.pasteText(formatTerminalImagePath(paths[i]!))) {
+          toast.error("Terminal is not connected.");
+          break;
+        }
+      }
+      if (!isMobile) session.focusTerminal();
+    } finally {
+      uploadingRef.current = false;
+      if (mountedRef.current) setUploadingImage(false);
+    }
+  }, [clearMobileModifiers, isMobile, session]);
+
+  const handleInsertImageClick = useCallback(() => {
+    if (session.status !== "connected" || uploadingRef.current) return;
+    imageInputRef.current?.click();
+  }, [session.status]);
+
+  const handleImageInputChange = useCallback((event: ReactChangeEvent<HTMLInputElement>) => {
+    const picked = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = "";
+    if (picked.length === 0) return;
+    void uploadAndPasteImages(picked);
+  }, [uploadAndPasteImages]);
+
+  const handleTerminalPasteCapture = useCallback((event: ReactClipboardEvent<HTMLDivElement>) => {
+    const imageFiles = extractClipboardImageFiles(event.clipboardData);
+    if (imageFiles.length === 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void uploadAndPasteImages(imageFiles);
+  }, [uploadAndPasteImages]);
+
+  const handleTerminalDragEnter = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
+    if (!dataTransferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setDragOverImage(true);
+  }, []);
+
+  const handleTerminalDragOver = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
+    if (!dataTransferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    if (!dragOverImage) setDragOverImage(true);
+  }, [dragOverImage]);
+
+  const handleTerminalDragLeave = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
+    if (!dataTransferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragOverImage(false);
+  }, []);
+
+  const handleTerminalDrop = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
+    if (!dataTransferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = 0;
+    setDragOverImage(false);
+    const dropped = Array.from(event.dataTransfer?.files ?? []);
+    const images = dropped.filter(isLikelyImageFile);
+    if (images.length === 0) {
+      toast("Only image files can be inserted.");
+      return;
+    }
+    void uploadAndPasteImages(images);
+  }, [uploadAndPasteImages]);
+
+  // On a desktop Show keys or Hide keys leaves the terminal focused once the
+  // ⋯ menu has closed (it gives the focus back to its own button otherwise).
+  // A phone keeps its keyboard closed.
   const refocusAfterMenu = useRef(false);
   const toggleKeysVisible = () => {
     if (keysVisible) clearMobileModifiers();
@@ -223,16 +532,41 @@ function PaneTerminal({ pane, windowZoomed, expectPid = null, header, children, 
     windowZoomed,
     display: storedDisplay,
     keysVisible,
+    uploadingImage,
     onDisplay: lease.selectDisplay,
     onToggleKeysVisible: toggleKeysVisible,
     onRefresh: session.sendRefresh,
+    onInsertImage: handleInsertImageClick,
     onMenuCloseAutoFocus
   };
   return (
     <div className="relative flex flex-1 flex-col h-full min-h-0 bg-terminal-bg">
+      <input
+        ref={imageInputRef}
+        type="file"
+        data-slot="terminal-image-input"
+        accept="image/*"
+        multiple
+        className="hidden"
+        onChange={handleImageInputChange}
+      />
       {controlsSlot === undefined
         ? <TerminalHeader {...control} titleText={header.titleText} path={header.path} switcher={header.switcher} />
-        : controlsSlot && shown && createPortal(<TerminalControls {...control} place={header.path} pin={header.pin} move={header.move} />, controlsSlot)}
+        : controlsSlot && shown && createPortal(<TerminalControls {...control} place={header.path} pin={header.pin} />, controlsSlot)}
+      {restoreHint && session.status !== "closed" && (
+        <TerminalRestoreHintBar
+          hint={restoreHint}
+          canSendInput={session.status === "connected"}
+          onFill={(cmd) => {
+            if (session.status !== "connected") return;
+            // Clear any existing prompt text (Ctrl-E + Ctrl-U) before filling
+            // so repeated Fill clicks never concatenate duplicate commands.
+            session.sendInput(`\u0005\u0015${cmd}`);
+            session.focusTerminal();
+          }}
+          onDismiss={() => onDismissRestoreHint?.()}
+        />
+      )}
       {session.status === "closed" ? <TerminalClosedNotice /> : (
         <TerminalShell
           ref={terminalShellRef}
@@ -240,16 +574,31 @@ function PaneTerminal({ pane, windowZoomed, expectPid = null, header, children, 
           firstPaintReady={session.firstPaintReady}
           scrolledBack={session.scrolledBack}
           hasSelection={session.hasSelection}
+          customPasteEnabled={canPaste}
+          pasteOnly={pasteOnly}
+          showPaste={showPaste}
+          dragOverImage={dragOverImage}
+          nextExpandLabel={session.nextExpandLabel}
           keysVisible={keysVisible}
           selectionHandles={selectionHandles}
           copyPlace={copyPlace}
+          selectionBarRef={selectionBarRef}
           copyButtonRef={copyButtonRef}
+          loupeRef={loupeRef}
+          loupeSlice={loupeSlice}
           copiedPlace={copiedPlace}
           terminalShellStyle={Object.keys(terminalShellStyle).length > 0 ? terminalShellStyle : undefined}
           terminalViewportRef={terminalViewportRef}
           terminalContainerRef={terminalContainerRef}
           onScrollToBottom={session.scrollToBottom}
+          onExpandSelection={handleExpandSelection}
           onCopySelection={handleCopySelection}
+          onPasteFromClipboard={handlePasteFromClipboard}
+          onPasteCapture={handleTerminalPasteCapture}
+          onDragEnter={handleTerminalDragEnter}
+          onDragOver={handleTerminalDragOver}
+          onDragLeave={handleTerminalDragLeave}
+          onDrop={handleTerminalDrop}
           onBeginSelectionHandleDrag={beginSelectionHandleDrag}
         />
       )}
@@ -263,11 +612,13 @@ function PaneTerminal({ pane, windowZoomed, expectPid = null, header, children, 
             sendInput={session.sendInput}
             focusTerminal={session.focusTerminal}
             keepTerminalFocused={!isMobile}
-            ctrlActive={mobileCtrlActive}
-            altActive={mobileAltActive}
+            ctrlState={mobileCtrlState}
+            altState={mobileAltState}
+            shiftState={mobileShiftState}
             onToggleCtrl={toggleMobileCtrl}
             onToggleAlt={toggleMobileAlt}
-            onClearModifiers={clearMobileModifiers}
+            onToggleShift={toggleMobileShift}
+            onConsumeOneshotModifiers={consumeMobileOneshotModifiers}
           />
         </div>
       )}

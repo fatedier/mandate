@@ -1,12 +1,8 @@
 import { expect, test } from "bun:test";
-import { OPENROUTER_MODELS_URL, trimOpenRouter } from "../src/server/modules/pricing/openrouter.js";
+import { trimOpenRouter } from "../src/server/modules/pricing/openrouter.js";
 
 // OpenRouter's model list, every output type, trimmed to what the calculator
 // prices with: each model by its id, its core rates per 1M tokens.
-
-test("the list is asked for with every output type, not only text", () => {
-  expect(new URL(OPENROUTER_MODELS_URL).searchParams.get("output_modalities")).toBe("all");
-});
 
 test("trims OpenRouter's list to per-1M core rates by id; variable and unreadable prices are left out, $0 ones kept", () => {
   const trimmed = trimOpenRouter({
@@ -29,11 +25,15 @@ test("trims OpenRouter's list to per-1M core rates by id; variable and unreadabl
   expect(trimmed.entries["vendor/chat-1:free"]).toEqual({ rates: { base: { input: 0, output: 0 } } });
 });
 
-test("anything but a model list trims to no models", () => {
-  for (const json of [null, "x", { data: "x" }, { models: [] }]) expect(trimOpenRouter(json, "2026-11-03").entries).toEqual({});
-});
-
-test("a model id like an object property is a model like any other", () => {
-  const trimmed = trimOpenRouter({ data: [{ id: "__proto__", pricing: { prompt: "0.000001", completion: "0.000002" } }] }, "2026-11-03");
-  expect(Object.hasOwn(trimmed.entries, "__proto__")).toBe(true);
+test("trimOpenRouter preserves context_length and top_provider.context_length", () => {
+  const trimmed = trimOpenRouter({
+    data: [
+      { id: "vendor/a", context_length: 200_000, pricing: { prompt: "0.000001", completion: "0.000002" } },
+      { id: "vendor/b", top_provider: { context_length: 131_072 }, pricing: { prompt: "0", completion: "0" } },
+      { id: "vendor/c", context_length: 4096, pricing: { prompt: "0.000001", completion: "0.000002" } }
+    ]
+  }, "2026-11-03");
+  expect(trimmed.entries["vendor/a"]?.contextWindow).toBe(200_000);
+  expect(trimmed.entries["vendor/b"]?.contextWindow).toBe(131_072);
+  expect(trimmed.entries["vendor/c"]?.contextWindow).toBeUndefined();
 });

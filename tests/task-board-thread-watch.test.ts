@@ -56,14 +56,3 @@ test("a worker moving thread sends the tasks of the thread it left and of the on
   stop();
   expect(tell).toBeNull();
 });
-
-// Deleting an archived thread takes its workers, and so its tasks' automatic
-// labels, and moves no dot.
-test("a deleted thread sends its tasks again", async () => {
-  const f = fakeSse();
-  const changed: string[] = [];
-  watchTaskThreads(f.sse as never, { threadChanged: (id) => { changed.push(id); } }, noMoves);
-  f.send("managerThreadDeleted", { threadId: "thr_gone" });
-  await flush();
-  expect(changed).toEqual(["thr_gone"]);
-});

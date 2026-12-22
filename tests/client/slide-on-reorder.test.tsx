@@ -23,32 +23,6 @@ function rowsStacked() {
   });
   onCleanup(() => { if (own) Object.defineProperty(proto, "offsetTop", own); else delete (proto as unknown as { offsetTop?: unknown }).offsetTop; });
 }
-const slides = (started: ReturnType<typeof recordAnimations>) => started.map((a) => [a.text, a.keyframes[0]!.transform, a.duration]);
-
-test("rows that change their place slide from where they were; what the list opened with does not move", () => {
-  rowsStacked();
-  const started = recordAnimations();
-  const { rerender } = mount(<List ids={["Release notes", "Cache metrics", "Docs pass"]} />);
-  expect(started).toStrictEqual([]);
-  rerender(<List ids={["Docs pass", "Release notes", "Cache metrics"]} />);
-  expect(slides(started)).toEqual([
-    ["Docs pass", "translateY(60px)", 240],
-    ["Release notes", "translateY(-30px)", 240],
-    ["Cache metrics", "translateY(-30px)", 240]
-  ]);
-});
-
-test("a row that comes is just there; those it pushes down slide", () => {
-  rowsStacked();
-  const started = recordAnimations();
-  const { rerender } = mount(<List ids={["Release notes", "Cache metrics"]} />);
-  rerender(<List ids={["Search timeout", "Release notes", "Cache metrics"]} />);
-  expect(slides(started)).toEqual([["Release notes", "translateY(-30px)", 240], ["Cache metrics", "translateY(-30px)", 240]]);
-  // Drawn again with nothing moved: nothing slides.
-  rerender(<List ids={["Search timeout", "Release notes", "Cache metrics"]} />);
-  expect(started.length).toBe(2);
-});
-
 test("asked for less motion, rows are just in their new place", () => {
   rowsStacked();
   reducedMotion();

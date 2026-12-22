@@ -71,7 +71,8 @@ export function MonitorDetails({ row, layout }: { row: ToolRunRow; layout: Detai
     );
   }
   const succeeds = command.wakeWhen === "succeeds";
-  const when = `Every ${command.every} · ${succeeds ? "wakes when it succeeds" : "wakes when its output changes"} · gives up after ${args.timeout ?? COMMAND_DEFAULT_TIMEOUT}`;
+  const every = decoded?.kind === "registered" ? decoded.every : command.every;
+  const when = `Every ${every} · ${succeeds ? "wakes when it succeeds" : "wakes when its output changes"} · gives up after ${args.timeout ?? COMMAND_DEFAULT_TIMEOUT}`;
   const exitCode = decoded?.kind === "registered" ? decoded.exitCode : null;
   return (
     <>

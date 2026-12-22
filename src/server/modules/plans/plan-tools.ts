@@ -11,7 +11,7 @@ import type { WorkItemStore } from "../agent/work-item-store.js";
 import { toWorkItemDto } from "../agent/work-item-dto.js";
 import type { AgentSseEmitter } from "../sse/sse-events.js";
 import { PlanStore } from "./plan-store.js";
-import { managerReadParams, updateParams, workerReadParams } from "./plan-tools-schema.js";
+import { updateParams, workerReadParams } from "./plan-tools-schema.js";
 
 interface PlanToolDeps {
   scope: AgentScope;
@@ -27,24 +27,12 @@ interface PlanToolDeps {
 }
 
 const UPDATE_DESCRIPTION = [
-  "Keep this worker's plan: its goal, a one-sentence conclusion, open questions, and a list of steps. The user reads the plan to see where the work stands, the manager reads it to coordinate, and you read it after your context is compacted, so it must always be true.",
-  "",
-  "Statuses: pending = not started yet (a new step starts pending); in_progress = being worked on now; blocked = waiting on something outside you; done = finished, with its result in the note.",
-  "",
-  "When to use it:",
-  "- On new work (a message from the manager, a request from the user), write or extend the plan before acting: the goal, the conclusion, and the steps you will take. A one-step plan is fine.",
-  "- Mark a step in_progress when you start it. Several steps may be in progress at once when different panes work in parallel.",
-  "- Mark it done as soon as it is done, with a note holding the result and the evidence. Do not batch completions later.",
-  "- Never mark a step done while its tests fail, the work is partial, or an error is unresolved; keep it in_progress, or mark it blocked.",
-  "- Mark a step blocked when it waits on something outside you (an upstream change, a review, a decision); the note must say what and who.",
-  "- Update the conclusion whenever the overall picture changes. Put questions that need the manager or the user to decide in openQuestions: the manager is told at once, and a question stays open until you clear it.",
-  "- Delete a step only when it was added by mistake or no longer means anything. Do not let open steps pile up.",
-  "",
-  "One call may set the header fields and add, change or delete any number of steps; steps you do not mention are unchanged. The call is all or nothing: if anything is wrong, nothing is applied and every problem is listed. The answer is one line; call read_plan to see the whole plan."
+  "Update this worker's plan atomically (all-or-nothing; returns one line — call `read_plan` to view the full plan).",
+  "Steps: send only the steps to add or change (re-sending the whole list is fine); unmentioned steps stay unchanged and are never deleted implicitly. A step is matched by `id` when given, otherwise by its exact `title` among steps not done; anything unmatched is added as a new step (server assigns `#N`). To rename a step, pass its `id` with the new `title`; use `delete` to remove one.",
+  "Statuses: `pending` (default), `in_progress`, `blocked` (note what/who), `done` (note result/evidence; never mark `done` with failing tests or partial work). Writing `openQuestions` notifies the manager immediately; incoming user/manager messages auto-clear `openQuestions` (with a `<plan-reminder>` of what cleared)."
 ].join("\n");
 
-const READ_DESCRIPTION_WORKER = "Read this worker's plan: the goal, the conclusion, open questions and the steps with their notes. Older completed steps are folded into a count; pass includeHistory to list every step and the earlier goals. Read it when you are unsure where the work stands, for example after your context was compacted.";
-const READ_DESCRIPTION_MANAGER = "Read a worker's plan, which it keeps: the goal, the conclusion, open questions and the steps with their notes. Older completed steps are folded into a count; pass includeHistory to list them. The plan is read-only for you: to change it, send the worker a message with message_worker.";
+const READ_DESCRIPTION_WORKER = "Read this worker's plan (goal, conclusion, open questions, steps and notes). Pass `includeHistory: true` for older completed steps and earlier goals.";
 
 function workerWorkerId(ctx: ToolContext, deps: PlanToolDeps): string {
   if (ctx.worker?.id) return ctx.worker.id;
@@ -58,18 +46,8 @@ export function buildPlanToolPacks(deps: PlanToolDeps): ToolPack[] {
   if (!plans) return [];
 
   if (deps.scope === "manager") {
-    const read: ToolDefinition<z.infer<typeof managerReadParams>, string | { error: string }> = {
-      name: "read_plan",
-      description: READ_DESCRIPTION_MANAGER,
-      parameters: managerReadParams,
-      handler: async ({ workerId, includeHistory }) => {
-        const worker = deps.workersStore?.getById(workerId);
-        if (!worker || worker.archivedAt) return { error: `worker not found: ${workerId}` };
-        const plan = includeHistory ? plans.get(workerId) : plans.pagePlan(workerId);
-        return renderPlanText(plan, { includeHistory });
-      }
-    };
-    return [toolPack("plans.read", ["manager"], [read])];
+    // Managers and the personal agent read worker plans via `workers` (`plan`).
+    return [];
   }
 
   const update: ToolDefinition<z.infer<typeof updateParams>, string> = {

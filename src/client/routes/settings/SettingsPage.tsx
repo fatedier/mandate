@@ -1,41 +1,42 @@
 import {
+  lazy,
   useCallback,
   useEffect,
   useRef,
   useState,
   type ComponentType
- } from "react";
-import { useLocation, useSearchParams } from "react-router";
-import { ArrowUpDown, CornerDownLeft, Search, X } from "lucide-react";
+} from "react";
+import { Link, useLocation, useSearchParams } from "react-router";
+import {
+  ArrowLeft,
+  ArrowUpDown,
+  CornerDownLeft,
+  Search,
+  X
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { Section } from "@/components/Section";
 import { flashElement } from "@/lib/motion";
 import { cn } from "@/lib/utils";
 import { withParam } from "@/lib/url-params";
 import { isDesktopRuntime } from "@/lib/runtime";
-import { GeneralPane } from "./GeneralPane";
-import { MemoryPane } from "./MemoryPane";
-import { ProvidersPane } from "./ProvidersPane";
+import { LazyBoundary } from "@/components/LazyBoundary";
 import { RestartBanner } from "./RestartBanner";
-import { RoutingPane } from "./RoutingPane";
-import { SkillsPane } from "./SkillsPane";
-import { WebSearchPane } from "./WebSearchPane";
-import { SecretsPane } from "./SecretsPane";
-import { NotificationsPane } from "./NotificationsPane";
-import { VoicePane } from "./VoicePane";
 import { useSettingsConfig } from "./settings-config";
 import { SettingsConfigProvider } from "./SettingsConfigProvider";
-import { 
+import {
   SETTINGS_NAV_GROUPS,
   paramForSection,
   sectionFromParam,
+  settingsNavItem,
   type SettingsSectionId
- } from "./settings-nav";
+} from "./settings-nav";
 import { searchSettings, type SettingsSearchResult } from "./settings-search";
 import { PillTabs } from "@/components/PillTabs";
 import { RefreshButton } from "@/components/RefreshButton";
 import { InlineError, LoadingLine } from "@/components/ViewState";
 import { useIsMobile } from "@/hooks/useIsMobile";
-import { PaneHeaderActions } from "@/shell/pane-header-slots";
+import { PaneHeaderActions, PaneHeaderTitle } from "@/shell/pane-header-slots";
 import { useUIStore } from "@/store/ui";
 import { useSettingsSearchStore } from "@/store/settings-search";
 
@@ -49,17 +50,27 @@ import { useSettingsSearchStore } from "@/store/settings-search";
  */
 type PaneSpec = { Component: ComponentType };
 
-const FRAME_MAX = 880;
+const FRAME_MAX = 1120;
+
+const GeneralPane = lazy(() => import("./GeneralPane").then((m) => ({ default: m.GeneralPane })));
+const NotificationsPane = lazy(() => import("./NotificationsPane").then((m) => ({ default: m.NotificationsPane })));
+const ProvidersPane = lazy(() => import("./ProvidersPane").then((m) => ({ default: m.ProvidersPane })));
+const RoutingPane = lazy(() => import("./RoutingPane").then((m) => ({ default: m.RoutingPane })));
+const VoicePane = lazy(() => import("./VoicePane").then((m) => ({ default: m.VoicePane })));
+const SkillsPane = lazy(() => import("./SkillsPane").then((m) => ({ default: m.SkillsPane })));
+const WebSearchPane = lazy(() => import("./WebSearchPane").then((m) => ({ default: m.WebSearchPane })));
+const McpPane = lazy(() => import("./McpPane").then((m) => ({ default: m.McpPane })));
+const SecretsPane = lazy(() => import("./SecretsPane").then((m) => ({ default: m.SecretsPane })));
 
 const PANES: Record<SettingsSectionId, PaneSpec> = {
   general: { Component: GeneralPane },
   notifications: { Component: NotificationsPane },
   providers: { Component: ProvidersPane },
   routing: { Component: RoutingPane },
-  memory: { Component: MemoryPane },
   voice: { Component: VoicePane },
   skills: { Component: SkillsPane },
   "web-search": { Component: WebSearchPane },
+  mcp: { Component: McpPane },
   secrets: { Component: SecretsPane }
 };
 
@@ -69,13 +80,34 @@ const ANCHOR_WAIT_MS = 1000;
 export function SettingsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const section = sectionFromParam(searchParams.get("tab"));
-  // A page inside a section (a provider's own page).
-  const subpage = searchParams.get("provider");
+  // A page inside a section (a provider's, voice provider's, or routing group/role's own page).
+  const routeSubpage = searchParams.get("route");
+  const roleSubpage = searchParams.get("role");
+  const subpage =
+    searchParams.get("provider") ??
+    searchParams.get("voice") ??
+    (routeSubpage ? (roleSubpage ? `${routeSubpage}:${roleSubpage}` : routeSubpage) : null);
   const clearSearch = useSettingsSearchStore((s) => s.clear);
   const setSection = (next: SettingsSectionId) => {
     clearSearch();
-    // A section opens on its own first page: a provider's page stays behind.
-    setSearchParams((prev) => withParam(withParam(prev, "tab", paramForSection(next)), "provider", null), { replace: true });
+    // A section opens on its own first page: any subpage stays behind.
+    setSearchParams(
+      (prev) =>
+        withParam(
+          withParam(
+            withParam(
+              withParam(withParam(prev, "tab", paramForSection(next)), "provider", null),
+              "voice",
+              null
+            ),
+            "route",
+            null
+          ),
+          "role",
+          null
+        ),
+      { replace: true }
+    );
   };
   // Any navigation leaves the search, which never writes the URL: a section
   // from the sidebar or the strip, the current one again, Back. Each is a new
@@ -91,6 +123,21 @@ export function SettingsPage() {
       <SettingsSurface section={section} subpage={subpage} setSection={setSection} />
     </SettingsConfigProvider>
   );
+}
+
+/** Commits only once the sibling lazy settings pane exits Suspense so search
+ *  anchor polling waits for chunk resolution rather than expiring mid-fetch. */
+function PaneReady({
+  section,
+  onReady
+}: {
+  section: SettingsSectionId;
+  onReady: (section: SettingsSectionId) => void;
+}) {
+  useEffect(() => {
+    onReady(section);
+  }, [section, onReady]);
+  return null;
 }
 
 /** Child of the provider so it can read the shared config store. */
@@ -113,9 +160,11 @@ function SettingsSurface({
   const showStrip = sidebarCollapsed || isMobile;
   const query = useSettingsSearchStore((s) => s.query);
   const setQuery = useSettingsSearchStore((s) => s.setQuery);
+  const requestAnchor = useSettingsSearchStore((s) => s.requestAnchor);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const pendingAnchorRef = useRef<string | null>(null);
+  const pendingAnchorRef = useRef<{ section: SettingsSectionId; anchor: string } | null>(null);
   const cancelFlashRef = useRef<(() => void) | null>(null);
+  const [readySection, setReadySection] = useState<SettingsSectionId | null>(null);
   const pane = PANES[section];
   const results = searchSettings(query, { desktop: isDesktopRuntime() });
   const searching = query.trim().length > 0;
@@ -144,11 +193,14 @@ function SettingsSurface({
   const openResult = useCallback(
     (result: SettingsSearchResult) => {
       setQuery("");
-      pendingAnchorRef.current = result.anchor ?? null;
+      pendingAnchorRef.current = result.anchor
+        ? { section: result.section, anchor: result.anchor }
+        : null;
+      requestAnchor(result.anchor ?? null);
       // A hit's row lives on the section's own page, not inside a subpage.
       if (result.section !== section || subpage) setSection(result.section);
     },
-    [section, subpage, setSection, setQuery]
+    [section, subpage, setSection, setQuery, requestAnchor]
   );
 
   /**
@@ -157,23 +209,26 @@ function SettingsSurface({
    * Poll per frame rather than assuming a fixed number of them: clearing the
    * request on a set frame consumed the anchor while the previous pane was
    * still mounted — the router's section change lands a render later than the
-   * click that queued it — so the jump silently did nothing. The deadline
+   * click that queued it — so the jump silently did nothing. Waiting for
+   * `readySection === pending.section` ensures the deadline does not expire
+   * while an uncached lazy pane chunk is still downloading. The deadline
    * stops a stale anchor (a renamed row, a desktop-only setting in the
    * browser) from polling forever.
    */
   useEffect(() => {
-    const anchor = pendingAnchorRef.current;
-    if (!anchor) return;
+    const pending = pendingAnchorRef.current;
+    if (!pending) return;
+    if (searching || !config || section !== pending.section || readySection !== pending.section) return;
     let raf = 0;
     const deadline = performance.now() + ANCHOR_WAIT_MS;
     const attempt = () => {
-      const el = document.getElementById(`setting-${anchor}`);
+      const el = document.getElementById(`setting-${pending.anchor}`);
       if (!el) {
         if (performance.now() < deadline) raf = requestAnimationFrame(attempt);
-        else pendingAnchorRef.current = null;
+        else if (pendingAnchorRef.current === pending) pendingAnchorRef.current = null;
         return;
       }
-      pendingAnchorRef.current = null;
+      if (pendingAnchorRef.current === pending) pendingAnchorRef.current = null;
       el.scrollIntoView({ block: "center", behavior: "smooth" });
       cancelFlashRef.current?.();
       cancelFlashRef.current = flashElement(el, "data-setting-flash");
@@ -186,14 +241,40 @@ function SettingsSurface({
   // scroll offset carries over into a shorter one and lands mid-form. So
   // does opening a page inside a pane, or going back from one.
   useEffect(() => {
-    if (pendingAnchorRef.current) return;
+    if (pendingAnchorRef.current?.section === section) return;
+    pendingAnchorRef.current = null;
     scrollRef.current?.scrollTo({ top: 0 });
   }, [section, subpage]);
 
+  const navItem = settingsNavItem(section);
+
   return (
     <div className="flex min-h-0 w-full flex-1 flex-col">
-      {/* Refresh is a header-band action, like every other page's. */}
+      <PaneHeaderTitle>
+        <div className="flex min-w-0 items-baseline gap-1.5">
+          <span className="shrink-0 text-sm font-medium text-faint">Settings</span>
+          <span aria-hidden className="shrink-0 text-xs text-faint/60">/</span>
+          <h1 className="truncate text-sm font-semibold text-foreground">
+            {searching ? "Search" : navItem.label}
+          </h1>
+        </div>
+      </PaneHeaderTitle>
+      {/* Refresh is a header-band action, like every other page's. On mobile
+          (where SettingsSidebarNav is absent), include a Back button beside it. */}
       <PaneHeaderActions>
+        {isMobile ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            asChild
+            className="h-7 px-2 text-xs pointer-coarse:mr-1 pointer-coarse:h-8 pointer-coarse:px-2.5"
+          >
+            <Link to="/agent">
+              <ArrowLeft className="size-3.5" aria-hidden />
+              <span>Back</span>
+            </Link>
+          </Button>
+        ) : null}
         <RefreshButton scope="local" what="settings" refreshing={loading} onRefresh={() => void reload()} size="icon-xs" />
       </PaneHeaderActions>
       {/* Fixed chrome: search, restart notice and load errors stay put; only
@@ -201,8 +282,8 @@ function SettingsSurface({
           It reserves the same scrollbar gutter as that region (none where
           scrollbars overlay) and centres the same frame, so the search keeps
           the cards' edges. */}
-      <div className="shrink-0 overflow-hidden [scrollbar-gutter:stable]">
-        <div className="mx-auto flex w-full flex-col gap-3 px-6 pb-4 pt-2" style={{ maxWidth: FRAME_MAX }}>
+      <div className="shrink-0 overflow-hidden border-b border-border-soft [scrollbar-gutter:stable]">
+        <div className="mx-auto flex w-full flex-col gap-3 px-3.5 pb-3.5 pt-2 sm:px-6" style={{ maxWidth: FRAME_MAX }}>
           <SettingsSearchBox
             query={query}
             results={results}
@@ -221,7 +302,7 @@ function SettingsSurface({
         </div>
       </div>
       {loadError && !config ? (
-        <div className="mx-auto w-full px-6 pb-6" style={{ maxWidth: FRAME_MAX }}>
+        <div className="mx-auto w-full px-3.5 pt-4 pb-6 sm:px-6" style={{ maxWidth: FRAME_MAX }}>
           <InlineError detail={loadError} onRetry={() => void reload()}>Couldn't load settings.</InlineError>
         </div>
       ) : (
@@ -229,9 +310,9 @@ function SettingsSurface({
         // pane's edge; the frame is centred inside it.
         <div
           ref={scrollRef}
-          className="min-h-0 flex-1 overflow-y-auto pb-10 pointer-coarse:pt-2 [scrollbar-gutter:stable]"
+          className="min-h-0 flex-1 overflow-y-auto pt-4 pb-10 pointer-coarse:pt-3 [scrollbar-gutter:stable]"
         >
-          <div className="@container mx-auto w-full px-6" style={{ maxWidth: FRAME_MAX }}>
+          <div className="@container mx-auto w-full px-3.5 sm:px-6" style={{ maxWidth: FRAME_MAX }}>
             <div className="flex min-w-0 flex-col gap-5">
               {showStrip && (
                 <PillTabs
@@ -248,7 +329,10 @@ function SettingsSurface({
               {searching ? (
                 <SearchResults results={results} marked={marked} onSelect={openResult} query={query} />
               ) : config ? (
-                <pane.Component />
+                <LazyBoundary resetKey={section}>
+                  <pane.Component />
+                  <PaneReady section={section} onReady={setReadySection} />
+                </LazyBoundary>
               ) : (
                 // One line for the whole region: the panes are built from the
                 // settings, and a pane of its own blank blocks says nothing.
@@ -326,7 +410,7 @@ function SettingsSearchBox({
           autoCapitalize="none"
           autoCorrect="off"
           spellCheck={false}
-          className="h-9 w-full rounded-md border border-border bg-background pl-9 pr-9 text-sm outline-none placeholder:text-chrome focus:border-ring focus:ring-[3px] focus:ring-ring/20 [&::-webkit-search-cancel-button]:hidden"
+          className="h-9 w-full rounded-md border border-border-soft bg-panel pl-9 pr-9 text-sm shadow-[0_1px_2px_rgba(0,0,0,0.03)] outline-none placeholder:text-chrome focus:border-ring focus:ring-[3px] focus:ring-ring/20 [&::-webkit-search-cancel-button]:hidden"
           onChange={(event) => onQueryChange(event.target.value)}
           onKeyDown={(event) => {
             // An input method picking its candidates owns these keys.
@@ -387,7 +471,6 @@ function SearchResults({
         <p className="text-sm text-muted-foreground">
           No setting matches “<span className="text-foreground">{query}</span>”.
         </p>
-        <p className="mt-1 text-xs text-chrome">Try a shorter word, like “model” or “key”.</p>
       </div>
     );
   }
@@ -420,12 +503,15 @@ function SearchResults({
             onClick={() => onSelect(result)}
           >
             <span className="min-w-0 flex-1 truncate text-sm">{result.label}</span>
-            <span className="shrink-0 text-2xs text-chrome">
+            <span className="flex shrink-0 items-center gap-1.5">
+              <span className="rounded-full border border-border-soft bg-background px-2 py-px text-2xs font-medium text-muted-foreground">
+                {sectionLabel(result.section)}
+              </span>
               {/* A section whose only group shares its name would read
                   "Providers · Providers". */}
-              {sectionLabel(result.section) === result.group
-                ? result.group
-                : `${sectionLabel(result.section)} · ${result.group}`}
+              {sectionLabel(result.section) !== result.group ? (
+                <span className="text-2xs text-faint">{result.group}</span>
+              ) : null}
             </span>
           </button>
         ))}

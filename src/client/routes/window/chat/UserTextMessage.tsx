@@ -40,6 +40,39 @@ export function PendingUserMessage({
   );
 }
 
+interface UserTextMessageProps {
+  message: AgentMessage;
+  agentName: string;
+  sender?: string;
+  foldKey?: string;
+  foldOpen?: boolean;
+  onFoldChange?: (key: string, open: boolean) => void;
+  /** A side chat's summary on it is open. */
+  summaryOpen?: boolean;
+  askedHere: ReadonlySet<string>;
+}
+
+function areUserTextPropsEqual(prev: UserTextMessageProps, next: UserTextMessageProps): boolean {
+  if (
+    prev.message !== next.message ||
+    prev.agentName !== next.agentName ||
+    prev.sender !== next.sender ||
+    prev.foldKey !== next.foldKey ||
+    prev.foldOpen !== next.foldOpen ||
+    prev.onFoldChange !== next.onFoldChange ||
+    prev.summaryOpen !== next.summaryOpen
+  ) {
+    return false;
+  }
+  if (prev.askedHere === next.askedHere) return true;
+  const answers = answersOf(next.message.content);
+  if (answers.length === 0) return true;
+  for (const answer of answers) {
+    if (prev.askedHere.has(answer.id) !== next.askedHere.has(answer.id)) return false;
+  }
+  return true;
+}
+
 /** A person's persisted message. */
 export const UserTextMessage = memo(function UserTextMessage({
   message: m,
@@ -50,17 +83,7 @@ export const UserTextMessage = memo(function UserTextMessage({
   onFoldChange,
   summaryOpen = false,
   askedHere
-}: {
-  message: AgentMessage;
-  agentName: string;
-  sender?: string;
-  foldKey?: string;
-  foldOpen?: boolean;
-  onFoldChange?: (key: string, open: boolean) => void;
-  /** A side chat's summary on it is open. */
-  summaryOpen?: boolean;
-  askedHere: ReadonlySet<string>;
-}) {
+}: UserTextMessageProps) {
   const onJumpToQuestion = useContext(JumpToQuestionContext);
   // One list per message, so the bubble's memo holds while a reply streams.
   const answers = useMemo(() => answersOf(m.content), [m.content]);
@@ -121,7 +144,7 @@ export const UserTextMessage = memo(function UserTextMessage({
       {(sideChat.note || attachments.length > 0) && bubble}
     </div>
   );
-});
+}, areUserTextPropsEqual);
 
 /** The task a relayed brief was sent for. */
 function relayTaskOf(m: AgentMessage): { id: string; tooltip: string } | undefined {

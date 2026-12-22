@@ -2,13 +2,13 @@ import { afterEach, expect, test } from "bun:test";
 import { act } from "react";
 import { MemoryRouter } from "react-router";
 import { Sidebar } from "@/shell/Sidebar";
-import { OnDutyNavSection } from "@/shell/OnDutyNavSection";
 import { useManagerThreadsStore } from "@/store/manager-threads";
 import { useThreadStatusStore } from "@/store/thread-status";
-import { formatDue } from "@/lib/duty";
+import { API_PATHS } from "@shared/api-contracts";
 import type { ManagerThreadDto } from "@shared/api/agents";
 import type { ThreadDot } from "@shared/thread-dot";
 import { runCleanups } from "../helpers/cleanup.js";
+import { jsonResponse, mockFetch } from "../helpers/fetch.js";
 import { mount } from "../helpers/mount.js";
 import { dutySummaryDto, managerThreadDto, scheduleDto } from "../helpers/client-builders.js";
 
@@ -53,54 +53,32 @@ function seed(over: Parameters<typeof threads>[0] = {}) {
 }
 
 const render = (node: React.ReactNode) => mount(<MemoryRouter initialEntries={["/projects"]}>{node}</MemoryRouter>).host;
-const group = (host: HTMLElement, label: string) => host.querySelector<HTMLElement>(`[role="group"][aria-label="${label}"]`);
-const titles = (el: HTMLElement | null) => [...(el?.querySelectorAll("[data-thread-title]") ?? [])].map((r) => r.getAttribute("data-thread-title"));
-const trailing = (el: HTMLElement | null) => [...(el?.querySelectorAll("[data-thread-title]") ?? [])].map((r) => r.querySelector('[data-slot="duty-next"]')?.textContent ?? null);
-const marks = (el: HTMLElement | null) => [...(el?.querySelectorAll("[data-thread-title]") ?? [])].map((r) => r.querySelector("[data-mark]")?.getAttribute("data-mark") ?? null);
-
-test("the sidebar lists only the duty threads put there, in the order they were put there, each with its next check", () => {
+test("a duty row's sidebar menu offers Remove from sidebar and deletes its sidebar pin, while an ordinary thread row does not", async () => {
   seed();
+  const calls = mockFetch(() => jsonResponse({ ok: true }));
   const host = render(<Sidebar />);
-  const onDuty = group(host, "On duty");
-  const ordinary = group(host, "Threads");
-  expect(titles(onDuty)).toEqual(["Thread D3", "Thread D1"]);
-  expect(trailing(onDuty)).toEqual([formatDue(later, Date.now(), { short: true }), formatDue(soon, Date.now(), { short: true })]);
-  // Today the time; another day the day.
-  expect(trailing(onDuty)[1]).toMatch(/^\d{2}:\d{2}$/);
-  expect(trailing(onDuty)[0]).not.toMatch(/:/);
-  // A duty thread is never under Threads, put in the sidebar or not.
-  expect(titles(ordinary)).toEqual(["Thread T"]);
-  // Above Threads, under its own header at the rows' size.
-  expect(onDuty!.compareDocumentPosition(ordinary!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  const header = onDuty!.previousElementSibling!;
-  expect(header.textContent).toBe("On duty");
-  expect(header.querySelector("span")!.className.split(/\s+/)).toContain("label-group");
-});
 
-test("the sidebar keeps its rows when outcomes change; only their marks follow", () => {
-  seed();
-  const host = render(<OnDutyNavSection />);
-  // D3 asks the owner something: its own mark, as any thread's.
-  expect(marks(group(host, "On duty"))).toEqual(["dot", null]);
-  act(() => { useManagerThreadsStore.getState().replaceAll(threads({ d1: { running: true } })); });
-  expect(titles(group(host, "On duty"))).toEqual(["Thread D3", "Thread D1"]);
-  expect(marks(group(host, "On duty"))).toEqual(["dot", "pulse"]);
-  act(() => { useManagerThreadsStore.getState().replaceAll(threads({ d1: { reportedSeq: 5 } })); });
-  expect(titles(group(host, "On duty"))).toEqual(["Thread D3", "Thread D1"]);
-  expect(marks(group(host, "On duty"))).toEqual(["dot", "dot"]);
-});
+  // Duty row menu in On duty section offers Remove from sidebar.
+  const dutyBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Actions for Thread D3"]')!;
+  await act(async () => {
+    dutyBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  const dutyItems = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+  const removeItem = dutyItems.find((item) => item.textContent?.trim() === "Remove from sidebar");
+  expect(removeItem === undefined).toBe(false);
+  await act(async () => {
+    removeItem!.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  expect(calls.some((c) => c.method === "DELETE" && c.url.endsWith(API_PATHS.dutySidebar("D3")))).toBe(true);
 
-test("with schedules switched off, no row promises a check", () => {
-  seed({ off: true });
-  const host = render(<OnDutyNavSection />);
-  expect(titles(group(host, "On duty"))).toEqual(["Thread D3", "Thread D1"]);
-  expect(trailing(group(host, "On duty"))).toEqual([null, null]);
-});
-
-test("none put there, no group; the page's entry stays", () => {
-  act(() => useManagerThreadsStore.getState().replaceAll([thread("T"), thread("D2", { duty: duty(null, "paused") })]));
-  const host = render(<Sidebar />);
-  expect(Boolean(group(host, "On duty"))).toBe(false);
-  expect(host.querySelector('[data-slot="on-duty-nav"]')?.textContent).toBe("On duty");
-  expect(titles(group(host, "Threads"))).toEqual(["Thread T"]);
+  // Ordinary thread row menu under Threads does not offer Remove from sidebar.
+  const plainBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Actions for Thread T"]')!;
+  await act(async () => {
+    plainBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  const plainItems = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((i) => i.textContent?.trim());
+  expect(plainItems).not.toContain("Remove from sidebar");
 });

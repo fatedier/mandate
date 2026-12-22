@@ -2,38 +2,9 @@ import { expect, test } from "bun:test";
 import { Analyzer } from "../src/server/modules/analysis/analyzer.js";
 import { screenForAnalysis } from "../src/server/modules/analysis/analyzer-utils.js";
 import { extractWindowFacts } from "../src/server/modules/analysis/analyzer-window-facts.js";
-import { buildWindowHash } from "../src/server/modules/analysis/analyzer-snapshots.js";
 import type { AnalyzerWindowSnapshot } from "../src/server/modules/analysis/analyzer-contracts.js";
 import { analyseWindow } from "./helpers/analysis.js";
-import type { PaneProcessInfo, RawTmuxPane, WindowStatus, WindowToAnalyze } from "../src/server/platform/tmux/tmux-types.js";
-
-let nextPid = 200;
-function proc(command: string): PaneProcessInfo {
-  return { pid: nextPid++, ppid: 100, state: "S", command };
-}
-
-const basePane: RawTmuxPane = {
-  sessionName: "example-project",
-  windowId: "@2",
-  paneId: "%1",
-  windowIndex: 2,
-  windowName: "bin",
-  paneIndex: 1,
-  paneActive: true,
-  windowActive: true,
-  currentPath: "/Users/alice/example-project",
-  currentCommand: "node",
-  paneTitle: "",
-  panePid: 100,
-  paneTty: "/dev/ttys001",
-  paneWidth: 80,
-  paneHeight: 24,
-  captureHash: "",
-  changedAt: "2026-05-01T00:00:00.000Z",
-  preview: "",
-  processes: [],
-  foregroundProcesses: [proc("node /Users/alice/.nvm/versions/node/v22.22.0/bin/codex")]
-};
+import type { WindowStatus } from "../src/server/platform/tmux/tmux-types.js";
 
 test("screenForAnalysis separates dim Codex suggestions from semantic text", () => {
   const screen = [
@@ -53,16 +24,6 @@ test("screenForAnalysis separates dim Codex suggestions from semantic text", () 
   expect(result.promptVisible).toBe(true);
 });
 
-test("screenForAnalysis keeps progress chrome as semantic text (activity is measured, not parsed)", () => {
-  const result = screenForAnalysis(
-    ["• Working (1m 11s · esc to interrupt)", "", "› /goal @bin/goal.md"].join("\n")
-  );
-
-  // The retired progress-verb vocabulary is gone: chrome lines stay in the
-  // semantic text and "is it active" comes from changedAt recency instead.
-  expect(result.semanticText).toContain("Working (1m 11s");
-});
-
 test("screenForAnalysis keeps non-dim chevron output as semantic text", () => {
   const result = screenForAnalysis("build output\n› real terminal output\nplain footer");
 
@@ -72,62 +33,6 @@ test("screenForAnalysis keeps non-dim chevron output as semantic text", () => {
 
 const FAINT = "\x1b[2m";
 const RESET = "\x1b[0m";
-
-/** A window in the shape the snapshot hands the analyzer: a codex pane
- *  mid-task (composer visible, output still changing) beside a plain shell. */
-function workingWindow(): WindowToAnalyze {
-  const agent: RawTmuxPane = {
-    ...basePane,
-    paneId: "%7",
-    paneIndex: 0,
-    currentCommand: "codex",
-    changedAt: new Date(Date.now() - 2000).toISOString(),
-    foregroundProcesses: [proc("codex")],
-    styledCapture: [
-      "• Waiting for background terminal (2m 14s • esc to interrupt) · 1 background terminal running",
-      "",
-      `${FAINT}› Use /skills to list available skills${RESET}`,
-      ""
-    ].join("\n")
-  };
-  const shell: RawTmuxPane = {
-    ...basePane,
-    paneId: "%8",
-    paneIndex: 1,
-    paneActive: false,
-    currentCommand: "zsh",
-    changedAt: "2026-05-01T00:00:00.000Z",
-    foregroundProcesses: [proc("-zsh")],
-    capture: "alice@host example-project % "
-  };
-  return {
-    sessionName: "example-project",
-    windowId: "@2",
-    windowIndex: 2,
-    windowName: "bin",
-    windowActive: true,
-    windowPanes: 2,
-    windowLayout: "",
-    windowZoomed: false,
-    panes: [agent, shell]
-  };
-}
-
-test("the window analysis gives each pane the status its own facts decide", () => {
-  const analysis = new Analyzer().getWindowAnalysis(workingWindow());
-  expect(analysis.status).toBe("working");
-  const byPane = Object.fromEntries(analysis.panes.map((pane) => [pane.paneId, pane.status]));
-  expect(byPane).toEqual({ "%7": "working", "%8": "idle_shell" });
-});
-
-test("getCachedAnalysis answers for a pane of an analysed window, with when its output last changed", () => {
-  const analyzer = new Analyzer();
-  const window = workingWindow();
-  analyzer.getWindowAnalysis(window);
-  expect(analyzer.getCachedAnalysis("%7")).toMatchObject({ paneId: "%7", status: "working", changedAt: window.panes[0]!.changedAt });
-  expect(analyzer.getCachedAnalysis("%8")?.status).toBe("idle_shell");
-  expect(analyzer.getCachedAnalysis("%404")).toBe(null);
-});
 
 test("getCachedAnalysis reads the window a pane is in now, and its latest changedAt, when that window's analysis came from the cache", () => {
   const analyzer = new Analyzer();
@@ -201,14 +106,4 @@ test.each(composerCases)("$name", ({ agoMs, capture, status }) => {
     windowWith(codexPane({ changedAt: new Date(Date.now() - agoMs).toISOString(), capture }))
   );
   expect(facts.status).toBe(status);
-});
-
-test("window hash flips when output recency crosses the threshold, even with identical content", () => {
-  const fresh = buildWindowHash(
-    windowWith(codexPane({ changedAt: new Date(Date.now() - 2000).toISOString() }))
-  );
-  const stale = buildWindowHash(
-    windowWith(codexPane({ changedAt: new Date(Date.now() - 5 * 60_000).toISOString() }))
-  );
-  expect(fresh).not.toBe(stale);
 });

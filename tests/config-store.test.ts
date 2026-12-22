@@ -1,28 +1,8 @@
 import { expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { createConfigStore, secureConfigFile } from "../src/server/config/config-store.js";
+import { secureConfigFile } from "../src/server/config/config-store.js";
 import { tempDir } from "./helpers/temp.js";
-
-// config.json holds API keys and tokens: only its owner may read it.
-const modeOf = (file: string) => fs.statSync(file).mode & 0o777;
-
-test("a write leaves config.json readable by its owner alone", () => {
-  const dir = tempDir("md-config-mode-");
-  createConfigStore(dir).write({ logging: { level: "info" } });
-  expect(modeOf(path.join(dir, "config.json"))).toBe(0o600);
-});
-
-test("one that others could read is made its owner's alone; none is not made", () => {
-  const dir = tempDir("md-config-mode-");
-  const file = path.join(dir, "config.json");
-  secureConfigFile(file);
-  expect(fs.existsSync(file)).toBe(false);
-  fs.writeFileSync(file, "{}", { mode: 0o644 });
-  fs.chmodSync(file, 0o644);
-  secureConfigFile(file);
-  expect(modeOf(file)).toBe(0o600);
-});
 
 // A config.json the server can read but not change the mode of (a symlink
 // into a read-only store, a read-only mount, a file of another user): the

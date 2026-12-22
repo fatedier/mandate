@@ -18,7 +18,7 @@ The answers are decisions: repeat them in your one-line statement of assumptions
 
 ## Questions for a canvas
 
-Ask about whatever their page, app or document does not settle for this design: which of several jobs the screen does first, who arrives on it, what of their product to keep and what to depart from, and what the artboards should differ in for the choice to be easy. If they name a product and attached nothing, ask for a link or a screenshot before designing blind. When there is no product to match and nothing suggests a look, put two or three directions into words, or draw two to four rough artboards and let those be the question. Whether they want screens or a prototype is read from the signals in SKILL.md. If there are none, choose and tell them which.
+Ask about whatever their page, app or document does not settle for this design: which of several jobs the screen does first, who arrives on it, what of their product to keep and what to depart from, and what the artboards should differ in for the choice to be easy. If they name a product and attached nothing, ask for a link or a screenshot before designing blind. When there is no product to match and nothing suggests a look, put two or three directions into words, or draw two to four rough artboards and let those be the question. Whether they want static screens or an interactive prototype depends on whether they asked for flows or clickable states; if unclear, choose and state your pick in one line.
 
 An example. They point you at their app's Billing page (a plan table, an "Upgrade" link in the page header, usage meters further down) and ask for "a clearer upgrade prompt for teams about to hit their limit". A message that fits:
 

@@ -7,6 +7,7 @@ import {
   captureShellSnapshot,
   detectUserShell,
   shellSingleQuote,
+  stripHostTmuxEnv,
   wrapLoginFallback,
   wrapWithSnapshot,
   type UserShell
@@ -306,7 +307,11 @@ function withExports(command: string, env: Record<string, string> | undefined): 
 /** A command started for a keeper (spawn): no timeout, no cap, no input. */
 function launch(argv: string[], cwd: string, timings: KillTimings): ShellProcess {
   const [executable = "/bin/bash", ...args] = argv;
-  const child: ChildProcess = spawn(executable, args, { cwd, detached: true });
+  const child: ChildProcess = spawn(executable, args, {
+    cwd,
+    detached: true,
+    env: stripHostTmuxEnv()
+  });
   child.stdin?.end();
   const handle = processHandle(child.pid, null, timings);
   wireHandle(child, handle);
@@ -322,7 +327,8 @@ function spawnCommand(argv: string[], options: ShellCommandRunOptions, timings: 
     const [executable = "/bin/bash", ...args] = argv;
     const child = spawn(executable, args, {
       cwd: options.cwd,
-      detached: true
+      detached: true,
+      env: stripHostTmuxEnv()
     });
     // No interactive input: stdin-readers should see EOF, not block.
     child.stdin?.end();

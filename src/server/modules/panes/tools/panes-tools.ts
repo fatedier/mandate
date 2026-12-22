@@ -20,14 +20,13 @@ export const MAX_WORKER_PANES = 6;
 const IDLE_NUDGE_AFTER = 3;
 
 const DESCRIPTION = [
-  "Inspect and control this worker's Mandate-managed terminal panes. Use this tool instead of raw tmux commands so scope checks and pane tracking stay intact. Actions:",
-  "- list: list this worker's panes.",
-  "- status: return the analyzer's cached status assessment for one of this worker's panes (`paneId`).",
-  "- read: capture the last N lines from one of this worker's panes as one text block (`paneId`, optional `lines`, default 200). Lines you were already shown by your previous read of the same pane are replaced by a one-line marker (identical rerun output collapses the same way).",
-  "- spawn: create a new shell terminal pane for this worker (optional `cwd`, `direction`, `targetPaneId`, `name`, `description`). Does not accept a command; to run a command, first create the pane, then call `panes` (`send_keys`) on the returned `paneId`. Use instead of raw tmux split-window/new-window; returns the correct `paneId` for follow-up calls. Use only when the user asks for a new pane or no suitable pane exists. `cwd` defaults to the worker's working dir.",
-  "- set_metadata: set or update the short stable `name` (for example Codex, Tests, Dev server, or Scratch) and purpose `description` for an existing pane (`paneId`). Pass `name: \"\"` to clear the name.",
-  "- send_keys: run tmux send-keys against an existing user-visible terminal pane (`paneId`, `args`, optional `description`). Mandate adds the scoped target pane (`-t <paneId>`); `args` are passed directly as tmux send-keys arguments, so do not include `-t` or `--target-pane` before a `--` terminator. Examples: `args=[\"codex\", \"Enter\"]`, `args=[\"-l\", \"literal text with spaces\"]`, `args=[\"C-c\"]`. For a complete instruction to codex, claude, aider, or another interactive terminal agent, send the literal text with `args=[\"-l\", \"...\"]` and then submit with a second call `args=[\"Enter\"]`, unless the user explicitly asked only to type without submitting.",
-  "- kill: close one of this worker's panes (`paneId`); what runs in it ends with it. Use instead of raw tmux kill-pane so scope checks stay intact."
+  "Inspect and control this worker's Mandate-managed terminal panes (use instead of raw tmux so scope and tracking stay intact). Actions:",
+  "- list / status: list panes, or get analyzer status for `paneId`.",
+  "- read: capture last `lines` (default 200, max 2000) of `paneId`; lines already seen on the previous read collapse to a marker.",
+  "- spawn: open a new shell pane (max 6 per worker; optional `cwd` defaulting to worker dir, `direction`, `targetPaneId`, `name`, `description`). Takes no command — follow with `send_keys`.",
+  "- set_metadata: set `name` (`\"\"` clears) and `description` on `paneId`.",
+  "- send_keys: run `tmux send-keys` on `paneId` with `args` (Mandate supplies `-t <paneId>`, so never pass `-t`/`--target-pane` before `--`) and brief `description`. For interactive agents (`codex`/`claude`/`aider`), send literal text `[\"-l\", \"...\"]` then submit with a second call `[\"Enter\"]` unless asked only to type.",
+  "- kill: close `paneId` and end its process."
 ].join("\n");
 
 /** A trimmed non-empty value, or undefined for blank/null. */

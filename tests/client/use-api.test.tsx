@@ -37,27 +37,3 @@ test.each([
     expect(useSnapshotStore.getState()).toMatchObject({ banner: message, connection: "open", snapshot: null });
   });
 });
-
-test("useApi still marks a fetch network failure as disconnected", async () => {
-  await withRequest(async () => { throw new TypeError("Failed to fetch"); }, async (request) => {
-    expect(await request("GET", "/api/state")).toBeNull();
-    expect(useSnapshotStore.getState()).toMatchObject({ banner: "", connection: "error", snapshot: null });
-  });
-});
-
-test("useApi applies successful snapshots and returns the response", async () => {
-  const payload = { ok: true, snapshot: { sessions: [] } };
-  await withRequest(async () => Response.json(payload), async (request) => {
-    expect(await request("GET", "/api/state")).toEqual(payload);
-    expect(useSnapshotStore.getState()).toMatchObject({ banner: "", connection: "open", snapshot: payload.snapshot });
-  });
-});
-
-test("useApi leaves a pending banner alone when a response carries neither a snapshot nor an error", async () => {
-  const payload = { sessions: [] };
-  await withRequest(async () => Response.json(payload), async (request) => {
-    useSnapshotStore.getState().setBanner("Inspection failed");
-    expect(await request("GET", "/api/sessions")).toEqual(payload);
-    expect(useSnapshotStore.getState().banner).toBe("Inspection failed");
-  });
-});

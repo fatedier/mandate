@@ -15,7 +15,7 @@ const ROUTE = "route";
 
 const EFFORTS = REASONING_EFFORT_OPTIONS.filter((option) => option.value !== "provider-default");
 
-const OPTION_CLASS = "h-7 min-w-0 rounded-sm border border-border-soft px-1 text-2xs pointer-coarse:h-11 data-[state=on]:border-status-review/70 data-[state=on]:bg-status-review/10";
+const OPTION_CLASS = "hit relative h-7 min-w-0 rounded-sm border border-border-soft px-1 text-2xs pointer-coarse:h-8 data-[state=on]:border-status-review/70 data-[state=on]:bg-status-review/10";
 
 /** The selected model's effort and tier, as its toolbar button names them:
  *  the parts the thread follows its route in are faint. */
@@ -54,8 +54,8 @@ export function ThreadModelSettingsPanel({
       // search and arrows for its rows. Escape still closes it.
       onKeyDown={(event) => { if (event.key !== "Escape") event.stopPropagation(); }}
       className={cn(
-        "flex flex-col gap-2 rounded-md bg-panel p-2",
-        compact && "rounded-none bg-panel/70 px-2.5 py-2",
+        "flex flex-col gap-2 rounded-md bg-sidebar p-2",
+        compact && "rounded-none bg-sidebar/70 px-2.5 py-2",
         className
       )}
     >

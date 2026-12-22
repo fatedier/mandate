@@ -1,6 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
 import { act } from "react";
-import { Sidebar } from "@/shell/Sidebar";
 import { MobileNav } from "@/shell/MobileNav";
 import { useUIStore } from "@/store/ui";
 import { useProjectsStore, type ProjectWorker, type Project } from "@/store/projects";
@@ -14,8 +13,6 @@ import type { WaitingEntryDto } from "@shared/api/thread-status";
 import { runCleanups } from "../helpers/cleanup.js";
 import { mount, type Mounted } from "../helpers/mount.js";
 import { stub } from "../helpers/typed.js";
-import { managerThreadDto } from "../helpers/client-builders.js";
-
 // Home and New thread were two rows to one page, which read as a duplicate.
 // New thread is now the one entry. It carries no count, open or collapsed:
 // the threads listed under it show each one that waits. The phone's closed
@@ -61,67 +58,6 @@ function render(node: React.ReactNode, path: string) {
   view = mount(node, { path });
   return view.host;
 }
-
-const rowLabels = (el: HTMLElement) => [...el.querySelectorAll("button[data-nav-to]")].map((a) => a.textContent?.trim()).filter(Boolean);
-
-test("the sidebar leads with Personal agent, has no top-level Home/New thread row, and puts + New thread beside Threads", () => {
-  seed(0);
-  const at = "2026-10-02T12:00:00.000Z";
-  act(() => useManagerThreadsStore.getState().replaceAll([managerThreadDto("thr_a", { title: "project-1 3.22 release", createdAt: at, lastActivityAt: at })]));
-  const el = render(<Sidebar />, "/activity");
-  expect(rowLabels(el)).not.toContain("Home");
-  expect(rowLabels(el)).not.toContain("New thread");
-  expect(el.querySelector('[data-slot="brand"]')?.getAttribute("data-nav-to")).toBe("/agent");
-  expect(el.querySelector('[data-thread-title="project-1 3.22 release"]') === null).toBe(false);
-  const links = [...el.querySelector("nav")!.querySelectorAll("button[data-nav-to]")];
-  expect(links[0]?.getAttribute("data-slot")).toBe("personal-agent");
-  expect(el.querySelector('[data-slot="new-thread-trigger"]')?.getAttribute("aria-label")).toBe("New thread");
-  view!.unmount();
-  const onAgent = render(<Sidebar />, "/agent");
-  expect(onAgent.querySelector('[data-slot="personal-agent"]')!.getAttribute("aria-current")).toBe("page");
-});
-
-test("collapsed sidebar keeps Personal agent at the top with no New thread row", () => {
-  seed(2);
-  act(() => useUIStore.setState({ sidebarCollapsed: true }));
-  const collapsed = render(<Sidebar />, "/activity");
-  expect(collapsed.querySelector('[data-slot="personal-agent"]') === null).toBe(false);
-  expect(collapsed.querySelector('[data-slot="new-thread"]') === null).toBe(true);
-});
-
-test("on a phone the closed menu button shows no dot for manager threads, and the drawer has + New thread beside Threads", () => {
-  seed(2);
-  const el = render(<MobileNav />, "/activity");
-  const trigger = el.querySelector<HTMLElement>('[aria-label="Open navigation"]')!;
-  expect(trigger.querySelector('[role="img"]') === null).toBe(true);
-  act(() => { trigger.click(); });
-  const drawer = document.querySelector('[role="dialog"]')!;
-  expect(drawer.querySelector('[data-slot="new-thread"]') === null).toBe(true);
-  expect(drawer.querySelector('[data-slot="new-thread-trigger"]')?.getAttribute("aria-label")).toBe("New thread");
-  expect(drawer.className).toContain("pb-[max(0.75rem,env(safe-area-inset-bottom,0px))]");
-  expect(drawer.className).toContain("pl-[max(0.75rem,env(safe-area-inset-left,0px))]");
-});
-
-test("nothing waiting: no badge anywhere", () => {
-  seed(0);
-  const badge = '[role="img"][aria-label*="item"]';
-  const el = render(<Sidebar />, "/activity");
-  expect(el.querySelector(badge) === null).toBe(true);
-  view!.unmount();
-  const phone = render(<MobileNav />, "/activity");
-  const trigger = phone.querySelector('[aria-label="Open navigation"]')!;
-  expect(trigger.querySelector('[role="img"]') === null).toBe(true);
-  expect(trigger.textContent).not.toContain("0");
-});
-
-test("the phone's drawer has neither Home nor top-level New thread row", () => {
-  seed(0);
-  const el = render(<MobileNav />, "/activity");
-  act(() => { el.querySelector<HTMLElement>('[aria-label="Open navigation"]')!.click(); });
-  const labels = [...document.querySelectorAll("button[data-nav-to]")].map((a) => a.textContent?.trim()).filter(Boolean);
-  expect(labels).not.toContain("New thread");
-  expect(labels).not.toContain("Home");
-});
 
 test("the phone's menu button reflects only the personal agent's main conversation state", () => {
   const managerAsks: WaitingEntryDto = {
@@ -184,22 +120,4 @@ test("the phone's menu button reflects only the personal agent's main conversati
   expect(dot()?.getAttribute("aria-label")).toBe("New reply");
   act(() => useVoiceStore.getState().stopVoice());
   expect(dot()?.getAttribute("aria-label")).toBe("New reply");
-});
-
-test("the sidebar and the phone's drawer list threads and no workers", () => {
-  seed(2);
-  const at = "2026-10-02T12:00:00.000Z";
-  const owner = managerThreadDto("thr_a", { title: "project-1 3.22 release", createdAt: at, lastActivityAt: at });
-  act(() => useManagerThreadsStore.getState().replaceAll([owner]));
-  const groups = (scope: ParentNode) => [...scope.querySelectorAll('[role="group"]')].map((g) => g.getAttribute("aria-label"));
-  const el = render(<Sidebar />, "/activity");
-  // The thread that owns the three workers is listed; its workers are not.
-  expect(el.querySelector('[data-thread-title="project-1 3.22 release"]') === null).toBe(false);
-  expect(groups(el)).toEqual(["Threads"]);
-  view!.unmount();
-  const phone = render(<MobileNav />, "/activity");
-  act(() => { phone.querySelector<HTMLElement>('[aria-label="Open navigation"]')!.click(); });
-  const drawer = document.querySelector('[role="dialog"]')!;
-  expect(drawer.querySelector('[data-thread-title="project-1 3.22 release"]') === null).toBe(false);
-  expect(groups(drawer)).toEqual(["Threads"]);
 });

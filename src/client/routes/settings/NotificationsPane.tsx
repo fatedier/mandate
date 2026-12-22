@@ -148,8 +148,7 @@ export function NotificationsPane() {
         <SettingRow
           anchor="notifications-link-base"
           label="Open links at"
-          description="The address your other devices open Mandate at"
-          hint="Unset, phone notifications carry no link."
+          description="Base URL for links in push notifications (blank omits links)."
         >
           <TextField
             ariaLabel="Open links at"

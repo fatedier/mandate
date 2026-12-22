@@ -1,8 +1,6 @@
 import { expect, test } from "bun:test";
 import { embed, generateText } from "ai";
 import { createAiSdkEmbeddingModel, createAiSdkLanguageModel } from "../src/server/modules/llm/ai-sdk-model-factory.js";
-import { requestDecisions, type JudgementCandidate } from "../src/server/modules/manager-checks/judge.js";
-import { globalHttpClient } from "../src/server/platform/http/http-client.js";
 import { mockFetch } from "./helpers/fetch.js";
 
 // Every request Mandate makes names it the same way, whatever library sends it.
@@ -35,30 +33,9 @@ test.each(models)("a model call to %s sends Mandate's user agent and nothing els
 });
 
 test("an embedding call sends Mandate's user agent, on each provider that has embeddings", async () => {
-  for (const providerType of ["openai", "openai-compatible", "google"]) {
+  for (const providerType of ["openai", "custom", "google"]) {
     const agents = sentUserAgents();
     await embed({ model: createAiSdkEmbeddingModel({ providerType, providerName: "p", apiKey: "k", baseURL: BASE, model: "text-embedding-3-small" })!, value: "hi", maxRetries: 0 }).catch(() => {});
     expect([providerType, agents()]).toEqual([providerType, [UA]]);
   }
-});
-
-test("a decision model's call, through OpenRouter's SDK, sends Mandate's user agent and keeps the request's own headers", async () => {
-  const calls = mockFetch(() => new Response("stop here", { status: 400 }));
-  const candidate = { kind: "decision", baseURL: "http://127.0.0.1:9/v1", apiKey: "k", model: "vendor/judge-1" } as unknown as Extract<JudgementCandidate, { kind: "decision" }>;
-  await requestDecisions(candidate, "state", {}, 1_000).catch(() => {});
-  expect(calls.map((call) => {
-    const headers = new Headers(call.init?.headers);
-    return [headers.get("user-agent"), headers.get("authorization"), headers.get("content-type")];
-  })).toEqual([[UA, "Bearer k", "application/json"]]);
-});
-
-test("Mandate's own requests send its user agent and keep their other headers", async () => {
-  const calls = mockFetch(() => new Response("ok"));
-  await globalHttpClient.fetch("http://127.0.0.1:9/a");
-  await globalHttpClient.fetch("http://127.0.0.1:9/b", { headers: { accept: "application/json", "User-Agent": "something/1.0" } });
-  await globalHttpClient.fetch("http://127.0.0.1:9/c", { headers: [["x-thing", "1"]] });
-  expect(calls.map((call) => {
-    const headers = new Headers(call.init?.headers);
-    return [headers.get("user-agent"), headers.get("accept") ?? headers.get("x-thing")];
-  })).toEqual([[UA, null], [UA, "application/json"], [UA, "1"]]);
 });

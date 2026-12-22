@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { ChatMessageList } from "@/routes/window/chat/ChatMessageList";
 import { useAgentChat } from "@/hooks/useAgentChat";
 import { useOpenQuestions } from "@/hooks/useOpenQuestions";
-import { useAgentPageUi } from "@/store/agent-page-ui";
+import { getHistoryPlace, useAgentPageUi } from "@/store/agent-page-ui";
 
 /** The personal agent's conversation beside its chat, to read while chatting: the
  *  chat's own rows, read only, with a place of its own. A send in the chat,
@@ -12,7 +12,7 @@ export function HistoryTab({ threadId }: { threadId: string }) {
   const { thread, loadOlder } = useAgentChat(scope);
   const opened = useAgentPageUi((s) => s.historyOpened);
   // Read where it was when shown: it reports its place as it is read.
-  const startAt = useAgentPageUi.getState().historyPlace;
+  const startAt = getHistoryPlace();
   // Its questions read as the chat's do: open while they are.
   const questions = useOpenQuestions(scope);
   const openQuestionIds = useMemo(() => new Set(questions.map((question) => question.id)), [questions]);

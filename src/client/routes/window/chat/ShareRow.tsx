@@ -2,14 +2,15 @@ import { memo, type KeyboardEvent, type MouseEvent } from "react";
 import { Check } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { MarkdownView } from "@/components/MarkdownView";
+import type { Mention } from "@shared/mentions";
 import { UserMessage } from "./UserMessage";
 
-/** A shared row's words as the chat draws them: the user's bubble, or a
- *  reply's Markdown. The same while picking and in the image. */
-export function SharedWords({ side, text }: { side: "user" | "agent"; text: string }) {
+/** A shared row's words as the chat draws them: the user's bubble (with its
+ *  `@mention` tags), or a reply's Markdown. The same while picking and in the image. */
+export function SharedWords({ side, text, mentions }: { side: "user" | "agent"; text: string; mentions?: readonly Mention[] }) {
   return side === "user"
-    ? <UserMessage text={text} status="persisted" />
-    : <div className="flex flex-col gap-1.5 text-sm leading-[1.6]"><MarkdownView text={text} /></div>;
+    ? <UserMessage text={text} status="persisted" mentions={mentions} />
+    : <div className="flex flex-col gap-1.5 text-sm leading-[1.6]"><MarkdownView text={text} chatProse /></div>;
 }
 
 /** A row while messages are picked to share: the user's words as their
@@ -18,10 +19,11 @@ export function SharedWords({ side, text }: { side: "user" | "agent"; text: stri
  *  picks the run from the row clicked last; nothing inside answers a click,
  *  and its text is not selected. Picked: a soft tint and a tick in its
  *  corner (the bubble's left, a reply's right); not picked: nothing. */
-export const ShareRow = memo(function ShareRow({ rowKey, side, text, selected, joinedAbove = false, joinedBelow = false, onToggle }: {
+export const ShareRow = memo(function ShareRow({ rowKey, side, text, mentions, selected, joinedAbove = false, joinedBelow = false, onToggle }: {
   rowKey: string;
   side: "user" | "agent";
   text: string;
+  mentions?: readonly Mention[];
   selected: boolean;
   /** Picked, as the row drawn above / below it is: one run, one wash. */
   joinedAbove?: boolean;
@@ -59,7 +61,7 @@ export const ShareRow = memo(function ShareRow({ rowKey, side, text, selected, j
       )}
     >
       <div className="pointer-events-none">
-        <SharedWords side={side} text={text} />
+        <SharedWords side={side} text={text} mentions={mentions} />
       </div>
       {selected && (
         <span

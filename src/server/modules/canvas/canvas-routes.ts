@@ -7,10 +7,14 @@ import {
   CANVAS_ID,
   CANVAS_MENTIONS_MAX,
   CANVAS_TITLES_MAX,
+  CANVASES_LIST_DEFAULT_LIMIT,
+  CANVASES_LIST_MAX_LIMIT,
   PROJECT_CANVASES_MAX,
   SSE_EVENTS,
   type ProjectCanvasesResponse,
   type CanvasDocumentResponse,
+  type CanvasesListResponse,
+  type CanvasKind,
   type CanvasMentionsResponse,
   type CanvasTitlesResponse,
   type DeleteCanvasResponse,
@@ -46,6 +50,21 @@ export function mountCanvasRoutes(app: Hono, deps: CanvasRoutesDeps): void {
     const asked = Number(c.req.query("limit"));
     const limit = Number.isInteger(asked) && asked > 0 ? Math.min(asked, PROJECT_CANVASES_MAX) : 4;
     return c.json(deps.canvasStore.listForProject(c.req.param("id"), limit) satisfies ProjectCanvasesResponse);
+  });
+
+  // Desk → Canvases: paginated list & search over metadata only.
+  app.get(API_ROUTES.canvases, (c) => {
+    const query = (c.req.query("q") ?? "").trim();
+    const rawKind = (c.req.query("kind") ?? "").trim();
+    const kind: CanvasKind | undefined = rawKind === "report" || rawKind === "design" ? rawKind : undefined;
+    const projectId = (c.req.query("projectId") ?? "").trim() || undefined;
+    const askedLimit = Number(c.req.query("limit"));
+    const limit = Number.isInteger(askedLimit) && askedLimit > 0
+      ? Math.min(askedLimit, CANVASES_LIST_MAX_LIMIT)
+      : CANVASES_LIST_DEFAULT_LIMIT;
+    const askedOffset = Number(c.req.query("offset"));
+    const offset = Number.isInteger(askedOffset) && askedOffset >= 0 ? askedOffset : 0;
+    return c.json(deps.canvasStore.browse({ query, kind, projectId, limit, offset }) satisfies CanvasesListResponse);
   });
 
   // What the composer's @ offers: titles holding what is typed after it.
@@ -92,7 +111,7 @@ export function mountCanvasRoutes(app: Hono, deps: CanvasRoutesDeps): void {
 
   app.get(API_ROUTES.canvasAssets, (c) => {
     c.header("Cache-Control", "no-store");
-    const canvas = deps.canvasStore.getById(c.req.param("id"));
+    const canvas = deps.canvasStore.getMetaById(c.req.param("id"));
     if (!canvas) return c.json({ error: "canvas not found" }, 404);
 
     const resolved = resolveCanvasAssetPath(canvas.filePath, c.req.param("assetPath"));

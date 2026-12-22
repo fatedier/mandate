@@ -1,6 +1,6 @@
 import type { Analyzer } from "../modules/analysis/analyzer.js";
 import type { MandateStore } from "../app/store.js";
-import { buildTmuxSnapshot, getRawTmuxState } from "../platform/tmux/tmux.js";
+import { buildTmuxSnapshot, getRawTmuxState, probeTmux } from "../platform/tmux/tmux.js";
 import { createPaneCaptureCache } from "../platform/tmux/pane-capture-cache.js";
 import type { TmuxClient } from "../platform/tmux/tmux.js";
 import type { PaneMetadataStore } from "../modules/panes/pane-metadata-store.js";
@@ -18,10 +18,15 @@ interface TmuxPollerDeps {
   tmuxClient: TmuxClient;
   paneMetadata?: PaneMetadataStore;
   captureLines: number;
+  now?: () => number;
+  missingTmuxBackoffMs?: number;
 }
+
+const DEFAULT_MISSING_TMUX_BACKOFF_MS = 30_000;
 
 interface PollOptions {
   forceWindowIds?: Iterable<string>;
+  bypassMissingBackoff?: boolean;
 }
 
 interface LastError {
@@ -46,12 +51,20 @@ export class TmuxPoller {
    *  reports it changed (pane-capture-cache.ts). */
   private readonly captureCache = createPaneCaptureCache();
   private snapshotRevision = 0;
+  private tmuxMissing = false;
+  private missingTmuxBackoffUntil = 0;
+  private readonly rawListeners = new Set<(raw: RawTmuxState) => void>();
 
   constructor(private deps: TmuxPollerDeps) {}
 
   getSnapshot(): TmuxSnapshot | null { return this.snapshot; }
   getRaw(): RawTmuxState | null { return this.raw; }
   getLastError(): LastError | null { return this.lastError; }
+
+  onRawState(listener: (raw: RawTmuxState) => void): () => void {
+    this.rawListeners.add(listener);
+    return () => { this.rawListeners.delete(listener); };
+  }
 
   updateConfig(input: { captureLines: number }): void {
     this.deps.captureLines = input.captureLines;
@@ -77,18 +90,39 @@ export class TmuxPoller {
     if (this.inFlight) await this.inFlight.catch(() => {});
     // One that began after the poll awaited above began after this call.
     if (this.inFlight) return this.inFlight.catch(() => {});
-    return this.poll();
+    return this.poll({ bypassMissingBackoff: true });
   }
 
   private async runPoll(options: PollOptions): Promise<void> {
+    const now = this.deps.now ?? Date.now;
+    const backoffMs = this.deps.missingTmuxBackoffMs ?? DEFAULT_MISSING_TMUX_BACKOFF_MS;
+    const forceWindowIds = new Set(options.forceWindowIds ?? []);
+    const bypassBackoff = Boolean(options.bypassMissingBackoff) || forceWindowIds.size > 0;
+    if (this.tmuxMissing) {
+      if (!bypassBackoff && now() < this.missingTmuxBackoffUntil) {
+        return;
+      }
+      const probe = await probeTmux(this.deps.tmuxClient);
+      if (probe.notInstalled) {
+        this.missingTmuxBackoffUntil = now() + backoffMs;
+        return;
+      }
+      this.tmuxMissing = false;
+      this.missingTmuxBackoffUntil = 0;
+    }
+
     try {
       const monitorWindowKeys = this.deps.store.listWorkerWindowKeys();
-      const forceWindowIds = new Set(options.forceWindowIds ?? []);
+      const projectsRead = this.deps.broadcaster.beginProjectsRead?.();
       const polled = await this.getPolledRawTmuxState(
         this.deps.captureLines,
         forceWindowIds,
         monitorWindowKeys
       );
+      if (polled.tmuxMissing) {
+        this.tmuxMissing = true;
+        this.missingTmuxBackoffUntil = now() + backoffMs;
+      }
       stallWatch.run("tmux poll snapshot", () => {
         const raw = this.deps.paneMetadata?.enrichRawState(polled) ?? polled;
         const snapshot: TmuxSnapshot = {
@@ -102,7 +136,31 @@ export class TmuxPoller {
         // Clear the client's error banner even if the recovered state is idle.
         this.deps.broadcaster.snapshot(snapshot, { force: recovered });
       });
-      await stallWatch.watched("tmux projects state", () => this.deps.broadcaster.projectsState());
+      if (this.raw) {
+        for (const listener of this.rawListeners) {
+          try {
+            listener(this.raw);
+          } catch {
+            // Snapshot listeners are best-effort and must not disrupt polling.
+          }
+        }
+      }
+      await stallWatch.watched("tmux projects state", () => {
+        if (polled.windowsAnswered) {
+          const sessions = new Map<string, string[]>();
+          for (const win of polled.windows) {
+            if (!win.sessionName || !win.windowName) continue;
+            let list = sessions.get(win.sessionName);
+            if (!list) {
+              list = [];
+              sessions.set(win.sessionName, list);
+            }
+            list.push(win.windowName);
+          }
+          return this.deps.broadcaster.projectsState({ sessions, read: projectsRead });
+        }
+        return this.deps.broadcaster.projectsState();
+      });
     } catch (error: unknown) {
       const message = errorMessage(error);
       if (message !== this.lastError?.message) {

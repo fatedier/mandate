@@ -23,8 +23,48 @@ beforeAll(async () => {
 afterAll(stopTouchHarness);
 
 test("Personal agent and the drawer", async () => {
+  const fetchedAt = new Date(Date.now() - 60_000).toISOString();
+  const reset5h = new Date(Date.now() + 2 * 3_600_000).toISOString();
+  const routeQuotasAndContext = async (page: Page) => {
+    await page.route("**/api/agents/threads/*/model", async (route) => {
+      const response = await route.fetch();
+      const body = await response.json() as { model?: { choices?: Array<Record<string, unknown>> } };
+      if (body.model?.choices?.[0]) body.model.choices[0].acpQuota = true;
+      await route.fulfill({ response, json: body });
+    });
+    await page.route("**/api/settings/acp/quotas*", (route) => route.fulfill({
+      json: {
+        ok: true,
+        providers: [
+          {
+            providerName: "codex-work",
+            status: "ok",
+            groupName: "Codex",
+            buckets: [{ id: "c1-5h", name: "5-hour limit", window: "5h", remainingFraction: 0.74, remainingPercent: 74, resetAt: reset5h }],
+            fetchedAt,
+            cached: true
+          },
+          {
+            providerName: "codex-side",
+            status: "ok",
+            groupName: "Codex",
+            buckets: [{ id: "c2-5h", name: "5-hour limit", window: "5h", remainingFraction: 0.12, remainingPercent: 12, resetAt: reset5h }],
+            fetchedAt,
+            cached: true
+          }
+        ]
+      }
+    }));
+  };
   await runTouchVariants([
     phoneFit("agent", `${server.baseUrl}/agent`, '[aria-label="Open navigation"]'),
+    phoneFit("agent with context ring", `${server.baseUrl}/agent`, '[data-slot="context-ring-trigger"]', undefined, routeQuotasAndContext),
+    phoneFit("agent, context & quotas sheet", `${server.baseUrl}/agent`, '[data-slot="context-ring-trigger"]', async (page) => {
+      await page.locator('[data-slot="context-ring-trigger"]').tap();
+      await waitFor(page.locator('[data-slot="context-quotas-sheet"]'));
+      await page.locator('[data-slot="popover-quota-pool"] button').first().tap();
+      await waitFor(page.locator('[data-slot="popover-quota-accounts"]'));
+    }, routeQuotasAndContext),
     phoneFit("drawer", `${server.baseUrl}/agent`, '[aria-label="Open navigation"]', async (page) => {
       await page.getByRole("button", { name: "Open navigation" }).tap();
       await waitFor(page.getByRole("dialog").locator("[data-thread-title]").first());
@@ -340,6 +380,7 @@ test("a thread: its header, composer, transcript and a tool call's details", asy
       await page.getByRole("button", { name: "Start voice" }).tap();
       await waitFor(page.getByText("Listening").first());
       await page.getByRole("button", { name: "Open navigation" }).tap();
+      await page.locator('[data-slot="nav-more-toggle"]').tap();
       await page.getByRole("button", { name: "Memory" }).first().tap();
       await waitFor(page.locator('[data-slot="voice-strip"]'));
     }, listens),
@@ -354,6 +395,7 @@ test("a thread: its header, composer, transcript and a tool call's details", asy
       await page.getByRole("button", { name: "Start voice" }).tap();
       await waitFor(page.locator('[data-slot="voice-stopped"]'));
       await page.getByRole("button", { name: "Open navigation" }).tap();
+      await page.locator('[data-slot="nav-more-toggle"]').tap();
       await page.getByRole("button", { name: "Memory" }).first().tap();
       await waitFor(page.locator('[data-slot="voice-stopped-notice"] [aria-label="Dismiss"]'));
     }, stopsAtOnce),
@@ -408,16 +450,17 @@ test("with a mouse nothing changes: no touch area, rows at their desktop height"
     }));
     expect(shape.buttons).toBeGreaterThan(0);
     expect(shape.afterOnButtons).toBe(0);
-    expect(shape.threadRow).toBe(28);
+    expect(shape.threadRow).toBe(30);
     // Row-filling links and buttons fill their rows on a touch screen only.
     await page.goto(`${server.baseUrl}/memory`);
     await waitFor(page.getByText("project-1 releases are tagged").first(), { state: "visible", timeout: 30_000 });
-    const scopeLink = await page.locator('button[data-nav-to*="scope=project"]').first().evaluate((a) => Math.round(a.getBoundingClientRect().height));
+    const scopeLink = await page.locator('button.hit[data-nav-to]').first().evaluate((a) => Math.round(a.getBoundingClientRect().height));
     expect(scopeLink).toBeLessThanOrEqual(20);
+    await page.setViewportSize({ width: 640, height: 900 });
     await page.goto(`${server.baseUrl}/settings?tab=providers&provider=openai`);
-    const back = page.locator('[data-slot="provider-page"] > button').first();
+    const back = page.locator('[data-slot="provider-mobile-bar"] > button').first();
     await waitFor(back, { state: "visible", timeout: 30_000 });
-    expect(await back.evaluate((b) => Math.round(b.getBoundingClientRect().height))).toBeLessThanOrEqual(20);
+    expect(await back.evaluate((b) => Math.round(b.getBoundingClientRect().height))).toBeLessThanOrEqual(32);
   } finally {
     await context.close();
   }

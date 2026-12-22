@@ -106,12 +106,12 @@ export function buildReviewTools(deps: ReviewToolsDeps, state: ReviewState): Too
     if (!inReach(skill)) return { error: REVIEW_TOOL_ERRORS.outOfReach };
     return skill;
   };
-  const current = (name: string, revision: number | undefined): LearnedSkill | { error: string } => {
+  const current = (name: string, revision: number | null | undefined): LearnedSkill | { error: string } => {
     const skill = readable(name);
     if ("error" in skill) return skill;
     const read = state.readRevisions.get(skill.id);
     if (read === undefined) return { error: REVIEW_TOOL_ERRORS.notRead };
-    if (read !== skill.revision || (revision !== undefined && revision !== skill.revision)) return { error: REVIEW_TOOL_ERRORS.stale };
+    if (read !== skill.revision || (revision != null && revision !== skill.revision)) return { error: REVIEW_TOOL_ERRORS.stale };
     return skill;
   };
 

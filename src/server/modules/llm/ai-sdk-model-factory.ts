@@ -4,9 +4,22 @@ import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { createOpenAI } from "@ai-sdk/openai";
 import { defaultSettingsMiddleware, wrapLanguageModel, type EmbeddingModel, type LanguageModel } from "ai";
+import { isOpenCodeProviderType } from "../../../shared/settings.js";
 import { createProxyFetch, createProxyHttpClient } from "../../platform/http/proxy-fetch.js";
 import type { ResolvedBunProxyOption } from "../../platform/http/proxy-bridge.js";
 import { createCodexOAuthLanguageModel } from "../codex/codex-oauth-provider.js";
+import {
+  CINDY_PLACEHOLDER_API_KEY,
+  CINDY_PLACEHOLDER_ORIGIN,
+  createCindyGatewayFetch
+} from "../cindy/cindy-fetch.js";
+import {
+  createOpenCodeFetch,
+  opencodeAnthropicBaseUrl,
+  opencodeGoogleBaseUrl,
+  opencodeOpenAiBaseUrl
+} from "../opencode/opencode-api.js";
+import { createOpenCodeChatModel } from "../opencode/opencode-chat-model.js";
 import { anthropicApiBase } from "./anthropic-base-url.js";
 import { kiloChatMiddleware } from "./kilo-chat-middleware.js";
 import { createOpenResponsesModel, isOpenAiModelId } from "./open-responses-model.js";
@@ -47,6 +60,7 @@ interface AiEmbeddingModelConfig {
   providerName: string;
   apiKey?: string;
   baseURL?: string;
+  organizationId?: string;
   model: string;
   proxy?: ResolvedBunProxyOption;
   fetch?: typeof fetch;
@@ -54,18 +68,46 @@ interface AiEmbeddingModelConfig {
 
 export function createAiSdkLanguageModel(cfg: AiLanguageModelConfig): LanguageModel | null {
   if (!cfg.model) return null;
-  if (cfg.provider !== "codex" && !cfg.apiKey) return null;
+  const isCindy = cfg.providerType === "cindy";
+  const openCodeKind = isOpenCodeProviderType(cfg.providerType) ? cfg.providerType : null;
+  if (cfg.provider !== "codex" && !isCindy && !cfg.apiKey) return null;
   const base = createProxyFetch(cfg.proxy, cfg.fetch);
-  const openAiFetch = withServiceTier(base, cfg.serviceTier);
+  const effectiveFetch = isCindy
+    ? createCindyGatewayFetch({
+        providerName: cfg.providerName || "cindy",
+        modelId: cfg.model,
+        baseFetch: base,
+        googleKeyHeader: cfg.provider === "google"
+      })
+    : openCodeKind
+      ? createOpenCodeFetch({
+          baseFetch: base,
+          organizationId: cfg.organizationId,
+          fallbackSessionId: `mandate-${cfg.providerName || openCodeKind}`
+        })
+      : base;
+  const effectiveApiKey = isCindy ? CINDY_PLACEHOLDER_API_KEY : cfg.apiKey;
+  const effectiveBaseURL = isCindy
+    ? (cfg.provider === "google" ? `${CINDY_PLACEHOLDER_ORIGIN}/v1beta` : `${CINDY_PLACEHOLDER_ORIGIN}/v1`)
+    : openCodeKind
+      ? (cfg.provider === "anthropic"
+          ? opencodeAnthropicBaseUrl(cfg.baseURL, openCodeKind)
+          : cfg.provider === "google"
+            ? opencodeGoogleBaseUrl(cfg.baseURL, openCodeKind)
+            : opencodeOpenAiBaseUrl(cfg.baseURL, openCodeKind))
+      : cfg.baseURL;
+  const openAiFetch = withServiceTier(effectiveFetch, cfg.serviceTier);
 
   switch (cfg.provider) {
     case "anthropic": {
       const sdkModel = anthropicSdkModelId(cfg.model);
-      const fetch = sdkModel === cfg.model ? base : withRequestModel(base, sdkModel, cfg.model);
-      // Kilo takes its key as a Bearer token (it refuses x-api-key), as Kilo's own client sends it.
+      const fetch = sdkModel === cfg.model ? effectiveFetch : withRequestModel(effectiveFetch, sdkModel, cfg.model);
+      // Kilo and Cindy take their gateway keys as Bearer tokens rather than x-api-key.
       const model = withUnknownModelOutputCap(createAnthropic(cfg.providerType === "kilo"
-        ? { authToken: cfg.apiKey, baseURL: kiloApiBase(cfg.baseURL), headers: kiloHeaders(cfg.organizationId), fetch }
-        : { apiKey: cfg.apiKey, baseURL: anthropicApiBase(cfg.baseURL), fetch })(sdkModel));
+        ? { authToken: effectiveApiKey, baseURL: kiloApiBase(effectiveBaseURL), headers: kiloHeaders(cfg.organizationId), fetch }
+        : isCindy
+          ? { authToken: effectiveApiKey, baseURL: anthropicApiBase(effectiveBaseURL), fetch }
+          : { apiKey: effectiveApiKey, baseURL: anthropicApiBase(effectiveBaseURL), fetch })(sdkModel));
       // Outside, the model keeps its configured id.
       return sdkModel === cfg.model ? model : wrapLanguageModel({ model, middleware: { specificationVersion: "v4" }, modelId: cfg.model });
     }
@@ -76,16 +118,24 @@ export function createAiSdkLanguageModel(cfg: AiLanguageModelConfig): LanguageMo
         const kilo = cfg.providerType === "kilo";
         return createOpenResponsesModel({
           model: cfg.model,
-          url: `${kilo ? kiloApiBase(cfg.baseURL) : (cfg.baseURL ?? "").replace(/\/+$/, "")}/responses`,
-          apiKey: cfg.apiKey,
+          url: `${kilo ? kiloApiBase(effectiveBaseURL) : (effectiveBaseURL ?? "").replace(/\/+$/, "")}/responses`,
+          apiKey: effectiveApiKey,
           ...(kilo ? { headers: kiloHeaders(cfg.organizationId) } : {}),
+          fetch: openAiFetch
+        });
+      }
+      if (openCodeKind && cfg.openaiModelApi === "chat") {
+        return createOpenCodeChatModel({
+          model: cfg.model,
+          apiKey: effectiveApiKey,
+          baseURL: effectiveBaseURL,
           fetch: openAiFetch
         });
       }
       if (cfg.providerType === "kilo") {
         return createOpenAI({
-          apiKey: cfg.apiKey,
-          baseURL: kiloApiBase(cfg.baseURL),
+          apiKey: effectiveApiKey,
+          baseURL: kiloApiBase(effectiveBaseURL),
           name: cfg.providerName ?? "kilo",
           headers: kiloHeaders(cfg.organizationId),
           fetch: openAiFetch
@@ -94,8 +144,8 @@ export function createAiSdkLanguageModel(cfg: AiLanguageModelConfig): LanguageMo
     // falls through
     case "openai": {
       const provider = createOpenAI({
-        apiKey: cfg.apiKey,
-        baseURL: cfg.baseURL || undefined,
+        apiKey: effectiveApiKey,
+        baseURL: effectiveBaseURL || undefined,
         fetch: openAiFetch
       });
       return cfg.openaiModelApi === "chat" ? provider.chat(cfg.model) : provider(cfg.model);
@@ -105,10 +155,10 @@ export function createAiSdkLanguageModel(cfg: AiLanguageModelConfig): LanguageMo
       // builds it: it carries the model's reasoning_details back.
       return wrapLanguageModel({
         model: createOpenRouter({
-          apiKey: cfg.apiKey,
-          baseURL: kiloApiBase(cfg.baseURL),
+          apiKey: effectiveApiKey,
+          baseURL: kiloApiBase(effectiveBaseURL),
           headers: kiloHeaders(cfg.organizationId),
-          fetch: base
+          fetch: effectiveFetch
         })(cfg.model),
         middleware: kiloChatMiddleware
       });
@@ -121,14 +171,29 @@ export function createAiSdkLanguageModel(cfg: AiLanguageModelConfig): LanguageMo
         httpClient: cfg.fetch ? { fetch: base } : createProxyHttpClient(cfg.proxy)
       });
     case "google": {
+      // `@ai-sdk/google` treats any model id containing `/` as a complete
+      // resource path instead of prefixing `models/`. Cindy namespaced IDs
+      // (such as `google/gemini-2.5-pro` or `byok-google/gemini-2.5-pro`)
+      // still target `/v1beta/models/<id>:generateContent`, while keeping the
+      // configured `modelId` on the outer LanguageModel.
+      const sdkModel = (isCindy || openCodeKind !== null) && cfg.model.includes("/") && !cfg.model.startsWith("models/")
+        ? `models/${cfg.model}`
+        : cfg.model;
       const model = createGoogleGenerativeAI({
-        apiKey: cfg.apiKey,
-        baseURL: cfg.baseURL || undefined,
-        fetch: base
-      })(cfg.model);
-      return cfg.serviceTier
-        ? wrapLanguageModel({ model, middleware: defaultSettingsMiddleware({ settings: { providerOptions: { google: { serviceTier: cfg.serviceTier } } } }) })
-        : model;
+        apiKey: effectiveApiKey,
+        baseURL: effectiveBaseURL || undefined,
+        fetch: effectiveFetch
+      })(sdkModel);
+      if (cfg.serviceTier) {
+        return wrapLanguageModel({
+          model,
+          middleware: defaultSettingsMiddleware({ settings: { providerOptions: { google: { serviceTier: cfg.serviceTier } } } }),
+          ...(sdkModel !== cfg.model ? { modelId: cfg.model } : {})
+        });
+      }
+      return sdkModel === cfg.model
+        ? model
+        : wrapLanguageModel({ model, middleware: { specificationVersion: "v4" }, modelId: cfg.model });
     }
     default:
       return null;
@@ -228,7 +293,7 @@ export function createAiSdkEmbeddingModel(cfg: AiEmbeddingModelConfig): Embeddin
       });
       return provider.embedding(cfg.model as never);
     }
-    case "openai-compatible": {
+    case "custom": {
       const provider = createOpenAI({
         name: cfg.providerName,
         apiKey: cfg.apiKey,
@@ -241,6 +306,35 @@ export function createAiSdkEmbeddingModel(cfg: AiEmbeddingModelConfig): Embeddin
       const provider = createGoogleGenerativeAI({
         apiKey: cfg.apiKey,
         fetch
+      });
+      return provider.embedding(cfg.model as never);
+    }
+    case "cindy": {
+      const cindyFetch = createCindyGatewayFetch({
+        providerName: cfg.providerName || "cindy",
+        modelId: cfg.model,
+        baseFetch: fetch
+      });
+      const provider = createOpenAI({
+        name: cfg.providerName || "cindy",
+        apiKey: CINDY_PLACEHOLDER_API_KEY,
+        baseURL: `${CINDY_PLACEHOLDER_ORIGIN}/v1`,
+        fetch: cindyFetch
+      });
+      return provider.embedding(cfg.model as never);
+    }
+    case "opencode-go":
+    case "opencode": {
+      const opencodeFetch = createOpenCodeFetch({
+        baseFetch: fetch,
+        organizationId: cfg.organizationId,
+        fallbackSessionId: `mandate-embed-${cfg.providerName || cfg.providerType}`
+      });
+      const provider = createOpenAI({
+        name: cfg.providerName || cfg.providerType,
+        apiKey: cfg.apiKey,
+        baseURL: opencodeOpenAiBaseUrl(cfg.baseURL, cfg.providerType),
+        fetch: opencodeFetch
       });
       return provider.embedding(cfg.model as never);
     }

@@ -4,6 +4,7 @@ import { canvasReferenceFromResult, isCanvasReferenceCall } from "./canvas-refer
 import { keyPresses, pressesText } from "./tool-details/keys";
 import { BASH_EXIT_LINE, editArgs, editResult, parseBashResult, writeArgs, writeResult } from "./tool-details/parse";
 import type { LineChanges } from "@shared/line-diff";
+import { DESCRIBE_TOOLS_NAME, describedToolNames, unwrapDeferredToolCall } from "@shared/deferred-tools";
 import { parseFetchText, parseSearchText } from "@shared/web-tool-text";
 
 /** How a run of tool calls reads in the transcript: one line in words, the
@@ -34,7 +35,7 @@ export interface ToolRunRow {
   startedAt?: string;
 }
 
-type ToolRowStatus = "running" | "error" | "ok" | "pending";
+type ToolRowStatus = "running" | "error" | "ok" | "pending" | "confirm";
 
 /** The open-state key a run is marked with, one per call. A run is open when
  *  any of its calls carries the mark, so the mark survives the run gaining an
@@ -51,16 +52,17 @@ export function runFailedKey(toolCallId: string): string {
   return `run-failed:${toolCallId}`;
 }
 
-/** Where an open run's list starts, when that is not the call it is held
- *  open at: a call still on its way, which the open mark avoids. */
-export function runFromKey(toolCallId: string): string {
-  return `run-from:${toolCallId}`;
-}
-
 export function rowStatus(row: ToolRunRow): ToolRowStatus {
   if (row.isRunning) return "running";
   if (row.result?.isError || reportedError(row.result) || commandFailed(row)) return "error";
+  if (needsConfirmationResult(row.result)) return "confirm";
   return row.result ? "ok" : "pending";
+}
+
+function needsConfirmationResult(result: ToolResultSpec | null): boolean {
+  const value = result?.result;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return (value as Record<string, unknown>).needsConfirmation === true;
 }
 
 /** Commands for which exit status 1 is an answer rather than a failure: grep
@@ -105,7 +107,20 @@ export function answeringProgram(command: string): string | null {
  *  start, killed), it failed. A result not in the transcript's shape (cut to
  *  a preview) has no stderr to tell by. Only how the call is drawn: the agent
  *  reads the exit code as it was. */
-function commandFailed(row: ToolRunRow): boolean {
+function unwrapCall(call: ToolCallSpec): ToolCallSpec {
+  const unwrapped = unwrapDeferredToolCall(call);
+  return unwrapped.deferred
+    ? { toolCallId: call.toolCallId, toolName: unwrapped.toolName, args: unwrapped.args }
+    : call;
+}
+
+function unwrapRow(row: ToolRunRow): ToolRunRow {
+  const call = unwrapCall(row.call);
+  return call === row.call ? row : { ...row, call };
+}
+
+function commandFailed(rawRow: ToolRunRow): boolean {
+  const row = unwrapRow(rawRow);
   if (row.call.toolName !== "bash") return false;
   const code = bashExitCode(row.result);
   if (code === null || code === 0) return false;
@@ -119,7 +134,8 @@ function commandFailed(row: ToolRunRow): boolean {
 /** A bash call's non-zero exit in the fewest words, "exit 2", said whether
  *  or not it counts as a failure: `test -f x` exiting 1 is no failure, but it
  *  is the answer. Null for any other call. */
-export function bashExitNote(row: ToolRunRow): string | null {
+export function bashExitNote(rawRow: ToolRunRow): string | null {
+  const row = unwrapRow(rawRow);
   if (row.call.toolName !== "bash") return null;
   const code = bashExitCode(row.result);
   if (code === null || code === 0) return null;
@@ -130,7 +146,8 @@ export function bashExitNote(row: ToolRunRow): string | null {
  *  search found, how much of a page was read. Null for any other call, a
  *  failed one (the run says it failed) and a result in no shape the formatter
  *  writes (one shortened by retention). */
-export function callNote(row: ToolRunRow): string | null {
+export function callNote(rawRow: ToolRunRow): string | null {
+  const row = unwrapRow(rawRow);
   const text = row.result && !row.result.isError && typeof row.result.result === "string" ? row.result.result : null;
   if (text === null) return null;
   const count = (n: number) => n.toLocaleString("en-US");
@@ -184,7 +201,8 @@ export interface CallPhrase {
  *  memory query, say), and showing that as the call's purpose would be wrong. */
 const DESCRIBED_TOOLS = new Set(["bash", "send_keys"]);
 
-export function callDescription(call: ToolCallSpec): string | null {
+export function callDescription(rawCall: ToolCallSpec): string | null {
+  const call = unwrapCall(rawCall);
   // A command monitor's sits beside the command it describes, as bash's does.
   if (call.toolName === "monitor") {
     const action = stringArg(call.args, "action");
@@ -307,6 +325,16 @@ function calendarTitleOf(line: string): string | null {
   return end > head[0].length - 1 ? line.slice(head[0].length, end) : null;
 }
 
+/** A bookmark's title in the bookmarks tool's answer: line 1 is either
+ *  `` `bmk_…` (kind) "title" `` or `Removed bookmark "title".`. */
+function bookmarkTitleOf(text: string): string | null {
+  const firstLine = text.split("\n", 1)[0] ?? "";
+  const removed = /^Removed bookmark "(.*)"\.$/s.exec(firstLine);
+  if (removed) return removed[1]!;
+  const head = /^`bmk_[A-Za-z0-9_-]+` \([a-z]+\) "(.*)"$/.exec(firstLine);
+  return head ? head[1]! : null;
+}
+
 /** A note's title in the tool's answer line: `id` Kind · "title" [· thread "…" | · task "…"] · left …
  *  The title may hold quotes; what follows it is cut from the first subject
  *  part, else from the last "left". */
@@ -326,7 +354,8 @@ const SKILL_ACTION_VERBS = new Map<string, readonly [string, string]>([
   ["restore", ["Restored skill", "Restoring skill"]]
 ]);
 
-export function describeCall(row: ToolRunRow, names?: CallNames): CallPhrase {
+export function describeCall(rawRow: ToolRunRow, names?: CallNames): CallPhrase {
+  const row = unwrapRow(rawRow);
   const { call } = row;
   const running = rowStatus(row) === "running";
   const verb = (done: string, active: string) => (running ? active : done);
@@ -591,6 +620,8 @@ export function describeCall(row: ToolRunRow, names?: CallNames): CallPhrase {
       switch (action) {
         case "read":
           return worker(verb("Read the thread of", "Reading the thread of"));
+        case "plan":
+          return worker(verb("Read the plan of", "Reading the plan of"));
         case "status":
           return worker(verb("Checked", "Checking"));
         case "archive":
@@ -736,6 +767,16 @@ export function describeCall(row: ToolRunRow, names?: CallNames): CallPhrase {
           return title
             ? words(verb("Sent to", "Sending to"), title, false)
             : words(verb("Sent to a thread", "Sending to a thread"), "", false);
+        case "await_stop": {
+          const result = resultRecord(row);
+          const handoff = objectArg(result, "handoff");
+          const handoffName = stringArg(handoff, "threadTitle") ?? stringArg(handoff, "newThreadTitle");
+          const target = title ?? handoffName;
+          if (result?.waiting === false) return words("Already stopped", target ?? "", false);
+          return target
+            ? words(verb("Waiting on", "Arming wait on"), target, false)
+            : words(verb("Waiting for it to stop", "Arming a wait"), "", false);
+        }
         case "rename":
           return text(verb("Renamed a thread", "Renaming a thread"), "title");
         case "label": {
@@ -756,6 +797,11 @@ export function describeCall(row: ToolRunRow, names?: CallNames): CallPhrase {
         default:
           return words(verb("Updated a thread", "Updating a thread"), "", false);
       }
+    }
+    case DESCRIBE_TOOLS_NAME: {
+      const requested = describedToolNames(call);
+      const label = requested.length === 1 ? "tool schema" : "tool schemas";
+      return words(verb(`Loaded ${label}`, `Loading ${label}`), requested.join(", "), requested.length > 0);
     }
     case "schedules": {
       const action = stringArg(call.args, "action");
@@ -820,6 +866,26 @@ export function describeCall(row: ToolRunRow, names?: CallNames): CallPhrase {
       const said = row.result && !row.result.isError && typeof row.result.result === "string" ? row.result.result : "";
       return words(lead, stringArg(call.args, "title") ?? noteTitleOf(said) ?? "", false);
     }
+    // The personal agent's bookmarks: list/read/add/remove on Desk -> Bookmarks.
+    case "bookmarks": {
+      const action = stringArg(call.args, "action");
+      const said = row.result && !row.result.isError && typeof row.result.result === "string" ? row.result.result : "";
+      if (action === "list") {
+        const query = stringArg(call.args, "query");
+        const kind = stringArg(call.args, "kind");
+        return words(verb("Listed bookmarks", "Listing bookmarks"), query ?? kind ?? "", false);
+      }
+      if (action === "read") {
+        return words(verb("Read bookmark", "Reading bookmark"), bookmarkTitleOf(said) ?? "", false);
+      }
+      if (action === "update") {
+        return words(verb("Updated bookmark", "Updating bookmark"), stringArg(call.args, "title") ?? bookmarkTitleOf(said) ?? "", false);
+      }
+      if (action === "remove") {
+        return words(verb("Removed bookmark", "Removing bookmark"), bookmarkTitleOf(said) ?? "", false);
+      }
+      return words(verb("Saved bookmark", "Saving bookmark"), stringArg(call.args, "title") ?? bookmarkTitleOf(said) ?? "", false);
+    }
     // The personal agent's calendar: the word, and the entry's title (a change
     // or a removal names it by the answer).
     case "calendar": {
@@ -850,6 +916,83 @@ export function describeCall(row: ToolRunRow, names?: CallNames): CallPhrase {
       }
       return words(verb("Listed secrets", "Listing secrets"), "", false);
     }
+    case "settings": {
+      const action = stringArg(call.args, "action");
+      const providerId = stringArg(call.args, "providerId") ?? "";
+      const providerArg = objectArg(call.args, "provider");
+      const providerName = providerArg && typeof providerArg.name === "string" ? providerArg.name.trim() : "";
+      const mcpId = stringArg(call.args, "mcpId") ?? "";
+      const mcpArg = objectArg(call.args, "mcp");
+      const mcpName = mcpArg && typeof mcpArg.name === "string" ? mcpArg.name.trim() : "";
+      const res = resultRecord(row);
+      if (!running && res?.needsConfirmation === true) {
+        switch (action) {
+          case "delete_provider":
+            return words("Confirmation needed to remove provider", stringArg(res, "providerName") ?? providerId, false);
+          case "delete_mcp":
+            return words("Confirmation needed to remove MCP server", stringArg(res, "mcpName") ?? mcpId, false);
+          case "update_provider":
+            return words("Confirmation needed to update provider", providerName || providerId, false);
+          case "update": {
+            const patch = objectArg(call.args, "patch");
+            const sections = patch ? Object.keys(patch).slice(0, 3).join(", ") : "";
+            return words("Confirmation needed to update settings", sections, false);
+          }
+          default:
+            return words("Confirmation needed for settings change", "", false);
+        }
+      }
+      switch (action) {
+        case "get": {
+          const section = stringArg(call.args, "section");
+          return words(verb("Read settings", "Reading settings"), section && section !== "all" ? section : "", false);
+        }
+        case "update": {
+          const patch = objectArg(call.args, "patch");
+          const sections = patch ? Object.keys(patch).slice(0, 3).join(", ") : "";
+          return words(verb("Updated settings", "Updating settings"), sections, false);
+        }
+        case "create_provider":
+          return words(verb("Added provider", "Adding provider"), providerName, false);
+        case "update_provider":
+          return words(verb("Updated provider", "Updating provider"), providerName || providerId, false);
+        case "delete_provider":
+          return words(verb("Removed provider", "Removing provider"), providerId, false);
+        case "list_models":
+          return words(verb("Listed provider models", "Listing provider models"), providerId, false);
+        case "probe_models":
+          return words(verb("Probed provider models", "Probing provider models"), providerName || providerId, false);
+        case "check_provider":
+          return words(verb("Checked provider", "Checking provider"), providerId, false);
+        case "create_mcp":
+          return words(verb("Added MCP server", "Adding MCP server"), mcpName, false);
+        case "update_mcp":
+          return words(verb("Updated MCP server", "Updating MCP server"), mcpName || mcpId, false);
+        case "delete_mcp":
+          return words(verb("Removed MCP server", "Removing MCP server"), stringArg(res, "deletedMcpName") ?? mcpId, false);
+        case "check_mcp":
+          return words(verb("Checked MCP server", "Checking MCP server"), mcpId, false);
+        case "set_pinned_models":
+          return words(verb("Updated pinned models", "Updating pinned models"), stringArg(call.args, "modelRef") ?? "", false);
+        case "quotas":
+          return words(verb("Checked quotas", "Checking quotas"), providerId, false);
+        default:
+          return words(verb("Updated settings", "Updating settings"), "", false);
+      }
+    }
+    case "mcp": {
+      const action = stringArg(call.args, "action");
+      const server = stringArg(call.args, "server");
+      const tool = stringArg(call.args, "tool");
+      if (action === "list_servers") {
+        return words(verb("Listed MCP servers", "Listing MCP servers"), "", false);
+      }
+      if (action === "list_tools") {
+        return words(verb("Listed MCP tools", "Listing MCP tools"), server ?? "", Boolean(server));
+      }
+      const target = server && tool ? `${server}/${tool}` : (tool ?? server ?? "");
+      return words(verb("Called MCP", "Calling MCP"), target, Boolean(target));
+    }
     default:
       return {
         lead: call.toolName,
@@ -865,7 +1008,8 @@ export function describeCall(row: ToolRunRow, names?: CallNames): CallPhrase {
  *  say what it did to the lines around it. Null for any other call, for a
  *  call whose result does not say it succeeded on the very path it was
  *  asked for, and for one whose lines the server could not count. */
-export function lineChanges(row: ToolRunRow): LineChanges | null {
+export function lineChanges(rawRow: ToolRunRow): LineChanges | null {
+  const row = unwrapRow(rawRow);
   const value = row.result && !row.result.isError ? row.result.result : undefined;
   if (row.call.toolName === "edit") {
     const args = editArgs(row.call.args);
@@ -902,18 +1046,20 @@ const KINDS = new Map<string, (n: number) => string>([
   ["update_plan", (n) => (n === 1 ? "updated the plan" : `updated the plan ${n} times`)],
   ["read_plan", (n) => (n === 1 ? "read a plan" : `read plans ${n} times`)],
   ["web_search", (n) => (n === 1 ? "searched the web once" : `searched the web ${n} times`)],
-  ["web_fetch", (n) => `fetched ${n} ${n === 1 ? "page" : "pages"}`]
+  ["web_fetch", (n) => `fetched ${n} ${n === 1 ? "page" : "pages"}`],
+  ["mcp", (n) => `called ${n} MCP ${n === 1 ? "tool" : "tools"}`]
 ]);
 // Maps, not object literals: the model names the tool, and a name such as
 // `constructor` must not find something on Object.prototype.
 const KIND_OF = new Map([
   ["bash", "bash"], ["read", "read"], ["edit", "edit"], ["write", "edit"], ["send_keys", "send_keys"],
   ["read_pane", "read_pane"], ["update_plan", "update_plan"], ["read_plan", "read_plan"],
-  ["web_search", "web_search"], ["web_fetch", "web_fetch"]
+  ["web_search", "web_search"], ["web_fetch", "web_fetch"], ["mcp", "mcp"]
 ]);
 /** What a call counts as in a run's tally: a pane monitor as a watched pane,
  *  a command monitor as a monitored command. */
-function countedKind(row: ToolRunRow): string {
+function countedKind(rawRow: ToolRunRow): string {
+  const row = unwrapRow(rawRow);
   if (row.call.toolName === "monitor") {
     const action = stringArg(row.call.args, "action");
     if (action === "list" || action === "cancel") return "other";
@@ -932,7 +1078,7 @@ const usedTools = (n: number) => `used ${n} ${n === 1 ? "tool" : "tools"}`;
 /** The calls that do a run's work, in the order its tally names them: what it
  *  changed first. Reading panes, the plan, monitors and the rest are how the
  *  work gets done: counted, not named, so the line has room for what changed. */
-const WORK = ["created", "edit", "bash", "send_keys", "read", "web_search", "web_fetch"];
+const WORK = ["created", "edit", "bash", "send_keys", "read", "web_search", "web_fetch", "mcp"];
 
 /** What a finished run of several calls did, as its line says it. */
 export interface RunTally {

@@ -7,14 +7,16 @@ import type { WorkItemStore } from "../../modules/agent/work-item-store.js";
 import type { SkillRegistry } from "../../modules/skills/skill-registry.js";
 import { managerResourcesDir } from "../../platform/fs/resources.js";
 import { ToolRegistry, ToolDispatcher, type ToolDefinition } from "../../modules/agent/tool-registry.js";
+import { DEFERRED_MANAGER_TOOLS } from "../../modules/agent/deferred-tools.js";
 import {
   activeToolReviewRules,
   buildManagerInitialContext,
-  buildManagerRuntimeContext,
+  buildManagerRuntimeSections,
   buildManagerSystemPrompt,
   selectManagerWorkers
 } from "../../modules/agent/system-prompt.js";
-import { buildWorkItemWakeSection } from "../../modules/agent/wake-work-items-context.js";
+import { buildWorkItemWakeSections } from "../../modules/agent/wake-work-items-context.js";
+import { renderRuntimeContextOutput, type RuntimeContextSection } from "../../modules/agent/wake-runtime-context.js";
 import type { ScopeRuntime, WrappedDispatcher } from "../scope.js";
 import { registerToolPacks, type ToolPack } from "../tool-packs.js";
 import type { MemoryManager } from "../../modules/memory/manager.js";
@@ -61,6 +63,7 @@ const DUTY_WITHHELD: ReadonlySet<string> = new Set([QUESTIONS_TOOL, NAME_THREAD_
 export function buildManagerScope(deps: ManagerScopeDeps): ScopeRuntime {
   const registry = new ToolRegistry();
   registerToolPacks(registry, "manager", deps.toolPacks ?? []);
+  registry.deferTools(DEFERRED_MANAGER_TOOLS);
 
   const dispatcher = new ToolDispatcher(registry);
 
@@ -86,6 +89,7 @@ export function buildManagerScope(deps: ManagerScopeDeps): ScopeRuntime {
         .filter((tool) => !DUTY_WITHHELD.has(tool.name))
         .map((tool) => overrides.get(tool.name) ?? tool)
     })));
+    dutyRegistry.deferTools(DEFERRED_MANAGER_TOOLS);
     const dutyTools = new ToolDispatcher(dutyRegistry);
     dutyDispatcher = {
       registry: {
@@ -139,8 +143,10 @@ export function buildManagerScope(deps: ManagerScopeDeps): ScopeRuntime {
       const thread = deps.agentStore.getThreadById(threadId);
       if (!thread) return null;
       await deps.skillRegistry.maybeRefresh(SKILLS_REFRESH_THROTTLE_MS);
+      const projects = deps.projectsStore.listActive();
       return buildManagerInitialContext({
         managerDir: managerResourcesDir(),
+        projects: projects.map((p) => ({ id: p.id, name: p.name })),
         agentPreferences: deps.config?.agent.preferences,
         toolReviewRules: deps.config ? activeToolReviewRules(deps.config) : "",
         availableSkillsSection: withLearnedSkillGuidance("manager", deps.skillRegistry.renderManifest("manager", { threadId })),
@@ -150,16 +156,14 @@ export function buildManagerScope(deps: ManagerScopeDeps): ScopeRuntime {
 
     buildMemorySection: memorySection,
 
-    async buildRuntimeContext(threadId) {
+    async buildRuntimeContextSections(threadId) {
       const thread = deps.agentStore.getThreadById(threadId);
       if (!thread) return null;
       const projects = deps.projectsStore.listActive();
       // Only this thread's active workers; other threads' worker counts are
-      // omitted so unrelated activity does not churn this thread's digest hash.
+      // omitted so unrelated activity does not churn this thread's state hash.
       const workers = deps.workersStore.listAllActive().filter((w) => w.ownerThreadId === threadId);
       const projectName = (id: string) => projects.find((p) => p.id === id)?.name ?? "(unknown)";
-      // How the worker's last wake ended short, and whether one runs now: the
-      // index line says Failed or Stopped as the worker's view does.
       const workerRunning = (workerId: string) => {
         const worker = deps.agentStore.getThreadByScope("worker", workerId);
         return worker ? deps.isBusy?.(worker.id) ?? false : false;
@@ -188,30 +192,48 @@ export function buildManagerScope(deps: ManagerScopeDeps): ScopeRuntime {
         ...workerFacts(worker.id)
       }));
       const indexedWorkerIds = new Set(selectManagerWorkers(managerWorkers).map((w) => w.id));
-      const coreContext = buildManagerRuntimeContext({
-        projects: projects.map((p) => ({ id: p.id, name: p.name })),
-        workers: managerWorkers
-      });
+      const sections: RuntimeContextSection[] = [
+        ...buildManagerRuntimeSections({ workers: managerWorkers })
+      ];
 
       const isDuty = deps.duty?.isDutyThread(threadId) ?? false;
-      const sections = [coreContext];
-      // Append the work-item wake section.
       if (deps.workStore) {
         const plansOnce = deps.planStore
           ? { get: (workerId: string) => planOf(workerId)!, askingWorkerIds: () => deps.planStore!.askingWorkerIds() }
           : undefined;
-        const section = buildWorkItemWakeSection(threadId, deps.workStore, deps.agentStore, plansOnce, workerRunning, {
+        sections.push(...buildWorkItemWakeSections(threadId, deps.workStore, deps.agentStore, plansOnce, workerRunning, {
           duty: isDuty,
           indexedWorkerIds
-        });
-        if (section.trim()) sections.push(section);
+        }));
       }
       // One or the other: a duty thread's block shows the same notes folder.
-      const duty = deps.duty?.context(threadId);
-      const notes = duty ? null : deps.threadNotes?.context(threadId);
-      if (duty) sections.push(duty);
-      else if (notes) sections.push(notes);
-      return sections.join("\n\n");
+      const dutySections = deps.duty?.sections
+        ? deps.duty.sections(threadId)
+        : (() => {
+            const raw = deps.duty?.context(threadId);
+            return raw ? [{ key: "duty", heading: "", body: raw }] : null;
+          })();
+      if (dutySections) {
+        sections.push(...dutySections);
+      } else {
+        const notesSections = deps.threadNotes?.sections
+          ? deps.threadNotes.sections(threadId)
+          : deps.threadNotes?.section
+            ? (() => {
+                const section = deps.threadNotes.section(threadId);
+                return section ? [section] : null;
+              })()
+            : (() => {
+                const raw = deps.threadNotes?.context(threadId);
+                return raw ? [{ key: "notes", heading: "", body: raw }] : null;
+              })();
+        if (notesSections) sections.push(...notesSections);
+      }
+      return sections;
+    },
+
+    async buildRuntimeContext(threadId) {
+      return renderRuntimeContextOutput(await this.buildRuntimeContextSections!(threadId));
     },
 
     buildToolScope() {
@@ -224,6 +246,6 @@ export function buildManagerScope(deps: ManagerScopeDeps): ScopeRuntime {
 
     wrappedDispatcher,
     dispatcherForThread: (threadId) => (deps.duty?.isDutyThread(threadId) ? forDuty() : wrappedDispatcher),
-    get toolDefinitions() { return registry.definitions; }
+    get toolDefinitions() { return registry.rawDefinitions; }
   };
 }

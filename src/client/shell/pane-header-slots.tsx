@@ -100,10 +100,10 @@ export function PaneHeaderActions({ children }: { children: ReactNode }) {
  * draws no band of its own; the route's PaneHeaderTitle and PaneHeaderActions
  * land here. It drags the window and says Reconnecting…, as the shell's does.
  */
-export function ChatPaneHeader() {
+export function ChatPaneHeader({ hideConnection = false }: { hideConnection?: boolean } = {}) {
   const { setHostTitle, setHostActions, claimHost } = useContext(Ctx);
   useLayoutEffect(() => claimHost(), [claimHost]);
-  const reconnecting = useReconnecting();
+  const reconnecting = useReconnecting() && !hideConnection;
   return (
     <header
       data-slot="pane-header"
@@ -113,7 +113,7 @@ export function ChatPaneHeader() {
       className={cn("flex h-13 shrink-0 items-center overflow-hidden px-(--chat-gutter) [scrollbar-gutter:stable]", CHAT_GUTTER_CLASS)}
     >
       {/* A container: the context pill in the actions sizes itself to it. */}
-      <div data-slot="pane-header-row" className="@container mx-auto flex w-full min-w-0 items-center gap-2" style={{ maxWidth: CHAT_COLUMN_MAX_PX }}>
+      <div data-slot="pane-header-row" className="@container mx-auto flex w-full min-w-0 items-center gap-2 pointer-coarse:gap-3" style={{ maxWidth: CHAT_COLUMN_MAX_PX }}>
         <div
           ref={setHostTitle}
           data-slot="pane-title"

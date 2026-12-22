@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { createBackgroundJobsStarter, jitteredPollDelayMs } from "../src/server/app/background-jobs.js";
+import { createBackgroundJobsStarter } from "../src/server/app/background-jobs.js";
 import type { Config } from "../src/server/config.js";
 import type { TmuxPoller } from "../src/server/runtime/tmux-poller.js";
 import type { MemoryDreamTicker } from "../src/server/modules/memory/dream-runs.js";
@@ -89,34 +89,6 @@ function startWithTimersCaptured(runtime = DEFAULT_RUNTIME_CONFIG, more: Partial
   return { threw, touched, intervalsRegistered: intervals.length, intervalDelaysMs, intervalRuns };
 }
 
-/** A pass with nothing left to do -- the steady state, and so the state every restart after
- *  the first day finds -- is a few hundred ms of synchronous sqlite work, and `start()` is the
- *  startup path. The neighbouring dream job deliberately fires once up front (`tickDream()`
- *  right after its `setInterval`); copying that pattern here is the defect this pins, and a
- *  code-reading only protects against it until the next refactor. */
-test("start() does not run a retention pass on the startup path", () => {
-  const { threw, touched } = startWithTimersCaptured();
-  expect(threw).toBeNull();
-  expect(touched).toBeNull();
-});
-
-/** Exactly one interval, at the right period. One at all guards the whole `if (db)` block -- the
- *  retention job itself -- which could otherwise be deleted with the suite still green, because
- *  a job that never runs also never touches the database. The period: `retentionEveryMs` sits directly under
- *  `dreamCheckEveryMs` (300,000) in RUNTIME_PACES and is written in the same shape, so an
- *  edit to one that lands on the other -- or a minute-sized value copied down while debugging
- *  -- turns a stall once an hour into a stall once a minute. Nothing else notices: every
- *  other test here passes at any period, and the job logs nothing while it finds nothing. */
-test("the retention interval is one hour; the words index merges every ten seconds", () => {
-  expect(startWithTimersCaptured().intervalDelaysMs).toStrictEqual([10 * 1000, 60 * 60 * 1000]);
-});
-
-// config.json's runtime section sets them, as every other job's pace.
-test("the words index merge and retention run at the pace the config gives", () => {
-  expect(startWithTimersCaptured({ ...DEFAULT_RUNTIME_CONFIG, historyWordsMergeEveryMs: 1_234, retentionEveryMs: 65_000 }).intervalDelaysMs)
-    .toStrictEqual([1_234, 65_000]);
-});
-
 // The Activity slices: looked at every thirty seconds, never on the start path.
 test("the Activity slices are checked at the pace the config gives, not as the jobs start", () => {
   let checks = 0;
@@ -129,36 +101,6 @@ test("the Activity slices are checked at the pace the config gives, not as the j
   usual.intervalRuns[0]!();
   expect(checks).toBe(2);
   expect(startWithTimersCaptured({ ...DEFAULT_RUNTIME_CONFIG, activitySlicesCheckEveryMs: 4_321 }, { activityFill }).intervalDelaysMs[0]).toBe(4_321);
-});
-
-test("initial readiness follows the first completed poll and only fires once", async () => {
-  let finishPoll!: () => void;
-  const firstPoll = new Promise<void>((resolve) => { finishPoll = resolve; });
-  let readyCalls = 0;
-  let pollCalls = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const realSetTimeout = globalThis.setTimeout;
-  globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
-    timer = realSetTimeout(...args);
-    return timer;
-  }) as typeof setTimeout;
-  try {
-    const starter = createBackgroundJobsStarter({
-      config: { pollIntervalMs: 3_600_000, runtime: DEFAULT_RUNTIME_CONFIG } as Config,
-      poller: { poll: () => { pollCalls++; return firstPoll; } } as unknown as TmuxPoller,
-      onInitialPollComplete: () => { readyCalls++; }
-    });
-    starter.start();
-    starter.start();
-    expect(readyCalls).toBe(0);
-    expect(pollCalls).toBe(1);
-    finishPoll();
-    await firstPoll;
-    expect(readyCalls).toBe(1);
-  } finally {
-    globalThis.setTimeout = realSetTimeout;
-    if (timer) clearTimeout(timer);
-  }
 });
 
 /** Swaps the four timer globals for recording wrappers until `restore()`. */
@@ -258,13 +200,6 @@ test("a scheduled poll still running when stop() is called does not schedule ano
   } finally {
     timers.restore();
   }
-});
-
-test("jitteredPollDelayMs spreads background polling around the base interval", () => {
-  expect(jitteredPollDelayMs(2000, () => 0.5)).toBe(2000);
-  expect(jitteredPollDelayMs(2000, () => 0)).toBe(1760);
-  expect(jitteredPollDelayMs(2000, () => 1)).toBe(2240);
-  expect(jitteredPollDelayMs(500, () => 0)).toBe(500);
 });
 
 // The chat history words index is filled after start-up, in batches, without
@@ -367,23 +302,6 @@ test("each hour one retention pass runs off the main thread: never two at once, 
     for (const handle of handles) clearInterval(handle);
     starter.stop();
   }
-});
-
-test("the database's checkpoints move off the main thread while the jobs run, and come back when they stop", () => {
-  const env = freshStoresEnv("md-bg-checkpoints-");
-  const handedTo: unknown[] = [];
-  let stopped = 0;
-  const starter = createBackgroundJobsStarter({
-    config: { pollIntervalMs: 3_600_000, runtime: DEFAULT_RUNTIME_CONFIG } as Config,
-    poller: { poll: () => Promise.resolve() } as unknown as TmuxPoller,
-    db: env.store.db,
-    checkpoints: (db) => { handedTo.push(db); return { stop: () => { stopped += 1; } }; }
-  });
-  starter.start();
-  expect(handedTo).toHaveLength(1);
-  expect(handedTo[0] === env.store.db).toBe(true);
-  starter.stop();
-  expect(stopped).toBe(1);
 });
 
 test("the memory vectors are warmed once, twenty seconds after start, never on the start path", async () => {

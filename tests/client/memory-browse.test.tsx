@@ -1,7 +1,7 @@
 import { describe, expect, jest, test } from "bun:test";
 import { act, useState } from "react";
 import { MemoryRouter } from "react-router";
-import type { MemoryEntryDto, MemoryStatsResponse } from "@shared/api-contracts";
+import type { MemoryStatsResponse } from "@shared/api-contracts";
 import { BrowseView } from "@/routes/memory/BrowseView";
 import { DEFAULT_FILTERS, type MemoryFilters } from "@/routes/memory/memory-filters";
 import { fakeClock, realClock } from "../helpers/fake-clock.js";
@@ -25,88 +25,19 @@ function memoryStats(over: Partial<MemoryStatsResponse> = {}): MemoryStatsRespon
   };
 }
 
-/** Browse's filters on a narrow screen: the four selects keep to
- *  one row that scrolls sideways and fades on the side that has more, and the
- *  search takes a full row of its own. The layout itself is the e2e's
- *  (memory-browse-filters); happy-dom lays nothing out. */
+/** Browse's filters: `+ Filter` cascading menu (Scope / Type / Source) +
+ *  unified active filter pill bar + inline Sort and Search. Layout & mobile
+ *  sheet behavior is verified in e2e/memory-browse-filters.test.ts. */
 describe("filters", () => {
-  const stats = memoryStats();
-
-  test("narrow, the filters are one row that scrolls sideways and says which side has more; the search fills its own row", async () => {
-    mockFetch(() => Response.json({ entries: [], total: 0 }));
-    const { host } = await mountAsync(
-      <MemoryRouter>
-        <BrowseView filters={DEFAULT_FILTERS} setFilters={() => {}} stats={stats} />
-      </MemoryRouter>
-    );
-    await settle(20);
-    const row = host.querySelector<HTMLElement>('[data-slot="memory-filters"]')!;
-    expect(row.querySelectorAll('[data-slot="select-trigger"]').length).toBe(4);
-    const classes = row.className.split(/\s+/);
-    for (const name of ["fade-x-edges", "@max-[34rem]:flex-nowrap", "@max-[34rem]:overflow-x-auto"]) expect(classes).toContain(name);
-    expect(row.getAttribute("data-more")).toBe(null);
-
-    // A 390px phone: the row is 358px wide, its selects 720px.
-    let left = 0;
-    Object.defineProperty(row, "clientWidth", { configurable: true, get: () => 358 });
-    Object.defineProperty(row, "scrollWidth", { configurable: true, get: () => 720 });
-    Object.defineProperty(row, "scrollLeft", { configurable: true, get: () => left });
-    const scrollTo = async (x: number) => {
-      left = x;
-      await act(async () => { row.dispatchEvent(new window.Event("scroll")); });
-    };
-    await scrollTo(0);
-    expect(row.getAttribute("data-more")).toBe("right");
-    await scrollTo(100);
-    expect(row.getAttribute("data-more")).toBe("both");
-    await scrollTo(362);
-    expect(row.getAttribute("data-more")).toBe("left");
-
-    const search = host.querySelector<HTMLInputElement>('input[aria-label="Search memories"]')!;
-    expect(search.className.split(/\s+/)).toContain("@max-[34rem]:w-full");
-    expect(search.closest("form")!.className.split(/\s+/)).toContain("@max-[34rem]:ml-0");
+  const stats = memoryStats({
+    byProject: [{ projectId: "prj_1", name: "mandate", count: 2 }],
+    projectNames: { prj_1: "mandate" }
   });
 
-  // A select reached by keyboard in the scrolling row comes clear of the edge
-  // fades, ring and all, as a tab row's pill does; one focused by a tap stays
-  // where it is, so it does not move from under the finger.
-  test("narrow, a select reached by keyboard is scrolled clear of the fade; one focused by a tap is left where it is", async () => {
-    mockFetch(() => Response.json({ entries: [], total: 0 }));
-    const { host } = await mountAsync(
-      <MemoryRouter>
-        <BrowseView filters={DEFAULT_FILTERS} setFilters={() => {}} stats={stats} />
-      </MemoryRouter>
-    );
-    await settle(20);
-    const row = host.querySelector<HTMLElement>('[data-slot="memory-filters"]')!;
-    // A 390px phone: the row 358px wide, 4px of padding, then the four selects
-    // 8px apart.
-    let left = 0;
-    Object.defineProperty(row, "clientWidth", { configurable: true, get: () => 358 });
-    Object.defineProperty(row, "scrollWidth", { configurable: true, get: () => 608 });
-    Object.defineProperty(row, "scrollLeft", { configurable: true, get: () => left, set: (x: number) => { left = x; } });
-    const selects = [...row.querySelectorAll<HTMLElement>('[data-slot="select-trigger"]')];
-    [[4, 144], [156, 128], [292, 144], [444, 160]].forEach(([offset, width], i) => {
-      Object.defineProperty(selects[i]!, "offsetLeft", { configurable: true, get: () => offset });
-      Object.defineProperty(selects[i]!, "offsetWidth", { configurable: true, get: () => width });
-    });
-    const focus = async (el: HTMLElement, keyboard: boolean) => {
-      // happy-dom has no input modality: stand in for a keyboard focus.
-      const realMatches = el.matches.bind(el);
-      (el as unknown as { matches: (selector: string) => boolean }).matches = (selector) => (selector === ":focus-visible" ? keyboard : realMatches(selector));
-      await act(async () => { el.dispatchEvent(new window.FocusEvent("focusin", { bubbles: true })); });
-    };
-    // Source (292–436) runs under the right fade: scrolled until it ends 24px
-    // inside the edge.
-    await focus(selects[2]!, true);
-    expect(left).toBe(436 - 358 + 24);
-    // Sort tapped: it stays where it is.
-    await focus(selects[3]!, false);
-    expect(left).toBe(102);
-    // Back to Scope by keyboard: the row returns to its start.
-    await focus(selects[0]!, true);
-    expect(left).toBe(0);
-  });
+  function StatefulBrowse({ initial }: { initial: MemoryFilters }) {
+    const [filters, setFilters] = useState(initial);
+    return <BrowseView filters={filters} setFilters={setFilters} stats={stats} />;
+  }
 
   // Browse lists live memories only: an archived one is never
   // recalled and nothing can restore it; what the dream archived or forgot is
@@ -121,82 +52,62 @@ describe("filters", () => {
       </MemoryRouter>
     );
     await settle(20);
-    const labels = [...host.querySelectorAll('[data-slot="memory-filters"] [data-slot="select-trigger"]')].map((t) => t.getAttribute("aria-label"));
-    expect(labels).not.toContain("Status");
+    // Open `+ Filter` and verify only Scope, Type, Source are offered (no Status).
+    const trigger = host.querySelector<HTMLButtonElement>('[data-slot="memory-filter-trigger"]')!;
+    act(() => { trigger.click(); });
+    await settle(10);
+    const fields = [...document.querySelectorAll<HTMLElement>('[data-slot="memory-filter-menu"] [data-filter-field]')].map((el) => el.dataset.filterField);
+    expect(fields).toEqual(["scope", "type", "source"]);
+    expect(fields).not.toContain("status");
+
     const reads = urls.filter((u) => u.includes("/api/memory/entries"));
     expect(reads.length).toBeGreaterThan(0);
     for (const u of reads) expect(new URL(u, "http://x").searchParams.get("status")).toBe("available");
   });
-});
 
-/** A Browse row reads a memory's markdown the way a brief does, inline:
- *  code in mono on its pill, no raw backticks. The row is a
- *  button, so a link is its text and blocks run together as one passage. */
-describe("markdown", () => {
-  const entry: MemoryEntryDto = {
-    id: "mem_1", scope: "user", projectId: null, workerId: null, type: "preference", status: "available",
-    content: "Run `bun run test`, *never* **bare** `bun test`; see [the gates](https://example.com/gates).\n\n- Typecheck first, ~~not last~~.",
-    source: "user", userQuote: null,
-    createdAt: "2026-09-01T00:00:00.000Z", updatedAt: "2026-09-02T00:00:00.000Z", metadata: null
-  };
-
-  const stats = memoryStats({
-    totals: { available: 1, archived: 0, total: 1 },
-    byScope: { user: 1, project: 0 },
-    byType: { preference: 1, knowledge: 0 }
-  });
-
-  test("a memory's row renders its markdown inline: code and emphasis, never a raw backtick, a link, or a block", async () => {
-    mockFetch(() => Response.json({ entries: [entry], total: 1 }));
+  test("selecting filters via + Filter shows unified active pills that can be edited in place and cleared", async () => {
+    mockFetch(() => Response.json({ entries: [], total: 0 }));
     const { host } = await mountAsync(
       <MemoryRouter>
-        <BrowseView filters={DEFAULT_FILTERS} setFilters={() => {}} stats={stats} />
-      </MemoryRouter>
-    );
-    const row = () => Array.from(host.querySelectorAll("button")).find((button) => button.textContent?.includes("Typecheck first"));
-    await settleUntil(() => row() !== undefined, "the memory's row");
-    const content = row()!.querySelector(".line-clamp-2")!;
-    expect(Array.from(content.querySelectorAll("code")).map((code) => code.textContent)).toEqual(["bun run test", "bun test"]);
-    expect(content.querySelector("code")!.className).toContain("font-mono");
-    expect(content.querySelector("strong")!.textContent).toBe("bare");
-    expect(content.querySelector("em")!.textContent).toBe("never");
-    expect(content.querySelector("del")!.textContent).toBe("not last");
-    expect(content.textContent).not.toContain("`");
-    expect(content.textContent).not.toContain("**");
-    // Inside a button: the link is its words, and the list item continues the
-    // passage after a space.
-    expect(content.querySelector("a") === null).toBe(true);
-    expect(content.querySelector("p, ul, li, div") === null).toBe(true);
-    expect(content.textContent!.replace(/\s+/g, " ").trim()).toBe("Run bun run test, never bare bun test; see the gates. Typecheck first, not last.");
-  });
-});
-
-/** Browse names a memory's project through the same lookup as Overview and
- *  Activity: an archived memory of a project with no live memory left is in
- *  the stats' projectNames, not in byProject. */
-describe("project names", () => {
-  const archived: MemoryEntryDto = {
-    id: "mem_1", scope: "project", projectId: "proj_Ab3dEf6hIj9", workerId: null, type: "knowledge", status: "archived",
-    content: "tagged from main", source: "extraction", userQuote: null,
-    createdAt: "2026-09-01T00:00:00.000Z", updatedAt: "2026-09-02T00:00:00.000Z", metadata: null
-  };
-
-  const stats = memoryStats({
-    totals: { available: 0, archived: 1, total: 1 },
-    projectNames: { proj_Ab3dEf6hIj9: "project-1" }
-  });
-
-  test("a row and its project chip read the project's name from the stats, not its id", async () => {
-    mockFetch(() => Response.json({ entries: [archived], total: 1 }));
-    const { host } = await mountAsync(
-      <MemoryRouter>
-        <BrowseView filters={{ ...DEFAULT_FILTERS, projectId: "proj_Ab3dEf6hIj9" }} setFilters={() => {}} stats={stats} />
+        <StatefulBrowse initial={DEFAULT_FILTERS} />
       </MemoryRouter>
     );
     await settle(20);
-    expect(host.textContent).toContain("tagged from main");
-    expect(host.textContent).toContain("project-1");
-    expect(host.textContent).not.toContain("proj_Ab3dEf6hIj9");
+
+    // Unfiltered: no active filter pill bar.
+    expect(host.querySelector('[data-slot="memory-filter-bar"]') === null).toBe(true);
+
+    // Open + Filter -> click Type -> pick Preferences.
+    act(() => { host.querySelector<HTMLButtonElement>('[data-slot="memory-filter-trigger"]')!.click(); });
+    await settle(10);
+    act(() => { document.querySelector<HTMLButtonElement>('[data-filter-field="type"]')!.click(); });
+    await settle(10);
+    const prefBtn = [...document.querySelectorAll<HTMLButtonElement>('[data-slot="memory-filter-flyout"] button')]
+      .find((b) => b.textContent?.trim() === "Preferences")!;
+    act(() => { prefBtn.click(); });
+    await settle(15);
+
+    // Unified pill bar appears with Type is Preferences and count badge 1.
+    expect(host.querySelector('[data-slot="memory-filter-count"]')?.textContent).toBe("1");
+    const typePill = host.querySelector<HTMLButtonElement>('[data-filter-pill="type"]')!;
+    expect(typePill.textContent).toContain("Type");
+    expect(typePill.textContent).toContain("Preferences");
+
+    // Clicking the active pill edits it in place to Knowledge.
+    act(() => { typePill.click(); });
+    await settle(10);
+    const knowBtn = [...document.querySelectorAll<HTMLButtonElement>('[data-slot="memory-filter-pill-editor"] button')]
+      .find((b) => b.textContent?.trim() === "Knowledge")!;
+    act(() => { knowBtn.click(); });
+    await settle(15);
+    expect(host.querySelector('[data-filter-pill="type"]')?.textContent).toContain("Knowledge");
+
+    // Clear all removes the pill bar cleanly.
+    const clearAll = [...host.querySelectorAll<HTMLButtonElement>('[data-slot="memory-filter-bar"] button')]
+      .find((b) => b.textContent?.trim() === "Clear all")!;
+    act(() => { clearAll.click(); });
+    await settle(15);
+    expect(host.querySelector('[data-slot="memory-filter-bar"]') === null).toBe(true);
   });
 });
 
@@ -247,21 +158,272 @@ describe("search and clearing", () => {
     expect(host.textContent).toContain("No memories yet.");
   });
 
-  test("Clear all resets both filter chips and the search query", async () => {
+  test("Escape during IME composition does not clear search draft or committed query", async () => {
     mockFetch(() => Response.json({ entries: [], total: 0 }));
     const { host } = await mountAsync(
       <MemoryRouter>
-        <StatefulBrowse initial={{ ...DEFAULT_FILTERS, scope: "user", q: "rust" }} />
+        <StatefulBrowse initial={{ ...DEFAULT_FILTERS, q: "release" }} />
       </MemoryRouter>
     );
     await settle(20);
     const search = host.querySelector<HTMLInputElement>('input[aria-label="Search memories"]')!;
-    expect(search.value).toBe("rust");
+    expect(search.value).toBe("release");
 
-    const clearAll = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Clear all")!;
-    await act(async () => { clearAll.click(); });
-    await settle(20);
+    // IME Escape (isComposing = true) must preserve the draft and query.
+    act(() => {
+      const ev = new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+      Object.defineProperty(ev, "isComposing", { value: true });
+      search.dispatchEvent(ev);
+    });
+    await settle(10);
+    expect(search.value).toBe("release");
+
+    // Non-composing Escape clears the search cleanly.
+    act(() => {
+      search.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    await settle(10);
     expect(search.value).toBe("");
-    expect(host.textContent).toContain("No memories yet.");
+  });
+
+});
+
+describe("master-detail workbench", () => {
+  const stats = memoryStats({ projectNames: { prj_1: "Mandate" } });
+  const ENTRIES = [
+    {
+      id: "mem_first_111111",
+      scope: "project",
+      projectId: "prj_1",
+      type: "preference",
+      content: "Always run preflight checks before committing.",
+      source: "user",
+      status: "available",
+      createdAt: "2026-12-17T10:00:00.000Z",
+      updatedAt: "2026-12-18T10:00:00.000Z"
+    },
+    {
+      id: "mem_second_22222",
+      scope: "user",
+      projectId: null,
+      type: "knowledge",
+      content: "Live server runs on port 4175.",
+      source: "agent",
+      status: "available",
+      createdAt: "2026-12-16T10:00:00.000Z",
+      updatedAt: "2026-12-17T10:00:00.000Z"
+    }
+  ];
+
+  test("renders an inline split detail panel on wide screens with click and arrow-key navigation", async () => {
+    const prevMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("min-width: 960px"),
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false
+    })) as typeof window.matchMedia;
+
+    try {
+      mockFetch((call) => {
+        if (call.url.includes("/history")) {
+          const id = call.url.includes("mem_second") ? "mem_second_22222" : "mem_first_111111";
+          return Response.json({
+            events: [{ at: "2026-12-18T10:00:00.000Z", text: `History for ${id}` }],
+            sourceThread: null
+          });
+        }
+        return Response.json({ entries: ENTRIES, total: ENTRIES.length });
+      });
+
+      const { host, rerender } = await mountAsync(
+        <MemoryRouter>
+          <BrowseView filters={DEFAULT_FILTERS} setFilters={() => {}} stats={stats} refreshKey={0} />
+        </MemoryRouter>
+      );
+      await settleUntil(() => host.querySelector('[data-slot="memory-detail-panel"]') !== null, "split detail mounted");
+
+      // First memory is shown inline with no modal dialog, structured header copy actions, and deduplicated stated stamp.
+      expect(document.querySelector('[role="dialog"]') === null).toBe(true);
+      const detail = host.querySelector<HTMLElement>('[data-slot="memory-detail-panel"]')!;
+      expect(detail.textContent).toContain("Always run preflight checks before committing.");
+      expect(detail.querySelector('button[aria-label="Copy memory"]') !== null).toBe(true);
+      expect(detail.querySelector('button[aria-label="Copy memory ID"]') !== null).toBe(true);
+      expect(detail.textContent).not.toContain("stated ");
+      await settleUntil(() => host.querySelector('[data-slot="memory-history"]')?.textContent?.includes("mem_first_111111") ?? false, "first history loaded");
+
+      // ArrowDown switches selection to the second memory and loads its history.
+      const list = host.querySelector<HTMLElement>('[data-slot="memory-browse-list"] > div')!;
+      act(() => {
+        list.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+      });
+      await settleUntil(() => host.querySelector('[data-slot="memory-detail-panel"]')?.textContent?.includes("Live server runs on port 4175.") ?? false, "second memory shown");
+      await settleUntil(() => host.querySelector('[data-slot="memory-history"]')?.textContent?.includes("mem_second_22222") ?? false, "second history loaded");
+
+      // Bumping refreshKey revalidates the inline memory's history too.
+      let historyCallsAfterRefresh = 0;
+      mockFetch((call) => {
+        if (call.url.includes("/history")) {
+          historyCallsAfterRefresh++;
+          return Response.json({
+            events: [{ at: "2026-12-18T11:00:00.000Z", text: "Refreshed history event" }],
+            sourceThread: null
+          });
+        }
+        return Response.json({ entries: ENTRIES, total: ENTRIES.length });
+      });
+      rerender(
+        <MemoryRouter>
+          <BrowseView filters={DEFAULT_FILTERS} setFilters={() => {}} stats={stats} refreshKey={1} />
+        </MemoryRouter>
+      );
+      await settleUntil(
+        () => historyCallsAfterRefresh >= 1 && (host.querySelector('[data-slot="memory-history"]')?.textContent?.includes("Refreshed history event") ?? false),
+        "history refreshed on refreshKey bump"
+      );
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
+  });
+
+  test("entering split mode clears stale narrow-mode dialog state so narrowing again does not reopen it", async () => {
+    const listeners = new Set<() => void>();
+    let wide = false;
+    const prevMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      get matches() { return query.includes("min-width: 960px") ? wide : false; },
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: (_: string, fn: () => void) => { listeners.add(fn); },
+      removeEventListener: (_: string, fn: () => void) => { listeners.delete(fn); },
+      dispatchEvent: () => false
+    })) as unknown as typeof window.matchMedia;
+
+    try {
+      mockFetch((call) => {
+        if (call.url.includes("/history")) return Response.json({ events: [], sourceThread: null });
+        return Response.json({ entries: ENTRIES, total: ENTRIES.length });
+      });
+
+      const { host } = await mountAsync(
+        <MemoryRouter>
+          <BrowseView filters={DEFAULT_FILTERS} setFilters={() => {}} stats={stats} />
+        </MemoryRouter>
+      );
+      await settleUntil(() => host.querySelector('[data-memory-id="mem_first_111111"]') !== null, "narrow rows loaded");
+
+      // Open memory A in narrow modal mode.
+      act(() => { host.querySelector<HTMLButtonElement>('[data-memory-id="mem_first_111111"]')!.click(); });
+      await settleUntil(() => document.querySelector('[role="dialog"]') !== null, "narrow dialog opened");
+
+      // Widen into split mode -> dialog closes and inline panel renders.
+      act(() => {
+        wide = true;
+        for (const fn of listeners) fn();
+      });
+      await settleUntil(() => host.querySelector('[data-slot="memory-detail-panel"]') !== null && document.querySelector('[role="dialog"]') === null, "transitioned to split");
+
+      // Narrow again -> stale dialog must stay closed.
+      act(() => {
+        wide = false;
+        for (const fn of listeners) fn();
+      });
+      await settle(20);
+      expect(document.querySelector('[role="dialog"]') === null).toBe(true);
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
+  });
+
+  test("auto-loads the next page when the sentinel intersects and stops cleanly on empty pages", async () => {
+    const prevIO = globalThis.IntersectionObserver;
+    type IoRecord = {
+      callback: IntersectionObserverCallback;
+      observed: Element[];
+      disconnected: boolean;
+    };
+    const observers: IoRecord[] = [];
+    class FakeIntersectionObserver {
+      record: IoRecord;
+      constructor(callback: IntersectionObserverCallback) {
+        this.record = { callback, observed: [], disconnected: false };
+        observers.push(this.record);
+      }
+      observe(el: Element) { this.record.observed.push(el); }
+      unobserve(el: Element) { this.record.observed = this.record.observed.filter((x) => x !== el); }
+      disconnect() { this.record.disconnected = true; }
+      takeRecords() { return []; }
+      root = null;
+      rootMargin = "";
+      thresholds = [];
+    }
+    globalThis.IntersectionObserver = FakeIntersectionObserver as unknown as typeof IntersectionObserver;
+
+    try {
+      const makeEntry = (id: string) => ({
+        id,
+        scope: "user" as const,
+        projectId: null,
+        workerId: null,
+        type: "knowledge" as const,
+        source: "extraction" as const,
+        status: "available" as const,
+        content: `Memory ${id}`,
+        userQuote: null,
+        sourceThreadId: null,
+        sourceMessageId: null,
+        useCount: 0,
+        lastUsedAt: null,
+        createdAt: "2026-12-10T10:00:00.000Z",
+        updatedAt: "2026-12-10T10:00:00.000Z"
+      });
+      const offsets: string[] = [];
+      mockFetch((call) => {
+        if (call.url.includes("/history")) return Response.json({ events: [], sourceThread: null });
+        const offset = new URL(call.url, "http://x").searchParams.get("offset") ?? "0";
+        offsets.push(offset);
+        if (offset === "0") {
+          return Response.json({ entries: [makeEntry("mem_p1_a"), makeEntry("mem_p1_b")], total: 5 });
+        }
+        if (offset === "50") {
+          return Response.json({ entries: [makeEntry("mem_p2_a")], total: 5 });
+        }
+        return Response.json({ entries: [], total: 5 });
+      });
+
+      const { host } = await mountAsync(
+        <MemoryRouter>
+          <BrowseView filters={DEFAULT_FILTERS} setFilters={() => {}} stats={stats} />
+        </MemoryRouter>
+      );
+      await settleUntil(() => host.textContent?.includes("Memory mem_p1_a") ?? false, "page 1 loaded");
+
+      const triggerActive = () => {
+        const active = [...observers].reverse().find((o) => !o.disconnected && o.observed.length > 0);
+        expect(active).toBeDefined();
+        act(() => {
+          active!.callback(
+            [{ isIntersecting: true, target: active!.observed[0]! } as IntersectionObserverEntry],
+            {} as IntersectionObserver
+          );
+        });
+      };
+
+      triggerActive();
+      await settleUntil(() => host.textContent?.includes("Memory mem_p2_a") ?? false, "page 2 auto-loaded");
+
+      // Next intersection gets an empty page despite total=5 -> marks exhausted and stops observing.
+      triggerActive();
+      await settleUntil(() => observers.every((o) => o.disconnected), "stopped after empty page");
+      expect(offsets).toEqual(["0", "50", "100"]);
+    } finally {
+      globalThis.IntersectionObserver = prevIO;
+    }
   });
 });

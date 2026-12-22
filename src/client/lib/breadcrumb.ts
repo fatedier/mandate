@@ -76,7 +76,9 @@ export function buildBreadcrumb({ pathname, bySlug, threadTitle }: BuildBreadcru
   if (head === "activity") return [{ label: "Activity" }];
   if (head === "duty") return [{ label: "On duty" }];
   if (head === "tasks") return [{ label: "Tasks" }];
+  if (head === "desk") return [{ label: "Desk" }];
   if (head === "notes") return [{ label: "Notes" }];
+  if (head === "bookmarks") return [{ label: "Bookmarks" }];
   if (head === "calendar") return [{ label: "Calendar" }];
   if (head === "memory") return [{ label: "Memory" }];
   if (head === "canvas" && parts.length > 1) {

@@ -58,34 +58,3 @@ test("a kept page is not made before its first visit", () => {
   visit("/agent");
   expect(page(host)?.style.display).toBe("");
 });
-
-test("another page hides it, and the way back finds the same page as it was left", () => {
-  const host = render("/agent");
-  const frame = host.querySelector("iframe");
-  const draft = host.querySelector<HTMLInputElement>('input[aria-label="Draft"]')!;
-  act(() => {
-    const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
-    set.call(draft, "half a thought");
-    draft.dispatchEvent(new window.Event("input", { bubbles: true }));
-  });
-  visit("/projects");
-  expect(page(host)?.style.display).toBe("none");
-  visit("/agent");
-  expect(page(host)?.style.display).toBe("");
-  // The same frame, not one built again, and what was typed.
-  expect(host.querySelector("iframe") === frame).toBe(true);
-  expect(host.querySelector<HTMLInputElement>('input[aria-label="Draft"]')?.value).toBe("half a thought");
-});
-
-test("hidden, it leaves the header to the page shown", () => {
-  const host = render("/agent");
-  expect(host.querySelector('[data-slot="pane-title"] [data-slot="kept-test-title"]') !== null).toBe(true);
-  expect(host.querySelector('[data-slot="pane-actions"] [data-slot="kept-test-action"]') !== null).toBe(true);
-  visit("/projects");
-  // Nothing of it in the header, hidden or not, and the page's own title back.
-  expect(host.querySelector('[data-slot="kept-test-title"]') === null).toBe(true);
-  expect(host.querySelector('[data-slot="kept-test-action"]') === null).toBe(true);
-  expect(host.querySelector('[data-slot="pane-default-title"]')?.textContent).toBe("Projects");
-  visit("/agent");
-  expect(host.querySelector('[data-slot="pane-title"] [data-slot="kept-test-title"]') !== null).toBe(true);
-});

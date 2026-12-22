@@ -145,12 +145,12 @@ export function LayoutPane({ pane, leaf, parsedWidth, parsedHeight, paneHref, on
         <span
           data-slot="pane-name"
           className={cn("min-w-0 truncate text-xs font-medium text-foreground", !name && "font-mono")}
-          title={pane.metadata?.description || undefined}
+          title={pane.metadata?.description ? `${name || paneTitle(pane)} — ${pane.metadata.description}` : (name || paneTitle(pane))}
         >
           {name || paneTitle(pane)}
         </span>
         {name && command && (
-          <span data-slot="pane-command" className="shrink-0 font-mono text-2xs text-faint">{command}</span>
+          <span data-slot="pane-command" title={command} className="min-w-0 max-w-[40%] shrink truncate font-mono text-2xs text-faint">{command}</span>
         )}
         <span className="flex-1" />
         <span data-slot="pane-dot" className="shrink-0 cursor-default" onClick={stop} onKeyDown={stop}>

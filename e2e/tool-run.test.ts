@@ -278,7 +278,7 @@ async function measure(page: Page, root: string): Promise<{ marks: Box[]; lines:
     };
     const calls = [...document.querySelectorAll(`${rootSelector} [data-slot="tool-call"]`)];
     return {
-      marks: calls.map((call) => box(call.querySelector('[data-slot="call-status"] svg')!)),
+      marks: calls.map((call) => box(call.querySelector('[data-slot="call-status"]')!)),
       lines: calls.map((call) => {
         const line = call.querySelector('[data-slot="call-connector"]');
         return line ? box(line) : null;
@@ -292,12 +292,12 @@ function expectJoined({ marks, lines }: { marks: Box[]; lines: (Box | null)[] })
   expect(lines.map((line) => line !== null)).toEqual([true, true, false]);
   for (let i = 0; i < marks.length - 1; i += 1) {
     const line = lines[i]!;
-    // Centred under both marks, starting 3px below this one and stopping 3px
-    // above the next.
+    // Centred under both 20px node badges, starting 2px below this one and
+    // stopping 2px above the next.
     expect(Math.abs(line.centre - marks[i]!.centre)).toBeLessThan(0.75);
     expect(Math.abs(line.centre - marks[i + 1]!.centre)).toBeLessThan(0.75);
-    expect(line.top - marks[i]!.bottom).toBeCloseTo(3, 0);
-    expect(marks[i + 1]!.top - line.bottom).toBeCloseTo(3, 0);
+    expect(line.top - marks[i]!.bottom).toBeCloseTo(2, 0);
+    expect(marks[i + 1]!.top - line.bottom).toBeCloseTo(2, 0);
   }
 }
 
@@ -496,16 +496,20 @@ test("a phone sheet rests at half, pulls up to full, and closes on a slow pull d
   }
 }, 90000);
 
-// A run of 21 calls opens on its latest 8, under a row counting the 13 before
-// them and the one of those that failed; its red count lists only the failed
-// call. The two controls share one line at both widths, and nothing makes the
-// page scroll sideways.
+// A run of 21 calls renders all calls in a bounded scroller anchored to the
+// latest calls at the bottom, and its red count lists only the failed call.
+// The two controls share one line at both widths, and nothing makes the page
+// scroll sideways.
 test("a long run opens on its latest calls, and its red count on its failures, on a desktop and a phone", async () => {
-  for (const { width, height, phone } of [{ width: 1280, height: 900, phone: false }, { width: 390, height: 844, phone: true }]) {
+  for (const { width, height, phone } of [
+    { width: 1280, height: 900, phone: false },
+    { width: 1280, height: 420, phone: false },
+    { width: 390, height: 844, phone: true }
+  ]) {
     const context = await browser.newContext({ viewport: { width, height }, ...(phone ? { isMobile: true, hasTouch: true } : {}) });
     const page = await context.newPage();
     attachPageDiagnostics(page);
-    const shot = (name: string) => look(page, `${phone ? "phone" : "desktop"}-${name}`);
+    const shot = (name: string) => look(page, `${phone ? "phone" : `desktop-${height}`}-${name}`);
     try {
       await openChat(page, failedThreadId);
       const list = phone ? page.locator('[data-slot="tool-sheet"]') : page.locator('[data-slot="tool-run"]').first();
@@ -518,18 +522,47 @@ test("a long run opens on its latest calls, and its red count on its failures, o
       expect(boxes.failed.left).toBeGreaterThanOrEqual(boxes.line.right - 0.5);
 
       await page.locator('[data-slot="tool-run-line"]').first().click();
-      await waitFor(list.locator('[data-slot="tool-run-earlier"]'));
+      await waitForCount(list, 21);
+      if (!phone) {
+        await page.waitForFunction(() => Array.from(document.querySelectorAll('[data-slot="fold"]')).every((el) => el.getAnimations().length === 0));
+      }
       await settle(page);
-      expect([await list.locator('[data-slot="tool-run-earlier"]').innerText(), await list.locator('[data-slot="tool-call"]').count()]).toEqual(["13 earlier calls · 1 failed", 8]);
+      expect(await list.locator('[data-slot="tool-run-earlier"]').count()).toBe(0);
       if (phone) {
-        const earlier = await list.locator('[data-slot="tool-run-earlier"]').boundingBox();
-        expect(earlier!.height).toBeGreaterThanOrEqual(44);
+        expect(await list.getAttribute("data-expanded")).toBe("true");
+        const phoneScroll = await list.locator('[data-slot="bottom-sheet-body"]').evaluate((el) => ({
+          scrollTop: el.scrollTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight
+        }));
+        expect(phoneScroll.scrollHeight).toBeGreaterThan(phoneScroll.clientHeight);
+        expect(phoneScroll.scrollTop).toBeGreaterThan(0);
+      } else {
+        const scrollState = await page.evaluate(() => {
+          const inner = document.querySelector<HTMLElement>('[data-slot="tool-run-scroll"]')!;
+          const outer = document.querySelector<HTMLElement>('[data-slot="transcript-column"]')!.parentElement!;
+          const calls = document.querySelectorAll<HTMLElement>('[data-slot="tool-run-scroll"] [data-slot="tool-call"]');
+          const last = calls[calls.length - 1]!;
+          return {
+            scrollTop: inner.scrollTop,
+            scrollHeight: inner.scrollHeight,
+            clientHeight: inner.clientHeight,
+            outerBottom: outer.getBoundingClientRect().bottom,
+            lastBottom: last.getBoundingClientRect().bottom
+          };
+        });
+        expect(scrollState.scrollHeight).toBeGreaterThan(scrollState.clientHeight);
+        expect(scrollState.scrollTop).toBeGreaterThan(0);
+        // Even in a short desktop window (1280×420), the bounded scroller fits
+        // inside the transcript viewport so the latest call is visible above
+        // the composer without being clipped.
+        expect(scrollState.lastBottom).toBeLessThanOrEqual(scrollState.outerBottom + 2);
+        if (height <= 420) {
+          expect(scrollState.clientHeight).toBeLessThan(340);
+        }
       }
       expect(await pageOverflow(page)).toEqual([]);
-      await shot("1-latest");
-      await list.locator('[data-slot="tool-run-earlier"]').click();
-      await waitForCount(list, 21);
-      await shot("2-all");
+      await shot("1-all-scrolled-bottom");
 
       if (phone) {
         await page.locator('[data-slot="tool-sheet"] [aria-label="Close"]').click();

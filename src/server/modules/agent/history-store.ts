@@ -14,6 +14,7 @@ import {
   RAW_MESSAGE_COLUMNS,
   rawRowToMessage,
   runHistoryBackfill,
+  runHistoryBackfillAsync,
   SEARCHED_SCOPES,
   threadScopeRow,
   type RawMessageRow,
@@ -133,7 +134,10 @@ export class AgentHistoryStore {
    *  the server's thread; the checks before and the writes after stay here.
    *  A worker that fails leaves the reads to this thread. */
   async searchAway(input: ChatHistorySearchInput): Promise<ChatHistorySearchResult> {
-    const plan = this.planSearch(input);
+    if (!isHistoryIndexComplete(this.db)) {
+      await runHistoryBackfillAsync(this.db);
+    }
+    const plan = this.planSearch(input, { skipBackfill: true });
     let found: SearchFound;
     try {
       found = await runSearchReadsAway(this.db.filename, plan.reads);
@@ -145,10 +149,10 @@ export class AgentHistoryStore {
   }
 
   /** What a search may read, checked, and what it reads. */
-  private planSearch(input: ChatHistorySearchInput) {
+  private planSearch(input: ChatHistorySearchInput, opts: { skipBackfill?: boolean } = {}) {
     // Looking for misses is a pass over every message: only until a backfill
     // has found none, and again after a message's indexing failed.
-    if (!isHistoryIndexComplete(this.db)) this.backfill();
+    if (!opts.skipBackfill && !isHistoryIndexComplete(this.db)) this.backfill();
     // Until a pass over the words index has ended (just deployed, started
     // up, a new ICU), a search takes one bounded step of it, never a reset;
     // it finds by text until then.

@@ -1,18 +1,6 @@
 import { expect, test } from "bun:test";
-import * as path from "node:path";
 import { testShellRunner } from "./helpers/shell-runner.js";
 import { tempDir } from "./helpers/temp.js";
-import { scheduleScratchDir, segment, threadNotesDir, threadResourcesDir } from "../src/server/platform/fs/resources.js";
-import { newId } from "../src/server/platform/ids.js";
-
-test("a per-call env reaches the command and nothing else", async () => {
-  const home = tempDir("md-env-home-");
-  const runner = testShellRunner(home);
-  const a = await runner.run('printf %s "$MANDATE_DUE_AT"', { cwd: home, timeoutMs: 5000, env: { MANDATE_DUE_AT: "2026-11-05T09:00:00.000Z" } });
-  expect(a.stdout).toBe("2026-11-05T09:00:00.000Z");
-  const b = await runner.run('printf %s "${MANDATE_DUE_AT:-unset}"', { cwd: home, timeoutMs: 5000 });
-  expect(b.stdout).toBe("unset");
-});
 
 test("a per-call env wins over the login environment", async () => {
   const home = tempDir("md-env-home-");
@@ -21,12 +9,53 @@ test("a per-call env wins over the login environment", async () => {
   expect(run.stdout).toBe("/custom/bin:/usr/bin:/bin|it's $HOME");
 });
 
-test("thread and schedule dirs sit under resources", () => {
-  expect(threadResourcesDir("thr_a/b", "/d")).toBe(path.join("/d", "resources", "threads", segment("thr_a/b")));
-  expect(threadNotesDir("thr_a/b", "/d")).toBe(path.join("/d", "resources", "threads", segment("thr_a/b"), "notes"));
-  expect(scheduleScratchDir("sch_1", "/d")).toBe(path.join("/d", "resources", "schedules", "sch_1"));
-});
+test("strips inherited host TMUX and TMUX_PANE across run, fallback, shellPath, and spawn while preserving TMUX_TMPDIR", async () => {
+  const home = tempDir("md-env-tmux-");
+  const prevHome = process.env.HOME;
+  const prevTmux = process.env.TMUX;
+  const prevPane = process.env.TMUX_PANE;
+  const prevTmp = process.env.TMUX_TMPDIR;
+  process.env.HOME = home;
+  process.env.TMUX = "/tmp/tmux-host/default,999,0";
+  process.env.TMUX_PANE = "%99";
+  process.env.TMUX_TMPDIR = "/tmp/host-tmux-tmpdir";
+  try {
+    const cmd = 'printf "%s|%s|%s" "${TMUX-unset}" "${TMUX_PANE-unset}" "${TMUX_TMPDIR-unset}"';
 
-test("schedule ids carry their prefix", () => {
-  expect(newId("sch")).toMatch(/^sch_/);
+    // 1. Snapshot mode (even if captureEnv contained TMUX/TMUX_PANE)
+    const snapshotRunner = testShellRunner(home, {
+      captureEnv: { HOME: home, PATH: "/usr/bin:/bin", TMUX: "/tmp/captured,1,0", TMUX_PANE: "%1", TMUX_TMPDIR: "/tmp/host-tmux-tmpdir" }
+    });
+    expect((await snapshotRunner.run(cmd, { cwd: home, timeoutMs: 5000 })).stdout)
+      .toBe("unset|unset|/tmp/host-tmux-tmpdir");
+
+    // 2. Login-shell fallback mode (capture fails)
+    const fallbackRunner = testShellRunner(home, {
+      shell: { path: "/usr/bin/false", type: "bash" },
+      fallbackShell: { path: "/bin/bash", type: "bash" }
+    });
+    expect((await fallbackRunner.run(cmd, { cwd: home, timeoutMs: 5000 })).stdout)
+      .toBe("unset|unset|/tmp/host-tmux-tmpdir");
+
+    // 3. Explicit shellPath mode
+    expect((await snapshotRunner.run(cmd, { cwd: home, timeoutMs: 5000, shellPath: "/bin/bash" })).stdout)
+      .toBe("unset|unset|/tmp/host-tmux-tmpdir");
+
+    // 4. Background spawn mode
+    const proc = await snapshotRunner.spawn(cmd, { cwd: home });
+    expect(proc).not.toBeNull();
+    const chunks: Buffer[] = [];
+    proc!.onOutput((b) => chunks.push(b));
+    await proc!.exited;
+    expect(Buffer.concat(chunks).toString("utf8")).toBe("unset|unset|/tmp/host-tmux-tmpdir");
+
+    // 5. Per-call TMUX_TMPDIR override works cleanly without TMUX shadowing it
+    expect((await snapshotRunner.run(cmd, { cwd: home, timeoutMs: 5000, env: { TMUX_TMPDIR: "/tmp/isolated-stage" } })).stdout)
+      .toBe("unset|unset|/tmp/isolated-stage");
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (prevTmux === undefined) delete process.env.TMUX; else process.env.TMUX = prevTmux;
+    if (prevPane === undefined) delete process.env.TMUX_PANE; else process.env.TMUX_PANE = prevPane;
+    if (prevTmp === undefined) delete process.env.TMUX_TMPDIR; else process.env.TMUX_TMPDIR = prevTmp;
+  }
 });

@@ -11,23 +11,17 @@ export const STEP_ID = z.preprocess(
 );
 
 export const updateParams = z.object({
-  goal: z.string().optional().describe("What the work is to achieve. May name several aims. Set it when you start; change it only when the aim changes (earlier goals are kept)."),
-  conclusion: z.string().optional().describe(`Where the work stands, in one sentence of at most ${PLAN_LIMITS.conclusion} characters. Update it whenever the picture changes.`),
-  openQuestions: z.array(z.string()).optional().describe(`Questions that need the user or the manager to decide: at most ${PLAN_LIMITS.openQuestions}, each at most ${PLAN_LIMITS.question} characters. Replaces the list; send [] to clear it.`),
+  goal: z.string().optional().describe("Overall goal (change only when the aim changes; earlier goals are kept)."),
+  conclusion: z.string().optional().describe(`One-sentence status (<= ${PLAN_LIMITS.conclusion} chars).`),
+  openQuestions: z.array(z.string()).optional().describe(`Decisions needing manager/user (<= ${PLAN_LIMITS.openQuestions} items, <= ${PLAN_LIMITS.question} chars each; replaces list, [] clears).`),
   steps: z.array(z.object({
-    id: STEP_ID.optional().describe("The step to change. Leave it out to add a new step; to change a step, pass its id even when you send its title again."),
-    title: z.string().optional().describe("A short line saying what the step is. Required for a new step."),
-    status: STATUS.optional().describe("pending, in_progress, blocked or done."),
-    note: z.string().optional().describe("Free text with links. For done: the result and the evidence (commit, PR, test output, report). For blocked: what it waits on, and who. May name the pane doing the work (%133)."),
-    after: STEP_ID.optional().describe("Place the step after this step id. Without it a new step goes at the end.")
-  }).strict()).optional().describe("Steps to add or change. Steps you do not mention stay as they are."),
-  delete: z.array(STEP_ID).optional().describe("Ids of steps to remove for good: ones added by mistake or no longer meaningful.")
-}).strict();
-
-/** read_plan for a manager: a worker's plan, named by its worker. */
-export const managerReadParams = z.object({
-  workerId: z.string().min(1).describe("The worker whose plan to read."),
-  includeHistory: z.boolean().optional()
+    id: STEP_ID.optional().describe("Existing step id (optional: without it the step is matched by exact title, else added)."),
+    title: z.string().optional().describe("Short step title (required for new steps; with `id`, renames)."),
+    status: STATUS.optional().describe("pending | in_progress | blocked | done."),
+    note: z.string().optional().describe("Result/evidence (commit, PR, test output, report id), blocker, or pane id."),
+    after: STEP_ID.optional().describe("Insert after this step id (default end).")
+  }).strict()).optional().describe("Steps to add or update; unmentioned steps stay unchanged."),
+  delete: z.array(STEP_ID).optional().describe("Step ids to permanently remove.")
 }).strict();
 
 /** read_plan for a worker: its own plan. */

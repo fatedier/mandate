@@ -42,7 +42,7 @@ test("a thread whose worker waits on its pane reads watching: a grey clock in Th
         fill: getComputedStyle(svg.querySelector("circle")!).fill
       };
     });
-    expect(clock).toEqual({ mark: "clock", slot: [10, 10], drawn: 10, shapes: ["circle", "path"], stroke: "rgb(131, 131, 140)", fill: "none" });
+    expect(clock).toEqual({ mark: "clock", slot: [16, 16], drawn: 10, shapes: ["circle", "path"], stroke: "rgb(125, 119, 110)", fill: "none" });
 
     await page.locator('[data-slot="worker-panel"]').getByText(/^Workers/).first().click();
     const state = page.locator('[data-worker="zoom-worker"] [data-slot="worker-state"]');
@@ -145,7 +145,7 @@ test("a running thread's dot breathes on the page's beat: its animation starts a
         fill: getComputedStyle(el.querySelector("svg circle")!).fill
       };
     });
-    expect(beat).toEqual({ mark: "pulse", now: true, animations: [{ name: "live-pulse", startTime: 0 }], fill: "rgb(26, 122, 72)" });
+    expect(beat).toEqual({ mark: "pulse", now: true, animations: [{ name: "live-pulse", startTime: 0 }], fill: "rgb(22, 115, 64)" });
     // The row's start after it is moved or shown again, read once the new
     // animation has started, as above.
     const restart = (how: "move" | "hide") => dot.evaluate(async (el, how) => {

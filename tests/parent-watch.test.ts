@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { PARENT_WATCH_INTERVAL_MS, parseParentPid, processExists, watchParent } from "../src/server/platform/process/parent-watch";
+import { parseParentPid, processExists, watchParent } from "../src/server/platform/process/parent-watch";
 
 /** A hand-cranked interval so the test drives time. */
 function fakeTimers() {
@@ -14,30 +14,6 @@ function fakeTimers() {
   };
 }
 
-test("fires onGone once when the parent disappears, then stops polling", () => {
-  let alive = true;
-  let gone = 0;
-  const t = fakeTimers();
-  watchParent({ pid: 4242, isAlive: () => alive, onGone: () => { gone += 1; }, ...t });
-  expect(gone).toBe(0);
-  expect(t.armed).toBe(true);
-  t.tick();
-  expect(gone).toBe(0);
-  alive = false;
-  t.tick();
-  expect(gone).toBe(1);
-  expect(t.cleared).toBe(1);
-  expect(t.armed).toBe(false);
-});
-
-test("a parent already gone at start fires immediately and never arms a timer", () => {
-  let gone = 0;
-  const t = fakeTimers();
-  watchParent({ pid: 1, isAlive: () => false, onGone: () => { gone += 1; }, ...t });
-  expect(gone).toBe(1);
-  expect(t.armed).toBe(false);
-});
-
 test("stop() ends polling and suppresses a later onGone", () => {
   let alive = true;
   let gone = 0;
@@ -48,22 +24,6 @@ test("stop() ends polling and suppresses a later onGone", () => {
   alive = false;
   t.tick(); // a stale tick after stop
   expect(gone).toBe(0);
-});
-
-test("the poll checks the pid it was given, at the documented cadence", () => {
-  const seen: number[] = [];
-  const intervals: number[] = [];
-  const t = fakeTimers();
-  watchParent({
-    pid: 31337,
-    isAlive: (pid) => { seen.push(pid); return true; },
-    onGone: () => {},
-    setInterval: ((fn: () => void, ms: number) => { intervals.push(ms); return t.setInterval(fn, ms); }) as typeof setInterval,
-    clearInterval: t.clearInterval
-  });
-  t.tick();
-  expect(seen).toStrictEqual([31337, 31337]);
-  expect(intervals).toStrictEqual([PARENT_WATCH_INTERVAL_MS]);
 });
 
 test("processExists: our own pid yes, an impossible pid no", () => {

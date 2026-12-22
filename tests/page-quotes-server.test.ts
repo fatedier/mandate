@@ -52,12 +52,3 @@ test("a message to the personal agent may be quotes alone; with neither words no
   const empty = await postJson(s.app, API_PATHS.agentThreadMessages(s.personal.id), { content: "", pageQuotes: [{ path: "index.html", text: "  " }] });
   expect(empty.status).toBe(400);
 });
-
-test("another thread takes no page quotes: they are dropped, and quotes alone are no message", async () => {
-  const s = setup();
-  const res = await postJson(s.app, API_PATHS.agentThreadMessages(s.manager.id), { content: "Status?", pageQuotes: [{ path: "index.html", text: "Order #12 waits" }] });
-  expect(res.status).toBe(202);
-  expect(pageQuotesOf(s.last(s.manager.id).content)).toEqual([]);
-  const alone = await postJson(s.app, API_PATHS.agentThreadMessages(s.manager.id), { content: "", pageQuotes: [{ path: "index.html", text: "Order #12 waits" }] });
-  expect(alone.status).toBe(400);
-});

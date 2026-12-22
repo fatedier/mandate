@@ -1,7 +1,7 @@
 import type { ModelPauses } from "../llm/model-pauses.js";
 import { isNonFallbackLlmError } from "../llm/retry-policy.js";
-import { llmAttemptMetadata, runLlmCandidates } from "../llm/run-candidates.js";
-import { LLM_STREAM_IDLE_TIMEOUT_MS } from "../llm/timeouts.js";
+import { llmAttemptMetadata, runLlmCandidates, type FallbackOrigin } from "../llm/run-candidates.js";
+import { ACP_STREAM_IDLE_TIMEOUT_MS } from "../llm/timeouts.js";
 import * as os from "node:os";
 import type { JSONValue, TimeoutConfiguration, ToolSet } from "ai";
 import {
@@ -20,6 +20,7 @@ import { isToolImageResultContent } from "../agent/wake-message-adapter.js";
 import { toolImageTurn } from "../agent/loop-images.js";
 import {
   cachedSystemMessage,
+  fallbackScopeForRecordedCall,
   recordedStepTurn,
   renderRecordedMessages,
   runRecordedLlmStep,
@@ -44,6 +45,7 @@ const DEFAULT_ACP_REVIEW_TOTAL_TIMEOUT_MS = 30 * 60_000;
 
 export const REVIEW_FAILURES = {
   steps: (n: number) => `The review used its ${n} steps without finishing.`,
+  toolCalls: (n: number) => `The review used its ${n} tool calls without finishing.`,
   filtered: "The provider filtered the review's reply."
 } as const;
 
@@ -114,6 +116,7 @@ export async function runReview(input: ReviewRunInput): Promise<ReviewRunEnd> {
 
   const pauses = input.modelPauses;
   const skipped: Array<{ model: string; until: string }> = [];
+  const fallbackOrigin: { current: FallbackOrigin | null } = { current: null };
 
   for (let segIdx = 0; segIdx < segments.length; segIdx++) {
     const segment = segments[segIdx]!;
@@ -133,7 +136,8 @@ export async function runReview(input: ReviewRunInput): Promise<ReviewRunEnd> {
         segment,
         hasLaterSegment,
         hasLaterUnpaused,
-        priorSkipped: skipped
+        priorSkipped: skipped,
+        fallbackOrigin
       });
       if (outcome !== "fallback") return outcome;
       continue;
@@ -151,7 +155,8 @@ export async function runReview(input: ReviewRunInput): Promise<ReviewRunEnd> {
       segment,
       hasLaterSegment,
       hasLaterUnpaused,
-      priorSkipped: skipped
+      priorSkipped: skipped,
+      fallbackOrigin
     });
     if (outcome !== "fallback") return outcome;
   }
@@ -167,6 +172,7 @@ async function runNativeReviewSegment(ctx: {
   hasLaterSegment: boolean;
   hasLaterUnpaused: boolean;
   priorSkipped: ReadonlyArray<{ model: string; until: string }>;
+  fallbackOrigin: { current: FallbackOrigin | null };
 }): Promise<ReviewRunEnd | "fallback"> {
   const { input, limits, record, segment } = ctx;
   const registry = new ToolRegistry();
@@ -187,6 +193,7 @@ async function runNativeReviewSegment(ctx: {
         ...(canFallbackSegment && ctx.hasLaterUnpaused ? { hasExternalUnpaused: true } : {}),
         ...(segment.startIndex > 0 ? { candidateIndexOffset: segment.startIndex } : {}),
         ...(ctx.priorSkipped.length > 0 ? { priorSkipped: ctx.priorSkipped } : {}),
+        fallbackOrigin: ctx.fallbackOrigin,
         record,
         metadata: { runId: input.runId, step, maxSteps: limits.steps },
         system,
@@ -233,6 +240,7 @@ async function runAcpReviewSegment(ctx: {
   hasLaterSegment: boolean;
   hasLaterUnpaused: boolean;
   priorSkipped: ReadonlyArray<{ model: string; until: string }>;
+  fallbackOrigin: { current: FallbackOrigin | null };
 }): Promise<ReviewRunEnd | "fallback"> {
   const { input, limits, record, segment } = ctx;
   let mutated = false;
@@ -265,7 +273,9 @@ async function runAcpReviewSegment(ctx: {
             pauses: {
               record: pauses,
               modelOf: (candidate: AcpBackgroundCandidate) => candidate.recorder.modelRef(),
-              ...(ctx.hasLaterUnpaused ? { hasExternalUnpaused: true } : {})
+              ...(ctx.hasLaterUnpaused ? { hasExternalUnpaused: true } : {}),
+              fallbackScope: fallbackScopeForRecordedCall(record),
+              fallbackOrigin: ctx.fallbackOrigin
             }
           }
         : {}),
@@ -298,7 +308,7 @@ async function runAcpReviewSegment(ctx: {
                 model: candidate.modelName
               })
             },
-            idleTimeoutMs: input.streamIdleTimeoutMs ?? LLM_STREAM_IDLE_TIMEOUT_MS,
+            idleTimeoutMs: input.streamIdleTimeoutMs ?? ACP_STREAM_IDLE_TIMEOUT_MS,
             totalTimeoutMs,
             failOnCutOff: true,
             recorder: candidate.recorder,
@@ -308,6 +318,7 @@ async function runAcpReviewSegment(ctx: {
               toolScope,
               spoolResults: false,
               maxSteps: limits.steps,
+              allowOnStepLimit: (call) => call.toolName === "finish",
               beforeToolCall: () => (input.state.finished ? "The review has already finished." : null),
               isComplete: () => input.state.finished !== null
             }
@@ -327,7 +338,15 @@ async function runAcpReviewSegment(ctx: {
     });
 
     if (input.state.finished) return { ok: true, reason: input.state.finished.reason };
-    if (outcome.stepLimitHit) return { ok: false, error: REVIEW_FAILURES.steps(limits.steps) };
+    if (outcome.stepLimitHit) {
+      return {
+        ok: false,
+        error:
+          outcome.stepLimitKind === "tool_call"
+            ? REVIEW_FAILURES.toolCalls(outcome.toolSteps)
+            : REVIEW_FAILURES.steps(limits.steps)
+      };
+    }
     return { ok: true, reason: outcome.text.trim() || null };
   } catch (error) {
     if (input.state.finished) return { ok: true, reason: input.state.finished.reason };

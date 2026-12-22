@@ -4,6 +4,7 @@ import { z } from "zod";
 import { mapEventStreamData } from "./event-stream.js";
 import type { LanguageModel } from "ai";
 import type { ReasoningEffort } from "../../../shared/settings.js";
+import { isOpenCodeChatModel } from "../opencode/opencode-chat-model.js";
 import { reasoningOn } from "./reasoning.js";
 
 /**
@@ -155,7 +156,7 @@ export function needsReasoningPlaceholder(
   model: LanguageModel,
   reasoning: { reasoningEffort?: ReasoningEffort; supportsReasoning?: boolean }
 ): boolean {
-  if (typeof model === "string" || !isOpenResponsesModel(model)) return false;
+  if (typeof model === "string" || (!isOpenResponsesModel(model) && !isOpenCodeChatModel(model))) return false;
   if (!reasoningOn(reasoning.supportsReasoning) || reasoning.reasoningEffort === "none") return false;
   return model.modelId.toLowerCase().includes("deepseek");
 }

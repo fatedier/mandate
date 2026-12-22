@@ -52,8 +52,20 @@ export function shellSingleQuote(value: string): string {
   return value.replaceAll("'", "'\\''");
 }
 
-/** Never carried into a command: they say where the capture ran. */
-const NOT_CARRIED = ["PWD", "OLDPWD"];
+/** Never carried into a command: `PWD` and `OLDPWD` say where the capture
+ *  ran, and `TMUX` / `TMUX_PANE` bind child shells to the server's own tmux
+ *  pane (making `TMUX_TMPDIR=... tmux` ignore `TMUX_TMPDIR` and target the
+ *  host server). Keep `TMUX_TMPDIR` so custom tmux socket directories work. */
+const NOT_CARRIED = ["PWD", "OLDPWD", "TMUX", "TMUX_PANE"];
+
+/** Removes host tmux pane-attachment variables (`TMUX`, `TMUX_PANE`) while
+ *  preserving `TMUX_TMPDIR` and all other environment variables. */
+export function stripHostTmuxEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const cleaned: NodeJS.ProcessEnv = env ? { ...env } : { ...process.env };
+  delete cleaned.TMUX;
+  delete cleaned.TMUX_PANE;
+  return cleaned;
+}
 
 /** awk: the lines it is given, each behind `prefix`, under "# <label> (<count>)".
  *  The count comes from the same listing as the lines printed below it. It is
@@ -221,7 +233,7 @@ function runShell(
     // hang the capture and no extra stdin pipe is opened or closed.
     const child: ChildProcess = spawn(executable, args, {
       cwd: opts.cwd ?? os.homedir(),
-      env: opts.env ?? process.env,
+      env: opts.env ?? stripHostTmuxEnv(),
       stdio: ["ignore", "pipe", "pipe"]
     });
     // Accumulate raw buffers and decode once at the end: per-chunk toString

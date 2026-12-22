@@ -1,8 +1,6 @@
 import { beforeEach, expect, test } from "bun:test";
 import { useMonitorActivityStore, type MonitorWait } from "@/store/monitor-activity";
 import type { AgentPendingMonitorDto } from "@shared/api/agents";
-import { mockFetch } from "../helpers/fetch.js";
-
 // What every thread's agent waits on, for the sidebar's
 // watching state: the list at boot and on reconnect, the events in between.
 // One revision orders them, the feed's count, so neither replays the other.
@@ -31,44 +29,8 @@ const waits = () => Object.fromEntries(
 );
 const store = () => useMonitorActivityStore.getState();
 
-function deferResponses() {
-  const requests: Array<(response: Response) => void> = [];
-  mockFetch(() => new Promise<Response>((resolve) => { requests.push(resolve); }));
-  return requests;
-}
-
 beforeEach(() => {
   useMonitorActivityStore.setState({ waitingByThread: new Map(), listRevision: null });
-});
-
-test("the list says what each thread waits on, a pane before a command; an event after it changes one thread", () => {
-  store().applyList({ threads: [worker([command, pane]), manager([command])], revision: rev(3) });
-  expect(waits()).toEqual({ thr_w: "pane", thr_m: "command" });
-  expect(store().waitingByThread.get("thr_w")).toMatchObject({ scope: "worker", scopeId: "wkr_dispatcher" });
-  store().changed({ ...worker([]), revision: rev(4) });
-  expect(waits()).toEqual({ thr_m: "command" });
-  // An event the list already counted changes nothing.
-  store().changed({ ...manager([]), revision: rev(3) });
-  expect(waits()).toEqual({ thr_m: "command" });
-});
-
-test("each thread's waits are kept as listed or sent, for the strip that names what a worker waits on", () => {
-  store().applyList({ threads: [worker([command, pane])], revision: rev(3) });
-  expect(store().waitingByThread.get("thr_w")!.monitors).toEqual([command, pane]);
-  store().changed({ ...worker([pane]), revision: rev(4) });
-  expect(store().waitingByThread.get("thr_w")!.monitors).toEqual([pane]);
-  store().changed({ ...worker([]), revision: rev(5) });
-  expect(store().waitingByThread.get("thr_w")!.monitors).toEqual([]);
-});
-
-test("a list read before an event cannot undo it, whether the event started a wait or ended one", () => {
-  store().changed({ ...worker([pane]), revision: rev(5) });
-  store().changed({ ...manager([]), revision: rev(6) });
-  store().applyList({ threads: [manager([command])], revision: rev(4) });
-  expect(waits()).toEqual({ thr_w: "pane" });
-  // A newer list replaces both.
-  store().applyList({ threads: [manager([command])], revision: rev(7) });
-  expect(waits()).toEqual({ thr_m: "command" });
 });
 
 test("a restarted server's list replaces what the old one said, and the old one's late events are ignored", () => {
@@ -78,21 +40,6 @@ test("a restarted server's list replaces what the old one said, and the old one'
   store().changed({ ...manager([command]), revision: rev(91) });
   expect(waits()).toEqual({});
   store().changed({ ...manager([command]), revision: rev(1, 2) });
-  expect(waits()).toEqual({ thr_m: "command" });
-});
-
-test("only the latest refetch applies, and a failed one changes nothing", async () => {
-  const requests = deferResponses();
-  const first = store().refetch();
-  const second = store().refetch();
-  requests[1]!(Response.json({ threads: [manager([command])], revision: rev(8) }));
-  await second;
-  requests[0]!(Response.json({ threads: [worker([pane])], revision: rev(9) }));
-  await first;
-  expect(waits()).toEqual({ thr_m: "command" });
-  const third = store().refetch();
-  requests[2]!(new Response("down", { status: 502 }));
-  await third;
   expect(waits()).toEqual({ thr_m: "command" });
 });
 

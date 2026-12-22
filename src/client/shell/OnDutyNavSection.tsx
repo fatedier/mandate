@@ -6,9 +6,9 @@ import { dutyMark, dutyRowEnd } from "@/lib/duty";
 import { ThreadNavRow } from "./ThreadsNavSection";
 
 /** The duty threads the owner put in the sidebar, in the order they were put
- *  there, above the others: each says when it is checked next. Rows join or
- *  leave only by the owner's hand (the On duty page); a check's state moves
- *  only a row's mark. */
+ *  there, above the others: each says when it is checked next. Rows join from
+ *  the On duty page and can be removed from either the On duty page or the
+ *  row's own menu; a check's state moves only a row's mark. */
 export function OnDutyNavSection({ onNavigate }: { onNavigate?: () => void }) {
   const threads = useManagerThreadsStore((s) => s.threads);
   const dots = useThreadDots();
@@ -23,7 +23,7 @@ export function OnDutyNavSection({ onNavigate }: { onNavigate?: () => void }) {
   if (rows.length === 0) return null;
   return (
     <div className="flex flex-col">
-      <div aria-hidden className="flex h-7 shrink-0 items-center px-2 pt-3 select-none">
+      <div aria-hidden className="mt-3.5 mb-1 flex h-6 shrink-0 items-center px-2 select-none">
         <span className="label-group">On duty</span>
       </div>
       <div role="group" aria-label="On duty" className="relative flex flex-col gap-0.5">

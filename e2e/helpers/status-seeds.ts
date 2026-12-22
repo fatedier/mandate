@@ -5,17 +5,15 @@ import type { AgentStore } from "../../src/server/modules/agent/agent-store.js";
 import { createManagerStopCheckStore } from "../../src/server/modules/manager-checks/stop/store.js";
 import { fileFromFlat, flatFromFile } from "../../src/server/config/file-layout.js";
 
-/** The manager stop check on, on Decisions, with the seeded config's one chat model:
- *  without it no stored verdict shows. Nothing calls the model unless a
- *  thread stops while the test runs. */
+/** Quick judgements configured with the seeded chat model: without a
+ *  quick-judgement model no stored verdict shows. Nothing calls the model
+ *  unless a thread stops while the test runs. */
 export function managerStopCheckOn(dataDir: string): void {
   const file = path.join(dataDir, "config.json");
   const config = (flatFromFile(JSON.parse(fs.readFileSync(file, "utf8"))) as unknown as Record<string, any>);
   config.agent = {
     ...config.agent,
-    decisionsEnabled: true,
-    decisionsModel: { model: "openai/gpt-5.5", reasoningEffort: "provider-default" },
-    managerStopCheckEnabled: true
+    judgementLlmModel: { model: "openai/gpt-5.5", reasoningEffort: "provider-default" }
   };
   fs.writeFileSync(file, JSON.stringify(fileFromFlat(config), null, 2));
 }

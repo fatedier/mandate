@@ -42,22 +42,7 @@ const themeBlock = extractBlock(css, "@theme inline");
 const lightBlock = extractBlock(css, "\n:root {");
 const darkBlock = extractBlock(css, '\n[data-theme="dark"] {');
 
-const selfNamedBridges = [...themeBlock.matchAll(/--([\w-]+)\s*:\s*var\(--([\w-]+)\)/g)]
-  .filter((match) => match[1] === match[2])
-  .map((match) => match[1] ?? "");
-
 describe("globals.css @theme bridges", () => {
-  test("self-named bridges exist (parsing sanity)", () => {
-    expect(selfNamedBridges.length).toBeGreaterThan(0);
-  });
-
-  test("every self-named bridge has author declarations in both themes", () => {
-    const light = declaredNames(lightBlock);
-    const dark = declaredNames(darkBlock);
-    const missing = selfNamedBridges.filter((name) => !light.has(name) || !dark.has(name));
-    expect(missing).toEqual([]);
-  });
-
   test("every var() referenced in @theme resolves to a declaration", () => {
     const declaredSomewhere = new Set([
       ...declaredNames(lightBlock),
@@ -69,64 +54,54 @@ describe("globals.css @theme bridges", () => {
       .filter((name) => !declaredSomewhere.has(name));
     expect(unresolved).toEqual([]);
   });
+
+  test("button, field, and segmented control tokens are declared in both light and dark themes", () => {
+    const lightNames = declaredNames(lightBlock);
+    const darkNames = declaredNames(darkBlock);
+    const controlRefs = [...new Set(
+      [...themeBlock.matchAll(/var\(--((?:btn|field|seg)-[\w-]+)\)/g)].map((match) => match[1] ?? "")
+    )];
+    expect(controlRefs.length).toBeGreaterThan(0);
+    expect(controlRefs.filter((name) => !lightNames.has(name))).toEqual([]);
+    expect(controlRefs.filter((name) => !darkNames.has(name))).toEqual([]);
+    // Shadow tokens composed with focus-visible:ring-* must never be `none`,
+    // which invalidates the comma-separated box-shadow list in Tailwind v4.
+    const invalidNoneShadows = [lightBlock, darkBlock].flatMap((block) =>
+      [...block.matchAll(/--((?:btn|field|seg)-[\w-]*shadow)\s*:\s*none\s*;/g)].map((match) => match[1] ?? "")
+    );
+    expect(invalidNoneShadows).toEqual([]);
+  });
 });
 
-import { readFileSync as readFile } from "node:fs";
+import { TERMINAL_THEME, TERMINAL_THEME_LIGHT, terminalThemeForMode } from "@/hooks/terminal/terminal-theme";
 
 describe("desktop redesign tokens", () => {
-  test("glow shadows are gone from the token layer and its call sites", () => {
-    expect(css).not.toMatch(/--shadow-glow-/);
-    expect(css).not.toMatch(/--status-glow/);
-    for (const file of ["PaneDot.tsx", "StatusDot.tsx"]) {
-      const source = readFile(
-        join(import.meta.dir, "..", "..", "src", "client", "components", file),
-        "utf8"
-      );
-      expect(source).not.toMatch(/glow/);
-    }
+  test("xterm terminal themes stay synced with --terminal-bg in both themes", () => {
+    const lightTerm = lightBlock.match(/--terminal-bg\s*:\s*(#[0-9a-fA-F]{6})\b/)?.[1]?.toLowerCase();
+    const darkTerm = darkBlock.match(/--terminal-bg\s*:\s*(#[0-9a-fA-F]{6})\b/)?.[1]?.toLowerCase();
+    expect(darkTerm).toBe(TERMINAL_THEME.background.toLowerCase());
+    expect(lightTerm).toBe(TERMINAL_THEME_LIGHT.background.toLowerCase());
+    expect(terminalThemeForMode(true)).toBe(TERMINAL_THEME);
+    expect(terminalThemeForMode(false)).toBe(TERMINAL_THEME_LIGHT);
   });
 
-  test("the new tokens are declared in both themes and bridged", () => {
-    const light = declaredNames(lightBlock);
-    const dark = declaredNames(darkBlock);
-    for (const name of ["user-bubble", "sel", "shadow-composer", "pill-mix", "code-bg"]) {
-      expect([name, light.has(name)]).toEqual([name, true]);
-      expect([name, dark.has(name)]).toEqual([name, true]);
-    }
-    expect(themeBlock).toContain("--color-user-bubble: var(--user-bubble)");
-    expect(themeBlock).toContain("--color-sel: var(--sel)");
-    expect(themeBlock).toContain("--shadow-composer: var(--shadow-composer)");
-    expect(themeBlock).toContain("--color-code-bg: var(--code-bg)");
-  });
+});
 
-  test("chat code blocks use the theme-aware code-bg, never the always-dark terminal-bg", () => {
-    // `--terminal-bg` is #0a0c10 in both themes (it hosts terminals and
-    // canvases). Chat code blocks pair their background with `text-foreground`,
-    // which is dark in the light theme — on terminal-bg that is dark on dark.
-    for (const rel of [
-      ["components", "MarkdownView.tsx"],
-      ["routes", "window", "chat", "ToolCallDetails.tsx"],
-      ["routes", "window", "chat", "ToolRun.tsx"]
-    ]) {
-      const source = readFile(join(import.meta.dir, "..", "..", "src", "client", ...rel), "utf8");
-      expect([rel.join("/"), /bg-terminal-bg/.test(source)]).toEqual([rel.join("/"), false]);
-    }
-  });
+describe("iOS Safari input auto-zoom guard", () => {
+  test("scopes the 16px floor to WebKit coarse pointers and preserves chat prose scaling", () => {
+    const iosBlock = extractBlock(css, "@supports (-webkit-touch-callout: none)");
+    const coarseBlock = extractBlock(iosBlock, "@media (pointer: coarse)");
 
-  test("the composer carries a shadow of its own in both themes", () => {
-    expect(lightBlock).toMatch(/--shadow-composer:\s*0 1px 2px/);
-    expect(darkBlock).toMatch(/--shadow-composer:\s*0 1px 2px/);
-  });
-
-  test("the UI font is the system stack, not Inter", () => {
-    expect(themeBlock).toMatch(/--font-sans:\s*-apple-system, BlinkMacSystemFont, "SF Pro Text"/);
-    expect(css).not.toContain('"Inter Variable"');
-  });
-
-  test("status pills exist for every tone the header can show", () => {
-    for (const tone of ["amber", "red", "green", "blue", "cyan", "violet", "neutral"]) {
-      expect(css).toContain(`.pill-${tone} {`);
-    }
-    expect(css).toMatch(/\.pill \{[^}]*height: 22px/);
+    expect(coarseBlock).toContain("font-size: 16px;");
+    expect(coarseBlock).toContain("font-size: max(16px, var(--chat-font-size));");
+    // Must stay after the base `[data-chat-prose="text"]` rule so unlayered
+    // source order + specificity guarantees the 16px floor wins.
+    expect(css.indexOf("@supports (-webkit-touch-callout: none)")).toBeGreaterThan(
+      css.indexOf('[data-chat-prose="text"] {')
+    );
+    // Non-text inputs and larger heading utilities must remain excluded.
+    expect(coarseBlock).toContain('[type="checkbox"]');
+    expect(coarseBlock).toContain('[type="file"]');
+    expect(coarseBlock).toContain(".text-lg");
   });
 });

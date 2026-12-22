@@ -211,7 +211,8 @@ test("the agent's page: + Tasks, each task in a tab of its own, a thread tab fro
     // Beside the open panel the header holds its buttons and the agent's name whole.
     const name = page.getByRole("heading", { level: 1 });
     expect([await name.textContent(), await name.evaluate((el) => el.scrollWidth <= el.clientWidth)]).toEqual(["Juno", true]);
-    expect(await page.locator('[data-slot="panel-toggle"]').getAttribute("aria-label")).toBe("Hide panel");
+    expect(await page.locator('[data-slot="panel-toggle"]').count()).toBe(0);
+    expect(await page.locator('[data-slot="panel-close"]').getAttribute("aria-label")).toBe("Hide panel");
     await page.getByRole("button", { name: "Open a thread beside Juno" }).click();
     await page.getByRole("menuitem", { name: /^Tasks/ }).click();
     const panel = page.locator('[data-slot="tasks-panel"]');
@@ -708,7 +709,7 @@ test("each column scrolls on its own: a card dragged from the end of a long Done
   try {
     await waitFor(page.locator('[data-slot="task-board"]'), { timeout: 15_000 });
     const made: string[] = [];
-    for (let i = 1; i <= 14; i++) {
+    for (let i = 1; i <= 18; i++) {
       const id = await page.evaluate(async (title) => {
         const res = await fetch("/api/task-board/tasks", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title }) });
         const task = ((await res.json()) as { task: { id: string } }).task;
@@ -718,7 +719,7 @@ test("each column scrolls on its own: a card dragged from the end of a long Done
       made.push(id);
     }
     const done = page.locator('[data-slot="task-column"][data-status="done"]');
-    await waitFor(done.locator('[data-slot="task-card"]', { hasText: "Long Done 14" }), { timeout: 10_000 });
+    await waitFor(done.locator('[data-slot="task-card"]', { hasText: "Long Done 18" }), { timeout: 10_000 });
     // The board itself does not scroll down; Done's cards do, inside it.
     const sizes = await page.evaluate(() => {
       const board = document.querySelector<HTMLElement>('[data-slot="task-board"]')!;
@@ -771,7 +772,7 @@ test("a card's ⋯ moves it from the Status submenu; a right-click opens the sam
     expect(await page.locator('[data-slot="task-detail"]').count()).toBe(0);
     await target.click({ button: "right" });
     await waitFor(page.getByRole("menuitem", { name: "Delete task" }), { timeout: 5_000 });
-    expect(await page.getByRole("menuitem").allInnerTexts()).toEqual(["Status", "Due", "Rename", "Ask Juno", "Delete task"]);
+    expect(await page.getByRole("menuitem").allInnerTexts()).toEqual(["Status", "Due", "Bookmark", "Rename", "Ask Juno", "Delete task"]);
     await page.keyboard.press("Escape");
   } finally {
     await page.close();
@@ -810,9 +811,12 @@ test("Recently deleted: the board's search narrows it, and Delete forever takes 
     const page = await open(viewport, "/tasks");
     const phone = viewport.width < 768;
     try {
-      const footLink = page.getByRole("button", { name: /^Recently deleted \(\d+\)$/ });
-      await waitFor(footLink, { timeout: 15_000 });
-      await (phone ? footLink.tap() : footLink.click());
+      const more = page.getByRole("button", { name: "Board options" });
+      await waitFor(more, { timeout: 15_000 });
+      await (phone ? more.tap() : more.click());
+      const deletedOption = page.getByRole("menuitem", { name: /^Recently deleted/ });
+      await waitFor(deletedOption, { timeout: 5_000 });
+      await (phone ? deletedOption.tap() : deletedOption.click());
       const list = page.locator('[data-slot="tasks-deleted"]');
       const rows = list.locator('[data-slot="task-deleted-row"]');
       await waitFor(rows.nth(1));
@@ -841,9 +845,12 @@ test("Recently deleted: the board's search narrows it, and Delete forever takes 
   // Delete forever asks; the answer takes the task away for good.
   const page = await open({ width: 1440, height: 900 }, "/tasks");
   try {
-    const footLink = page.getByRole("button", { name: /^Recently deleted \(\d+\)$/ });
-    await waitFor(footLink);
-    await footLink.click();
+    const more = page.getByRole("button", { name: "Board options" });
+    await waitFor(more);
+    await more.click();
+    const deletedOption = page.getByRole("menuitem", { name: /^Recently deleted/ });
+    await waitFor(deletedOption);
+    await deletedOption.click();
     const row = page.locator('[data-slot="task-deleted-row"]', { hasText: "Old idea: a second flour mill" });
     await row.getByRole("button", { name: "Delete forever" }).click();
     const dialog = page.locator("[data-confirm-dialog]");

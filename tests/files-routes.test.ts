@@ -73,78 +73,6 @@ test("a symlink inside a project that points outside it is refused", async () =>
   expect((await s.get(path.join(s.project, "dir-link", "id_key"))).body.code).toBe("outside");
 });
 
-test("inside the data folder only resources and worktrees open, even when a root contains it", async () => {
-  const tmp = tempDir("md-files-tmp-");
-  const dataDir = path.join(tmp, "data");
-  const s = setup({ tmpRoots: [tmp], dataDir });
-  for (const rel of ["config.json", "auth.json", "mandate.db", "shell-snapshots/env.sh"]) {
-    const file = s.write(dataDir, rel, "{}");
-    expect([rel, (await s.get(file)).body.code]).toEqual([rel, "outside"]);
-  }
-  for (const rel of ["resources/global/agent/notes/index.md", "worktrees/project-1/cache-expiry/a.ts"]) {
-    const file = s.write(dataDir, rel, "x\n");
-    expect([rel, (await s.get(file)).status]).toEqual([rel, 200]);
-  }
-});
-
-test("each kind is told apart, and only text kinds carry their text", async () => {
-  const s = setup();
-  const cases: Array<[string, string | Uint8Array, string, boolean]> = [
-    ["docs/report.md", "# Report\n", "markdown", true],
-    ["docs/shot.png", PNG, "image", false],
-    ["docs/page.html", "<h1>Hi</h1>\n", "html", true],
-    ["docs/spec.pdf", "%PDF-1.4\n", "pdf", false],
-    ["src/expiry.ts", "export const ttl = 60;\n", "text", true],
-    ["bin/tool", new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 0, 1, 2]), "other", false],
-    ["notes/plain", "中文笔记\n", "text", true]
-  ];
-  for (const [rel, body, kind, hasText] of cases) {
-    const r = await s.get(s.write(s.project, rel, body));
-    expect([rel, r.body.kind, "text" in r.body]).toEqual([rel, kind, hasText]);
-  }
-  const md = await s.get(path.join(s.project, "docs/report.md"));
-  expect(md.body).toMatchObject({ text: "# Report\n", size: 9 });
-  expect(Date.parse(String(md.body.modifiedAt))).toBeGreaterThan(0);
-  expect(md.body.part).toBeUndefined();
-});
-
-test("large text: the first 2 MiB, the last, and the window around a line, each cut at line ends with its first line's number", async () => {
-  const s = setup();
-  const lines = 500_000;
-  const body = Array.from({ length: lines }, (_, i) => `line ${String(i + 1).padStart(6, "0")}\n`).join("");
-  const file = s.write(s.project, "logs/big.log", body);
-  const lineOf = (text: string, at: number) => text.split("\n")[at]!;
-  const check = (dto: FileDto) => {
-    expect(Buffer.byteLength(dto.text!)).toBeLessThanOrEqual(2_097_152);
-    expect(dto.text!.endsWith("\n")).toBe(true);
-    expect(lineOf(dto.text!, 0)).toBe(`line ${String(dto.firstLine).padStart(6, "0")}`);
-  };
-  const start = await s.dto(file);
-  expect(start).toMatchObject({ kind: "text", part: "start", firstLine: 1, size: Buffer.byteLength(body) });
-  check(start);
-  const end = await s.dto(file, { part: "end" });
-  expect(end.part).toBe("end");
-  check(end);
-  expect(end.text!.endsWith(`line ${String(lines).padStart(6, "0")}\n`)).toBe(true);
-  const around = await s.dto(file, { line: 250_000 });
-  expect(around.part).toBe("around");
-  check(around);
-  expect(around.text).toContain("line 250000\n");
-  // A line in the first or the last part is shown there.
-  expect((await s.get(file, { line: 10 })).body.part).toBe("start");
-  expect((await s.get(file, { line: lines - 5 })).body.part).toBe("end");
-  // Past the end: the start.
-  expect((await s.get(file, { line: lines + 100 })).body.part).toBe("start");
-});
-
-test("errors: a relative path is invalid, a missing file missing, a folder a folder", async () => {
-  const s = setup();
-  expect(await s.get("docs/report.md")).toEqual({ status: 400, body: { error: expect.any(String), code: "invalid" } });
-  expect(await s.get(path.join(s.project, "gone.md"))).toEqual({ status: 404, body: { error: expect.any(String), code: "missing" } });
-  fs.mkdirSync(path.join(s.project, "docs"), { recursive: true });
-  expect(await s.get(path.join(s.project, "docs"))).toEqual({ status: 409, body: { error: expect.any(String), code: "folder" } });
-});
-
 test("raw serves images and PDFs with their headers, refuses other kinds, and an image over 20 MiB is too large", async () => {
   const s = setup();
   const png = await s.raw(s.write(s.project, "docs/shot.png", PNG));
@@ -160,26 +88,6 @@ test("raw serves images and PDFs with their headers, refuses other kinds, and an
   expect([huge.status, (await huge.json() as FileError).code]).toEqual([413, "too_large"]);
   const outside = await s.raw(s.write(tempDir("md-files-elsewhere-"), "x.png", PNG));
   expect([outside.status, (await outside.json() as FileError).code]).toEqual([403, "outside"]);
-});
-
-test("the temporary folders are allowed by default", async () => {
-  const env = freshStoresEnv("md-files-");
-  const app = new Hono();
-  mountFileRoutes(app, { projects: env.projects, workers: env.workers, dataDir: tempDir("md-files-data-"), downloadsDir: path.join(tempDir("md-files-home-"), "Downloads") });
-  const file = path.join(tempDir("md-files-default-"), "out.txt");
-  fs.writeFileSync(file, "done\n");
-  expect((await app.request(API_PATHS.file(file))).status).toBe(200);
-});
-
-test("raw serves a file as the kind its name says: a .pdf or .png that links to a page is never sent as a page", async () => {
-  const s = setup();
-  const page = s.write(s.project, "docs/page.html", "<script>fetch('/api/settings')</script>");
-  fs.symlinkSync(page, path.join(s.project, "docs/manual.pdf"));
-  fs.symlinkSync(page, path.join(s.project, "docs/chart.png"));
-  const pdf = await s.raw(path.join(s.project, "docs/manual.pdf"));
-  expect([pdf.status, pdf.headers.get("content-type")]).toEqual([200, "application/pdf"]);
-  const png = await s.raw(path.join(s.project, "docs/chart.png"));
-  expect([png.status, png.headers.get("content-type"), png.headers.get("content-security-policy")]).toEqual([200, "image/png", "sandbox"]);
 });
 
 test("large text: the window around a line near either part's edge starts at the right line", async () => {

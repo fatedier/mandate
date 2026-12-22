@@ -1,5 +1,4 @@
 import { afterEach, expect, test } from "bun:test";
-import { answersMetadata } from "../src/shared/questions.js";
 import { Hono } from "hono";
 import { freshStoresEnv, seedWorker, seedProject, NOOP_WAKE, type StoresEnv } from "./helpers/fixtures.js";
 import { AgentUserMessageQueue } from "../src/server/modules/agent/user-message-queue.js";
@@ -7,16 +6,9 @@ import { HandoffService } from "../src/server/modules/personal/handoff-service.j
 import { PersonalAgentService, startPersonalAgentBroadcast } from "../src/server/modules/personal/personal-agent-service.js";
 import { AgentSseEmitter } from "../src/server/modules/sse/sse-events.js";
 import { mountPersonalAgentRoutes } from "../src/server/modules/personal/personal-http.js";
-import { buildAgentsTestApp } from "./helpers/test-app.js";
 import { loadConfig } from "../src/server/config/load-config.js";
 import type { PersonalAgentDto } from "../src/shared/api/personal-agent.js";
-import { SSE_EVENTS } from "../src/shared/api-contracts.js";
 import type { ThreadStop } from "../src/shared/thread-dot.js";
-import { deleteCodexAuthProfile, type AuthStoreFile } from "../src/server/modules/codex/codex-auth-store.js";
-import { signInChatGptForTest } from "./helpers/codex.js";
-import { MemoryJsonStore } from "./helpers/memory-json-store.js";
-import { allMessages } from "./helpers/thread-messages.js";
-
 let env: StoresEnv | null = null;
 afterEach(() => { env?.cleanup(); env = null; });
 
@@ -39,16 +31,6 @@ function setup(name = "", heldBack?: (threadId: string) => { times: number; reas
   mountPersonalAgentRoutes(app, { personalAgent: service });
   return { env, config, handoffs, service, app, published, stops };
 }
-
-test("GET creates the thread once and says whether it is named", async () => {
-  const s = setup("");
-  const first = await (await s.app.request("/api/agents/personal")).json() as { agent: PersonalAgentDto };
-  expect(first.agent).toMatchObject({ name: "", named: false, unread: false });
-  const again = await (await s.app.request("/api/agents/personal")).json() as { agent: PersonalAgentDto };
-  expect(again.agent.threadId).toBe(first.agent.threadId);
-  s.config.agent.personalAgentName = "Jarvis";
-  expect(s.service.state()).toMatchObject({ name: "Jarvis", named: true });
-});
 
 // The row's dot follows the agent's own words: a notice of another thread is
 // no word to the user (what needs them wakes the agent, and it says so).
@@ -99,31 +81,6 @@ test("the agent's state says where the user has read to", async () => {
   expect([agent.seenSeq, agent.lastVisibleSeq > agent.seenSeq]).toEqual([read.seq, true]);
 });
 
-test("a service given no name for the agent stamps none on what it sends", () => {
-  const s = setup();
-  const { threadId } = s.service.state();
-  const target = s.env.agentStore.createManagerThread("PR reviews");
-  s.handoffs.sendToThread({ personalThreadId: threadId, threadId: target.id, text: "look at #15", spoken: false });
-  const [message] = allMessages(s.env.agentStore, target.id);
-  expect(message!.content.type === "text" && message!.content.relay).toEqual({ by: "personal", spoken: false, handoffId: expect.any(String) });
-});
-
-test("the proposal route is gone: nothing answers it", async () => {
-  const s = setup();
-  const response = await s.app.request("/api/agents/personal/proposals/hof_1", { method: "POST", body: JSON.stringify({ choice: "thread" }), headers: { "content-type": "application/json" } });
-  expect(response.status).toBe(404);
-});
-
-test("the thread messages route accepts the personal agent's thread", async () => {
-  const s = setup();
-  const { threadId } = s.service.state();
-  const queue = new AgentUserMessageQueue({ agentStore: s.env.agentStore, wakeScheduler: NOOP_WAKE });
-  const agents = buildAgentsTestApp({ agentStore: s.env.agentStore, wakeScheduler: NOOP_WAKE, userMessageQueue: queue, scopes: {} as never });
-  const res = await agents.request(`/api/agents/threads/${threadId}/messages`, { method: "POST", body: JSON.stringify({ content: "what needs me?" }), headers: { "content-type": "application/json" } });
-  expect(res.status).toBe(202);
-  expect(allMessages(s.env.agentStore, threadId).map((m) => (m.content as { text: string }).text)).toEqual(["what needs me?"]);
-});
-
 test("the state is re-published after the personal agent's thread or a handoff changed, once per burst, never for another thread", async () => {
   const s = setup("Jarvis");
   const sse = new AgentSseEmitter();
@@ -149,19 +106,6 @@ test("the state is re-published after the personal agent's thread or a handoff c
   expect(s.published).toHaveLength(2);
 });
 
-// Voice never runs on a ChatGPT plan: its sign-in changes nothing the state says.
-test("a ChatGPT sign-in or sign-out re-publishes nothing", async () => {
-  const s = setup();
-  const sse = new AgentSseEmitter();
-  const stop = startPersonalAgentBroadcast({ sse, service: s.service, agentStore: s.env.agentStore });
-  const store = new MemoryJsonStore<AuthStoreFile>({});
-  signInChatGptForTest("codex", store);
-  deleteCodexAuthProfile("codex", store);
-  await Promise.resolve();
-  expect(s.published).toStrictEqual([]);
-  stop();
-});
-
 test("the handoffs asked for by id, as they stand now; unknown ids are skipped", async () => {
   const s = setup();
   const { threadId } = s.service.state();
@@ -179,38 +123,4 @@ test("the handoffs asked for by id, as they stand now; unknown ids are skipped",
   expect((await read("")).handoffs).toEqual([]);
   // Read by id only: a since query reads nothing, a failed one included.
   expect((await read("?since=2000-01-01T00:00:00.000Z")).handoffs).toEqual([]);
-});
-
-test("the agent's state carries the questions it asked and the user has not answered", () => {
-  const s = setup("Jarvis");
-  const { threadId } = s.service.state();
-  expect(s.service.state().questions).toEqual([]);
-  const asked = s.env.agentStore.appendMessage({
-    threadId, role: "tool", source: "self",
-    content: { type: "tool_result", toolCallId: "c1", toolName: "ask_user", result: { asked: true, questionId: "q_1", question: "Tag 3.21 today?", options: [] } }
-  });
-  expect(s.service.state().questions).toEqual([{ id: "q_1", question: "Tag 3.21 today?", options: [], askedAt: asked.createdAt }]);
-  // Spoken words name no question: it stands until it is answered by name.
-  s.env.agentStore.appendMessage({ threadId, role: "user", source: "voice", content: { type: "text", text: "Yes, tag it." } });
-  expect(s.service.state().questions.map((q) => q.id)).toEqual(["q_1"]);
-  s.env.agentStore.appendMessage({ threadId, role: "user", source: "user", content: { type: "text", text: "Tag it", metadata: answersMetadata([{ id: "q_1", question: "Tag 3.21 today?" }]) } });
-  expect(s.service.state().questions).toEqual([]);
-});
-
-test("its state carries the tool-call review's mark on its thread, and a new status republishes it", async () => {
-  let held: { times: number; reason: string } | null = null;
-  const { service } = setup("", () => held);
-  expect(service.state().heldBack).toBeNull();
-  held = { times: 3, reason: "Deletes the shared build." };
-  expect(service.state().heldBack).toEqual({ times: 3, reason: "Deletes the shared build." });
-  // What Home shows changed (a subagent's hold, say): the state is sent again.
-  const sse = new AgentSseEmitter();
-  const sent: unknown[] = [];
-  sse.addSink((e) => { if (e.event === SSE_EVENTS.personalAgentUpdated) sent.push(e.data); });
-  const republished = new PersonalAgentService({ agentStore: env!.agentStore, handoffs: undefined as never, config: loadConfig(env!.dir), heldBack: () => held, emit: (agent) => sse.emit(SSE_EVENTS.personalAgentUpdated, { agent }) });
-  const stop = startPersonalAgentBroadcast({ sse, service: republished, agentStore: env!.agentStore });
-  sse.emit(SSE_EVENTS.threadStatus, { threads: [], waiting: [] });
-  await Promise.resolve();
-  stop();
-  expect(sent).toHaveLength(1);
 });

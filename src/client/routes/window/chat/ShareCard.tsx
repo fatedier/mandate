@@ -18,7 +18,7 @@ export function ShareCard({ items, ref }: { items: readonly ShareItem[]; ref?: R
       {items.map((item) => (
         <Fragment key={item.key}>
           {item.skipBefore && <div aria-hidden data-slot="share-skip" className="mx-6 h-px shrink-0 bg-border-soft" />}
-          <SharedWords side={item.side} text={item.text} />
+          <SharedWords side={item.side} text={item.text} mentions={item.mentions} />
         </Fragment>
       ))}
     </div>

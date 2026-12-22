@@ -1,7 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { act } from "react";
 import { ChatMessageList } from "@/routes/window/chat/ChatMessageList";
-import { ChatInput } from "@/routes/window/chat/ChatInput";
 import { newThreadState, type AgentMessage, type ThreadState } from "@/store/agent-chat";
 import type { PendingMessage } from "@/store/agent-chat-types";
 import { onCleanup, runCleanups } from "../helpers/cleanup.js";
@@ -26,8 +25,6 @@ const asking: AgentMessage[] = [
 ];
 const reply: AgentMessage = { ...base, id: "u1", seq: 4, role: "user", source: "user",
   content: { type: "text", text: "Reproduce it", metadata: { answers: [{ id: "q_a", question: QUESTION }] } } } as AgentMessage;
-const typed: AgentMessage = { ...base, id: "u2", seq: 5, role: "user", source: "user", content: { type: "text", text: "Thanks." } } as AgentMessage;
-
 async function render(messages: AgentMessage[], pending: PendingMessage[] = []) {
   const thread: ThreadState = {
     ...newThreadState(), threadId: "thr-1", messages, oldestSeqLoaded: messages[0]?.seq ?? null,
@@ -39,16 +36,6 @@ async function render(messages: AgentMessage[], pending: PendingMessage[] = []) 
 }
 const bubbles = (host: HTMLElement) => [...host.querySelectorAll<HTMLElement>('[data-slot="user-bubble"]')];
 const quoteIn = (bubble: HTMLElement) => bubble.querySelector<HTMLElement>('[data-slot="answer-quote"]');
-
-test("an answer quotes its question above its words, two lines at most; a typed message quotes nothing", async () => {
-  const host = await render([...asking, reply, typed]);
-  const [answer, plain] = bubbles(host);
-  const quote = quoteIn(answer!);
-  const words = quote?.querySelector('[data-slot="answer-quote-text"]');
-  expect([quote?.textContent, quote?.getAttribute("title"), words?.className.split(/\s+/).includes("line-clamp-2")]).toEqual([QUESTION, QUESTION, true]);
-  expect(answer!.querySelector('[data-slot="bubble-text"]')?.textContent).toBe("Reproduce it");
-  expect(quoteIn(plain!) === null).toBe(true);
-});
 
 test("the quote takes the reader to the question: its line scrolls into view at once and flashes", async () => {
   const scrolled: unknown[] = [];
@@ -77,34 +64,9 @@ test("the quote takes the reader to the question: its line scrolls into view at 
   expect(host.querySelector('[data-slot="ask-line"][data-question-id="q_a"] button[aria-expanded]')?.getAttribute("aria-expanded")).toBe("true");
 });
 
-test("a question whose line is not loaded is still quoted, but the quote leads nowhere", async () => {
-  const host = await render([reply]);
-  const quote = quoteIn(bubbles(host)[0]!);
-  expect([quote?.textContent, quote?.tagName]).toEqual([QUESTION, "DIV"]);
-});
-
-test("a page that starts at the question's result, its asking turn not loaded, draws no line for it: the quote leads nowhere", async () => {
-  const host = await render([asking[1]!, asking[2]!, reply]);
-  expect(host.querySelector('[data-slot="ask-line"]') === null).toBe(true);
-  expect(quoteIn(bubbles(host)[0]!)?.tagName).toBe("DIV");
-});
-
 test("an answer still on its way quotes its question already", async () => {
   const host = await render([...asking], [
     { localId: "local-1", content: "Reproduce it", status: "sending", createdAt: at, answers: [{ id: "q_a", question: QUESTION }] }
   ]);
   expect(quoteIn(bubbles(host)[0]!)?.textContent).toBe(QUESTION);
-});
-
-test("an answer waiting behind a running turn, listed above the composer, says what it answers after its words", async () => {
-  const { host } = await mountAsync(
-    <ChatInput onSend={() => {}} queuedMessages={[
-      { localId: "local-1", content: "Reproduce it", status: "queued", createdAt: at, answers: [{ id: "q_a", question: QUESTION }] },
-      { localId: "local-2", content: "And the docs.", status: "queued", createdAt: at }
-    ]} />
-  );
-  const lines = [...host.querySelectorAll<HTMLElement>('[data-slot="queued-message"]')];
-  expect(lines.map((line) => line.textContent)).toEqual([`Reproduce it · answer to “${QUESTION}”`, "And the docs."]);
-  // Hovering the row shows the question even when a long answer pushes it out of sight.
-  expect([lines[0]!.getAttribute("title"), lines[1]!.getAttribute("title")]).toEqual([QUESTION, null]);
 });

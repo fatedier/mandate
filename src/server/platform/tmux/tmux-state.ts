@@ -1,7 +1,7 @@
 import { sha256 } from "../crypto/hash.js";
 import { execFileText } from "../process/exec.js";
 import { FIELD_SEP, parseSeparatedLines, redactSecrets, stripAnsi, tailLines, toNumber } from "../text/text.js";
-import { DEFAULT_TMUX, type TmuxClient } from "./tmux-commands.js";
+import { DEFAULT_TMUX, isTmuxNotInstalled, type TmuxClient } from "./tmux-commands.js";
 import { stallWatch } from "../diagnostics/stall-watch.js";
 import { beginPoll, captureReason, noteRefreshChange, paneFacts, type PaneNow } from "./pane-capture-cache.js";
 import type {
@@ -115,10 +115,26 @@ export async function getRawTmuxState(
   options: TmuxCaptureOptions = {},
   client: TmuxClient = DEFAULT_TMUX
 ): Promise<RawTmuxState> {
+  const enumeratedAt = new Date().toISOString();
+  let tmuxMissing = false;
+  let windowsAnswered = true;
+  let panesAnswered = true;
+  const swallow = (err: unknown) => {
+    if (err instanceof Error && isTmuxNotInstalled({ error: err })) tmuxMissing = true;
+    return [];
+  };
+  const swallowWindows = (err: unknown) => {
+    windowsAnswered = false;
+    return swallow(err);
+  };
+  const swallowPanes = (err: unknown) => {
+    panesAnswered = false;
+    return swallow(err);
+  };
   const [sessions, windows, panes] = await Promise.all([
-    listTmux<TmuxSessionRow>(["list-sessions"], SESSION_FIELDS, client).catch(() => []),
-    listTmux<TmuxWindowRow>(["list-windows", "-a"], WINDOW_FIELDS, client).catch(() => []),
-    listTmux<TmuxPaneRow>(["list-panes", "-a"], PANE_FIELDS, client).catch(() => [])
+    listTmux<TmuxSessionRow>(["list-sessions"], SESSION_FIELDS, client).catch(swallow),
+    listTmux<TmuxWindowRow>(["list-windows", "-a"], WINDOW_FIELDS, client).catch(swallowWindows),
+    listTmux<TmuxPaneRow>(["list-panes", "-a"], PANE_FIELDS, client).catch(swallowPanes)
   ]);
 
   const forceWindowIds = new Set<string>(options.forceWindowIds ?? []);
@@ -218,7 +234,11 @@ export async function getRawTmuxState(
       windowPanes: toNumber(window.windowPanes),
       windowZoomed: window.windowZoomed === "1"
     })),
-    panes: normalizedPanes
+    panes: normalizedPanes,
+    enumeratedAt,
+    ...(windowsAnswered ? { windowsAnswered: true } : {}),
+    ...(panesAnswered ? { panesAnswered: true } : {}),
+    ...(tmuxMissing ? { tmuxMissing: true } : {})
   };
 }
 
@@ -429,7 +449,9 @@ export async function listProcessesForTtys(
     try {
       const output = await execFileText(
         "ps",
-        ["-t", chunk.join(","), "-o", "tty=,pid=,ppid=,state=,command="],
+        // Use `stat=` (not `state=`): both macOS and Linux procps include `+`
+        // for the foreground process group in `stat=`, whereas Linux `state=` omits it.
+        ["-t", chunk.join(","), "-o", "tty=,pid=,ppid=,stat=,command="],
         undefined,
         client.runner
       );
@@ -474,7 +496,7 @@ export async function listPaneProcesses(paneTty: string, client: TmuxClient) {
     const ttyName = normalizeTtyName(paneTty);
     const output = await execFileText(
       "ps",
-      ["-t", ttyName, "-o", "pid=,ppid=,state=,command="],
+      ["-t", ttyName, "-o", "pid=,ppid=,stat=,command="],
       undefined,
       client.runner
     );

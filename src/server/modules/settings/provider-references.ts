@@ -3,6 +3,8 @@ import type { Config, JsonObject } from "../../config.js";
 import { hasExplicitAgentSelection } from "../../config/model-resolution.js";
 import { resolveEmbeddingModel } from "../memory/embedding-provider.js";
 import { SEARCH_KINDS } from "../web/kinds/index.js";
+import { PINNED_MODELS_SECTION } from "./app-settings-store.js";
+import { nowIso } from "../../platform/time/time.js";
 
 type ModelSelectionConfig = Config["agent"]["managerModel"];
 
@@ -39,8 +41,7 @@ const DEFAULT_INHERITING_ROUTES: ReadonlyArray<{
   { key: "manager", label: "Manager", model: (a) => a.managerModel, fallbacks: (a) => a.managerModelFallbacks },
   { key: "worker", label: "Worker", model: (a) => a.workerModel, fallbacks: (a) => a.workerModelFallbacks },
   { key: "personal", label: "Personal", model: (a) => a.personalModel, fallbacks: (a) => a.personalModelFallbacks },
-  { key: "dream", label: "Dream", model: (a) => a.dreamModel, fallbacks: (a) => a.dreamModelFallbacks },
-  { key: "extraction", label: "Extraction", model: (a) => a.extractionModel, fallbacks: (a) => a.extractionModelFallbacks }
+  { key: "dream", label: "Dream", model: (a) => a.dreamModel, fallbacks: (a) => a.dreamModelFallbacks }
 ];
 
 const FLAGGED_ROUTES: ReadonlyArray<{
@@ -50,15 +51,9 @@ const FLAGGED_ROUTES: ReadonlyArray<{
   fallbacks: (a: Config["agent"]) => ModelSelectionConfig[];
 }> = [
   { label: "Voice assistant", isSet: (a) => a.voiceAssistantRouteSet, model: (a) => a.voiceAssistantModel, fallbacks: (a) => a.voiceAssistantModelFallbacks },
-  { label: "Subagent", isSet: (a) => a.subagentRouteSet, model: (a) => a.subagentModel, fallbacks: (a) => a.subagentModelFallbacks },
-  { label: "Page updates", isSet: (a) => a.pageRouteSet, model: (a) => a.pageModel, fallbacks: (a) => a.pageModelFallbacks },
-  { label: "Skill review", isSet: (a) => a.skillReviewRouteSet, model: (a) => a.skillReviewModel, fallbacks: (a) => a.skillReviewModelFallbacks },
-  { label: "Decisions", isSet: () => true, model: (a) => a.decisionsModel, fallbacks: (a) => a.decisionsModelFallbacks },
-  { label: "Manager request check", isSet: (a) => a.managerRequestCheckRouteSet, model: (a) => a.managerRequestCheckModel, fallbacks: (a) => a.managerRequestCheckModelFallbacks },
-  { label: "Manager stop check", isSet: (a) => a.managerStopCheckRouteSet, model: (a) => a.managerStopCheckModel, fallbacks: (a) => a.managerStopCheckModelFallbacks },
-  { label: "Memory repeat check", isSet: (a) => a.memoryRepeatCheckRouteSet, model: (a) => a.memoryRepeatCheckModel, fallbacks: (a) => a.memoryRepeatCheckModelFallbacks },
-  { label: "Tool review screen", isSet: (a) => a.toolReviewScreenRouteSet, model: (a) => a.toolReviewScreenModel, fallbacks: (a) => a.toolReviewScreenModelFallbacks },
-  { label: "Tool review second look", isSet: (a) => a.toolReviewSecondLookRouteSet, model: (a) => a.toolReviewSecondLookModel, fallbacks: (a) => a.toolReviewSecondLookModelFallbacks }
+  { label: "Fast tasks", isSet: (a) => a.fastRouteSet, model: (a) => a.fastModel, fallbacks: (a) => a.fastModelFallbacks },
+  { label: "Decision model", isSet: () => true, model: (a) => a.decisionModel, fallbacks: () => [] },
+  { label: "Judgement LLM", isSet: () => true, model: (a) => a.judgementLlmModel, fallbacks: (a) => a.judgementLlmModelFallbacks }
 ];
 
 /** Returns human-readable labels for every configured route/feature still
@@ -127,8 +122,9 @@ function tableExists(db: Database, name: string): boolean {
  *  Uses byte-exact `substr(cast(col as blob), ...)` matching because provider IDs
  *  are case-sensitive (SQLite `LIKE` is ASCII case-insensitive) and
  *  `candidate_key` embeds a NUL separator (`\0`) that truncates SQLite `TEXT`
- *  `substr()`. Historical `llm_calls` rows and `agent_messages` are preserved. */
-export function cleanupDeletedProviderData(db: Database, providerId: string): void {
+ *  `substr()`. Historical `llm_calls` rows and `agent_messages` are preserved.
+ *  Returns the updated pinned-models list when any pinned ref was removed. */
+export function cleanupDeletedProviderData(db: Database, providerId: string): { pinnedModelsAfter: string[] | null } {
   if (tableExists(db, "agent_threads")) {
     const prefix = Buffer.from(`${providerId}/`, "utf8");
     db.prepare(
@@ -149,12 +145,54 @@ export function cleanupDeletedProviderData(db: Database, providerId: string): vo
     ).run(providerId);
   }
 
+  if (tableExists(db, "provider_quota_snapshots")) {
+    db.prepare(
+      "delete from provider_quota_snapshots where provider_id = ?"
+    ).run(providerId);
+  }
+
   if (tableExists(db, "agent_idle_compaction_clocks")) {
     const prefix = Buffer.from(`${providerId}\0`, "utf8");
     db.prepare(
       "delete from agent_idle_compaction_clocks where substr(cast(candidate_key as blob), 1, ?) = ?"
     ).run(prefix.length, prefix);
   }
+
+  if (tableExists(db, "agent_thread_fallback_state")) {
+    const prefix = Buffer.from(`${providerId}/`, "utf8");
+    db.prepare(
+      `delete from agent_thread_fallback_state
+        where substr(cast(coalesce(sticky_model_ref, '') as blob), 1, ?) = ?
+           or substr(cast(coalesce(sticky_from_ref, '') as blob), 1, ?) = ?
+           or substr(cast(coalesce(active_fallback_ref, '') as blob), 1, ?) = ?`
+    ).run(prefix.length, prefix, prefix.length, prefix, prefix.length, prefix);
+  }
+
+  let pinnedModelsAfter: string[] | null = null;
+  if (tableExists(db, "app_settings")) {
+    const row = db.prepare(
+      "select value_json from app_settings where section = ?"
+    ).get(PINNED_MODELS_SECTION) as { value_json: string } | undefined;
+    if (row) {
+      try {
+        const parsed = JSON.parse(row.value_json) as { refs?: unknown };
+        if (Array.isArray(parsed?.refs)) {
+          const prefix = `${providerId}/`;
+          const refs = parsed.refs.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+          const next = refs.filter((ref) => !ref.startsWith(prefix));
+          if (next.length !== refs.length) {
+            db.prepare(
+              "update app_settings set value_json = ?, updated_at = ? where section = ?"
+            ).run(JSON.stringify({ refs: next }), nowIso(), PINNED_MODELS_SECTION);
+            pinnedModelsAfter = next;
+          }
+        }
+      } catch {
+        // Ignore malformed JSON.
+      }
+    }
+  }
+  return { pinnedModelsAfter };
   // Note: `pricing_seen` rows (`conn:<providerId>`, `clear:...`) are deliberately
   // left intact so `PricingPass.noticeChanges()` observes the removal, enqueues
   // repricing for historical calls, and removes `conn:<providerId>` itself.

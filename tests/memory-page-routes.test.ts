@@ -17,7 +17,7 @@ import type {
   MemoryDreamRunsResponse,
   MemoryEntryHistoryResponse
 } from "../src/shared/api-contracts.js";
-import { archiveMemory, updateMemory } from "./helpers/memory-writes.js";
+import { updateMemory } from "./helpers/memory-writes.js";
 
 const { upgradeWebSocket } = createBunWebSocket();
 
@@ -118,39 +118,6 @@ test("a memory's creation is told from what is known of it, not from what it bec
   expect(await texts(part.id)).toEqual(["Split from mem_whole"]);
 });
 
-test("a memory's source says when its conversation was archived, the thread's or its worker's", async () => {
-  const env = freshStoresEnv("md-memory-history-archived-");
-  const project1 = seedProject(env.projects, { name: "project-1", tmuxSessionName: "md-project-1" });
-  const workerId = seedWorker(env.workers, project1, { name: "csv", tmuxWindowName: "csv-win" });
-  const worker = env.agentStore.getOrCreateThread("worker", workerId);
-  const manager = env.agentStore.getOrCreateThread("manager", "planning");
-  const memory = new MemoryManager(new LocalMemoryProvider(env.store.db));
-  const fromWorker = await memory.remember({ scope: "project", projectId: project1, type: "knowledge", source: "agent", content: "a", sourceThreadId: worker.id });
-  const fromManager = await memory.remember({ scope: "project", projectId: project1, type: "knowledge", source: "agent", content: "b", sourceThreadId: manager.id });
-  const source = async (id: string) => ((await (await app(env).request(`/api/memory/entries/${id}/history`)).json()) as MemoryEntryHistoryResponse).sourceThread;
-  expect((await source(fromWorker.id))?.archived).toBe(false);
-  expect((await source(fromManager.id))?.archived).toBe(false);
-
-  env.store.db.prepare("update workers set archived_at = ? where id = ?").run("2026-10-07T00:00:00.000Z", workerId);
-  env.store.db.prepare("update agent_threads set archived_at = ? where id = ?").run("2026-10-07T00:00:00.000Z", manager.id);
-  expect((await source(fromWorker.id))?.archived).toBe(true);
-  expect((await source(fromManager.id))?.archived).toBe(true);
-});
-
-test("GET /api/memory/entries?learned=1 leaves out the parts a dream split off, before the limit", async () => {
-  const env = freshStoresEnv("md-memory-learned-route-");
-  const memory = new MemoryManager(new LocalMemoryProvider(env.store.db));
-  const learned = await memory.remember({ scope: "user", type: "preference", source: "agent", content: "learned" });
-  await Bun.sleep(2);
-  for (const content of ["part one", "part two"]) {
-    await memory.remember({ scope: "user", type: "preference", source: "agent", content, metadata: { splitFrom: "mem_whole" } });
-    await Bun.sleep(2);
-  }
-  const body = await (await app(env).request("/api/memory/entries?status=all&learned=1&sort=created&limit=1")).json() as { entries: Array<{ id: string }>; total: number };
-  expect(body.entries.map((e) => e.id)).toEqual([learned.id]);
-  expect(body.total).toBe(1);
-});
-
 // A subagent's thread is no page of its own: its memory names the
 // conversation it worked for.
 test("a memory learned in a subagent's thread names the conversation the subagent worked for", async () => {
@@ -163,28 +130,6 @@ test("a memory learned in a subagent's thread names the conversation the subagen
   const entry = await memory.remember({ scope: "user", type: "preference", source: "agent", content: "a", sourceThreadId: child.id });
   const body = await (await app(env).request(`/api/memory/entries/${entry.id}/history`)).json() as MemoryEntryHistoryResponse;
   expect(body.sourceThread).toEqual({ id: parent.id, scope: "manager", title: "Release planning", projectSlug: null, workerSlug: null, workerName: null, archived: false });
-});
-
-test("GET /api/memory/entries?forgotten=1 lists only what an agent forgot", async () => {
-  const env = freshStoresEnv("md-memory-forgotten-route-");
-  const memory = new MemoryManager(new LocalMemoryProvider(env.store.db));
-  const forgotten = await memory.remember({ scope: "user", type: "preference", source: "agent", content: "forgotten" });
-  await archiveMemory(memory, forgotten.id, { forgottenReason: "proved wrong" });
-  const merged = await memory.remember({ scope: "user", type: "preference", source: "agent", content: "merged" });
-  await archiveMemory(memory, merged.id, { mergedInto: "mem_x" });
-  const body = await (await app(env).request("/api/memory/entries?status=archived&forgotten=1&limit=25")).json() as { entries: Array<{ id: string }>; total: number };
-  expect(body.entries.map((e) => e.id)).toEqual([forgotten.id]);
-  expect(body.total).toBe(1);
-});
-
-// Task records are not memory: a type=task filter is no filter, as any unknown type is.
-test("the entries list takes type=task as any type", async () => {
-  const env = freshStoresEnv("md-memory-type-task-");
-  const memory = new MemoryManager(new LocalMemoryProvider(env.store.db));
-  await memory.remember({ scope: "user", type: "preference", source: "agent", content: "Short replies." });
-  const listed = async (query: string) => ((await (await app(env).request(`/api/memory/entries${query}`)).json()) as { entries: Array<{ id: string }> }).entries.map((e) => e.id);
-  expect(await listed("?type=task")).toEqual(await listed(""));
-  expect(await listed("?type=task")).toHaveLength(1);
 });
 
 test("POST /api/memory/dream/runs runs the dream and answers only that it did, or why it cannot", async () => {

@@ -1,6 +1,7 @@
-import { Fragment, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from "react";
+import { Fragment, memo, useCallback, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from "react";
 import { CalendarDays } from "lucide-react";
 import { ThreadStateMark } from "@/shell/ThreadStateMark";
+import { clearDocumentSelection, NO_NATIVE_CALLOUT_CLASS, useTouchContextMenuGuard } from "@/lib/touch-callout-guard";
 import { cn } from "@/lib/utils";
 import { LabelChip } from "@/components/LabelField";
 import type { TaskDto } from "@shared/api/task-board";
@@ -16,10 +17,10 @@ export function TaskMarks({ task }: { task: TaskDto }) {
   return (
     <>
       {task.marks.needsYou && (
-        <span data-slot="task-needs-you" className={cn(PILL, "bg-[color-mix(in_oklab,var(--status-input)_var(--pill-mix),transparent)] text-status-input-fg")}>Needs you</span>
+        <span data-slot="task-needs-you" className={cn(PILL, "bg-[color-mix(in_oklab,var(--status-input)_var(--pill-mix),transparent)] text-status-input-fg shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--status-input)_var(--pill-border-mix),transparent)]")}>Needs you</span>
       )}
       {task.marks.failed && (
-        <span data-slot="task-failed" className={cn(PILL, "bg-[color-mix(in_oklab,var(--destructive)_var(--pill-mix),transparent)] text-destructive")}>Failed</span>
+        <span data-slot="task-failed" className={cn(PILL, "bg-[color-mix(in_oklab,var(--destructive)_var(--pill-mix),transparent)] text-destructive shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--destructive)_var(--pill-border-mix),transparent)]")}>Failed</span>
       )}
       {task.marks.quiet && <span data-slot="task-quiet" className="shrink-0 whitespace-nowrap text-2xs text-faint">Quiet 3 days</span>}
     </>
@@ -68,7 +69,7 @@ export function TaskThreads({ task, max = 2 }: { task: TaskDto; max?: number }) 
     <>
       {task.threads.slice(0, max).map((thread) => (
         <span key={thread.threadId} className="flex min-w-0 items-center gap-1.5">
-          <ThreadStateMark dot={thread.dot} />
+          <ThreadStateMark dot={thread.dot} compact />
           <span data-slot="task-thread" className="truncate">{thread.title}</span>
         </span>
       ))}
@@ -93,22 +94,30 @@ export function TaskNote({ task, agentName, age, className }: { task: TaskDto; a
  * Pressed (or Enter), it opens; dragged to a column, its status moves there;
  * its "⋯" (or a right-click on it) holds the task's actions.
  */
-export function TaskCard({ task, agentName, now, selected, onOpen, onDragStart }: {
+export const TaskCard = memo(function TaskCard({ task, agentName, now, selected, onOpen, onDragStart }: {
   task: TaskDto;
   agentName: string;
   now: number;
   selected: boolean;
-  onOpen: () => void;
-  onDragStart: (event: DragEvent<HTMLDivElement>) => void;
+  onOpen: (id: string) => void;
+  onDragStart: (event: DragEvent<HTMLDivElement>, id: string) => void;
 }) {
   const [actions, setActions] = useState(false);
+  const touchGuard = useTouchContextMenuGuard();
+  const handleOpen = useCallback(() => onOpen(task.id), [onOpen, task.id]);
+  const handleDragStart = useCallback((event: DragEvent<HTMLDivElement>) => onDragStart(event, task.id), [onDragStart, task.id]);
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    touchGuard.onKeyDown();
     if (event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
-    onOpen();
+    handleOpen();
   };
   const onContextMenu = (event: MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
+    clearDocumentSelection();
+    // On touch screens, TaskActionsButton (⋯) is already visible in the corner;
+    // suppress touch long-press contextmenu so it never fights native callouts.
+    if (touchGuard.isTouchContextMenu(event)) return;
     setActions(true);
   };
   return (
@@ -119,17 +128,21 @@ export function TaskCard({ task, agentName, now, selected, onOpen, onDragStart }
       data-slot="task-card"
       data-task-id={task.id}
       aria-current={selected ? "true" : undefined}
-      onClick={onOpen}
+      onClick={handleOpen}
       onKeyDown={onKeyDown}
-      onDragStart={onDragStart}
+      onDragStart={handleDragStart}
+      onPointerDown={touchGuard.onPointerDown}
+      onPointerUp={touchGuard.onPointerUp}
+      onPointerCancel={touchGuard.onPointerCancel}
       onContextMenu={onContextMenu}
       className={cn(
         "group relative flex w-full cursor-grab flex-col gap-1.5 rounded-lg border bg-background p-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 active:cursor-grabbing",
+        NO_NATIVE_CALLOUT_CLASS,
         selected ? "border-ring/60 bg-sel/40" : "border-border-soft hover:border-border"
       )}
     >
       <span data-slot="task-card-title" className="line-clamp-3 text-[13px] font-semibold leading-snug text-foreground pointer-coarse:pr-9">{task.title}</span>
-      <TaskActionsButton task={task} agentName={agentName} now={now} onOpen={onOpen} open={actions} onOpenChange={setActions} place="corner" />
+      <TaskActionsButton task={task} agentName={agentName} now={now} onOpen={handleOpen} open={actions} onOpenChange={setActions} place="corner" />
       <TaskNote task={task} agentName={agentName} className="line-clamp-2 text-xs leading-normal" />
       <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground empty:hidden">
         <TaskMarks task={task} />
@@ -141,4 +154,4 @@ export function TaskCard({ task, agentName, now, selected, onOpen, onDragStart }
       </span>
     </div>
   );
-}
+});

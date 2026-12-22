@@ -86,9 +86,15 @@ export function createWindowExtractor(deps: Deps & {
   sse: Pick<AgentSseEmitter, "emit">;
 }): {
   extractWindow(threadId: string, trigger: ExtractionTrigger, messages: AgentMessage[]): void;
+  /** Extracts any not-yet-extracted active messages up through `cutoffSeq`
+   *  after an external ACP CLI compacted its own context internally, and
+   *  advances the per-thread contiguous watermark so later Mandate compaction
+   *  or thread archive will not re-extract the same prefix. */
+  extractCliCompactedPrefix(threadId: string, cutoffSeq: number): void;
   inFlight(threadId: string): boolean;
 } {
   const inFlight = new Map<string, number>();
+  const cliExtractedWatermark = new Map<string, number>();
   // One at a time, in the order asked for: an extraction reads what memory
   // holds when it starts (the recent memories it may rewrite, the repeat
   // check's neighbours), so two at once each missed what the other wrote.
@@ -106,26 +112,48 @@ export function createWindowExtractor(deps: Deps & {
       else inFlight.delete(threadId);
     });
   };
+  const currentWatermark = (threadId: string): number => {
+    const inMem = cliExtractedWatermark.get(threadId) ?? 0;
+    const persisted = deps.agentStore.getLatestAcpCompactionExtractedSeq?.(threadId) ?? 0;
+    const max = Math.max(inMem, persisted);
+    if (max > inMem) cliExtractedWatermark.set(threadId, max);
+    return max;
+  };
+  const scheduleExtraction = (threadId: string, trigger: ExtractionTrigger, messages: AgentMessage[]) => {
+    if (messages.length === 0) return;
+    const window = windowExtraction(threadId, messages, deps);
+    if (!window || window.messages.length === 0) return;
+    // The route and budget as they are at hand-over, however long it waits.
+    const route = deps.route();
+    const budgetTokens = deps.budgetTokens();
+    extractInBackground(threadId, trigger, async () => {
+      const result = await extractFromWindow({
+        memory: deps.memory,
+        records: deps.records,
+        ...route,
+        trigger,
+        threadId,
+        ...window,
+        budgetTokens
+      });
+      if (result.taskRecord && window.worker) deps.sse.emit(SSE_EVENTS.workerRecordUpdated, { workerId: window.worker.workerId });
+      return result;
+    });
+  };
   return {
     extractWindow(threadId, trigger, messages) {
-      const window = windowExtraction(threadId, messages, deps);
-      if (!window || window.messages.length === 0) return;
-      // The route and budget as they are at hand-over, however long it waits.
-      const route = deps.route();
-      const budgetTokens = deps.budgetTokens();
-      extractInBackground(threadId, trigger, async () => {
-        const result = await extractFromWindow({
-          memory: deps.memory,
-          records: deps.records,
-          ...route,
-          trigger,
-          threadId,
-          ...window,
-          budgetTokens
-        });
-        if (result.taskRecord && window.worker) deps.sse.emit(SSE_EVENTS.workerRecordUpdated, { workerId: window.worker.workerId });
-        return result;
-      });
+      const watermark = currentWatermark(threadId);
+      const unextracted = watermark > 0 ? messages.filter((m) => m.seq > watermark) : messages;
+      scheduleExtraction(threadId, trigger, unextracted);
+    },
+    extractCliCompactedPrefix(threadId, cutoffSeq) {
+      if (!Number.isFinite(cutoffSeq) || cutoffSeq <= 0) return;
+      const prev = currentWatermark(threadId);
+      if (cutoffSeq <= prev) return;
+      const active = deps.agentStore.getActiveMessages(threadId);
+      const slice = active.filter((m) => m.seq > prev && m.seq <= cutoffSeq);
+      cliExtractedWatermark.set(threadId, cutoffSeq);
+      scheduleExtraction(threadId, "compression", slice);
     },
     inFlight: (threadId) => inFlight.has(threadId)
   };

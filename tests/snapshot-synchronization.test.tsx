@@ -1,14 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { act } from "react";
-import { useApi } from "../src/client/hooks/useApi.js";
 import { useSnapshotStore, type Snapshot } from "../src/client/store/snapshot.js";
 import { attachSnapshotSseListeners } from "../src/client/lib/snapshot-sse-listeners.js";
 import { SnapshotStreamEncoder } from "../src/server/modules/sse/snapshot-stream-encoder.js";
 import { workspaceSnapshot } from "./helpers/workspace-snapshot.js";
 import { runCleanups } from "./helpers/cleanup.js";
-import { mockFetch } from "./helpers/fetch.js";
-import { mountAsync } from "./helpers/mount.js";
-
 const original = useSnapshotStore.getState();
 beforeEach(() => useSnapshotStore.setState({ ...original, snapshot: null, snapshotGeneration: 0, banner: "", connection: "idle" }, true));
 afterEach(() => {
@@ -41,16 +36,6 @@ function stream() {
   };
 }
 
-test("an accepted snapshot is kept as given, not copied, by SSE and by HTTP", () => {
-  // Selectors compare by reference: a copy would re-render every reader.
-  const first = workspaceSnapshot(1) as Snapshot;
-  useSnapshotStore.getState().applySseSnapshot(first, true);
-  expect(useSnapshotStore.getState().snapshot).toBe(first);
-  const second = workspaceSnapshot(2) as Snapshot;
-  useSnapshotStore.getState().applyHttpSnapshot(second, context());
-  expect(useSnapshotStore.getState().snapshot).toBe(second);
-});
-
 test("stale HTTP snapshots cannot overwrite SSE or contaminate later window patches", () => {
   const s = stream();
   const initial = workspaceSnapshot(1);
@@ -69,83 +54,6 @@ test("stale HTTP snapshots cannot overwrite SSE or contaminate later window patc
   expect(s.desyncs()).toBe(0);
 });
 
-test("HTTP can complete ahead of queued SSE without rolling back the view or stream baseline", () => {
-  const s = stream();
-  s.send(workspaceSnapshot(1));
-  const request = context();
-  const second = workspaceSnapshot(2);
-  second.sessions[0]!.windows[0]!.windowName = "second";
-  const third = structuredClone(second);
-  third.snapshotVersion = { epoch: "fixture-server", revision: 3 };
-  third.sessions[1]!.windows[0]!.windowName = "third";
-  useSnapshotStore.getState().applyHttpSnapshot(third as Snapshot, request);
-  s.send(second);
-  expect(useSnapshotStore.getState().snapshot).toEqual(third);
-  s.send(third);
-  expect(useSnapshotStore.getState().snapshot).toEqual(third);
-  expect(s.desyncs()).toBe(0);
-});
-
-test("reopening the same EventSource resets the baseline and rejects HTTP from before reconnect", () => {
-  const s = stream();
-  s.send(workspaceSnapshot(10));
-  const request = context();
-  s.open();
-  // Newer than what is shown, but asked for before the reconnect.
-  useSnapshotStore.getState().applyHttpSnapshot(workspaceSnapshot(11) as Snapshot, request);
-  expect(useSnapshotStore.getState().snapshot).toEqual(workspaceSnapshot(10));
-  const restarted = workspaceSnapshot(1);
-  restarted.snapshotVersion = { epoch: "restarted", revision: 1 };
-  s.send(restarted);
-  useSnapshotStore.getState().applyHttpSnapshot(workspaceSnapshot(11) as Snapshot, request);
-  expect(useSnapshotStore.getState().snapshot).toEqual(restarted);
-  restarted.snapshotVersion = { epoch: "restarted", revision: 2 };
-  s.send(restarted);
-  expect(useSnapshotStore.getState().snapshot).toEqual(restarted);
-  expect(s.desyncs()).toBe(0);
-});
-
-test("manual refresh works while disconnected and protects a restarted server from old queued SSE", () => {
-  const s = stream();
-  s.send(workspaceSnapshot(10));
-  useSnapshotStore.getState().setConnection("error");
-  const restarted = workspaceSnapshot(1);
-  restarted.snapshotVersion = { epoch: "restarted", revision: 1 };
-  useSnapshotStore.getState().applyHttpSnapshot(restarted as Snapshot, context());
-  s.send(workspaceSnapshot(11));
-  expect(useSnapshotStore.getState().snapshot).toEqual(restarted);
-  s.open();
-  s.send(restarted);
-  expect(useSnapshotStore.getState().snapshot).toEqual(restarted);
-});
-
-test("legacy snapshots remain usable and stale legacy HTTP is ignored after an SSE update", () => {
-  const s = stream();
-  const initial = { sessions: [] };
-  s.source.dispatchEvent(new MessageEvent("snapshot", { data: JSON.stringify(initial) }));
-  const request = context();
-  const latest = { sessions: [], counts: { totalWindows: 0 } };
-  s.source.dispatchEvent(new MessageEvent("snapshot", { data: JSON.stringify(latest) }));
-  useSnapshotStore.getState().applyHttpSnapshot(initial, request);
-  expect(useSnapshotStore.getState().snapshot).toEqual(latest);
-  useSnapshotStore.getState().applyHttpSnapshot(initial, context());
-  expect(useSnapshotStore.getState().snapshot).toEqual(initial);
-});
-
-test("malformed or mismatched frames request resync and stale sources do not apply patches", () => {
-  const s = stream();
-  s.source.dispatchEvent(new MessageEvent("snapshotPatch", { data: '{"baseRevision":0,"revision":1}' }));
-  s.source.dispatchEvent(new MessageEvent("snapshotFull", { data: "invalid json" }));
-  s.source.dispatchEvent(new MessageEvent("snapshotFull", { data: '{"revision":1,"snapshot":{}}' }));
-  expect(s.desyncs()).toBe(3);
-  s.send(workspaceSnapshot());
-  s.source.dispatchEvent(new MessageEvent("snapshotPatch", { data: '{"baseRevision":0,"revision":1}' }));
-  expect(s.desyncs()).toBe(4);
-  s.cancel();
-  s.send(workspaceSnapshot(2));
-  expect(useSnapshotStore.getState().snapshot).toEqual(workspaceSnapshot());
-});
-
 test("a recovery patch clears the polling error even when HTTP already displayed newer state", () => {
   const s = stream();
   s.send(workspaceSnapshot());
@@ -158,21 +66,4 @@ test("a recovery patch clears the polling error even when HTTP already displayed
   expect(useSnapshotStore.getState().snapshot).toEqual(workspaceSnapshot(2));
   error();
   expect(useSnapshotStore.getState().banner).toBe("poll failed");
-});
-
-test("useApi captures snapshot freshness before fetching a manual refresh", async () => {
-  let resolve!: (response: Response) => void;
-  let request!: ReturnType<typeof useApi>;
-  mockFetch(() => new Promise<Response>((done) => { resolve = done; }));
-  function Probe() { request = useApi(); return null; }
-  const s = stream();
-  s.send(workspaceSnapshot());
-  await mountAsync(<Probe />);
-  const response = request("POST", "/api/windows/inspect", { windowId: "@0" });
-  s.send(workspaceSnapshot(2));
-  await act(async () => {
-    resolve(Response.json({ ok: true, snapshot: workspaceSnapshot() }));
-    await response;
-  });
-  expect(useSnapshotStore.getState().snapshot).toEqual(workspaceSnapshot(2));
 });

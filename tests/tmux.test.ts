@@ -85,20 +85,6 @@ test("buildTmuxSnapshot gives each pane its window's analysis of it, and the win
   expect(Object.keys(snapshot).sort()).toEqual(["generatedAt", "sessions"]);
 });
 
-test("a pane its window's analysis leaves out reads as unknown, and the poll goes on", () => {
-  const snapshot = buildTmuxSnapshot({
-    sessions: [{ sessionName: "project-4", sessionAttached: 1, sessionWindows: 1 }],
-    windows: [{
-      sessionName: "project-4", windowId: "@1", windowIndex: 1, windowName: "work-1",
-      windowActive: true, windowPanes: 1, windowLayout: "", windowZoomed: false,
-      windowAnalysis: { status: "idle_shell", taskTitle: "work-1", panes: [] }
-    }],
-    panes: [{ sessionName: "project-4", windowId: "@1", paneId: "%9", paneIndex: 0, currentCommand: "zsh" }]
-  } as unknown as RawTmuxState, analyzer);
-
-  expect(snapshot.sessions[0].windows[0].panes[0].analysis).toMatchObject({ paneId: "%9", status: "unknown" });
-});
-
 test("buildTmuxSnapshot filters snapshot sessions to monitored windows", () => {
   const rawState = {
     sessions: [

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, test } from "bun:test";
 import type { Page } from "playwright";
 import type { RunningServer } from "./helpers/server.js";
 import { startTouchHarness, stopTouchHarness, onPhone, expectFit, phoneFit, deviceFit, runTouchVariants, PHONE, NARROW } from "./helpers/touch-targets";
-import { openLane } from "./helpers/routing.js";
+import { openLane, openTrigger, pickModelOption } from "./helpers/routing.js";
 import { waitFor } from "./helpers/wait.js";
 
 // Touch targets: Settings. The rule and the measurement are in
@@ -14,7 +14,7 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(stopTouchHarness);
 
-test("Settings: general, providers, memory, routing, and a section with unsaved edits", async () => {
+test("Settings: general, providers, routing, embeddings, voice, and a section with unsaved edits", async () => {
   // A provider's page, opened from its row (drawn after the tabs this state
   // waited for, so the tap waits for it).
   const openProvider = async (page: Page, name = "openai") => {
@@ -24,7 +24,7 @@ test("Settings: general, providers, memory, routing, and a section with unsaved 
   // Provider checks hit a closed port. Failed checks and configured-only
   // catalogs cannot supply a cached answer to another context.
   await runTouchVariants([
-    ...["", "?tab=providers", "?tab=memory", "?tab=routing", "?tab=voice"].map((tab) =>
+    ...["", "?tab=providers", "?tab=routing", "?tab=routing&route=embeddings", "?tab=voice"].map((tab) =>
       phoneFit(`settings${tab}`, `${server.baseUrl}/settings${tab}`, '[data-slot="page-tabs"]')),
     // An edit shows the section's Save at the bottom of its panel.
     phoneFit("settings, an unsaved edit", `${server.baseUrl}/settings`, '[data-slot="page-tabs"]', async (page) => {
@@ -32,16 +32,14 @@ test("Settings: general, providers, memory, routing, and a section with unsaved 
       // In view: a control scrolled out of the page is not measured.
       await page.getByRole("button", { name: "Save" }).first().scrollIntoViewIfNeeded();
     }),
-    // A route's step opened: its editor, model, efforts and moves.
-    // A route's row opened: its switch, its cards and +.
+    // A tier card opened: its chain body and controls.
     phoneFit("settings, a route's row opened", `${server.baseUrl}/settings?tab=routing`, '[data-slot="page-tabs"]', async (page) => {
-      await openLane(page, "worker");
-      await waitFor(page.locator('[data-route="worker"] [role="switch"]'));
+      await openLane(page, "worker", "tap");
+      await waitFor(page.locator('[data-route="worker"] [data-slot="route-follows"]'));
     }),
-    phoneFit("settings, a route's step opened", `${server.baseUrl}/settings?tab=routing`, '[data-slot="page-tabs"]', async (page) => {
-      await openLane(page, "default");
-      await page.locator('[data-route="default"] [data-step="0"]').tap();
-      await waitFor(page.locator('[data-slot="step-editor"]'));
+    phoneFit("settings, a route's model picker opened", `${server.baseUrl}/settings?tab=routing`, '[data-slot="page-tabs"]', async (page) => {
+      await openTrigger(page, "default", "tap");
+      await waitFor(page.locator('[data-slot="route-model-picker"]'));
     }),
     phoneFit("settings, a provider's page", `${server.baseUrl}/settings?tab=providers`, '[data-slot="page-tabs"]', async (page) => {
       await openProvider(page);
@@ -51,16 +49,16 @@ test("Settings: general, providers, memory, routing, and a section with unsaved 
       await openProvider(page);
       await page.locator("[data-model-row]").last().scrollIntoViewIfNeeded();
     }),
-    // A model's dialog, then the catalog to add some.
-    phoneFit("settings, a model's dialog", `${server.baseUrl}/settings?tab=providers`, '[data-slot="page-tabs"]', async (page) => {
+    // A model's inline editor, then the inline catalog to add some.
+    phoneFit("settings, a model's inline editor", `${server.baseUrl}/settings?tab=providers`, '[data-slot="page-tabs"]', async (page) => {
       await openProvider(page);
-      await page.locator('[data-model-row="gpt-5.5"] button').first().tap();
-      await waitFor(page.getByRole("dialog").getByRole("button", { name: "Save" }));
+      await page.locator('[data-model-row="gpt-5.5"] button[aria-expanded]').tap();
+      await waitFor(page.locator('[data-slot="model-editor"]').getByRole("button", { name: "Save" }));
     }),
     phoneFit("settings, adding models", `${server.baseUrl}/settings?tab=providers`, '[data-slot="page-tabs"]', async (page) => {
       await openProvider(page);
       await page.getByRole("button", { name: "Add models" }).tap();
-      await waitFor(page.getByRole("dialog").getByRole("button", { name: "Cancel" }));
+      await waitFor(page.locator('[data-slot="add-models-panel"]').getByRole("button", { name: "Cancel" }));
     }),
     // A search typed: Clear in the field, results as rows.
     // A refresh that fails keeps what loaded, with a Retry.
@@ -89,7 +87,7 @@ test("Settings: general, providers, memory, routing, and a section with unsaved 
     deviceFit("settings, adding models at 320", NARROW, `${server.baseUrl}/settings?tab=providers`, '[data-slot="page-tabs"]', async (page) => {
       await openProvider(page);
       await page.getByRole("button", { name: "Add models" }).tap();
-      await waitFor(page.getByRole("dialog").getByRole("button", { name: "Refresh" }));
+      await waitFor(page.locator('[data-slot="add-models-panel"]').getByRole("button", { name: "Refresh" }));
     }),
     phoneFit("settings, searching", `${server.baseUrl}/settings`, '[data-slot="page-tabs"]', async (page) => {
       await page.getByRole("combobox", { name: "Search settings" }).fill("model");
@@ -115,12 +113,12 @@ test("Settings: general, providers, memory, routing, and a section with unsaved 
       await waitFor(page.getByRole("dialog").getByRole("button", { name: "Cancel" }));
     }),
   ]);
-  // A route of two steps: each card has its ×, beside the step's button (last:
-  // the step added is saved, and stays on the default route).
-  expectFit("settings, a route of two steps, each card's ×", await onPhone(`${server.baseUrl}/settings?tab=routing`, '[data-slot="page-tabs"]', async (page) => {
-    await openLane(page, "default");
-    await page.locator('[data-route="default"] [aria-label="Add a step"]').tap();
-    await page.locator('[role="menuitem"][data-ref="openai/gpt-5.6-sol"]').tap();
-    await waitFor(page.locator('[data-route="default"] [aria-label="Remove openai/gpt-5.6-sol"]'));
+  // A route of two steps: each row's model, effort, tier, and ⋯ step actions menu
+  // (last: the step added is saved, and stays on the default route).
+  expectFit("settings, a route of two steps, each row's controls", await onPhone(`${server.baseUrl}/settings?tab=routing`, '[data-slot="page-tabs"]', async (page) => {
+    await openLane(page, "default", "tap");
+    await page.locator('[data-route="default"] [data-add-step]').tap();
+    await pickModelOption(page, "openai/gpt-5.6-sol", "tap");
+    await waitFor(page.locator('[data-route="default"] [data-slot="step-card"]').nth(1).locator('[data-slot="step-actions"]'));
   }));
 }, 120_000);

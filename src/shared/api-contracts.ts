@@ -27,3 +27,5 @@ export * from "./api/background-tasks.js";
 export * from "./api/agent-page.js";
 export * from "./api/notifications.js";
 export * from "./api/files.js";
+export * from "./api/bookmarks.js";
+export * from "./mcp.js";

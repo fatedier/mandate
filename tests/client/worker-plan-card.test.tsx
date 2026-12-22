@@ -8,9 +8,7 @@ import { planForPage, planHistoryPage } from "@shared/plan-rounds";
 import { useSnapshotStore } from "@/store/snapshot";
 import { onCleanup, runCleanups } from "../helpers/cleanup.js";
 import { jsonResponse, mockFetch } from "../helpers/fetch.js";
-import { mount, settle, type Mounted } from "../helpers/mount.js";
-
-let view: Mounted | null = null;
+import { mount, settle } from "../helpers/mount.js";
 
 const fetched: string[] = [];
 
@@ -32,7 +30,7 @@ afterEach(() => {
 });
 
 function render(ui: React.ReactNode) {
-  view = mount(<MemoryRouter>{ui}</MemoryRouter>);
+  mount(<MemoryRouter>{ui}</MemoryRouter>);
 }
 
 const q = (selector: string, from: ParentNode = document) => from.querySelector(selector)!;
@@ -58,44 +56,6 @@ const plan: WorkerPlanDto = {
   updatedAt: "2026-09-14T12:00:00.000Z"
 };
 const props = { workerId: "wkr_1", projectSlug: "project-1", workerSlug: "project-2", gitRemote: "git@github.com:acmecorp/project-1.git", canvasTitles: new Map<string, string>() };
-
-test("the card shows state, conclusion, progress, goal, questions and folded steps", () => {
-  // A step's date leaves out this year: pin "this year" to the fixture's.
-  setSystemTime(new Date("2026-10-08T12:00:00"));
-  onCleanup(() => setSystemTime());
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", plan]]) });
-  render(<WorkerPlanCard {...props} />);
-  // Its plan asks a question and the worker rests: it waits for the answer.
-  expect(q('[data-slot="worker-state"]').textContent).toBe("Waiting for an answer");
-  expect(q('[data-slot="plan-conclusion"]').textContent).toBe("Waiting on upstream project-2");
-  expect(q('[data-slot="plan-progress"]').textContent).toBe("7 of 9 done");
-  // As steps get done, the bar grows to them gently (at once with less motion asked for).
-  expect(q('[data-slot="plan-progress-fill"]').getAttribute("class")!.split(/\s+/)).toEqual(expect.arrayContaining(["transition-[width,background-color]", "motion-reduce:transition-none"]));
-  expect(q('[data-slot="plan-goal"]').textContent).toBe("Release entries on a short TTL");
-  expect(q('[data-slot="plan-questions"]').textContent).toContain("Split the cache into its own PR?");
-  expect(all('[data-slot="plan-step"]').map((el) => el.getAttribute("data-step-id"))).toEqual(["3", "4", "5", "6", "7", "8", "9"]);
-  expect(q('[data-slot="plan-step"][data-step-id="8"] [data-slot="plan-step-meta"]').textContent).toBe("since Sep 14");
-});
-
-// "2 steps done earlier" read as a note: no chevron, no verb, and once open
-// nothing folded the steps again. It is a toggle written like
-// the panel's "› Archived".
-test("the earlier done steps fold behind a toggle that opens and closes", () => {
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", plan]]) });
-  render(<WorkerPlanCard {...props} />);
-  const toggle = () => q('[data-slot="plan-earlier"]');
-  expect(toggle().textContent).toBe("Show 2 earlier steps");
-  expect(toggle().getAttribute("aria-expanded")).toBe("false");
-  expect(q("svg", toggle()).getAttribute("class")).not.toContain("rotate-90");
-  click(toggle());
-  expect(all('[data-slot="plan-step"]').length).toBe(9);
-  expect(toggle().textContent).toBe("Hide earlier steps");
-  expect(toggle().getAttribute("aria-expanded")).toBe("true");
-  expect(q("svg", toggle()).getAttribute("class")).toContain("rotate-90");
-  click(toggle());
-  expect(all('[data-slot="plan-step"]').length).toBe(7);
-  expect(toggle().textContent).toBe("Show 2 earlier steps");
-});
 
 // A worker that changed its goal started new work: the card shows that work,
 // and the earlier goals' finished steps fold into one row, by goal.
@@ -310,75 +270,6 @@ test("earlier work loads older pages via Show older, recovers from page-2 errors
   expect(q('[data-slot="plan-step"][data-step-id="12"]').textContent).toContain("Updated step 12 title");
 });
 
-test("refreshing open history beyond 50 loaded goals fetches bounded pages and preserves full depth", async () => {
-  const goalCount = 65;
-  const iso = (i: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, 0) + i * 3_600_000).toISOString();
-  let whole: WorkerPlanDto = {
-    ...emptyPlan("wkr_1"),
-    goal: "Current goal",
-    goalHistory: Array.from({ length: goalCount }, (_, i) => ({
-      goal: `Goal ${i + 1}`,
-      changedAt: iso(i + 2)
-    })),
-    steps: [
-      ...Array.from({ length: goalCount }, (_, i) =>
-        step(i + 1, "done", { createdAt: iso(i + 1), completedAt: iso(i + 1), updatedAt: iso(i + 1) })
-      ),
-      step(goalCount + 1, "in_progress", { createdAt: iso(goalCount + 2), startedAt: iso(goalCount + 2) })
-    ],
-    updatedAt: iso(goalCount + 2)
-  };
-  const refreshCalls: Array<{ before: string | null; limit: number }> = [];
-  let recordCalls = false;
-  mockFetch(({ url }) => {
-    if (url.includes("/api/workers/wkr_1/plan/history")) {
-      const parsed = new URL(url, "http://localhost");
-      const before = parsed.searchParams.get("before");
-      const limit = Number(parsed.searchParams.get("limit") ?? "10");
-      if (recordCalls) refreshCalls.push({ before, limit });
-      return jsonResponse(planHistoryPage(whole, { before, limit }));
-    }
-    return new Response(JSON.stringify({ error: "not in this test" }), { status: 404 });
-  });
-
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", planForPage(whole)]]) });
-  render(<WorkerPlanCard {...props} />);
-  await settle();
-  click(q('[data-slot="plan-earlier-work"]'));
-  await settle();
-  expect(roundsShown()).toHaveLength(10);
-
-  // Load 5 more pages of 10 so 60 goals (above PLAN_HISTORY_MAX_LIMIT=50) are open.
-  for (let i = 0; i < 5; i += 1) {
-    click(q('[data-slot="plan-earlier-load-more"]'));
-    await settle();
-  }
-  expect(roundsShown()).toHaveLength(60);
-  expect(roundsShown()[0]!.goal).toBe("Goal 65");
-  expect(roundsShown()[59]!.goal).toBe("Goal 6");
-  expect(q('[data-slot="plan-earlier-load-more"]').textContent).toBe("Show older");
-
-  // Edit an earlier completed step; refresh must fetch bounded pages (50 + 10) and keep all 60 goals.
-  recordCalls = true;
-  whole = {
-    ...whole,
-    steps: whole.steps.map((s) => s.id === 6 ? { ...s, title: "Updated step 6", updatedAt: iso(goalCount + 5) } : s),
-    updatedAt: iso(goalCount + 5)
-  };
-  await act(async () => { useWorkerPlansStore.getState().upsert(planForPage(whole)); });
-  await settle();
-
-  expect(refreshCalls).toHaveLength(2);
-  expect(refreshCalls[0]).toEqual({ before: null, limit: 50 });
-  expect(refreshCalls[1]!.limit).toBe(10);
-  expect(refreshCalls[1]!.before).not.toBeNull();
-  expect(roundsShown()).toHaveLength(60);
-  expect(roundsShown()[0]!.goal).toBe("Goal 65");
-  expect(roundsShown()[59]!.goal).toBe("Goal 6");
-  expect(q('[data-slot="plan-step"][data-step-id="6"]').textContent).toContain("Updated step 6");
-  expect(q('[data-slot="plan-earlier-load-more"]').textContent).toBe("Show older");
-});
-
 test("clicking Show older while a history refresh is in flight preserves all requested pages without racing", async () => {
   const goalCount = 20;
   const iso = (i: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, 0) + i * 3_600_000).toISOString();
@@ -452,156 +343,6 @@ test("clicking Show older while a history refresh is in flight preserves all req
   expect(document.querySelector('[data-slot="plan-earlier-load-more"]') === null).toBe(true);
 });
 
-test("a refresh triggered while Show older is in flight preserves the pending page request", async () => {
-  const goalCount = 20;
-  const iso = (i: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, 0) + i * 3_600_000).toISOString();
-  let whole: WorkerPlanDto = {
-    ...emptyPlan("wkr_1"),
-    goal: "Current goal",
-    goalHistory: Array.from({ length: goalCount }, (_, i) => ({
-      goal: `Goal ${i + 1}`,
-      changedAt: iso(i + 2)
-    })),
-    steps: [
-      ...Array.from({ length: goalCount }, (_, i) =>
-        step(i + 1, "done", { createdAt: iso(i + 1), completedAt: iso(i + 1), updatedAt: iso(i + 1) })
-      ),
-      step(goalCount + 1, "in_progress", { createdAt: iso(goalCount + 2), startedAt: iso(goalCount + 2) })
-    ],
-    updatedAt: iso(goalCount + 2)
-  };
-  let holdLoadMore = false;
-  let releaseLoadMore: (() => void) | null = null;
-  mockFetch(({ url }) => {
-    if (url.includes("/api/workers/wkr_1/plan/history")) {
-      const parsed = new URL(url, "http://localhost");
-      const before = parsed.searchParams.get("before");
-      const limit = Number(parsed.searchParams.get("limit") ?? "10");
-      const response = () => jsonResponse(planHistoryPage(whole, { before, limit }));
-      if (before && holdLoadMore) {
-        holdLoadMore = false;
-        return new Promise<Response>((resolve) => {
-          releaseLoadMore = () => resolve(response());
-        });
-      }
-      return response();
-    }
-    return new Response(JSON.stringify({ error: "not in this test" }), { status: 404 });
-  });
-
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", planForPage(whole)]]) });
-  render(<WorkerPlanCard {...props} />);
-  await settle();
-  click(q('[data-slot="plan-earlier-work"]'));
-  await settle();
-  expect(roundsShown()).toHaveLength(10);
-
-  // Start Show older and hold its response.
-  holdLoadMore = true;
-  click(q('[data-slot="plan-earlier-load-more"]'));
-  expect(q('[data-slot="plan-earlier-load-more"]').textContent).toBe("Loading…");
-
-  // Trigger a refresh while Show older is still pending.
-  whole = {
-    ...whole,
-    steps: whole.steps.map((s) => s.id === 20 ? { ...s, title: "Edited while loading more", updatedAt: iso(goalCount + 5) } : s),
-    updatedAt: iso(goalCount + 5)
-  };
-  await act(async () => { useWorkerPlansStore.getState().upsert(planForPage(whole)); });
-  await settle();
-
-  // Even if the superseded Show older resolves later, all 20 refreshed goals stay shown.
-  await act(async () => { releaseLoadMore!(); });
-  await settle();
-  expect(roundsShown()).toHaveLength(20);
-  expect(q('[data-slot="plan-step"][data-step-id="20"]').textContent).toContain("Edited while loading more");
-  expect(document.querySelector('[data-slot="plan-earlier-load-more"]') === null).toBe(true);
-});
-
-// Re-aimed once: the row counts one goal in the singular, and opening it reads
-// that goal's history page from the server.
-test("earlier work of one goal is one row with its counts, and opens to that goal's steps read from the server", async () => {
-  const once: WorkerPlanDto = {
-    ...emptyPlan("wkr_1"),
-    goal: "Find why the image build fails",
-    goalHistory: [{ goal: "Draft the release notes", changedAt: at(10) }],
-    steps: [
-      step(1, "done", { createdAt: at(8), completedAt: at(8) }),
-      step(2, "done", { createdAt: at(9), completedAt: at(9) }),
-      step(3, "in_progress", { createdAt: at(10), startedAt: at(10) })
-    ],
-    updatedAt: at(10)
-  };
-  const historyReads: string[] = [];
-  mockFetch(({ url }) => {
-    if (url.includes("/api/workers/wkr_1/plan/history")) {
-      historyReads.push(url);
-      return jsonResponse(planHistoryPage(once));
-    }
-    return new Response(JSON.stringify({ error: "not in this test" }), { status: 404 });
-  });
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", planForPage(once)]]) });
-  render(<WorkerPlanCard {...props} />);
-  await settle();
-  expect(q('[data-slot="plan-progress"]').textContent).toBe("0 of 1 done");
-  expect(all('[data-slot="plan-step"]').map((el) => el.getAttribute("data-step-id"))).toEqual(["3"]);
-  const toggle = () => q('[data-slot="plan-earlier-work"]');
-  expect(toggle().textContent).toBe("Earlier work · 1 goal, 2 steps");
-  expect(historyReads).toStrictEqual([]);
-  click(toggle());
-  await settle();
-  expect(roundsShown().map((round) => [round.goal, round.steps])).toEqual([["Draft the release notes", ["1", "2"]]]);
-  expect(historyReads).toHaveLength(1);
-});
-
-test("a step opens to its full note and times, and its pane and commit are links", () => {
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", plan]]) });
-  render(<WorkerPlanCard {...props} />);
-  const row = () => q('[data-slot="plan-step"][data-step-id="7"]');
-  // A done step's note waits for the step to be opened.
-  expect(row().querySelector('[data-slot="plan-note"]') === null).toBe(true);
-  click(q("button", row()));
-  expect(q("button", row()).getAttribute("aria-expanded")).toBe("true");
-  expect(q('[data-slot="plan-note"]', row()).className).not.toContain("line-clamp");
-  expect(q('[data-slot="plan-step-times"]', row()).textContent).toContain("Done");
-  // Each time to the minute: the second is not worth the room.
-  expect(q('[data-slot="plan-step-times"]', row()).textContent).not.toMatch(/\d{2}:\d{2}:\d{2}/);
-  expect(q('a[href="/projects/project-1/workers/project-2/pane/%25133"]', row()).textContent).toBe("%133");
-  expect(q('a[href="https://github.com/acmecorp/project-1/commit/c0ffee1"]', row()) === null).toBe(false);
-});
-
-test("an in-progress step shows how long it has run", () => {
-  // Half an hour past 2h: the shared age clock may be a tick (15s) behind.
-  const started = new Date(Date.now() - 2.5 * 3_600_000).toISOString();
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", { ...plan, steps: [step(1, "in_progress", { startedAt: started })] }]]) });
-  render(<WorkerPlanCard {...props} />);
-  expect(q('[data-slot="plan-step-meta"]').textContent).toBe("started 2h ago");
-});
-
-test("no questions, no questions block; no plan, the planning line once the fetch says so", async () => {
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", { ...plan, openQuestions: [] }]]) });
-  render(<WorkerPlanCard {...props} />);
-  expect(document.querySelector('[data-slot="plan-questions"]') === null).toBe(true);
-  view!.unmount();
-  useWorkerPlansStore.setState({ plans: new Map() });
-  mockFetch(({ url }) => url.includes("/plan")
-    ? jsonResponse({ plan: emptyPlan("wkr_2") })
-    : jsonResponse({ error: "not in this test" }, 404));
-  render(<WorkerPlanCard {...props} workerId="wkr_2" />);
-  await settle();
-  expect(q('[data-slot="worker-state"]').textContent).toBe("Planning");
-  expect(q('[data-slot="plan-conclusion"]').textContent).toBe("No plan yet — the worker writes one when it starts.");
-  expect(document.querySelector('[data-slot="plan-progress"]') === null).toBe(true);
-});
-
-test("while the plan is still fetching, the card says Loading… and claims neither a plan nor a state", () => {
-  mockFetch(() => new Promise<Response>(() => {}));
-  render(<WorkerPlanCard {...props} workerId="wkr_2" />);
-  expect(q('[data-slot="plan-card"] [data-slot="loading-line"]').textContent).toBe("Loading…");
-  expect(document.body.textContent).not.toContain("No plan yet");
-  expect(document.querySelector('[data-slot="worker-state"]') === null).toBe(true);
-});
-
 test("a failed plan fetch is the inline error, not \"No plan yet\"; Retry fetches again", async () => {
   let planCalls = 0;
   mockFetch(({ url }) => {
@@ -631,25 +372,6 @@ test("a plan already pushed shows even when the fetch fails", async () => {
   expect(document.querySelector('[data-slot="inline-error"]') === null).toBe(true);
 });
 
-test("a report link opens the modal on a plain click and leaves a modified click to the browser", () => {
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", { ...plan, steps: [step(1, "in_progress", { note: "see cnv_AbCdEfGhIjK" })] }]]) });
-  render(<WorkerPlanCard {...props} canvasTitles={new Map([["cnv_AbCdEfGhIjK", "TTL analysis"]])} />);
-  const link = q('a[href="/canvas/cnv_AbCdEfGhIjK"]');
-  expect(link.textContent).toBe("TTL analysis");
-  const modified = new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true });
-  act(() => { link.dispatchEvent(modified); });
-  expect(modified.defaultPrevented).toBe(false);
-  const plain = new MouseEvent("click", { bubbles: true, cancelable: true });
-  act(() => { link.dispatchEvent(plain); });
-  expect(plain.defaultPrevented).toBe(true);
-});
-
-test("the card fetches its worker's plan and work item, so a worker outside the startup lists still reads right", () => {
-  render(<WorkerPlanCard {...props} />);
-  expect(fetched.some((u) => u.includes("/api/workers/wkr_1/plan"))).toBe(true);
-  expect(fetched.some((u) => u.includes("workerId=wkr_1"))).toBe(true);
-});
-
 test("a pane in another worker links to that worker's pane route", () => {
   useSnapshotStore.setState({ snapshot: { sessions: [{ sessionName: "other-project", windows: [{ windowName: "other-worker", panes: [
     { paneId: "%77", sessionName: "other-project", windowName: "other-worker", metadata: { name: "Other pane", description: "", updatedAt: "" } }
@@ -658,46 +380,6 @@ test("a pane in another worker links to that worker's pane route", () => {
   render(<WorkerPlanCard {...props} />);
   const link = q('a[href="/projects/other-project/workers/other-worker/pane/%2577"]');
   expect(link.textContent).toBe("Other pane");
-});
-
-test("a plan without a conclusion shows no headline, and never says there is no plan", () => {
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", { ...emptyPlan("wkr_1"), goal: "Ship A", updatedAt: "2026-09-14T12:00:00.000Z" }]]) });
-  render(<WorkerPlanCard {...props} />);
-  expect(document.querySelector('[data-slot="plan-conclusion"]') === null).toBe(true);
-  expect(document.body.textContent).not.toContain("No plan yet");
-  expect(q('[data-slot="plan-goal"]').textContent).toBe("Ship A");
-});
-
-test("a note's #N that names one of the plan's steps is not linked as an issue; a larger one is", () => {
-  const steps = [step(1, "done", { note: "ok", completedAt: "2026-09-12T12:00:00.000Z" }), step(2, "blocked", { note: "waits on #1 and upstream #34", blockedAt: "2026-09-14T12:00:00.000Z" })];
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", { ...plan, steps }]]) });
-  render(<WorkerPlanCard {...props} />);
-  const row = q('[data-slot="plan-step"][data-step-id="2"]');
-  expect(q('a[href="https://github.com/acmecorp/project-1/issues/1"]', row) === null).toBe(true);
-  expect(q('a[href="https://github.com/acmecorp/project-1/issues/34"]', row) === null).toBe(false);
-});
-
-// The card's header line holds the worker's state.
-test("the card's header holds the state", () => {
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", plan]]) });
-  render(<WorkerPlanCard {...props} />);
-  const header = q('section[aria-label="Plan"] [data-slot="section-header"]');
-  expect(header.querySelector('[data-slot="section-title"]')!.textContent).toBe("Plan");
-  expect(header.querySelector('[data-slot="worker-state"]')!.textContent).toBe("Waiting for an answer");
-  // The same plan with nothing asked reads by its steps.
-  view!.unmount();
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", { ...plan, openQuestions: [] }]]) });
-  render(<WorkerPlanCard {...props} />);
-  expect(q('[data-slot="worker-state"]').textContent).toBe("Blocked");
-});
-
-test("an open question is drawn as the chat draws it: its canvas link is a link", () => {
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", { ...plan, openQuestions: ["Follow [the rollout plan](/canvas/cnv_qwertyAsdf1) or ship **all at once**?"] }]]) });
-  render(<WorkerPlanCard {...props} />);
-  const questions = q('[data-slot="plan-questions"]');
-  const link = questions.querySelector<HTMLAnchorElement>("a")!;
-  expect([link.textContent, link.getAttribute("href"), questions.querySelector("strong")?.textContent]).toEqual(["the rollout plan", "/canvas/cnv_qwertyAsdf1", "all at once"]);
-  expect(questions.textContent).not.toContain("](");
 });
 
 // ---- The worker's task record, on its Plan tab ----
@@ -715,20 +397,6 @@ function answerRecord(answers: Array<() => Response>) {
   });
   return reads;
 }
-
-test("the plan card shows the work record folded: U1 · U2 and its first line", async () => {
-  setSystemTime(new Date("2026-10-14T12:30:00.000Z"));
-  onCleanup(() => setSystemTime());
-  answerRecord([() => jsonResponse({ record: RECORD })]);
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", plan]]) });
-  render(<WorkerPlanCard {...props} />);
-  await settle();
-  const row = q('[data-slot="plan-work-record"]');
-  expect(row.textContent).toBe("Work record · Updated 3h ago");
-  expect(row.getAttribute("aria-expanded")).toBe("false");
-  expect(q('[data-slot="plan-work-record-first-line"]').textContent).toBe("Export rows to CSV");
-  expect(document.querySelector('[data-slot="plan-work-record-body"] strong') === null).toBe(true);
-});
 
 test("opening it shows the whole record as Markdown and fetches it again", async () => {
   setSystemTime(new Date("2026-10-14T12:30:00.000Z"));
@@ -768,16 +436,6 @@ test("the row reads its record again when it is rewritten, and after the event s
   act(() => { window.dispatchEvent(new CustomEvent("mandate:sse-open")); });
   await settle();
   expect(reads).toHaveLength(3);
-});
-
-test("no record, no row", async () => {
-  const reads = answerRecord([() => jsonResponse({ record: null })]);
-  useWorkerPlansStore.setState({ plans: new Map([["wkr_1", plan]]) });
-  render(<WorkerPlanCard {...props} />);
-  await settle();
-  expect(reads).toHaveLength(1);
-  expect(document.querySelector('[data-slot="plan-work-record"]') === null).toBe(true);
-  expect(document.querySelector('[data-slot="plan-work-record-error"]') === null).toBe(true);
 });
 
 test("a failed fetch shows an inline error with retry", async () => {

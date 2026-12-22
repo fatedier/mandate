@@ -1,12 +1,14 @@
 import { useSyncExternalStore } from "react";
+import { syncDesktopApiBaseUrl } from "@/lib/backend-restart";
 import { isTauriRuntime } from "@/lib/runtime";
 
 /** What the desktop shell reports about its sidecar server. `running` is the
- *  silent default; the others drive the banner. `in_use`: another server
- *  holds the data directory, at `url` when it says where it listens. Mirrors
- *  `BackendStatus` in src-tauri/src/lib.rs. */
+ *  silent default (carrying `url` when a bound port is known, so background
+ *  recovery onto a new port reloads the webview onto it); the others drive the
+ *  banner. `in_use`: another server holds the data directory, at `url` when it
+ *  says where it listens. Mirrors `BackendStatus` in src-tauri/src/lib.rs. */
 export type BackendStatus =
-  | { state: "running" }
+  | { state: "running"; url?: string | null }
   | { state: "restarting"; attempt: number; code: number | null }
   | { state: "stopped"; attempts: number; code: number | null }
   | { state: "in_use"; url: string | null };
@@ -16,6 +18,16 @@ let status: BackendStatus = { state: "running" };
 const listeners = new Set<Listener>();
 
 export function setBackendStatus(next: BackendStatus): void {
+  if (next.state === "running" && next.url) {
+    try {
+      syncDesktopApiBaseUrl(next.url);
+    } catch (error) {
+      console.warn("[mandate-desktop] failed to switch backend address", error);
+      status = { state: "stopped", attempts: 1, code: null };
+      for (const listener of listeners) listener();
+      return;
+    }
+  }
   status = next;
   for (const listener of listeners) listener();
 }

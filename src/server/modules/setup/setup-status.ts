@@ -1,4 +1,4 @@
-import type { SetupStatusResponse } from "../../../shared/api-contracts.js";
+import type { AcpPresetCliAvailability, SetupStatusResponse } from "../../../shared/api-contracts.js";
 import type { Config } from "../../config.js";
 
 interface BuildSetupStatusOptions {
@@ -8,6 +8,8 @@ interface BuildSetupStatusOptions {
   tmuxAvailable: boolean;
   tmuxError?: string | null;
   codexAuthenticated?: (providerName: string) => boolean;
+  cindyAuthenticated?: (providerName: string) => boolean;
+  acpClis?: AcpPresetCliAvailability;
 }
 
 export function buildSetupStatus({
@@ -16,22 +18,27 @@ export function buildSetupStatus({
   projectCount,
   tmuxAvailable,
   tmuxError = null,
-  codexAuthenticated = () => false
+  codexAuthenticated = () => false,
+  cindyAuthenticated = () => false,
+  acpClis
 }: BuildSetupStatusOptions): SetupStatusResponse {
-  const defaultModelReady = modelRefReady(config, config.models.default.model, codexAuthenticated);
-  const managerModelReady = resolvedModelReady(config.agent.manager, codexAuthenticated);
-  const workerModelReady = resolvedModelReady(config.agent.worker, codexAuthenticated);
-  const personalModelReady = resolvedModelReady(config.agent.personal, codexAuthenticated);
+  const defaultModelReady = modelRefReady(config, config.models.default.model, codexAuthenticated, cindyAuthenticated);
+  const managerModelReady = resolvedModelReady(config.agent.manager, codexAuthenticated, cindyAuthenticated);
+  const workerModelReady = resolvedModelReady(config.agent.worker, codexAuthenticated, cindyAuthenticated);
+  const personalExplicit = Boolean(config.agent.personal.providerName || config.agent.personal.model);
+  const personalModelReady = personalExplicit
+    ? resolvedModelReady(config.agent.personal, codexAuthenticated, cindyAuthenticated)
+    : defaultModelReady;
 
-  // When a default model is configured, default + manager + worker must all be
-  // ready. When default is left blank (for example an ACP-only setup, since ACP
-  // is only allowed on agent routes), a ready Personal agent route satisfies setup.
+  // When a default model is configured, default + personal + manager + worker
+  // must all be ready. When default is left blank (for example an ACP-only
+  // personal route), a ready Personal agent route satisfies setup.
   const hasDefaultModel = Boolean(config.models.default.model.trim());
   const modelsReady =
     Object.keys(config.models.providers).length > 0 &&
     (hasDefaultModel
-      ? defaultModelReady && managerModelReady && workerModelReady
-      : personalModelReady);
+      ? defaultModelReady && personalModelReady && managerModelReady && workerModelReady
+      : personalExplicit && personalModelReady);
 
   return {
     ok: true,
@@ -55,14 +62,16 @@ export function buildSetupStatus({
     },
     agent: {
       preferencesReady: Boolean(config.agent.preferences.trim())
-    }
+    },
+    ...(acpClis ? { acpClis } : {})
   };
 }
 
 function modelRefReady(
   config: Config,
   modelRef: string,
-  codexAuthenticated: (providerName: string) => boolean
+  codexAuthenticated: (providerName: string) => boolean,
+  cindyAuthenticated: (providerName: string) => boolean
 ): boolean {
   const slash = modelRef.indexOf("/");
   if (slash <= 0) return false;
@@ -72,6 +81,7 @@ function modelRefReady(
   const provider = config.models.providers[providerName];
   if (!provider) return false;
   if (provider.type === "codex") return codexAuthenticated(providerName);
+  if (provider.type === "cindy") return cindyAuthenticated(providerName);
   if (provider.type === "acp") return Boolean(provider.acp?.command?.trim());
   return Boolean(provider.apiKey);
 }
@@ -84,10 +94,12 @@ function resolvedModelReady(
     apiKey: string;
     acp?: { command?: string };
   },
-  codexAuthenticated: (providerName: string) => boolean
+  codexAuthenticated: (providerName: string) => boolean,
+  cindyAuthenticated: (providerName: string) => boolean
 ): boolean {
   if (!resolved.providerName || !resolved.model) return false;
   if (resolved.providerType === "codex") return codexAuthenticated(resolved.providerName);
+  if (resolved.providerType === "cindy") return cindyAuthenticated(resolved.providerName);
   if (resolved.providerType === "acp") return Boolean(resolved.acp?.command?.trim());
   return Boolean(resolved.apiKey);
 }

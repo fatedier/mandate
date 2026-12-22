@@ -27,6 +27,7 @@ export const workersModule: MandateModule = {
   managerToolPacks: (ctx) => [
     ...buildWorkerToolPacks({
       agentStore: ctx.agentStore,
+      planStore: ctx.planStore,
       projectsStore: ctx.projectsStore,
       workersStore: ctx.workersStore,
       getSnapshot: ctx.getSnapshot,

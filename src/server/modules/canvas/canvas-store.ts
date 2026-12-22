@@ -1,13 +1,20 @@
 import type { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type {
-  AgentScope,
-  CanvasDocumentDto,
-  CanvasKind,
-  CanvasListItemDto,
-  CanvasMentionsResponse,
-  DesignSnapshot
+import {
+  CANVAS_PROJECT_NONE,
+  CANVASES_LIST_DEFAULT_LIMIT,
+  CANVASES_LIST_MAX_LIMIT,
+  type AgentScope,
+  type CanvasBrowseItemDto,
+  type CanvasBrowseProjectOptionDto,
+  type CanvasDocumentDto,
+  type CanvasesListResponse,
+  type CanvasKind,
+  type CanvasListItemDto,
+  type CanvasMentionsResponse,
+  type CanvasOriginDto,
+  type DesignSnapshot
 } from "../../../shared/api-contracts.js";
 import { canvasSourceFilePath, resourcesRoot, type ResourceOwner } from "../../platform/fs/resources.js";
 import { CANVAS_PAGE_MAX_BYTES, CANVAS_TITLE_MAX_CHARS } from "../../../shared/canvas-page.js";
@@ -16,6 +23,7 @@ import { parseDesignIndex } from "./design-index.js";
 import { newId } from "../../platform/ids.js";
 import { errorText } from "../../../shared/error-text.js";
 import { pinyinMatcher, titleHit } from "../../../shared/title-match.js";
+import { untitledFallback } from "../agent/manager-threads.js";
 import { match } from "pinyin-pro";
 
 const pinyinMatch = pinyinMatcher(match);
@@ -23,6 +31,8 @@ const pinyinMatch = pinyinMatcher(match);
 export interface CanvasDocument extends CanvasDocumentDto {
   filePath: string;
 }
+/** Canvas metadata without reading `canvas_document_bodies` (multi-MB HTML / design JSON). */
+export type CanvasMeta = Omit<CanvasDocument, "html" | "design">;
 type CanvasListItem = CanvasListItemDto;
 
 interface CreateCanvasInput {
@@ -102,15 +112,13 @@ function readSnapshot(text: string): DesignSnapshot | undefined {
   return ok ? (snapshot as DesignSnapshot) : undefined;
 }
 
-function toCanvas(row: RawCanvasDocument): CanvasDocument {
-  const kind = readKind(row.kind);
-  const design = kind === "design" ? readSnapshot(row.html) : undefined;
+type RawCanvasMeta = Omit<RawCanvasDocument, "html">;
+
+function toCanvasMeta(row: RawCanvasMeta): CanvasMeta {
   return {
     id: row.id,
     title: row.title,
-    kind,
-    html: kind === "design" ? "" : row.html,
-    ...(design ? { design } : {}),
+    kind: readKind(row.kind),
     contentRevision: row.content_revision,
     scope: row.scope as AgentScope,
     scopeId: row.scope_id,
@@ -125,6 +133,96 @@ function toCanvas(row: RawCanvasDocument): CanvasDocument {
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
+}
+
+function toCanvas(row: RawCanvasDocument): CanvasDocument {
+  const meta = toCanvasMeta(row);
+  const design = meta.kind === "design" ? readSnapshot(row.html) : undefined;
+  return {
+    ...meta,
+    html: meta.kind === "design" ? "" : row.html,
+    ...(design ? { design } : {})
+  };
+}
+
+interface RawCanvasBrowseItem extends RawCanvasListItem {
+  worker_owner_thread_id: string | null;
+  worker_owner_thread_exists: string | null;
+  thread_exists: string | null;
+  thread_scope: string | null;
+  thread_title: string | null;
+  thread_archived_at: string | null;
+}
+
+function toBrowseOrigin(
+  row: RawCanvasBrowseItem,
+  resolvedThreadTitle: string | null
+): { origin: CanvasOriginDto | null; originPath: string | null } {
+  if (row.scope === "worker" && row.worker_id && row.worker_name) {
+    const ownerThreadId = row.worker_owner_thread_exists;
+    return {
+      origin: { kind: "worker", name: row.worker_name },
+      originPath: ownerThreadId
+        ? `/threads/${encodeURIComponent(ownerThreadId)}?worker=${encodeURIComponent(row.worker_id)}&tab=canvases`
+        : null
+    };
+  }
+  if (row.thread_scope === "personal") {
+    return { origin: { kind: "agent" }, originPath: "/agent" };
+  }
+  if (row.thread_exists && row.thread_scope === "side_chat") {
+    return {
+      origin: { kind: "thread", name: resolvedThreadTitle || "Side chat" },
+      originPath: row.thread_archived_at ? null : `/agent/side-chats/${encodeURIComponent(row.thread_exists)}`
+    };
+  }
+  if (row.thread_exists && row.thread_scope === "manager") {
+    return {
+      origin: { kind: "thread", name: resolvedThreadTitle || "New thread" },
+      originPath: `/threads/${encodeURIComponent(row.thread_exists)}`
+    };
+  }
+  return { origin: null, originPath: null };
+}
+
+function matchBrowseRank(
+  row: RawCanvasBrowseItem,
+  resolvedThreadTitle: string | null,
+  query: string,
+  tokens: readonly string[]
+): number | null {
+  const wholeTitle = titleHit(row.title, query, pinyinMatch);
+  if (wholeTitle) return wholeTitle.rank;
+  if (tokens.length > 1) {
+    let worst = 0;
+    let allMatched = true;
+    for (const token of tokens) {
+      const hit = titleHit(row.title, token, pinyinMatch);
+      if (!hit) { allMatched = false; break; }
+      if (hit.rank > worst) worst = hit.rank;
+    }
+    if (allMatched) return 10 + worst;
+  }
+  const haystack = [
+    row.title,
+    row.project_name,
+    row.worker_name,
+    resolvedThreadTitle,
+    row.thread_scope === "personal" ? "Personal agent" : null
+  ].filter(Boolean).join(" ");
+  if (!haystack) return null;
+  const wholeMeta = titleHit(haystack, query, pinyinMatch);
+  if (wholeMeta) return 20 + wholeMeta.rank;
+  if (tokens.length > 1) {
+    let worst = 0;
+    for (const token of tokens) {
+      const hit = titleHit(haystack, token, pinyinMatch);
+      if (!hit) return null;
+      if (hit.rank > worst) worst = hit.rank;
+    }
+    return 30 + worst;
+  }
+  return null;
 }
 
 function toCanvasListItem(row: RawCanvasListItem): CanvasListItem {
@@ -194,6 +292,15 @@ export class CanvasStore {
     return row ? toCanvas(row) : null;
   }
 
+  /** Metadata-only lookup that skips `canvas_document_bodies` and snapshot JSON parsing. */
+  getMetaById(id: string): CanvasMeta | null {
+    const row = this.db.prepare(`
+      ${canvasMetaSelectSql}
+      where c.id = ?
+    `).get(id) as RawCanvasMeta | undefined;
+    return row ? toCanvasMeta(row) : null;
+  }
+
   /** The names of those of these canvases that are there. */
   titlesOf(ids: readonly string[]): Array<{ id: string; title: string; kind: CanvasKind }> {
     if (ids.length === 0) return [];
@@ -211,6 +318,132 @@ export class CanvasStore {
     return rows.map(toCanvasListItem);
   }
 
+  /** Paginated browse & search for Desk → Canvases over metadata rows only
+   *  (never touching `canvas_document_bodies`). Supports English/Chinese/pinyin
+   *  multi-token search across title, project, worker, and source thread. */
+  browse(opts: {
+    query?: string;
+    kind?: CanvasKind;
+    projectId?: string;
+    limit?: number;
+    offset?: number;
+  } = {}): CanvasesListResponse {
+    const query = (opts.query ?? "").trim();
+    const projectId = (opts.projectId ?? "").trim();
+    const kind = opts.kind;
+    const limit = Number.isInteger(opts.limit) && (opts.limit ?? 0) > 0
+      ? Math.min(opts.limit!, CANVASES_LIST_MAX_LIMIT)
+      : CANVASES_LIST_DEFAULT_LIMIT;
+    const offset = Number.isInteger(opts.offset) && (opts.offset ?? 0) > 0 ? opts.offset! : 0;
+
+    const allRows = this.db
+      .prepare(`${canvasBrowseSelectSql} ${canvasListOrderSql}`)
+      .all() as RawCanvasBrowseItem[];
+
+    // Resolve displayed titles for untitled manager/side-chat threads from their
+    // first user message (respecting side-chat fork boundaries) so labels and
+    // search match threadDisplayTitle() and SideChatService.dto().
+    const derivedThreadTitles = this.resolveUntitledThreadTitles(allRows);
+    const threadTitleOf = (row: RawCanvasBrowseItem): string | null => {
+      const stored = row.thread_title?.trim();
+      if (stored) return stored;
+      if (!row.thread_exists) return null;
+      return derivedThreadTitles.get(row.thread_exists) ?? null;
+    };
+
+    // Build project filter options across all canvases (stable regardless of active project pick).
+    const projectMap = new Map<string, CanvasBrowseProjectOptionDto>();
+    let unscopedCount = 0;
+    for (const row of allRows) {
+      if (row.project_id) {
+        const existing = projectMap.get(row.project_id);
+        if (existing) existing.count += 1;
+        else projectMap.set(row.project_id, { id: row.project_id, name: row.project_name || row.project_id, count: 1 });
+      } else {
+        unscopedCount += 1;
+      }
+    }
+    const projects = [...projectMap.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+
+    let matched: RawCanvasBrowseItem[];
+    if (query) {
+      const tokens = query.split(/\s+/).filter(Boolean);
+      const ranked: Array<{ row: RawCanvasBrowseItem; rank: number }> = [];
+      for (const row of allRows) {
+        const rank = matchBrowseRank(row, threadTitleOf(row), query, tokens);
+        if (rank !== null) ranked.push({ row, rank });
+      }
+      // Stable sort: within the same rank, newest-first order from SQL is preserved.
+      ranked.sort((a, b) => a.rank - b.rank);
+      matched = ranked.map((entry) => entry.row);
+    } else {
+      matched = allRows;
+    }
+
+    if (projectId === CANVAS_PROJECT_NONE) {
+      matched = matched.filter((row) => row.project_id === null);
+    } else if (projectId) {
+      matched = matched.filter((row) => row.project_id === projectId);
+    }
+
+    let reportCount = 0;
+    let designCount = 0;
+    for (const row of matched) {
+      if (readKind(row.kind) === "design") designCount += 1;
+      else reportCount += 1;
+    }
+    const counts = { all: matched.length, report: reportCount, design: designCount };
+
+    const kindFiltered = kind ? matched.filter((row) => readKind(row.kind) === kind) : matched;
+    const pageRows = kindFiltered.slice(offset, offset + limit);
+    const canvases: CanvasBrowseItemDto[] = pageRows.map((row) => ({
+      ...toCanvasListItem(row),
+      ...toBrowseOrigin(row, threadTitleOf(row))
+    }));
+
+    return {
+      canvases,
+      total: kindFiltered.length,
+      counts,
+      projects,
+      unscopedCount
+    };
+  }
+
+  private resolveUntitledThreadTitles(rows: readonly RawCanvasBrowseItem[]): Map<string, string | null> {
+    const resolved = new Map<string, string | null>();
+    const toLookup = new Map<string, "manager" | "side_chat">();
+    for (const row of rows) {
+      if (
+        row.thread_exists &&
+        !row.thread_title?.trim() &&
+        (row.thread_scope === "manager" || row.thread_scope === "side_chat") &&
+        !(row.scope === "worker" && row.worker_id && row.worker_name)
+      ) {
+        toLookup.set(row.thread_exists, row.thread_scope);
+      }
+    }
+    if (toLookup.size === 0) return resolved;
+
+    const boundaryStmt = this.db.prepare(
+      `select min(seq) as seq from agent_messages where thread_id = ? and source = 'side-chat-boundary'`
+    );
+    const firstUserStmt = this.db.prepare(
+      `select json_extract(content, '$.text') as text from agent_messages indexed by idx_agent_messages_person
+        where thread_id = ? and role = 'user' and source in ('user', 'voice') and source = 'user' and seq > ?
+        order by seq asc limit 1`
+    );
+    for (const [threadId, scope] of toLookup) {
+      const afterSeq = scope === "side_chat"
+        ? ((boundaryStmt.get(threadId) as { seq: number | null } | undefined)?.seq ?? 0)
+        : -1;
+      const msg = firstUserStmt.get(threadId, afterSeq) as { text: string | null } | undefined;
+      const firstLine = (msg?.text ?? "").split("\n").map((line) => line.trim()).find((line) => line.length > 0) ?? null;
+      resolved.set(threadId, untitledFallback(firstLine));
+    }
+    return resolved;
+  }
+
   /** Canvases whose titles answer `query` (titleHit: holding it, in any
    *  case, or for a Chinese title its pinyin), the ones holding it first,
    *  each part newest first; at most `limit`, and how many answer: what the
@@ -218,9 +451,20 @@ export class CanvasStore {
    *  the titles (a few thousand take a few ms). */
   searchForMention(query: string, limit: number): CanvasMentionsResponse {
     const titles = this.db.prepare(`select c.id, c.title from canvas_documents c ${canvasListOrderSql}`).all() as Array<{ id: string; title: string }>;
+    const tokens = query.trim().split(/\s+/).filter(Boolean);
     const hits = titles.flatMap((row) => {
-      const hit = titleHit(row.title, query, pinyinMatch);
-      return hit ? [{ id: row.id, rank: hit.rank }] : [];
+      const whole = titleHit(row.title, query, pinyinMatch);
+      if (whole) return [{ id: row.id, rank: whole.rank }];
+      if (tokens.length > 1) {
+        let worst = 0;
+        for (const token of tokens) {
+          const hit = titleHit(row.title, token, pinyinMatch);
+          if (!hit) return [];
+          if (hit.rank > worst) worst = hit.rank;
+        }
+        return [{ id: row.id, rank: 10 + worst }];
+      }
+      return [];
     });
     // Stable: within a rank, newest first as read.
     hits.sort((a, b) => a.rank - b.rank);
@@ -290,8 +534,8 @@ export class CanvasStore {
    *  folder that cannot be removed leaves the canvas to try again (the error
    *  says why). A file kept anywhere but the canvas's own folder is left
    *  alone. Returns what was deleted, or null when there was no such canvas. */
-  delete(id: string): CanvasDocument | null {
-    const canvas = this.getById(id);
+  delete(id: string): CanvasMeta | null {
+    const canvas = this.getMetaById(id);
     if (!canvas) return null;
     const folder = this.ownFolder(id, canvas.filePath);
     if (folder) {
@@ -331,7 +575,7 @@ export class CanvasStore {
   }
 
   update(input: UpdateCanvasInput): CanvasDocument | null {
-    const existing = this.getById(input.id);
+    const existing = this.getMetaById(input.id);
     if (!existing) return null;
     const now = new Date().toISOString();
     this.db.prepare(`
@@ -350,7 +594,7 @@ export class CanvasStore {
    *  from its <title>, and bumps updated_at and the revision. Refuses a page
    *  over 16 MB. */
   publishSource(id: string): { canvas?: CanvasDocument; error?: string; warnings?: string[] } {
-    const existing = this.getById(id);
+    const existing = this.getMetaById(id);
     if (!existing) return { error: "canvas not found" };
     if (existing.kind === "design") return this.publishDesign(existing, existing.filePath);
     let content: string;
@@ -389,7 +633,7 @@ export class CanvasStore {
 
   /** A design's publish: canvas.json and every artboard it
    *  lists become one snapshot. Sized on disk before anything is read. */
-  private publishDesign(existing: CanvasDocument, indexPath: string): { canvas?: CanvasDocument; error?: string; warnings?: string[] } {
+  private publishDesign(existing: CanvasMeta, indexPath: string): { canvas?: CanvasDocument; error?: string; warnings?: string[] } {
     // Real paths: the path rule keeps a name inside the folder, but a symlink
     // (canvas.json, an artboard, or a folder on the way) could still lead out of it.
     let folder: string;
@@ -464,7 +708,7 @@ export class CanvasStore {
    * the next publish.
    */
   readSource(id: string): { content?: string; error?: string } {
-    const existing = this.getById(id);
+    const existing = this.getMetaById(id);
     if (!existing) return { error: "canvas not found" };
     try {
       return { content: fs.readFileSync(existing.filePath, "utf8") };
@@ -475,7 +719,7 @@ export class CanvasStore {
   }
 
   writeSource(id: string, content: string): { error?: string } {
-    const existing = this.getById(id);
+    const existing = this.getMetaById(id);
     if (!existing) return { error: "canvas not found" };
     try {
       fs.writeFileSync(existing.filePath, content, "utf8");
@@ -511,6 +755,68 @@ const canvasListSelectSql = `
     wk.id as worker_id,
     wk.name as worker_name,
     wk.tmux_window_name as worker_slug
+  from canvas_documents c
+  left join workers wk
+    on c.scope = 'worker' and c.scope_id = wk.id
+  left join projects p
+    on wk.project_id = p.id
+  left join projects cp
+    on c.project_id = cp.id
+`;
+
+const canvasBrowseSelectSql = `
+  select
+    c.id,
+    c.title,
+    c.kind,
+    c.scope,
+    c.scope_id,
+    c.thread_id,
+    c.created_at,
+    c.updated_at,
+    coalesce(cp.id, p.id) as project_id,
+    coalesce(cp.name, p.name) as project_name,
+    coalesce(cp.tmux_session_name, p.tmux_session_name) as project_slug,
+    wk.id as worker_id,
+    wk.name as worker_name,
+    wk.tmux_window_name as worker_slug,
+    wk.owner_thread_id as worker_owner_thread_id,
+    wt.id as worker_owner_thread_exists,
+    t.id as thread_exists,
+    t.scope as thread_scope,
+    t.title as thread_title,
+    t.archived_at as thread_archived_at
+  from canvas_documents c
+  left join workers wk
+    on c.scope = 'worker' and c.scope_id = wk.id
+  left join agent_threads wt
+    on wt.id = wk.owner_thread_id
+  left join projects p
+    on wk.project_id = p.id
+  left join projects cp
+    on c.project_id = cp.id
+  left join agent_threads t
+    on t.id = c.thread_id
+`;
+
+const canvasMetaSelectSql = `
+  select
+    c.id,
+    c.title,
+    c.kind,
+    c.content_revision,
+    c.scope,
+    c.scope_id,
+    coalesce(cp.id, p.id) as project_id,
+    coalesce(cp.name, p.name) as project_name,
+    coalesce(cp.tmux_session_name, p.tmux_session_name) as project_slug,
+    wk.id as worker_id,
+    wk.name as worker_name,
+    wk.tmux_window_name as worker_slug,
+    c.file_path,
+    c.thread_id,
+    c.created_at,
+    c.updated_at
   from canvas_documents c
   left join workers wk
     on c.scope = 'worker' and c.scope_id = wk.id

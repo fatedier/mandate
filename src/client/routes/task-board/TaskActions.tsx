@@ -1,6 +1,6 @@
 import { Fragment, useRef, type KeyboardEvent, type MouseEvent } from "react";
 import { toast } from "sonner";
-import { Check, MoreHorizontal } from "lucide-react";
+import { Calendar, Check, MessageSquare, MoreHorizontal, Pencil, Trash2 } from "lucide-react";
 import {
   DropdownMenu,
   DropdownMenuItem,
@@ -19,6 +19,7 @@ import { quickDays } from "./task-format";
 import { useDeleteTask } from "./use-delete-task";
 import { TaskStatusIcon } from "./TaskStatusIcon";
 import { MentionDropdownMenuContent, MentionMenuItem } from "@/routes/window/chat/composer-mention";
+import { BookmarkDropdownMenuItem } from "@/routes/bookmarks/BookmarkControls";
 
 /**
  * A task's actions, one menu wherever its "⋯" is (its own page's header, a
@@ -39,7 +40,10 @@ export function TaskActionsItems({ task, agentName, now, onRename, onAsk, onDele
   return (
     <>
       <DropdownMenuSub>
-        <DropdownMenuSubTrigger>Status</DropdownMenuSubTrigger>
+        <DropdownMenuSubTrigger>
+          <TaskStatusIcon status={task.status} />
+          <span>Status</span>
+        </DropdownMenuSubTrigger>
         <DropdownMenuSubContent>
           {TASK_STATUSES.map((status) => (
             <Fragment key={status}>
@@ -53,7 +57,10 @@ export function TaskActionsItems({ task, agentName, now, onRename, onAsk, onDele
         </DropdownMenuSubContent>
       </DropdownMenuSub>
       <DropdownMenuSub>
-        <DropdownMenuSubTrigger>Due</DropdownMenuSubTrigger>
+        <DropdownMenuSubTrigger>
+          <Calendar aria-hidden />
+          <span>Due</span>
+        </DropdownMenuSubTrigger>
         <DropdownMenuSubContent>
           {quickDays(now).map(([label, day]) => (
             <DropdownMenuItem key={label} onSelect={() => patch({ dueDate: day, dueTime: task.dueTime })}>{label}</DropdownMenuItem>
@@ -62,12 +69,21 @@ export function TaskActionsItems({ task, agentName, now, onRename, onAsk, onDele
         </DropdownMenuSubContent>
       </DropdownMenuSub>
       <DropdownMenuSeparator />
-      <DropdownMenuItem onSelect={onRename}>Rename</DropdownMenuItem>
-      <DropdownMenuItem onSelect={onAsk}>Ask {agentName}</DropdownMenuItem>
-      {/* Plain words, as Rename and Ask are: an icon would set it apart. */}
-      <MentionMenuItem kind="task" id={task.id} icon={false} />
+      <BookmarkDropdownMenuItem body={{ kind: "task", targetId: task.id }} />
+      <DropdownMenuItem onSelect={onRename}>
+        <Pencil aria-hidden />
+        Rename
+      </DropdownMenuItem>
+      <DropdownMenuItem onSelect={onAsk}>
+        <MessageSquare aria-hidden />
+        Ask {agentName}
+      </DropdownMenuItem>
+      <MentionMenuItem kind="task" id={task.id} />
       <DropdownMenuSeparator />
-      <DropdownMenuItem variant="destructive" onSelect={onDelete}>Delete task</DropdownMenuItem>
+      <DropdownMenuItem variant="destructive" onSelect={onDelete}>
+        <Trash2 aria-hidden />
+        Delete task
+      </DropdownMenuItem>
     </>
   );
 }

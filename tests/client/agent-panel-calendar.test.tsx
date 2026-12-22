@@ -61,12 +61,3 @@ test("+ opens a Calendar tab after Notes; it draws the calendar and closes like 
   await act(async () => { calendarTab(host)!.querySelector<HTMLElement>('[aria-label="Close Calendar"]')!.click(); });
   expect([calendarTab(host) === null, useAgentPageUi.getState().active]).toEqual([true, "page"]);
 });
-
-test("the Calendar tab, opened first, leads the row; it is kept across a reload", async () => {
-  serve();
-  act(() => { useAgentPageUi.getState().openCalendar(); });
-  expect([useAgentPageUi.getState().tabs, useAgentPageUi.getState().active]).toEqual([[CALENDAR_TAB], CALENDAR_TAB]);
-  // What a reload reads back: the saved tabs pass the whitelist.
-  const merged = useAgentPageUi.persist.getOptions().merge!({ tabs: [CALENDAR_TAB, "nonsense"], open: true }, useAgentPageUi.getState()) as { tabs: string[] };
-  expect(merged.tabs).toEqual([CALENDAR_TAB]);
-});

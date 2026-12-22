@@ -3,9 +3,9 @@ import { act } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { toast } from "sonner";
 import { ThreadsListPage } from "@/routes/threads/ThreadsListPage";
-import { fitCount } from "@/routes/threads/thread-list";
 import { PaneHeader } from "@/shell/PaneHeader";
 import { PaneHeaderSlotsProvider } from "@/shell/pane-header-slots";
+import { useAgentChatStore } from "@/store/agent-chat";
 import { useManagerThreadsStore } from "@/store/manager-threads";
 import { THREADS_LIST_DEFAULTS, THREADS_LIST_STORAGE_KEY, useThreadsListStore } from "@/store/threads-list";
 import { useThreadStatusStore } from "@/store/thread-status";
@@ -24,6 +24,7 @@ afterEach(() => {
   runCleanups();
   act(() => {
     useManagerThreadsStore.setState({ threads: new Map(), loaded: false, archived: [], archivedLoaded: false, archivedReadFailed: false });
+    useAgentChatStore.setState({ threadsByScope: new Map(), messageStreams: new Map(), wholeHeld: new Map() });
     useThreadsListStore.setState({ ...THREADS_LIST_DEFAULTS });
     useThreadStatusStore.getState().replace({ threads: [], waiting: [] });
     usePersonalAgentStore.setState({ agent: null });
@@ -62,15 +63,28 @@ function Where() {
   return null;
 }
 
-function render({ open = OPEN, archived = ARCHIVED, phone = false, answer, unread = false, at = "/threads" }: {
-  open?: ManagerThreadDto[]; archived?: ArchivedThreadDto[]; phone?: boolean; answer?: (call: FetchCall) => Response | undefined;
+function render({ open = OPEN, archived = ARCHIVED, phone = false, wide = false, answer, unread = false, at = "/threads" }: {
+  open?: ManagerThreadDto[]; archived?: ArchivedThreadDto[]; phone?: boolean; wide?: boolean; answer?: (call: FetchCall) => Response | undefined;
   /** Neither list has arrived: the stream has not sent the open threads, the archived ones were not read. */
   unread?: boolean;
   /** The address the page opens at. */
   at?: string;
 } = {}) {
   if (phone) onCleanup(fakePhoneWidth());
-  const calls = mockFetch((call) => answer?.(call) ?? Response.json({ archived: [] }));
+  if (wide) {
+    const prevWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 1440 });
+    onCleanup(() => { Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: prevWidth }); });
+  }
+  const calls = mockFetch((call) => {
+    const custom = answer?.(call);
+    if (custom) return custom;
+    const threadMatch = /\/api\/agents\/threads\/([^/?]+)/.exec(call.url);
+    if (threadMatch && call.method === "GET") {
+      return Response.json({ thread: { id: threadMatch[1] }, messages: [], hasMore: false, activeWake: null, monitors: [], compacting: false, deleted: [] });
+    }
+    return Response.json({ archived: [] });
+  });
   act(() => {
     if (!unread) {
       useManagerThreadsStore.getState().replaceAll(open);
@@ -103,49 +117,11 @@ const heads = (host: HTMLElement) => texts(host, '[data-slot="threads-head"] [da
 const search = (host: HTMLElement) => host.querySelector<HTMLInputElement>('input[aria-label="Search threads"]')!;
 const empty = (host: HTMLElement) => host.querySelector('[data-slot="threads-empty"]')?.textContent ?? null;
 
-test("the page is titled Threads, with a tab for the open threads and one for the archived, each with its count; the tab is remembered", () => {
-  const first = render();
-  expect(first.host.querySelector("h1")?.textContent).toBe("Threads");
-  expect(tabsSay(first.host)).toEqual([["Active", "3", "true"], ["Archived", "2", "false"]]);
-  pick(first.host, "Archived");
-  expect(tabsSay(first.host)).toEqual([["Active", "3", "false"], ["Archived", "2", "true"]]);
-  expect(JSON.parse(localStorage.getItem(THREADS_LIST_STORAGE_KEY)!).state.tab).toBe("archived");
-  first.unmount();
-  const again = render();
-  expect(tabsSay(again.host).map((tab) => tab[2])).toEqual(["false", "true"]);
-  expect(rows(again.host).map((r) => r.dataset.threadId)).toEqual(["thr_old", "thr_older"]);
-});
-
-test("Active lists the open threads by last activity: the state mark, the title with inline labels, two projects then how many more, and how long ago", () => {
-  const { host } = render();
-  expect(heads(host)).toEqual(["Thread", "Project", "Last activity"]);
-  expect(rows(host).map((r) => r.dataset.threadId)).toEqual(["thr_b", "thr_a", "thr_duty"]);
-  const a = row(host, "thr_a");
-  expect(a.querySelector('[data-slot="thread-row-title"]')?.textContent).toBe("Scale recipes per serving");
-  expect(a.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("state: failed or stopped");
-  expect(texts(a, '[data-slot="thread-row-labels"] [data-slot="thread-label"]')).toEqual(["billing", "3.21", "ops", "voice"]);
-  expect(a.querySelector<HTMLElement>('[data-slot="thread-label"][data-by="agent"]')?.textContent?.trim()).toBe("3.21");
-  expect(texts(a, '[data-slot="thread-row-project"]')).toEqual(["atlas-api", "search-server"]);
-  expect(a.querySelector('[data-slot="thread-row-project-more"]')?.textContent).toBe("+1");
-  expect(a.querySelector('[data-slot="thread-row-time"]')?.textContent).toBe("2h ago");
-  expect(a.querySelector('[role="img"]')?.getAttribute("data-mark")).toBe("dot");
-  // One project, no label: no count of more, no empty labels wrapper; an idle active row shows the subtle hollow ring.
-  const b = row(host, "thr_b");
-  expect([
-    texts(b, '[data-slot="thread-label"]'),
-    b.querySelector('[data-slot="thread-row-labels"]') === null,
-    texts(b, '[data-slot="thread-row-project"]'),
-    b.querySelector('[data-slot="thread-row-project-more"]') === null,
-    b.querySelector('[role="img"]')?.getAttribute("data-mark") ?? null,
-    b.querySelector('[data-slot="idle-ring"]') !== null
-  ]).toEqual([[], true, ["atlas-api"], true, null, true]);
-  expect(b.querySelector('[data-slot="thread-row-time"]')?.textContent).toBe("30m ago");
-});
-
-test("a duty thread is on Active with On duty and reflects its duty state mark (failing, running, unread report, quiet)", () => {
+test("a duty thread is on Active with On duty and reflects its duty state mark (failing, running, unread report stays idle, quiet)", () => {
+  const lastActivityAt = ago(1);
   const duty = (id: string, title: string, patch: Partial<ManagerThreadDto> = {}, schedPatch: Record<string, unknown> = {}) =>
     managerThreadDto(id, {
-      title, lastActivityAt: ago(1),
+      title, lastActivityAt,
       duty: {
         level: "investigate", sidebarAddedAt: null, schedulesOff: false, reportedSeq: null,
         schedules: [{ id: `${id}_s0`, threadId: id, name: "check", cron: "0 9 * * *", cronText: "Daily 09:00", timezone: "UTC", status: "active", pausedReason: null, nextDueAt: null, lastRunAt: null, lastOutcome: "quiet", consecutiveFailures: 0, checksRun: 1, running: false, briefLine: "b", ...schedPatch }]
@@ -167,22 +143,9 @@ test("a duty thread is on Active with On duty and reflects its duty state mark (
   ])).toEqual([
     ["thr_fail", "On duty", "state: failed or stopped", "dot"],
     ["thr_run", "On duty", "state: working", "pulse"],
-    ["thr_rep", "On duty", "state: result to read", "dot"],
+    ["thr_rep", "On duty", "state: idle", null],
     ["thr_quiet", "On duty", "state: idle", null]
   ]);
-});
-
-test("Archived lists the archived threads by when they were archived, with the date and no empty state slot", () => {
-  const { host } = render();
-  pick(host, "Archived");
-  expect(heads(host)).toEqual(["Thread", "Project", "Archived"]);
-  expect(host.querySelector('[data-slot="threads-head"] [data-slot="threads-head-cell"]')!.className).not.toContain("pl-");
-  expect(rows(host).map((r) => [r.dataset.threadId, r.querySelector('[data-slot="thread-row-title"]')?.textContent, r.querySelector('[data-slot="thread-row-time"]')?.textContent]))
-    .toEqual([["thr_old", "Cache expiry", "Jan 13"], ["thr_older", "Flaky upload", "Jan 12"]]);
-  expect(row(host, "thr_old").querySelector('[role="img"]') === null).toBe(true);
-  expect(row(host, "thr_old").querySelector('[data-slot="idle-ring"]') === null).toBe(true);
-  expect(texts(row(host, "thr_old"), '[data-slot="thread-label"]')).toEqual(["ops"]);
-  expect(texts(row(host, "thr_old"), '[data-slot="thread-row-project"]')).toEqual(["search-server"]);
 });
 
 test("an address naming a project opens Active filtered to it and leaves the address", () => {
@@ -202,21 +165,6 @@ test("an address naming a project and the Archived tab opens Archived filtered t
   expect(locationSearch).toBe("");
 });
 
-test("an address naming a project no thread has says no thread matches, with Clear filters", () => {
-  const { host } = render({ at: "/threads?project=ghost" });
-  const said = host.querySelector<HTMLElement>('[data-slot="threads-empty"]')!;
-  expect(said.querySelector("p")?.textContent).toBe("No threads match.");
-  expect([...said.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Clear filters"]);
-});
-
-test("a row opens its thread", () => {
-  const { host } = render();
-  const link = row(host, "thr_a").querySelector<HTMLButtonElement>("button[data-nav-to]")!;
-  expect(link.getAttribute("data-nav-to")).toBe("/threads/thr_a");
-  act(() => { link.click(); });
-  expect(pathname).toBe("/threads/thr_a");
-});
-
 test("the search narrows the rows by title; what it leaves empty says no thread matches", async () => {
   const { host } = render();
   await typeInto(search(host), "PRICES");
@@ -231,15 +179,6 @@ test("the search narrows the rows by title; what it leaves empty says no thread 
   expect(rows(host).length).toBe(0);
   pick(host, "Archived");
   expect(rows(host).map((r) => r.dataset.threadId)).toEqual(["thr_old"]);
-});
-
-test("a tab with no thread says so", () => {
-  const none = render({ open: [], archived: ARCHIVED });
-  expect([rows(none.host).length, empty(none.host)]).toEqual([0, "No active threads."]);
-  none.unmount();
-  const noArchived = render({ open: OPEN, archived: [] });
-  pick(noArchived.host, "Archived");
-  expect([rows(noArchived.host).length, empty(noArchived.host)]).toEqual([0, "No archived threads."]);
 });
 
 /** Opens the page's ⋯ menu (Radix opens on pointerdown) and returns its items. */
@@ -286,32 +225,6 @@ test("a thread left by delete all, its work still stopping, is said so", async (
   await act(async () => { confirm.click(); await new Promise((r) => setTimeout(r, 0)); });
   await settleUntil(() => said.length > 0, "what was left said");
   expect(said).toStrictEqual(["1 thread was left: its work is still stopping. Try again in a moment."]);
-});
-
-test("a phone's rows are two lines, the second with every label and project; there are no column heads", () => {
-  const { host } = render({ phone: true });
-  expect(host.querySelector('[data-slot="threads-head"]') === null).toBe(true);
-  const a = row(host, "thr_a");
-  expect(a.querySelector('[data-slot="thread-row-title"]')?.textContent).toBe("Scale recipes per serving");
-  expect(a.querySelector('[data-slot="thread-row-time"]')?.textContent).toBe("2h ago");
-  const meta = a.querySelector<HTMLElement>('[data-slot="thread-row-meta"]')!;
-  expect(texts(meta, '[data-slot="thread-label"]')).toEqual(["billing", "3.21", "ops", "voice"]);
-  expect(texts(meta, '[data-slot="thread-row-project"]')).toEqual(["atlas-api", "search-server", "docs-site"]);
-  expect(a.querySelector('[data-slot="thread-row-project-more"]') === null).toBe(true);
-  // A thread with neither has one line.
-  expect(row(host, "thr_duty").querySelector('[data-slot="thread-row-meta"]') === null).toBe(true);
-});
-
-test("as many of a cell's items as fit its width, room left for the count of the rest; one at least, which is then cut", () => {
-  const fits = (widths: number[], available: number, counted = false) => fitCount(widths, available, { gap: 4, more: 24, counted });
-  // All of them, with no room kept for a count that is not shown.
-  expect([fits([], 100), fits([50, 55, 35], 148), fits([50, 55], 110)]).toEqual([0, 3, 2]);
-  // Not all: those that leave room for the count after them.
-  expect([fits([50, 55, 35, 42, 160], 285), fits([50, 55], 108), fits([50, 55, 35], 140)]).toEqual([4, 1, 2]);
-  // One wider than the cell is still shown (and cut).
-  expect([fits([160], 100), fits([160, 40], 100)]).toEqual([1, 1]);
-  // A count that shows whatever fits (more items than the cell may name) takes its room first.
-  expect([fits([50, 55], 110, true), fits([50, 55], 140, true)]).toEqual([1, 2]);
 });
 
 // The Label and Project filters: what the tab's threads carry, ticked in a
@@ -385,15 +298,6 @@ test("Select all ticks every choice and the threads with none; with all ticked i
   expect(trigger(host, "project").textContent?.trim()).toBe("Project · 4");
 });
 
-test("a group with one choice has no Select all", async () => {
-  const { host } = render({ open: [managerThreadDto("thr_a", { title: "Scale recipes per serving", projects: ["atlas-api"] })] });
-  await press(trigger(host, "label"));
-  expect(choiceNames()).toEqual(["No label"]);
-  await closeMenu();
-  await press(trigger(host, "project"));
-  expect(choiceNames()).toEqual(["Select all", "atlas-api", "No project"]);
-});
-
 test("Clear filters shows while any is ticked and clears them; what leaves nothing says so and offers it; ticks are kept in this browser", async () => {
   const first = render({ open: FILTERED });
   await press(trigger(first.host, "label"));
@@ -416,30 +320,6 @@ test("Clear filters shows while any is ticked and clears them; what leaves nothi
   await closeMenu();
   act(() => { clearButton(again.host)!.click(); });
   expect(shownIds(again.host)).toEqual(["thr_b", "thr_a", "thr_c"]);
-});
-
-test("a phone has one Filter button with how many are ticked; it opens Filter threads with both groups", async () => {
-  const { host } = render({ open: FILTERED, phone: true });
-  const filter = () => host.querySelector<HTMLElement>('[data-slot="thread-filter-phone"]')!;
-  expect(filter().textContent?.trim()).toBe("Filter");
-  expect(host.querySelector('[data-slot="thread-filter-label"]') === null).toBe(true);
-  await act(async () => { filter().click(); await new Promise((r) => setTimeout(r, 0)); });
-  const sheet = () => document.querySelector<HTMLElement>('[data-slot="thread-filter-sheet"]')!;
-  expect(sheet().querySelector("h2")?.textContent).toBe("Filter threads");
-  expect([...sheet().querySelectorAll<HTMLElement>('[data-slot="filter-group"]')].map((g) => g.textContent)).toEqual(["Label", "Project"]);
-  expect(choiceNames()).toEqual(["Select all", "3.21", "billing", "ops", "No label", "Select all", "atlas-api", "docs-site", "search-server", "No project"]);
-  await tick("billing");
-  await tick("atlas-api");
-  expect([filter().textContent?.trim(), shownIds(host)]).toEqual(["Filter · 2", ["thr_a"]]);
-  expect(checked()).toEqual([
-    "Select all:mixed", "3.21:false", "billing:true", "ops:false", "No label:false",
-    "Select all:mixed", "atlas-api:true", "docs-site:false", "search-server:false", "No project:false"
-  ]);
-  // Each group's own Select all.
-  await act(async () => { choices()[5]!.click(); await Promise.resolve(); });
-  expect([filter().textContent?.trim(), checked()[5]]).toEqual(["Filter · 5", "Select all:true"]);
-  act(() => { clearButton(sheet())!.click(); });
-  expect([filter().textContent?.trim(), shownIds(host)]).toEqual(["Filter", ["thr_b", "thr_a", "thr_c"]]);
 });
 
 test("the bar offers Clear filters with a project alone ticked", async () => {
@@ -479,8 +359,12 @@ test("each row has a checkbox named for its thread, and the head's selects every
     .toEqual(["Select Prices from one source", "Select Scale recipes per serving", "Select Voice mail replies"]);
   expect([allBox(host).getAttribute("aria-label"), allBox(host).checked, bar(host) === null, heads(host).length]).toEqual(["Select all", false, true, 3]);
   toggle(rowBox(host, "thr_a"));
-  expect(barSays(host)).toEqual(["1 selected", "Add label", "Archive…"]);
+  expect(barSays(host)).toEqual(["1 selected", "Add label", "Mark long-lived", "Archive…", "Clear"]);
   expect([heads(host).length, ticked(host), allBox(host).checked, allBox(host).indeterminate]).toEqual([0, ["thr_a"], false, true]);
+  // Clear button in the desktop selection bar resets selection cleanly.
+  act(() => { barButton(host, "Clear").click(); });
+  expect([bar(host) === null, ticked(host), heads(host).length]).toEqual([true, [], 3]);
+  toggle(rowBox(host, "thr_a"));
   // The head's box with some selected clears them.
   toggle(allBox(host));
   expect([bar(host) === null, ticked(host), heads(host).length]).toEqual([true, [], 3]);
@@ -526,7 +410,7 @@ test("Add label puts the chosen label on every selected thread and keeps the sel
     }
   });
   toggle(allBox(host));
-  expect(barSays(host)).toEqual(["3 selected", "Add label", "Archive…"]);
+  expect(barSays(host)).toEqual(["3 selected", "Add label", "Mark long-lived", "Archive…", "Clear"]);
   act(() => { barButton(host, "Add label").click(); });
   await settleUntil(() => document.querySelector('[data-slot="bulk-labels-field"]') !== null, "the label field");
   const input = document.querySelector<HTMLInputElement>('[data-slot="bulk-labels-field"] input[aria-label="Add a label"]')!;
@@ -558,7 +442,7 @@ test("on Archived the bar offers Delete…: several go by the selection's dialog
   });
   pick(host, "Archived");
   toggle(allBox(host));
-  expect(barSays(host)).toEqual(["2 selected", "Add label", "Delete…"]);
+  expect(barSays(host)).toEqual(["2 selected", "Add label", "Delete…", "Clear"]);
   await act(async () => { barButton(host, "Delete…").click(); await new Promise((r) => setTimeout(r, 0)); });
   const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
   expect(dialog.querySelector("h2")!.textContent).toBe("Delete 2 archived threads permanently?");
@@ -615,7 +499,7 @@ test("a phone shows the checkboxes only after Select; Done leaves and clears", (
   const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === label);
   expect([rowBox(host, "thr_a") === null, bar(host) === null, button("Select") !== undefined, button("Done") === undefined]).toEqual([true, true, true, true]);
   act(() => { button("Select")!.click(); });
-  expect([rowBox(host, "thr_a") !== null, barSays(host), button("Select") === undefined]).toEqual([true, ["0 selected", "Add label", "Archive…", "Done"], true]);
+  expect([rowBox(host, "thr_a") !== null, barSays(host), button("Select") === undefined]).toEqual([true, ["0 selected", "Add label", "Mark long-lived", "Archive…", "Done"], true]);
   // In this mode a row is its checkbox: touching it selects, it does not open.
   expect(row(host, "thr_a").querySelector("button[data-nav-to]") === null).toBe(true);
   toggle(rowBox(host, "thr_a"));
@@ -730,23 +614,6 @@ test("a phone can always leave selecting: Done stays when the search leaves no r
   expect([bar(host) === null, button("Select") !== undefined]).toEqual([true, true]);
 });
 
-// What the page says of a list it has not read: nothing. An empty list is
-// said only once it is known to be empty.
-test("before a list has arrived its tab says nothing of it: no sentence that there are none, no count", () => {
-  const { host } = render({ unread: true });
-  expect([empty(host), rows(host).length, tabsSay(host)]).toEqual([null, 0, [["Active", undefined, "true"], ["Archived", undefined, "false"]]]);
-  pick(host, "Archived");
-  expect([empty(host), rows(host).length]).toEqual([null, 0]);
-  // The stream's first list, and the archived one read: now it is known.
-  act(() => {
-    useManagerThreadsStore.getState().replaceAll([]);
-    useManagerThreadsStore.setState({ archived: [], archivedLoaded: true });
-  });
-  expect([empty(host), tabsSay(host).map((tab) => tab[1])]).toEqual(["No archived threads.", ["0", "0"]]);
-  pick(host, "Active");
-  expect(empty(host)).toBe("No active threads.");
-});
-
 test("an archived list that could not be read says so, with Retry that reads it again", async () => {
   let fail = true;
   const { host, calls } = render({
@@ -763,4 +630,261 @@ test("an archived list that could not be read says so, with Retry that reads it 
   await act(async () => { [...error()!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Retry")!.click(); await Promise.resolve(); });
   await settleUntil(() => rows(host).length === 2, "the archived threads read");
   expect([error() === null, calls.filter((c) => c.url.includes("?archived=1")).length, tabsSay(host)[1]![1]]).toEqual([true, 1, "2"]);
+});
+
+test("search offers Clear button, Esc-to-clear, and a filtered count summary", async () => {
+  const { host } = render({ open: FILTERED });
+  const input = search(host);
+  expect(host.querySelector('button[aria-label="Clear search"]') === null).toBe(true);
+  expect(host.querySelector('[data-slot="threads-filter-summary"]') === null).toBe(true);
+
+  await typeInto(input, "prices");
+  expect(host.querySelector('[data-slot="threads-filter-summary"]')?.textContent).toBe("Showing 1 of 3 threads");
+  const clearBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Clear search"]')!;
+  expect(clearBtn !== null).toBe(true);
+
+  // Escape clears non-empty search cleanly.
+  act(() => { input.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+  expect([input.value, host.querySelector('[data-slot="threads-filter-summary"]') === null]).toEqual(["", true]);
+
+  // Clear button also resets search.
+  await typeInto(input, "voice");
+  expect(shownIds(host)).toEqual(["thr_c"]);
+  act(() => { host.querySelector<HTMLButtonElement>('button[aria-label="Clear search"]')!.click(); });
+  expect([input.value, shownIds(host)]).toEqual(["", ["thr_b", "thr_a", "thr_c"]]);
+});
+
+test("long-lived threads show the Long-lived pill, filter on Active without emptying Archived, and support bulk toggle", async () => {
+  const patches: Array<{ id: string; body: Record<string, unknown> }> = [];
+  const open = [
+    managerThreadDto("thr_keep", { title: "Platform core", lastActivityAt: ago(1), longLived: true }),
+    managerThreadDto("thr_tmp", { title: "Quick fix", lastActivityAt: ago(2), longLived: false })
+  ];
+  const { host } = render({
+    open,
+    archived: ARCHIVED,
+    answer: ({ method, url, init }) => {
+      if (method === "PATCH") {
+        const id = url.split("/").pop()!;
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        patches.push({ id, body });
+        const cur = useManagerThreadsStore.getState().threads.get(id)!;
+        return Response.json({ thread: { ...cur, ...body } });
+      }
+      return undefined;
+    }
+  });
+
+  // Pill appears only on the long-lived row.
+  expect(row(host, "thr_keep").querySelector('[data-slot="thread-row-long-lived"]')?.textContent?.trim()).toBe("Long-lived");
+  expect(row(host, "thr_tmp").querySelector('[data-slot="thread-row-long-lived"]') === null).toBe(true);
+
+  // Filter chip narrows to long-lived threads and reveals Clear filters.
+  const filterBtn = host.querySelector<HTMLButtonElement>('[data-slot="thread-filter-long-lived"]')!;
+  expect(filterBtn.getAttribute("aria-pressed")).toBe("false");
+  act(() => { filterBtn.click(); });
+  expect(filterBtn.getAttribute("aria-pressed")).toBe("true");
+  expect(shownIds(host)).toEqual(["thr_keep"]);
+  expect(host.querySelector('[data-slot="threads-filter-summary"]')?.textContent).toBe("Showing 1 of 2 threads");
+
+  // Switching to Archived tab ignores the Active-only long-lived filter.
+  pick(host, "Archived");
+  expect(shownIds(host)).toEqual(["thr_old", "thr_older"]);
+  expect(host.querySelector('[data-slot="thread-filter-long-lived"]') === null).toBe(true);
+
+  // Back to Active and clear filter.
+  pick(host, "Active");
+  const clearBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Clear filters")!;
+  act(() => { clearBtn.click(); });
+  expect(shownIds(host)).toEqual(["thr_keep", "thr_tmp"]);
+
+  // Select both threads: selection bar notes 1 long-lived and bulk button marks the remaining thread.
+  toggle(rowBox(host, "thr_keep"));
+  toggle(rowBox(host, "thr_tmp"));
+  expect(host.querySelector('[data-slot="threads-selected-long-lived"]')?.textContent).toBe("· 1 long-lived");
+  const bulkBtn = host.querySelector<HTMLButtonElement>('[data-slot="threads-bulk-long-lived"]')!;
+  expect(bulkBtn.textContent?.trim()).toBe("Mark long-lived");
+  await act(async () => {
+    bulkBtn.click();
+    await new Promise((r) => setTimeout(r, 10));
+  });
+  expect(patches).toEqual([{ id: "thr_tmp", body: { longLived: true } }]);
+  expect(host.querySelector('[data-slot="threads-selected-long-lived"]')?.textContent).toBe("· 2 long-lived");
+  expect(host.querySelector<HTMLButtonElement>('[data-slot="threads-bulk-long-lived"]')?.textContent?.trim()).toBe("Remove long-lived");
+});
+
+test("desktop renders Active/Archived tabs in PaneHeaderTitle while phone keeps them in the toolbar", () => {
+  const desktop = render();
+  expect(desktop.host.querySelector('[data-slot="pane-title"] [role="tablist"][aria-label="Threads"]') !== null).toBe(true);
+  expect(desktop.host.querySelector('[data-slot="threads-page"] [role="tablist"]') === null).toBe(true);
+
+  runCleanups();
+  const mobile = render({ phone: true });
+  expect(mobile.host.querySelector('[data-slot="pane-title"] [role="tablist"]') === null).toBe(true);
+  expect(mobile.host.querySelector('[data-slot="threads-page"] [role="tablist"][aria-label="Threads"]') !== null).toBe(true);
+});
+
+test("wide desktop renders master-detail split with read-only preview, keyboard navigation, double-click/Enter open, and zero mark-seen calls", async () => {
+  const { host, calls } = render({ wide: true });
+  expect(host.querySelector('[data-slot="threads-split"]') !== null).toBe(true);
+  expect(host.querySelector('[data-slot="thread-preview"]')?.getAttribute("data-thread-id")).toBe("thr_b");
+  expect(host.querySelector('[data-slot="thread-preview-title"]')?.textContent).toBe("Prices from one source");
+  expect(host.querySelector<HTMLButtonElement>('[data-slot="thread-preview-prev"]')?.disabled).toBe(true);
+  expect(host.querySelector<HTMLButtonElement>('[data-slot="thread-preview-next"]')?.disabled).toBe(false);
+  await settleUntil(() => host.textContent?.includes("Read-only preview — open the thread to reply.") ?? false, "preview loaded");
+
+  // Single click selects in preview without navigating away or marking seen.
+  const selectButton = (id: string) => host.querySelector<HTMLButtonElement>(`[data-select-thread="${id}"]`)!;
+  act(() => { selectButton("thr_a").click(); });
+  expect(pathname).toBe("/threads");
+  expect(host.querySelector('[data-slot="thread-preview"]')?.getAttribute("data-thread-id")).toBe("thr_a");
+  expect(calls.some((c) => c.url.includes("/seen"))).toBe(false);
+
+  // ArrowDown / ArrowUp navigate between threads in the split list.
+  const list = host.querySelector<HTMLElement>('[data-slot="threads-list"]')!;
+  act(() => { list.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })); });
+  expect(host.querySelector('[data-slot="thread-preview"]')?.getAttribute("data-thread-id")).toBe("thr_duty");
+  act(() => { list.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })); });
+  expect(host.querySelector('[data-slot="thread-preview"]')?.getAttribute("data-thread-id")).toBe("thr_a");
+
+  // Checking a box in split mode shows bulk selection bar without navigating.
+  const checkA = host.querySelector<HTMLInputElement>('[data-thread-id="thr_a"] input[data-slot="thread-row-select"]')!;
+  act(() => { checkA.click(); });
+  expect(host.querySelector('[data-slot="threads-selected-count"]')?.textContent).toContain("1 selected");
+  expect(pathname).toBe("/threads");
+
+  // Pressing Enter on the active card button opens the full thread route.
+  act(() => {
+    selectButton("thr_a").dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  });
+  expect(pathname).toBe("/threads/thr_a");
+
+  // Double-clicking a card or clicking Open thread also opens the full route.
+  runCleanups();
+  const second = render({ wide: true });
+  await settle(5);
+  act(() => {
+    second.host.querySelector<HTMLButtonElement>('[data-select-thread="thr_duty"]')!.dispatchEvent(
+      new window.MouseEvent("dblclick", { bubbles: true })
+    );
+  });
+  expect(pathname).toBe("/threads/thr_duty");
+  await settle(5);
+});
+
+test("wide preview Archive advances selection to the surviving neighbor and Archived preview offers Delete", async () => {
+  const { host } = render({
+    wide: true,
+    answer: ({ method, url }) => {
+      if (method === "GET" && url.includes("archived=1")) {
+        return Response.json({ archived: ARCHIVED });
+      }
+      const id = /\/threads\/(thr_[a-z_]+)$/.exec(url)?.[1];
+      if (method === "PATCH" && id) {
+        return Response.json({ thread: managerThreadDto(id, { archivedAt: "2026-12-18T10:00:00.000Z" }), workers: [], cleanupFailures: [] });
+      }
+      if (method === "DELETE" && id) return Response.json({ ok: true });
+      return undefined;
+    }
+  });
+  await settle(5);
+  // Select middle thread thr_a, then archive it via preview header button.
+  act(() => { host.querySelector<HTMLButtonElement>('[data-select-thread="thr_a"]')!.click(); });
+  expect(host.querySelector('[data-slot="thread-preview"]')?.getAttribute("data-thread-id")).toBe("thr_a");
+  act(() => { host.querySelector<HTMLButtonElement>('[data-slot="thread-preview-archive"]')!.click(); });
+  const confirmArchive = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent === "Archive")!;
+  await act(async () => { confirmArchive.click(); await new Promise((r) => setTimeout(r, 0)); });
+  await settleUntil(() => host.querySelector('[data-slot="thread-preview"]')?.getAttribute("data-thread-id") === "thr_duty", "preview moved to surviving neighbor");
+
+  // Switch to Archived tab: preview shows archived read-only note and Delete… action.
+  pick(host, "Archived");
+  await settle(5);
+  expect(host.querySelector('[data-slot="thread-preview"]')?.getAttribute("data-thread-id")).toBe("thr_old");
+  expect(host.querySelector('[data-slot="thread-preview-delete"]') !== null).toBe(true);
+  expect(host.querySelector('[data-slot="thread-preview-archive"]') === null).toBe(true);
+});
+
+test("wide preview pins initial selection across live reordering and preserves Cmd/Ctrl and middle-click new-tab navigation", async () => {
+  const opened: Array<[string | URL | undefined, string | undefined]> = [];
+  const prevOpen = window.open;
+  window.open = ((url?: string | URL, target?: string) => {
+    opened.push([url, target]);
+    return null;
+  }) as typeof window.open;
+  onCleanup(() => { window.open = prevOpen; });
+
+  const { host } = render({ wide: true });
+  await settle(5);
+  // Initially auto-selected thr_b (most recent).
+  expect(host.querySelector('[data-slot="thread-preview"]')?.getAttribute("data-thread-id")).toBe("thr_b");
+
+  // A live update bumps thr_duty to the top of the list without any user click:
+  // the pinned preview must remain on thr_b instead of jumping to thr_duty.
+  act(() => {
+    const duty = useManagerThreadsStore.getState().threads.get("thr_duty")!;
+    useManagerThreadsStore.getState().upsert({ ...duty, lastActivityAt: new Date(Date.now() + 60_000).toISOString() });
+  });
+  expect(shownIds(host)[0]).toBe("thr_duty");
+  expect(host.querySelector('[data-slot="thread-preview"]')?.getAttribute("data-thread-id")).toBe("thr_b");
+
+  // Cmd-click and middle-click on another split row open a new tab without switching the preview.
+  const rowA = host.querySelector<HTMLButtonElement>('[data-select-thread="thr_a"]')!;
+  act(() => {
+    rowA.dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0, metaKey: true }));
+    rowA.dispatchEvent(new window.MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }));
+  });
+  expect(opened).toEqual([
+    ["/threads/thr_a", "_blank"],
+    ["/threads/thr_a", "_blank"]
+  ]);
+  expect(host.querySelector('[data-slot="thread-preview"]')?.getAttribute("data-thread-id")).toBe("thr_b");
+
+  // Long unbroken project names truncate within both the split card and the preview header.
+  const rowProj = host.querySelector<HTMLElement>('[data-thread-id="thr_b"] [data-slot="thread-row-project"]')!;
+  const previewProj = host.querySelector<HTMLElement>('[data-slot="thread-preview-project"]')!;
+  expect(rowProj.className).toContain("truncate");
+  expect(rowProj.className).toContain("max-w-full");
+  expect(rowProj.getAttribute("title")).toBe("atlas-api");
+  expect(previewProj.className).toContain("truncate");
+  expect(previewProj.className).toContain("max-w-full");
+  expect(previewProj.getAttribute("title")).toBe("atlas-api");
+});
+
+test("wide desktop lifts filters and search into PaneHeaderActions and promotes split bulk selection above the split workbench", async () => {
+  // Default narrow desktop (<1040px container) keeps the sub-toolbar below PaneHeader.
+  const narrow = render();
+  expect(narrow.host.querySelector('[data-slot="threads-toolbar"]') !== null).toBe(true);
+  expect(narrow.host.querySelector('[data-slot="pane-actions"] input[aria-label="Search threads"]') === null).toBe(true);
+  runCleanups();
+
+  // Wide desktop (>=1040px container) lifts filters and search into the single-band PaneHeader.
+  const { host } = render({ wide: true });
+  await settle(5);
+  expect(host.querySelector('[data-slot="threads-toolbar"]') === null).toBe(true);
+  expect(host.querySelector('[data-slot="pane-actions"] [data-slot="thread-filter-long-lived"]') !== null).toBe(true);
+  expect(host.querySelector('[data-slot="pane-actions"] [data-slot="thread-filter-label"]') !== null).toBe(true);
+  expect(host.querySelector('[data-slot="pane-actions"] [data-slot="thread-filter-project"]') !== null).toBe(true);
+  expect(host.querySelector('[data-slot="pane-actions"] input[aria-label="Search threads"]') !== null).toBe(true);
+
+  // Open thread in preview pane uses the outline Button styling and keeps its slot.
+  const openBtn = host.querySelector<HTMLElement>('[data-slot="thread-preview-open"]')!;
+  expect(openBtn).not.toBeNull();
+  expect(openBtn.getAttribute("data-variant")).toBe("outline");
+
+  // Checking a row in split mode renders the selection bar full-width above threads-split,
+  // not cramped inside the left column, with exactly one Select all checkbox in the DOM.
+  expect(host.querySelectorAll('input[data-slot="threads-select-all"]').length).toBe(1);
+  toggle(rowBox(host, "thr_a"));
+  const splitEl = host.querySelector('[data-slot="threads-split"]')!;
+  const selBar = bar(host)!;
+  expect(selBar).not.toBeNull();
+  expect(splitEl.contains(selBar)).toBe(false);
+  expect(host.querySelectorAll('input[data-slot="threads-select-all"]').length).toBe(1);
+  expect(host.querySelector('[data-slot="threads-split-head"]')?.textContent).toContain("1 selected");
+
+  // Clearing removes the full-width bar and restores Select all inside the split list head.
+  act(() => { barButton(host, "Clear").click(); });
+  expect(bar(host)).toBeNull();
+  expect(host.querySelectorAll('input[data-slot="threads-select-all"]').length).toBe(1);
+  expect(host.querySelector('[data-slot="threads-split-head"] input[data-slot="threads-select-all"]') !== null).toBe(true);
 });

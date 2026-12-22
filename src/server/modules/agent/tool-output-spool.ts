@@ -201,6 +201,15 @@ export function maybeSpoolToolResult(input: {
   previewMaxBytes?: number;
 }): unknown {
   const limits = { maxChars: input.maxChars, maxBytes: input.maxBytes };
+  if (isToolImageResultContent(input.result)) {
+    const spooledMessage = maybeSpoolToolResult({
+      ...input,
+      result: input.result.message
+    });
+    return typeof spooledMessage === "string" && spooledMessage !== input.result.message
+      ? { ...input.result, message: spooledMessage }
+      : input.result;
+  }
   const modelText = modelTextOf(input.result);
   if (modelText === null || !exceedsInlineToolResultLimits(modelText, limits)) {
     return input.result;
@@ -347,7 +356,7 @@ function formatPersistedOutput(input: {
     `Output too large (${formatByteSize(input.byteLength)}, ${input.lineCount} lines). Full output saved to:`,
     input.outputPath,
     "",
-    "Use read with this path plus offset/limit to inspect more.",
+    "Use read with this path plus offset/limit to inspect more; for very large outputs, consider filtering or deduplicating with bash (e.g. rg, sort -u, head) when available.",
     "",
     `Preview (first ${labelCount.toLocaleString("en-US")} characters):`,
     input.content.slice(0, previewEnd),

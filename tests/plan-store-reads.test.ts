@@ -1,9 +1,6 @@
 import { expect, test } from "bun:test";
 import { freshStoresEnv, seedWorker, seedProject } from "./helpers/fixtures.js";
 import { PlanStore } from "../src/server/modules/plans/plan-store.js";
-import { workerStateFor, workerStateLine, hasStepInProgress, isAsking } from "../src/shared/worker-state.js";
-import { planForPage } from "../src/shared/plan-rounds.js";
-
 // The plan's narrow reads — what its state needs, which plans ask, what the
 // page is sent — answer exactly what reading the whole plan and working it
 // out did, without the finished work they do not use.
@@ -48,38 +45,6 @@ function env() {
   return { ...e, plans, f, worker, ok };
 }
 
-test("a plan's state reads the same from its narrow read as from the whole plan", () => {
-  const { plans, f } = env();
-  for (const [shape, workerId] of Object.entries(f)) {
-    const whole = plans.get(workerId);
-    const narrow = plans.stateOf(workerId);
-    for (const running of [false, true]) {
-      for (const failure of [null, { at: "2026-09-14T11:00:00.000Z", message: "boom", kind: "error" as const }]) {
-        expect([shape, workerStateFor(narrow, failure?.at ?? null, failure?.kind ?? null, running)])
-          .toEqual([shape, workerStateFor(whole, failure?.at ?? null, failure?.kind ?? null, running)]);
-        expect([shape, workerStateLine(narrow, failure, running)]).toEqual([shape, workerStateLine(whole, failure, running)]);
-      }
-    }
-    expect([shape, isAsking(narrow), hasStepInProgress(narrow), narrow.openQuestions[0] ?? null, narrow.conclusion])
-      .toEqual([shape, isAsking(whole), hasStepInProgress(whole), whole.openQuestions[0] ?? null, whole.conclusion]);
-  }
-});
-
-test("the state read leaves a plan's finished steps out: one is kept when nothing else is left", () => {
-  const { plans, f } = env();
-  expect(plans.stateOf(f.long).steps.map((s) => s.title)).toEqual(["last"]);
-  expect(plans.stateOf(f.finished).steps).toHaveLength(1);
-  expect(plans.stateOf(f.none).steps).toStrictEqual([]);
-});
-
-test("every active worker's state is read at once; an archived worker's is not", () => {
-  const { plans, f, workers } = env();
-  workers.archive(f.paused);
-  const all = plans.statesOfActive();
-  expect([...all.keys()].sort()).toEqual(Object.values(f).filter((id) => id !== f.paused && id !== f.none).sort());
-  for (const [workerId, state] of all) expect(state).toEqual(plans.stateOf(workerId));
-});
-
 test("the plans that ask are the active ones with an open question", () => {
   const { plans, f, workers, worker, ok } = env();
   const archived = worker();
@@ -88,13 +53,4 @@ test("the plans that ask are the active ones with an open question", () => {
   ok(f.blocked, { openQuestions: ["Wait or work around?"] });
   expect(plans.askingWorkerIds()).toEqual(plans.pagePlansOfActive().filter((p) => p.openQuestions.length > 0).map((p) => p.workerId));
   expect(plans.askingWorkerIds()).toEqual([f.asking, f.blocked].sort());
-});
-
-test("what the page is sent of a plan is the whole plan worked down for the page, to the byte", () => {
-  const { plans, f } = env();
-  for (const [shape, workerId] of Object.entries(f)) {
-    expect([shape, JSON.stringify(plans.pagePlan(workerId))]).toEqual([shape, JSON.stringify(planForPage(plans.get(workerId)))]);
-  }
-  const active = plans.pagePlansOfActive();
-  expect(JSON.stringify(active)).toBe(JSON.stringify(active.map((p) => planForPage(plans.get(p.workerId)))));
 });

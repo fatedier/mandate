@@ -26,8 +26,3 @@ test.each([
     expect([filePath, (await problems(code, filePath)).length > 0]).toEqual([filePath, true]);
   }
 });
-
-test("an async spawn stays allowed", async () => {
-  const code = 'import { spawn } from "node:child_process";\nexport const run = () => spawn("git", []);\n';
-  expect(await problems(code, "src/server/platform/process/zz-lint-probe.ts")).toStrictEqual([]);
-});

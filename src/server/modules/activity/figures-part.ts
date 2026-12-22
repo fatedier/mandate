@@ -80,6 +80,10 @@ export interface FigureTuple {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  /** Input tokens summed only over calls where `cache_read_tokens` was reported (non-null). */
+  cacheReportedInputTokens: number;
+  /** Calls where `output_tokens` was reported (non-null). */
+  outputReportedCalls: number;
   spendMicros: number;
   reportedMicros: number;
   estimated: boolean;
@@ -136,6 +140,7 @@ export function addFigureCall(part: FiguresPart, row: SummaryCall): void {
     tuple = {
       purpose: row.purpose, provider_name: row.provider_name, model: row.model, scope_type: row.scope_type, fallback: Boolean(row.fallback),
       calls: 0, failed: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0,
+      cacheReportedInputTokens: 0, outputReportedCalls: 0,
       spendMicros: 0, reportedMicros: 0, estimated: false, pricedCalls: 0, unpricedCalls: 0, includedCalls: 0, pendingCalls: 0,
       latencies: [], ttfts: [], rateOutputs: [], rateLatencies: [], reasons: new Map()
     };
@@ -147,6 +152,12 @@ export function addFigureCall(part: FiguresPart, row: SummaryCall): void {
   tuple.inputTokens += row.input_tokens ?? 0;
   tuple.outputTokens += row.output_tokens ?? 0;
   tuple.cacheReadTokens += row.cache_read_tokens ?? 0;
+  if (row.cache_read_tokens !== null) {
+    tuple.cacheReportedInputTokens += row.input_tokens ?? 0;
+  }
+  if (row.output_tokens !== null) {
+    tuple.outputReportedCalls += 1;
+  }
 
   // Spend: reported and estimated amounts; Unpriced counted, never added
   // as 0; Included and Free are not spend.
@@ -246,6 +257,8 @@ interface DayAccumulator {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  cacheReportedInputTokens: number;
+  outputReportedCalls: number;
   latencies: ArrayLike<number>[];
 }
 
@@ -258,6 +271,8 @@ interface GroupAccumulator {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  cacheReportedInputTokens: number;
+  outputReportedCalls: number;
   latencies: ArrayLike<number>[];
   /** Only the calls that recorded one: most purposes do not stream. */
   ttfts: ArrayLike<number>[];
@@ -321,7 +336,10 @@ export function finishFigures(
 
       let day = dayByDate.get(date);
       if (!day) {
-        day = { calls: 0, failed: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, latencies: [] };
+        day = {
+          calls: 0, failed: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0,
+          cacheReportedInputTokens: 0, outputReportedCalls: 0, latencies: []
+        };
         dayByDate.set(date, day);
       }
       day.calls += tuple.calls;
@@ -329,6 +347,8 @@ export function finishFigures(
       day.inputTokens += tuple.inputTokens;
       day.outputTokens += tuple.outputTokens;
       day.cacheReadTokens += tuple.cacheReadTokens;
+      day.cacheReportedInputTokens += tuple.cacheReportedInputTokens;
+      day.outputReportedCalls += tuple.outputReportedCalls;
       day.latencies.push(tuple.latencies);
 
       const key = groupKeyOf(tuple, group, date);
@@ -337,6 +357,7 @@ export function finishFigures(
         groupEntry = {
           key, provider: tuple.provider_name, model: tuple.model, calls: 0, failed: 0,
           inputTokens: 0, outputTokens: 0, cacheReadTokens: 0,
+          cacheReportedInputTokens: 0, outputReportedCalls: 0,
           latencies: [], ttfts: [], rateOutputs: [], rateLatencies: [], reasons: new Map(),
           spendMicros: 0, spendEstimated: false, pricedCalls: 0, unpricedCalls: 0, includedCalls: 0
         };
@@ -347,6 +368,8 @@ export function finishFigures(
       groupEntry.inputTokens += tuple.inputTokens;
       groupEntry.outputTokens += tuple.outputTokens;
       groupEntry.cacheReadTokens += tuple.cacheReadTokens;
+      groupEntry.cacheReportedInputTokens += tuple.cacheReportedInputTokens;
+      groupEntry.outputReportedCalls += tuple.outputReportedCalls;
       groupEntry.latencies.push(tuple.latencies);
       groupEntry.ttfts.push(tuple.ttfts);
       groupEntry.rateOutputs.push(tuple.rateOutputs);
@@ -381,6 +404,8 @@ export function finishFigures(
         inputTokens: day.inputTokens,
         outputTokens: day.outputTokens,
         cacheReadTokens: day.cacheReadTokens,
+        cacheReportedInputTokens: day.cacheReportedInputTokens,
+        outputReportedCalls: day.outputReportedCalls,
         p50Ms: percentile(latencies, 0.5),
         p95Ms: percentile(latencies, 0.95)
       };
@@ -413,6 +438,8 @@ export function finishFigures(
         inputTokens: entry.inputTokens,
         outputTokens: entry.outputTokens,
         cacheReadTokens: entry.cacheReadTokens,
+        cacheReportedInputTokens: entry.cacheReportedInputTokens,
+        outputReportedCalls: entry.outputReportedCalls,
         reasons: [...entry.reasons]
           .map(([reason, calls]) => ({ reason, calls }))
           .sort((a, b) => b.calls - a.calls || compare(a.reason, b.reason)),

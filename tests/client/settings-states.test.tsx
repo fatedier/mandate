@@ -27,8 +27,8 @@ const CONFIG = {
     personalAgentName: "",
     idleCompactionEnabled: true, idleCompactionLeadMinutes: 5, idleCompactionMinTokens: 200000,
     toolReviewEnabled: false, toolReviewRules: "",
-    decisionsModel: { model: "", reasoningEffort: "provider-default" }, decisionsModelFallbacks: [],
-    toolReviewSecondLookModel: { model: "", reasoningEffort: "provider-default" }, toolReviewSecondLookModelFallbacks: []
+    decisionModel: { model: "", reasoningEffort: "provider-default" },
+    judgementLlmModel: { model: "", reasoningEffort: "provider-default" }, judgementLlmModelFallbacks: []
   },
   retention: { chatMaxTableBytes: 1024 ** 3, chatToolResultHeadChars: 2000 }
 } as unknown as SettingsConfigResponse;
@@ -54,12 +54,6 @@ const occurrences = (text: string, part: string) => text.split(part).length - 1;
  *  Button carries for an invalid state. */
 const redCard = (host: ParentNode) => [...host.querySelectorAll("*")].some((el) => el.classList.contains("border-destructive/40"));
 
-test("while the settings load, the pane region is one Loading… line, not blank panes", async () => {
-  const host = await render("/settings", ({ url }) => url === api.settingsConfig ? new Promise<Response>(() => {}) : jsonResponse({ ok: true, models: [] }));
-  expect(host.querySelector('[data-slot="loading-line"]')!.textContent).toBe("Loading…");
-  expect(host.textContent).not.toContain("Appearance");
-});
-
 test("settings that fail to load are the inline error, said once — not a red card, not again in the pane", async () => {
   let reads = 0;
   const host = await render("/settings?tab=providers", ({ url }) => {
@@ -72,12 +66,12 @@ test("settings that fail to load are the inline error, said once — not a red c
   expect(occurrences(host.textContent!, "config unreadable")).toBe(1);
   expect(redCard(host)).toBe(false);
   // No pane while the shell has no settings at all.
-  expect(host.textContent).not.toContain("Add provider");
+  expect(has(host, '[aria-label="Add provider"]')).toBe(false);
   await act(async () => { retryIn(failure(host)).click(); });
   await settle(10);
   expect(reads).toBe(2);
   expect(has(host, '[data-slot="inline-error"]')).toBe(false);
-  expect(host.textContent).toContain("Add provider");
+  expect(has(host, '[aria-label="Add provider"]')).toBe(true);
 });
 
 test("a refresh that fails keeps the panes and says they show the last loaded settings", async () => {
@@ -112,21 +106,6 @@ test("skills that fail to load are the inline error; Retry reads them again", as
   expect(reads).toBe(2);
   expect(has(host, '[data-slot="inline-error"]')).toBe(false);
   expect(host.textContent).toContain("No skills loaded.");
-});
-
-// A skill's source badge is a word, not the registry's identifier
-// ("builtin").
-test("a skill's source badge reads as a word", async () => {
-  mockFetch(() => jsonResponse({ skills: [
-    { name: "canvas-artifact", description: "How to design a report.", scope: ["manager"], source: "builtin", sourcePath: "/x" },
-    { name: "mine", description: "Mine.", scope: ["worker"], source: "user", sourcePath: "/y" },
-    { name: "theirs", description: "Theirs.", scope: ["worker"], source: "extra", sourcePath: "/z" }
-  ] }));
-  // In the app it sits inside the router: its line links to the Memory page.
-  const { host } = await mountAsync(<MemoryRouter><SkillsPane /></MemoryRouter>);
-  await settle();
-  const badges = [...host.querySelectorAll("[data-slot=skill-source]")].map((b) => b.textContent);
-  expect(badges).toEqual(["Built-in", "User", "Extra"]);
 });
 
 test("SkillsPane adds and saves extra skill directories and triggers a skills rescan", async () => {

@@ -1,12 +1,26 @@
 import { api } from "@/lib/api-paths";
 import { readJson } from "@/lib/api-json";
-import type { NotificationChannelPatch, SettingsConfigResponse, SettingsConfigUpdate } from "@shared/settings";
 import type {
+  CindyAuthRealm,
+  DecisionScreenTask,
+  NotificationChannelPatch,
+  SettingsConfigResponse,
+  SettingsConfigUpdate
+} from "@shared/settings";
+import type {
+  CindyAuthProvidersDto,
+  CindyBalanceDto,
+  CindyLoginStatusDto,
+  CindySsoDiscoveryDto,
   CreateProviderRequest,
+  DecisionScreenCalibrationMap,
+  DecisionScreenSecondLookAvailability,
   DeleteProviderResponseEnvelope,
   ProbeProviderModelsRequest,
   ProbeProviderModelsResponseEnvelope,
   ProviderMutationResponseEnvelope,
+  ReorderProvidersRequest,
+  ReorderProvidersResponseEnvelope,
   UpdateProviderRequest
 } from "@shared/api-contracts";
 import type { NotificationTestResponse, TelegramConnectResponse } from "@shared/api/notifications";
@@ -54,6 +68,18 @@ export async function saveSettingsConfig(patch: SettingsConfigUpdate): Promise<S
     body: JSON.stringify(patch)
   });
   return readJson<SettingsConfigResponse>(res);
+}
+
+/** Saves the providers' display order: every provider id, in order. */
+export async function reorderProviders(
+  body: ReorderProvidersRequest
+): Promise<Extract<ReorderProvidersResponseEnvelope, { ok: true }>> {
+  const res = await fetch(api.settingsProviderOrder, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  return readJson<Extract<ReorderProvidersResponseEnvelope, { ok: true }>>(res);
 }
 
 /** Creates a new provider; the server assigns an immutable `prv_` id. */
@@ -220,6 +246,129 @@ export function probeProviderModels(
   return postJson(api.settingsProviderProbeModels, body);
 }
 
+export type CindyBrowserStartResponse = {
+  ok: true;
+  status: "pending";
+  opened: boolean;
+  requestId: string;
+  url: string;
+  realm: CindyAuthRealm;
+};
+
+export type CindyBrowserStatusResponse = { ok: true } & CindyLoginStatusDto;
+
+export type CindyLoginStepResponse = { ok: true } & CindyLoginStatusDto;
+
+/** Queries available Cindy sign-in methods for a region. */
+export async function fetchCindyAuthProviders(
+  realm: CindyAuthRealm,
+  providerName?: string
+): Promise<CindyAuthProvidersDto> {
+  const res = await fetch(api.cindyAuthProviders(realm, providerName));
+  const payload = await readJson<{ ok: true; providers: CindyAuthProvidersDto }>(res);
+  return payload.providers;
+}
+
+/** Requests a phone SMS verification code for Cindy CN login. */
+export async function sendCindyPhoneCode(body: {
+  providerName: string;
+  realm?: CindyAuthRealm;
+  phone: string;
+  proxy?: string;
+}): Promise<void> {
+  await postJson<{ ok: true; sent: true }>(api.cindyAuthPhoneSend, body);
+}
+
+/** Verifies a phone SMS code and returns the resulting Cindy login step. */
+export function verifyCindyPhoneCode(body: {
+  providerName: string;
+  realm?: CindyAuthRealm;
+  phone: string;
+  code: string;
+  proxy?: string;
+}): Promise<CindyLoginStepResponse> {
+  return postJson<CindyLoginStepResponse>(api.cindyAuthPhoneVerify, body);
+}
+
+/** Discovers Enterprise SSO connections for an organization slug, domain, or email. */
+export async function discoverCindySso(body: {
+  providerName?: string;
+  org: string;
+  proxy?: string;
+}): Promise<CindySsoDiscoveryDto> {
+  const payload = await postJson<{ ok: true; discovery: CindySsoDiscoveryDto }>(api.cindyAuthSsoDiscover, body);
+  return payload.discovery;
+}
+
+/** Starts a browser-based Cindy OAuth (social or Enterprise SSO) login flow. */
+export function startCindyBrowserLogin(body: {
+  providerName: string;
+  realm: CindyAuthRealm;
+  kind: "social" | "sso";
+  providerOrConnectionId: string;
+  openBrowser?: boolean;
+  proxy?: string;
+}): Promise<CindyBrowserStartResponse> {
+  return postJson<CindyBrowserStartResponse>(api.cindyAuthBrowserStart, body);
+}
+
+/** Reads the current status of a pending Cindy browser sign-in request. */
+export async function getCindyBrowserLoginStatus(
+  requestId: string,
+  signal?: AbortSignal
+): Promise<CindyBrowserStatusResponse> {
+  const res = await fetch(api.cindyAuthBrowserStatus(requestId), signal ? { signal } : undefined);
+  return readJson<CindyBrowserStatusResponse>(res);
+}
+
+/** Cancels a pending Cindy browser sign-in request. */
+export function cancelCindyBrowserLogin(
+  requestId: string
+): Promise<{ ok: true; cancelled: boolean; notFound?: boolean; status?: CindyLoginStatusDto }> {
+  return postJson<{ ok: true; cancelled: boolean; notFound?: boolean; status?: CindyLoginStatusDto }>(
+    api.cindyAuthBrowserCancel,
+    { requestId }
+  );
+}
+
+/** Completes account selection when a Cindy login spans multiple personal/org memberships. */
+export function selectCindyAccount(body: {
+  sessionId: string;
+  accountId: string;
+}): Promise<CindyLoginStepResponse> {
+  return postJson<CindyLoginStepResponse>(api.cindyAuthSelectAccount, body);
+}
+
+/** Sends or verifies the secondary SSO verification code. */
+export function verifyCindySso(body: {
+  sessionId: string;
+  action: "send";
+}): Promise<{ ok: true; sent: true }>;
+export function verifyCindySso(body: {
+  sessionId: string;
+  action: "verify";
+  code: string;
+}): Promise<CindyLoginStepResponse>;
+export function verifyCindySso(body: {
+  sessionId: string;
+  action: "send" | "verify";
+  code?: string;
+}): Promise<{ ok: true; sent: true } | CindyLoginStepResponse> {
+  return postJson<{ ok: true; sent: true } | CindyLoginStepResponse>(api.cindyAuthSsoVerify, body);
+}
+
+/** Signs a Cindy provider out and clears its stored credentials. */
+export async function logoutCindy(providerName: string): Promise<void> {
+  await postJson<{ ok: true }>(api.cindyAuthLogout, { providerName });
+}
+
+/** Fetches the live personal credit balance or organization quota for a signed-in Cindy provider. */
+export async function fetchCindyBalance(providerName: string): Promise<CindyBalanceDto> {
+  const res = await fetch(api.cindyBalance(providerName));
+  const payload = await readJson<{ ok: true; balance: CindyBalanceDto }>(res);
+  return payload.balance;
+}
+
 /** Sends the test notice to a saved channel, or to one as the dialog has it;
  *  a channel's refusal is thrown as its message. */
 export function testNotificationChannel(body: { channelId: string } | { channel: NotificationChannelPatch }): Promise<Extract<NotificationTestResponse, { ok: true }>> {
@@ -230,4 +379,28 @@ export function testNotificationChannel(body: { channelId: string } | { channel:
  *  channel's. Telegram's refusal is thrown as its message. */
 export function connectTelegramBot(body: { channelId?: string; botToken: string }): Promise<Extract<TelegramConnectResponse, { ok: true }>> {
   return postJson(api.notificationsTelegramConnect, body);
+}
+
+export interface DecisionCalibrationStateResponse {
+  models: DecisionScreenCalibrationMap;
+  secondLook: DecisionScreenSecondLookAvailability;
+}
+
+/** Reads per-model adaptive screen threshold calibration state for Decision models. */
+export async function fetchDecisionCalibration(): Promise<DecisionCalibrationStateResponse> {
+  const res = await fetch(api.settingsDecisionCalibration);
+  const payload = await readJson<{ ok: true; models: DecisionScreenCalibrationMap; secondLook: DecisionScreenSecondLookAvailability }>(res);
+  return { models: payload.models, secondLook: payload.secondLook };
+}
+
+/** Clears learned observations and returns a decision model to cold-start warmup. */
+export async function resetDecisionCalibration(
+  modelId: string,
+  task?: DecisionScreenTask
+): Promise<DecisionCalibrationStateResponse> {
+  const payload = await postJson<{ ok: true; models: DecisionScreenCalibrationMap; secondLook: DecisionScreenSecondLookAvailability }>(
+    api.settingsDecisionCalibrationReset,
+    { modelId, ...(task ? { task } : {}) }
+  );
+  return { models: payload.models, secondLook: payload.secondLook };
 }

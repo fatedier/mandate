@@ -1,5 +1,4 @@
 import type { Config } from "../config.js";
-import { modelCacheLifetimeMinutes } from "../config/model-resolution.js";
 import type { AgentStore } from "../modules/agent/agent-store.js";
 import type { AgentAlarmManager } from "../modules/agent/agent-alarm-manager.js";
 import type { WorkersStore } from "../modules/workers/workers-store.js";
@@ -9,13 +8,14 @@ import type { IdleCompactor, IdleCompactorDeps } from "../modules/agent/idle-com
 import type { AgentSseEmitter } from "../modules/sse/sse-events.js";
 import { SSE_EVENTS } from "../../shared/api/sse.js";
 
+const DEFAULT_IDLE_COMPACTION_LEAD_MINUTES = 5;
+
 /**
  * What the runtime hands the idle clock: the
- * config's switch and numbers as they are now, each model's typed cache
- * lifetime by its connection and id, whether the thread may be compacted,
- * and whether one of its pending alarms is due first. The step prompt and
- * the compaction itself come from the wake scheduler and the compression
- * controller, passed through.
+ * config's switch and minimum tokens as they are now, whether the thread may be
+ * compacted, and whether one of its pending alarms is due first. The step
+ * prompt and the compaction itself come from the wake scheduler and the
+ * compression controller, passed through.
  */
 export function idleCompactorDeps(input: {
   /** The live config: the runtime replaces it on a save. */
@@ -31,7 +31,7 @@ export function idleCompactorDeps(input: {
   return {
     settings: () => {
       const agent = input.config().agent;
-      return { enabled: agent.idleCompactionEnabled === true, leadMinutes: agent.idleCompactionLeadMinutes, minTokens: agent.idleCompactionMinTokens };
+      return { enabled: agent.idleCompactionEnabled === true, leadMinutes: DEFAULT_IDLE_COMPACTION_LEAD_MINUTES, minTokens: agent.idleCompactionMinTokens };
     },
     now: () => Date.now(),
     setTimer: (fn, ms) => {
@@ -39,7 +39,7 @@ export function idleCompactorDeps(input: {
       timer.unref?.();
       return { cancel: () => clearTimeout(timer) };
     },
-    typedLifetime: (candidate) => modelCacheLifetimeMinutes(input.config(), `${candidate.meta?.providerName ?? ""}/${candidate.meta?.model ?? ""}`),
+    typedLifetime: () => undefined,
     stepPromptFor: input.stepPromptFor,
     threadCompactable: (threadId) => {
       const thread = input.agentStore.getThreadById(threadId);

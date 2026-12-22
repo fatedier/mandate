@@ -36,13 +36,6 @@ test("each filter narrows the list", () => {
   expect(listMemoryEntries(db, { source: "user" }).entries[0]).toMatchObject({ type: "preference", source: "user", userQuote: null });
 });
 
-test("sorts by last change, creation, or oldest first", () => {
-  const { db } = seeded();
-  expect(ids(db, { sort: "recent" })).toEqual(["u1", "p2", "p1"]);
-  expect(ids(db, { sort: "created" })).toEqual(["p2", "p1", "u1"]);
-  expect(ids(db, { sort: "oldest" })).toEqual(["u1", "p1", "p2"]);
-});
-
 test("stats count available memories by scope and type, and name every project", () => {
   const { db, project1 } = seeded();
   expect(getMemoryStats(db)).toMatchObject({

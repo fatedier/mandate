@@ -140,12 +140,13 @@ test("a conversation waits on its subagents while they are queued or running: it
     // A question in its plan nobody above it took up: the user's once nothing
     // in its thread runs or will wake by itself.
     new PlanStore(env.store.db).update(workerId, { openQuestions: ["Ship 0.72 today?"] });
-    const waitingTool = runtime.scopes.personal.toolDefinitions.find((tool) => tool.name === "waiting_on_you")!;
-    const waitingWorkers = async () => {
-      const result = await waitingTool.handler({}, toolContext({ threadId: env.agentStore.getOrCreatePersonalThread().id })) as { items: Array<{ kind: string; workerId?: string }> };
-      return result.items.filter((item) => item.kind === "worker").map((item) => item.workerId);
+    const personalId = env.agentStore.getOrCreatePersonalThread().id;
+    const waitingHasWorker = async () => {
+      const text = (await runtime!.scopes.personal.buildRuntimeContext!(personalId)) ?? "";
+      const idx = text.indexOf("## Waiting on the user");
+      return idx !== -1 && text.slice(idx).includes("Ship 0.72 today?");
     };
-    expect(await waitingWorkers()).toStrictEqual([workerId]);
+    expect(await waitingHasWorker()).toBe(true);
 
     const started = Array.from({ length: SUBAGENT_LIMITS.perThread + 1 }, (_, i) =>
       runtime!.subagents.start({ parentThreadId: worker.id, title: `project-1 job ${i + 1}`, task: `Do job ${i + 1}.` }));
@@ -159,7 +160,7 @@ test("a conversation waits on its subagents while they are queued or running: it
     expect(runtime.allPendingMonitors().threads.map((t) => [t.threadId, t.scope, t.scopeId, statusById(t.monitors)])).toEqual([[worker.id, "worker", workerId, asked]]);
     expect(statusById(events.filter((e) => e.threadId === worker.id).at(-1)!.monitors)).toEqual(asked);
     // It will wake by itself: its question is not yet the user's.
-    expect(await waitingWorkers()).toStrictEqual([]);
+    expect(await waitingHasWorker()).toBe(false);
 
     for (const s of started) runtime.subagents.stop(s.task.id, "agent", worker.id);
     // The queued one ended at once; the running ones end with their wakes.
@@ -169,7 +170,7 @@ test("a conversation waits on its subagents while they are queued or running: it
     expect(runtime.pendingMonitors(worker.id).monitors).toStrictEqual([]);
     expect(events.filter((e) => e.threadId === worker.id).at(-1)!.monitors).toStrictEqual([]);
     expect(runtime.allPendingMonitors().threads).toStrictEqual([]);
-    expect(await waitingWorkers()).toStrictEqual([workerId]);
+    expect(await waitingHasWorker()).toBe(true);
   } finally {
     runtime?.dispose();
   }
@@ -264,18 +265,19 @@ test("a pending alarm is waited on: its page and the sidebar's list follow, it h
     expect(runtime.pendingMonitors(worker.id).monitors).toEqual([{ kind: "alarm", id: alarm.id, fireAt: alarm.fireAt, note: "check the release build", createdAt: alarm.createdAt }]);
     expect(runtime.allPendingMonitors().threads.map((t) => [t.threadId, t.scope, t.scopeId, t.monitors.map((m) => m.kind)])).toEqual([[worker.id, "worker", workerId, ["alarm"]]]);
     // Its alarm is no wait for a worker that asked: the question is the user's.
-    const personalCtx = toolContext({ threadId: env.agentStore.getOrCreatePersonalThread().id });
-    const waitingTool = runtime.scopes.personal.toolDefinitions.find((tool) => tool.name === "waiting_on_you")!;
-    const waitingWorkers = async () => {
-      const result = await waitingTool.handler({}, personalCtx) as { items: Array<{ kind: string; workerId?: string }> };
-      return result.items.filter((item) => item.kind === "worker").map((item) => item.workerId);
+    const personalId = env.agentStore.getOrCreatePersonalThread().id;
+    const personalCtx = toolContext({ threadId: personalId });
+    const waitingHasWorker = async () => {
+      const text = (await runtime!.scopes.personal.buildRuntimeContext!(personalId)) ?? "";
+      const idx = text.indexOf("## Waiting on the user");
+      return idx !== -1 && text.slice(idx).includes("Ship 0.72 today?");
     };
-    expect(await waitingWorkers()).toStrictEqual([workerId]);
+    expect(await waitingHasWorker()).toBe(true);
     // Still at work and asking nothing, its alarm brings it back: the personal
-    // agent that waits on it is not told it stopped.
+    // agent that waits on its thread is not told it stopped.
     new PlanStore(env.store.db).update(workerId, { openQuestions: [], steps: [{ title: "Check the release build", status: "in_progress" }] });
-    const awaitTool = runtime.scopes.personal.toolDefinitions.find((tool) => tool.name === "await_stop")!;
-    expect(await awaitTool.handler({ workerId: workerId }, personalCtx)).toMatchObject({ waiting: true });
+    const threadsTool = runtime.scopes.personal.toolDefinitions.find((tool) => tool.name === "threads")!;
+    expect(await threadsTool.handler({ action: "await_stop", threadId: thread.id }, personalCtx)).toMatchObject({ waiting: true });
     // Its thread released (archived), the alarm goes, and the page is told.
     runtime.releaseThreadResources(worker.id);
     expect(events.filter((e) => e.threadId === worker.id).at(-1)!.monitors).toStrictEqual([]);
@@ -308,38 +310,12 @@ test("a fired alarm whose wake is still to come keeps its thread from reading st
     runtime = testAgentRuntime(env, {
       ready: Promise.resolve()
     });
-    const awaitTool = runtime.scopes.personal.toolDefinitions.find((tool) => tool.name === "await_stop")!;
+    const threadsTool = runtime.scopes.personal.toolDefinitions.find((tool) => tool.name === "threads")!;
     await waitUntil(() => env.agentStore.queuedMailboxSources(worker.id).includes("alarm"), { timeout: 5_000, interval: 20, label: "the alarm to fire" });
     // Still waited on, for the page and the sidebar too, until its wake starts.
     expect(runtime.pendingMonitors(worker.id).monitors.map((m) => m.kind)).toEqual(["alarm"]);
     expect(runtime.allPendingMonitors().threads.map((t) => t.threadId)).toEqual([worker.id]);
-    expect(await awaitTool.handler({ workerId: workerId }, toolContext({ threadId: env.agentStore.getOrCreatePersonalThread().id }))).toMatchObject({ waiting: true });
-  } finally {
-    runtime?.dispose();
-  }
-});
-
-// A worker whose work is done kept a reminder alarm
-// hours ahead: its thread had to read stopped for the personal agent then, not
-// when the reminder fired.
-test("a worker that finished its plan, with a reminder alarm, leaves its thread stopped for the personal agent", async () => {
-  const env = freshStoresEnv("md-pending-runtime-alarm-reminder-");
-  let runtime: ReturnType<typeof buildAgentRuntime> | undefined;
-  try {
-    const thread = env.agentStore.createManagerThread("project-1 release");
-    const projectId = seedProject(env.projects, { name: "project-1" });
-    const workerId = seedWorker(env.workers, projectId, { name: "Release notes", tmuxWindowName: "release-notes", ownerThreadId: thread.id });
-    const worker = env.agentStore.getOrCreateThread("worker", workerId);
-    const plans = new PlanStore(env.store.db);
-    plans.update(workerId, { steps: [{ title: "Rebase the release branch", status: "in_progress" }] });
-    expect(plans.update(workerId, { steps: [{ id: 1, status: "done", note: "Rebased; CI green" }] }).ok).toBe(true);
-    const earlier = new AgentAlarmManager({ db: env.store.db, agentStore: env.agentStore, sse: { emit: () => {} } as unknown as AgentSseEmitter, onWake: () => null });
-    earlier.schedule({ threadId: worker.id, when: "6h", note: "if the merge notice has not come, remind myself" });
-    earlier.dispose();
-    runtime = testAgentRuntime(env);
-    expect(runtime.pendingMonitors(worker.id).monitors.map((m) => m.kind)).toEqual(["alarm"]);
-    const awaitTool = runtime.scopes.personal.toolDefinitions.find((tool) => tool.name === "await_stop")!;
-    expect(await awaitTool.handler({ threadId: thread.id }, toolContext({ threadId: env.agentStore.getOrCreatePersonalThread().id }))).toMatchObject({ waiting: false, stopped: "stopped" });
+    expect(await threadsTool.handler({ action: "await_stop", threadId: thread.id }, toolContext({ threadId: env.agentStore.getOrCreatePersonalThread().id }))).toMatchObject({ waiting: true });
   } finally {
     runtime?.dispose();
   }

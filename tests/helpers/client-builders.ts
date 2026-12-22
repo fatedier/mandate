@@ -71,6 +71,7 @@ export function managerThreadDto(id: string, over: Partial<ManagerThreadDto> = {
     questions: [],
     archivedAt: null,
     duty: null,
+    longLived: false,
     labels: [],
     projects: [],
     ...over

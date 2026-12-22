@@ -16,6 +16,7 @@ docs/superpowers/
 **/.env*
 **/config.json
 **/auth.json
+**/cindy-auth.json
 **/private/secrets
 **/mandate.db
 **/mandate.db-*

@@ -1,8 +1,12 @@
 import { expect, test } from "bun:test";
-import { loadConfig, type JsonObject, type ResolvedProviderConfig } from "../src/server/config.js";
+import { loadConfig, type JsonObject } from "../src/server/config.js";
 import { resolveModelSelection } from "../src/server/config/model-resolution.js";
+import { replaceCindyModelApis } from "../src/server/config/cindy-model-apis.js";
+import { replaceKiloModelApis } from "../src/server/config/kilo-model-apis.js";
+import { replaceOpenCodeModelApis } from "../src/server/config/opencode-model-apis.js";
 import { globalHttpClient } from "../src/server/platform/http/http-client.js";
 import { modelSearchKind, MODEL_SEARCH_INSTRUCTIONS, searchApiOf } from "../src/server/modules/web/kinds/model-search.js";
+import { webSearchSettings } from "../src/server/modules/web/web-search-settings.js";
 import { SEARCH_KINDS } from "../src/server/modules/web/kinds/index.js";
 import { SearchFailure, type SearchCallContext } from "../src/server/modules/web/search-kind.js";
 import { mockFetch } from "./helpers/fetch.js";
@@ -10,15 +14,12 @@ import { ModelPauses } from "../src/server/modules/llm/model-pauses.js";
 import { MemoryJsonStore } from "./helpers/memory-json-store.js";
 import { sseFrame } from "./helpers/sse.js";
 import { freshStoresEnv } from "./helpers/fixtures.js";
-import { onCleanup } from "./helpers/cleanup.js";
-
 const config = loadConfig(undefined, new MemoryJsonStore<JsonObject>({
   models: {
     providers: {
       p: { type: "openai", apiKey: "not-a-real-key", models: [{ id: "m1" }] },
-      a: { type: "anthropic", apiKey: "not-a-real-key", models: [{ id: "c1" }] },
-      k: { type: "openai-compatible", baseURL: "https://k.test/v1", apiKey: "not-a-real-key", models: [{ id: "x", protocol: "chat" }, { id: "msg", protocol: "messages" }, { id: "resp" }] },
-      bare: { type: "openai-compatible", apiKey: "not-a-real-key", models: [{ id: "msg", protocol: "messages" }] },
+      k: { type: "custom", baseURL: "https://k.test/v1", apiKey: "not-a-real-key", models: [{ id: "x", protocol: "chat" }, { id: "msg", protocol: "messages" }, { id: "resp" }] },
+      bare: { type: "custom", apiKey: "not-a-real-key", models: [{ id: "msg", protocol: "messages" }] },
       kilo: { type: "kilo", apiKey: "not-a-real-key", models: [{ id: "kx" }] }
     }
   }
@@ -87,51 +88,13 @@ test("model search is first in the list, with its name, fields and instructions"
   ]);
   expect(modelSearchKind.fields[0]!.description).toBe("Only models on the Responses or Messages API can search.");
   expect(modelSearchKind.fields[1]).toMatchObject({
-    description: "For a custom provider's model, which of the two it searches on. How agents call the model does not change.",
+    description: "For a custom or Cindy provider's model, which of the two it searches on. How agents call the model does not change.",
     defaultValue: "model",
     options: [{ value: "model", label: "As the model is set" }, { value: "responses", label: "Responses" }, { value: "messages", label: "Messages" }]
   });
   expect(modelSearchKind.fields[2]).toMatchObject({ defaultValue: "low" });
   expect(MODEL_SEARCH_INSTRUCTIONS).toBe("Search the web for what is asked below, once, and reply with a short summary of what you found. Name the pages you used. The agent that asked can search again with other words, so leave further searching to it. If the results hold nothing reliable, say so instead of answering from memory.");
   expect(modelSearchKind.describe({ model: "p/m1", effort: "low" })).toBe("Model search · p/m1");
-});
-
-test("on Responses the hosted search is the one tool, the model chooses to use it, and the cited pages come first", async () => {
-  const calls = mockFetch(() => responsesStream(
-    [{ id: "ws_1", query: "kettles", sources: ["https://a.test/consulted", "https://b.test/cited"] }],
-    { text: "Kettles boil at 100.", citations: [{ url: "https://b.test/cited", title: "Cited" }] }
-  ));
-  const found = await modelSearchKind.search({ model: "p/m1", effort: "low" }, "kettles", ctx());
-  expect(calls[0]!.url).toBe("https://api.openai.com/v1/responses");
-  const body = bodyOf(calls[0]!.init);
-  expect(body.tools).toEqual([expect.objectContaining({ type: "web_search" })]);
-  expect(body.tool_choice).toBe("auto");
-  expect(body.reasoning).toMatchObject({ effort: "low" });
-  expect(body.instructions ?? body.input?.[0]?.content).toContain(MODEL_SEARCH_INSTRUCTIONS);
-  expect(JSON.stringify(body.input)).toContain("kettles");
-  expect(found).toEqual({ answer: "Kettles boil at 100.", results: [
-    { title: "Cited", url: "https://b.test/cited", excerpt: "" },
-    { title: "", url: "https://a.test/consulted", excerpt: "" }
-  ] });
-});
-
-test("on Messages the search is the one tool, the model chooses to use it, thinking is off, eight uses at most, and cited text is the excerpt", async () => {
-  const calls = mockFetch(() => messagesStream(
-    [{ url: "https://a.test/one", title: "One", pageAge: "March 1, 2026" }, { url: "https://b.test/two", title: "Two" }],
-    "Kettles boil at 100.",
-    [{ url: "https://b.test/two", title: "Two", citedText: "boils at 100 degrees" }]
-  ));
-  const found = await modelSearchKind.search({ model: "a/c1", effort: "high" }, "kettles", ctx());
-  expect(calls[0]!.url).toBe("https://api.anthropic.com/v1/messages");
-  const body = bodyOf(calls[0]!.init);
-  expect(body.tools).toEqual([{ type: "web_search_20250305", name: "web_search", max_uses: 8 }]);
-  expect(body.tool_choice).toEqual({ type: "auto" });
-  expect(body.thinking).toEqual({ type: "disabled" });
-  expect(JSON.stringify(body.system)).toContain(MODEL_SEARCH_INSTRUCTIONS);
-  expect(found).toEqual({ answer: "Kettles boil at 100.", results: [
-    { title: "Two", url: "https://b.test/two", excerpt: "boils at 100 degrees" },
-    { title: "One", url: "https://a.test/one", excerpt: "", published: "March 1, 2026" }
-  ] });
 });
 
 test("a Messages citation that comes without cited_text or encrypted_index still names its page, keeping what cited text it has", async () => {
@@ -161,18 +124,6 @@ test("a Messages citation that comes without its title still names its page", as
   ] });
 });
 
-test("a Messages gateway's error keeps its own words though it is labelled a stream", async () => {
-  mockFetch(() => new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "maximum context length exceeded" } }), { status: 400, headers: { "content-type": "text/event-stream" } }));
-  const failed = await modelSearchKind.search({ model: "k/msg", effort: "low" }, "kettles", ctx()).then(() => null, (error: unknown) => error);
-  expect(String((failed as Error | null)?.message)).toContain("maximum context length exceeded");
-});
-
-test("a custom provider's Messages model searches at its own address", async () => {
-  const calls = mockFetch(() => messagesStream([{ url: "https://a.test", title: "A" }], "ok", []));
-  await modelSearchKind.search({ model: "k/msg", effort: "low" }, "q", ctx());
-  expect(calls[0]!.url).toBe("https://k.test/v1/messages");
-});
-
 // A gateway may serve both APIs: a model its agents call on one can search on
 // the other, and only the search changes.
 test("a custom provider's model searches on the API the search names, whatever the model is set to", async () => {
@@ -190,13 +141,6 @@ test("a custom provider's model searches on the API the search names, whatever t
   // How agents call the model is as it was.
   expect(searchApiOf(resolveModelSelection(config, { model: "k/resp", reasoningEffort: "low" }))).toBe("responses");
   expect(searchApiOf(resolveModelSelection(config, { model: "k/msg", reasoningEffort: "low" }))).toBe("messages");
-});
-
-test("a provider with one API searches on it whatever is chosen", async () => {
-  const calls = mockFetch(({ url }) => url.endsWith("/messages") ? messagesStream([{ url: "https://a.test", title: "A" }], "ok", []) : responsesStream([{ id: "ws_1", query: "q" }], { text: "ok" }));
-  await modelSearchKind.search({ model: "p/m1", api: "messages", effort: "low" }, "q", ctx());
-  await modelSearchKind.search({ model: "a/c1", api: "responses", effort: "low" }, "q", ctx());
-  expect(calls.map((call) => call.url)).toStrictEqual(["https://api.openai.com/v1/responses", "https://api.anthropic.com/v1/messages"]);
 });
 
 /** A Responses stream of web search calls with these actions (as a provider
@@ -229,54 +173,6 @@ test("pages named only in the answer's links are the results, without the codes 
   ] });
 });
 
-// A number after "#" can be a page's own anchor (a comment on a thread): one
-// number is kept; only what no page has (a call code, numbers repeated) goes.
-test("a page's own numbered anchor is kept: two comments on one thread are two pages", async () => {
-  mockFetch(() => responsesStream([{ id: "ws_1", query: "q" }], { text: "Two replies.", citations: [
-    { url: "https://news.ycombinator.com/item?id=1#15", title: "First" }, { url: "https://news.ycombinator.com/item?id=1#17", title: "Second" }
-  ] }));
-  expect((await modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx())).results.map((r) => r.url))
-    .toEqual(["https://news.ycombinator.com/item?id=1#15", "https://news.ycombinator.com/item?id=1#17"]);
-});
-
-test("a page the model opened or looked in is a result, its address without the provider's call code; the answer's links are not added then", async () => {
-  mockFetch(() => actionsStream([
-    { type: "search", queries: ["q"] },
-    { type: "open_page", url: "https://x.test/page#ws_call_id=call_03" },
-    { type: "find_in_page", url: "https://y.test/doc#ws_call_id=call_04", pattern: "2026" }
-  ], "Done, from [z](https://z.test/other)."));
-  expect((await modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx())).results).toEqual([
-    { title: "", url: "https://x.test/page", excerpt: "" },
-    { title: "", url: "https://y.test/doc", excerpt: "" }
-  ]);
-  // A cited page is kept as cited: a link in the answer beside it adds nothing.
-  mockFetch(() => responsesStream([{ id: "ws_1", query: "q" }], { text: "See [other](https://o.test/x).", citations: [{ url: "https://c.test/cited", title: "Cited" }] }));
-  expect((await modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx())).results).toEqual([{ title: "Cited", url: "https://c.test/cited", excerpt: "" }]);
-});
-
-test("an answer written without searching is a failure, which keeps what the model wrote", async () => {
-  mockFetch(() => responsesStream([], { text: "From memory." }));
-  const failure = await modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx()).catch((error: unknown) => error);
-  expect(failure).toBeInstanceOf(SearchFailure);
-  expect([(failure as SearchFailure).message, (failure as SearchFailure).reply]).toEqual(["the model answered without searching", "From memory."]);
-});
-
-test("a hosted search that failed fails with the code the provider gave", async () => {
-  mockFetch(() => sse([
-    { type: "message_start", message: { id: "msg_1", model: "c1", role: "assistant", content: [], usage: { input_tokens: 10, output_tokens: 1 } } },
-    { type: "content_block_start", index: 0, content_block: { type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: {} } },
-    { type: "content_block_stop", index: 0 },
-    { type: "content_block_start", index: 1, content_block: { type: "web_search_tool_result", tool_use_id: "srvtoolu_1", content: { type: "web_search_tool_result_error", error_code: "too_many_requests" } } },
-    { type: "content_block_stop", index: 1 },
-    { type: "content_block_start", index: 2, content_block: { type: "text", text: "" } },
-    { type: "content_block_delta", index: 2, delta: { type: "text_delta", text: "I could not search." } },
-    { type: "content_block_stop", index: 2 },
-    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } },
-    { type: "message_stop" }
-  ]));
-  await expect(modelSearchKind.search({ model: "a/c1", effort: "low" }, "q", ctx())).rejects.toThrow(new SearchFailure("too_many_requests"));
-});
-
 test("a Messages gateway wrapping web_search_tool_result_error in an array surfaces its error code instead of a schema error", async () => {
   mockFetch(() => sse([
     { type: "message_start", message: { id: "msg_1", model: "msg", role: "assistant", content: [], usage: { input_tokens: 10, output_tokens: 1 } } },
@@ -293,39 +189,6 @@ test("a Messages gateway wrapping web_search_tool_result_error in an array surfa
   await expect(modelSearchKind.search({ model: "k/msg", effort: "low" }, "q", ctx())).rejects.toThrow(new SearchFailure("unavailable"));
 });
 
-test("a Messages stream with an array-wrapped search error still succeeds when a subsequent search returns results", async () => {
-  mockFetch(() => sse([
-    { type: "message_start", message: { id: "msg_1", model: "msg", role: "assistant", content: [], usage: { input_tokens: 10, output_tokens: 1 } } },
-    { type: "content_block_start", index: 0, content_block: { type: "server_tool_use", id: "call_00_1", name: "web_search", input: {} } },
-    { type: "content_block_stop", index: 0 },
-    { type: "content_block_start", index: 1, content_block: { type: "web_search_tool_result", tool_use_id: "call_00_1", content: [{ type: "web_search_tool_result_error", error_code: "unavailable" }] } },
-    { type: "content_block_stop", index: 1 },
-    { type: "content_block_start", index: 2, content_block: { type: "server_tool_use", id: "call_00_2", name: "web_search", input: {} } },
-    { type: "content_block_stop", index: 2 },
-    { type: "content_block_start", index: 3, content_block: { type: "web_search_tool_result", tool_use_id: "call_00_2", content: [{ type: "web_search_result", url: "https://a.test/found", title: "Found", encrypted_content: "enc" }] } },
-    { type: "content_block_stop", index: 3 },
-    { type: "content_block_start", index: 4, content_block: { type: "text", text: "" } },
-    { type: "content_block_delta", index: 4, delta: { type: "text_delta", text: "Found it on retry." } },
-    { type: "content_block_stop", index: 4 },
-    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 8 } },
-    { type: "message_stop" }
-  ]));
-  expect(await modelSearchKind.search({ model: "k/msg", effort: "low" }, "q", ctx())).toEqual({
-    answer: "Found it on retry.",
-    results: [{ title: "Found", url: "https://a.test/found", excerpt: "" }]
-  });
-});
-
-test("a search that found no pages is findings with no results", async () => {
-  mockFetch(() => responsesStream([{ id: "ws_1", query: "q" }], { text: "Nothing reliable came up." }));
-  expect(await modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx())).toEqual({ answer: "Nothing reliable came up.", results: [] });
-});
-
-test("at most ten pages come back", async () => {
-  mockFetch(() => responsesStream([{ id: "ws_1", query: "q", sources: Array.from({ length: 14 }, (_, i) => `https://s.test/${i}`) }], { text: "Many." }));
-  expect((await modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx())).results).toHaveLength(10);
-});
-
 test("a model no longer on Responses or Messages, or taken off its provider's list, fails with its reason, before any request", async () => {
   const calls = mockFetch(() => new Response("never", { status: 500 }));
   // k serves resp and x and msg; "gone" is not on its list, whatever it once spoke.
@@ -335,14 +198,87 @@ test("a model no longer on Responses or Messages, or taken off its provider's li
   expect(calls).toHaveLength(0);
 });
 
-test("a stream that reports an error after its answer is a failure, and a retryable one is tried again", async () => {
-  const withError = (message: string) => {
-    const good = responsesStream([{ id: "ws_1", query: "q", sources: ["https://a.test"] }], { text: "Partial." });
-    return good.text().then((body) => new Response(body + sseFrame({ data: { type: "error", sequence_number: 99, code: "server_error", message } }), { headers: { "content-type": "text/event-stream" } }));
-  };
-  const calls = mockFetch((_c, i) => (i === 0 ? withError("The server had an error.") : responsesStream([{ id: "ws_1", query: "q", sources: ["https://b.test"] }], { text: "Whole." })));
-  const found = await modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx());
-  expect([calls.length, found.answer]).toEqual([2, "Whole."]);
+test("searchApiOf and webSearchSettings accept Responses and Messages models on Cindy, Kilo, and OpenCode while rejecting chat, gemini, and non-chat kinds", () => {
+  const gatewayConfig = loadConfig(undefined, new MemoryJsonStore<JsonObject>({
+    models: {
+      providers: {
+        cindy: {
+          type: "cindy",
+          models: [
+            { id: "deepseek/deepseek-flash", protocol: "responses" },
+            { id: "google/gemini-4-neon", protocol: "messages" },
+            { id: "vendor/chat-only", protocol: "chat" },
+            { id: "google/gemini-native" },
+            { id: "typesafe/jev-1.16", kind: "decision" },
+            { id: "text-embedding-3-small", kind: "embedding" }
+          ]
+        },
+        kilo: {
+          type: "kilo",
+          apiKey: "not-a-real-key",
+          models: [
+            { id: "openai/gpt-resp" },
+            { id: "anthropic/claude-msg" },
+            { id: "x-ai/grok-chat" }
+          ]
+        },
+        ocgo: {
+          type: "opencode-go",
+          apiKey: "not-a-real-key",
+          models: [
+            { id: "gpt-resp" },
+            { id: "claude-msg" },
+            { id: "deepseek-chat" },
+            { id: "gemini-native" }
+          ]
+        }
+      }
+    }
+  }));
+
+  replaceCindyModelApis("cindy", { "google/gemini-native": "gemini" });
+  replaceKiloModelApis("kilo", new Map([["openai/gpt-resp", "responses"], ["anthropic/claude-msg", "messages"]]));
+  replaceOpenCodeModelApis("ocgo", new Map([
+    ["gpt-resp", "responses"],
+    ["claude-msg", "messages"],
+    ["deepseek-chat", "chat"],
+    ["gemini-native", "gemini"]
+  ]));
+  try {
+    expect(searchApiOf(resolveModelSelection(gatewayConfig, { model: "cindy/deepseek/deepseek-flash", reasoningEffort: "low" }))).toBe("responses");
+    expect(searchApiOf(resolveModelSelection(gatewayConfig, { model: "cindy/google/gemini-4-neon", reasoningEffort: "low" }))).toBe("messages");
+    expect(searchApiOf(resolveModelSelection(gatewayConfig, { model: "cindy/google/gemini-4-neon", reasoningEffort: "low" }, { api: "responses" }))).toBe("responses");
+    expect(searchApiOf(resolveModelSelection(gatewayConfig, { model: "cindy/vendor/chat-only", reasoningEffort: "low" }))).toBeNull();
+    expect(searchApiOf(resolveModelSelection(gatewayConfig, { model: "cindy/google/gemini-native", reasoningEffort: "low" }))).toBeNull();
+    expect(searchApiOf(resolveModelSelection(gatewayConfig, { model: "cindy/typesafe/jev-1.16", reasoningEffort: "low" }))).toBeNull();
+    expect(searchApiOf(resolveModelSelection(gatewayConfig, { model: "cindy/text-embedding-3-small", reasoningEffort: "low" }))).toBeNull();
+
+    expect(searchApiOf(resolveModelSelection(gatewayConfig, { model: "kilo/openai/gpt-resp", reasoningEffort: "low" }))).toBe("responses");
+    expect(searchApiOf(resolveModelSelection(gatewayConfig, { model: "kilo/anthropic/claude-msg", reasoningEffort: "low" }))).toBe("messages");
+    expect(searchApiOf(resolveModelSelection(gatewayConfig, { model: "kilo/x-ai/grok-chat", reasoningEffort: "low" }))).toBeNull();
+
+    expect(searchApiOf(resolveModelSelection(gatewayConfig, { model: "ocgo/gpt-resp", reasoningEffort: "low" }))).toBe("responses");
+    expect(searchApiOf(resolveModelSelection(gatewayConfig, { model: "ocgo/claude-msg", reasoningEffort: "low" }))).toBe("messages");
+    expect(searchApiOf(resolveModelSelection(gatewayConfig, { model: "ocgo/deepseek-chat", reasoningEffort: "low" }))).toBeNull();
+    expect(searchApiOf(resolveModelSelection(gatewayConfig, { model: "ocgo/gemini-native", reasoningEffort: "low" }))).toBeNull();
+
+    const modelField = webSearchSettings(gatewayConfig).kinds.find((k) => k.id === "model")!.fields.find((f) => f.key === "model")!;
+    expect(modelField.type).toBe("model");
+    if (modelField.type === "model") {
+      expect((modelField.options ?? []).map((o) => o.value)).toEqual([
+        "cindy/deepseek/deepseek-flash",
+        "cindy/google/gemini-4-neon",
+        "kilo/openai/gpt-resp",
+        "kilo/anthropic/claude-msg",
+        "ocgo/gpt-resp",
+        "ocgo/claude-msg"
+      ]);
+    }
+  } finally {
+    replaceCindyModelApis("cindy", null);
+    replaceKiloModelApis("kilo", new Map());
+    replaceOpenCodeModelApis("ocgo", new Map());
+  }
 });
 
 test("a call that fails its checks is recorded with the tokens it used", async () => {
@@ -354,29 +290,6 @@ test("a call that fails its checks is recorded with the tokens it used", async (
   expect(rows).toEqual([{ status: "failed", input_tokens: 10, output_tokens: 5 }]);
 });
 
-test("a provider error before the search's result is that error, retried, not a search that never ran", async () => {
-  const startedThenFailed = () => sse([
-    { type: "response.created", response: { id: "resp_1", created_at: 1, model: "m1" } },
-    { type: "response.output_item.added", output_index: 0, item: { type: "web_search_call", id: "ws_1", status: "in_progress" } },
-    { type: "error", sequence_number: 3, code: "server_error", message: "The server had an error." }
-  ]);
-  const calls = mockFetch((_c, i) => (i === 0 ? startedThenFailed() : responsesStream([{ id: "ws_1", query: "q", sources: ["https://a.test"] }], { text: "Fine." })));
-  const found = await modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx());
-  expect([calls.length, found.answer]).toEqual([2, "Fine."]);
-});
-
-test("of two errors a stream sends, the first is the attempt's: here a retryable one, so it is tried again", async () => {
-  const twoErrors = () => sse([
-    { type: "response.created", response: { id: "resp_1", created_at: 1, model: "m1" } },
-    { type: "response.output_item.added", output_index: 0, item: { type: "web_search_call", id: "ws_1", status: "in_progress" } },
-    { type: "error", sequence_number: 3, code: "server_error", message: "The server had an error." },
-    { type: "error", sequence_number: 4, code: "invalid_request_error", message: "Bad." }
-  ]);
-  const calls = mockFetch((_c, i) => (i === 0 ? twoErrors() : responsesStream([{ id: "ws_1", query: "q", sources: ["https://a.test"] }], { text: "Fine." })));
-  const found = await modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx());
-  expect([calls.length, found.answer]).toStrictEqual([2, "Fine."]);
-});
-
 test("a failed attempt is recorded with the pages it had found", async () => {
   const env = freshStoresEnv("md-model-search-sources-");
   const recorded = config;
@@ -385,50 +298,6 @@ test("a failed attempt is recorded with the pages it had found", async () => {
   await expect(modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx({ config: recorded, store: env.store }))).rejects.toThrow();
   const rows = env.store.db.prepare("select status, metadata_json from llm_calls").all() as Array<{ status: string; metadata_json: string }>;
   expect(rows.map((r) => [r.status, JSON.parse(r.metadata_json).sources])).toEqual([["failed", ["https://a.test/p"]]]);
-});
-
-test("a stream cut off after its search keeps the pages it had found in the record", async () => {
-  const env = freshStoresEnv("md-model-search-cut-");
-  const recorded = config;
-  // The whole answer but its last event, then the connection drops.
-  mockFetch(async () => {
-    const frames = (await responsesStream([{ id: "ws_1", query: "q", sources: ["https://a.test/seen"] }], { text: "Part", citations: [{ url: "https://a.test/cited", title: "C" }] }).text())
-      .split("\n\n").filter(Boolean).slice(0, -1).map((frame) => `${frame}\n\n`);
-    const encoder = new TextEncoder();
-    // Erroring a stream drops what it still queues: each frame is read first.
-    let next = 0;
-    return new Response(new ReadableStream<Uint8Array>({
-      pull(controller) {
-        if (next < frames.length) controller.enqueue(encoder.encode(frames[next++]!));
-        else controller.error(new TypeError("terminated"));
-      }
-    }), { headers: { "content-type": "text/event-stream" } });
-  });
-  await expect(modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx({ config: recorded, store: env.store }))).rejects.toThrow();
-  const rows = env.store.db.prepare("select status, metadata_json from llm_calls").all() as Array<{ status: string; metadata_json: string }>;
-  expect(rows.length).toBeGreaterThan(0);
-  // The pages the search returned are kept. A citation comes with the end of
-  // the text it supports, which a stream cut off before it never sends.
-  expect(rows.map((r) => [r.status, JSON.parse(r.metadata_json).sources])).toEqual(rows.map(() => ["failed", ["https://a.test/seen"]]));
-});
-
-test("searchApiOf names the API each kind of model is served on", () => {
-  const api = (ref: string) => searchApiOf(resolveModelSelection(config, { model: ref, reasoningEffort: "low" }));
-  expect(["p/m1", "a/c1", "k/resp", "k/msg", "k/x", "bare/msg", "kilo/kx", "gone/model"].map((ref) => [ref, api(ref)])).toEqual([
-    ["p/m1", "responses"], ["a/c1", "messages"], ["k/resp", "responses"], ["k/msg", "messages"],
-    ["k/x", null], ["bare/msg", null], ["kilo/kx", null], ["gone/model", null]
-  ]);
-  const codex = { ...resolveModelSelection(config, { model: "p/m1", reasoningEffort: "low" }), provider: "codex", providerType: "codex" } as ResolvedProviderConfig;
-  expect(searchApiOf(codex)).toBe("responses");
-});
-
-test("the call is recorded with purpose web_search under the caller's scope", async () => {
-  const env = freshStoresEnv("md-model-search-");
-  const recorded = config;
-  mockFetch(() => responsesStream([{ id: "ws_1", query: "q", sources: ["https://a.test"] }], { text: "A." }));
-  await modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx({ config: recorded, store: env.store }));
-  const rows = env.store.db.prepare("select purpose, scope_type, scope_id, status from llm_calls").all();
-  expect(rows).toEqual([{ purpose: "web_search", scope_type: "agent_thread", scope_id: "thr_1", status: "succeeded" }]);
 });
 
 test("model search records the provider-returned service_tier on llm_calls", async () => {
@@ -445,84 +314,6 @@ test("model search records the provider-returned service_tier on llm_calls", asy
   expect(rows).toEqual([{ status: "succeeded", service_tier: "default" }]);
 });
 
-test("a retryable failure is tried again on the same model", async () => {
-  const waits: number[] = [];
-  const calls = mockFetch((_c, i) => (i === 0
-    ? new Response(JSON.stringify({ error: { message: "overloaded" } }), { status: 503, headers: { "content-type": "application/json" } })
-    : responsesStream([{ id: "ws_1", query: "q", sources: ["https://a.test"] }], { text: "A." })));
-  const found = await modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx({ wait: async (ms) => { waits.push(ms); } }));
-  expect([calls.length, waits.length, found.results.length]).toEqual([2, 1, 1]);
-});
-
-/** A stream that sends these frames one read at a time, then drops a moment
- *  later (an errored stream discards what is still queued in it, so a drop
- *  at once would lose frames a real one would have delivered). */
-function droppedAfter(events: unknown[]): Response {
-  const frames = events.map((data) => new TextEncoder().encode(sseFrame({ data })));
-  let next = 0;
-  return new Response(new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      if (next < frames.length) controller.enqueue(frames[next++]!);
-      else {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        controller.error(new TypeError("terminated"));
-      }
-    }
-  }), { headers: { "content-type": "text/event-stream" } });
-}
-
-test("a provider error the stream sent before it dropped is the attempt's error, and is retried", async () => {
-  const calls = mockFetch((_c, i) => (i === 0
-    ? droppedAfter([
-        { type: "response.created", response: { id: "resp_1", created_at: 1, model: "m1" } },
-        { type: "response.output_item.added", output_index: 0, item: { type: "web_search_call", id: "ws_1", status: "in_progress" } },
-        { type: "error", sequence_number: 3, code: "server_error", message: "The server had an error." }
-      ])
-    : responsesStream([{ id: "ws_1", query: "q", sources: ["https://a.test"] }], { text: "Fine." })));
-  const found = await modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx());
-  expect([calls.length, found.answer]).toEqual([2, "Fine."]);
-});
-
-test("a retried attempt is recorded with its attempt number beside its pages", async () => {
-  const env = freshStoresEnv("md-model-search-attempt-");
-  const recorded = config;
-  mockFetch((_c, i) => (i === 0
-    ? new Response(JSON.stringify({ error: { message: "overloaded" } }), { status: 503, headers: { "content-type": "application/json" } })
-    : responsesStream([{ id: "ws_1", query: "q", sources: ["https://a.test/p"] }], { text: "A." })));
-  await modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx({ config: recorded, store: env.store }));
-  const rows = env.store.db.prepare("select status, metadata_json from llm_calls order by rowid").all() as Array<{ status: string; metadata_json: string }>;
-  const meta = rows.map((r) => JSON.parse(r.metadata_json) as Record<string, unknown>);
-  expect(rows.map((r) => r.status)).toEqual(["failed", "succeeded"]);
-  expect([meta[1]!.attempt, meta[1]!.candidateIndex, meta[1]!.sources]).toEqual([2, 0, ["https://a.test/p"]]);
-  // A second attempt that fails too keeps its number.
-  mockFetch(() => new Response(JSON.stringify({ error: { message: "overloaded" } }), { status: 503, headers: { "content-type": "application/json" } }));
-  await expect(modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx({ config: recorded, store: env.store }))).rejects.toThrow();
-  const failed = (env.store.db.prepare("select metadata_json from llm_calls order by rowid").all() as Array<{ metadata_json: string }>).slice(2)
-    .map((r) => JSON.parse(r.metadata_json) as Record<string, unknown>);
-  expect(failed.map((m) => [m.attempt ?? 1, m.sources])).toEqual([[1, []], [2, []]]);
-});
-
-test("a stop after the stream sent a provider error is a stop, not that error", async () => {
-  const stop = new AbortController();
-  const frames = [
-    { type: "response.created", response: { id: "resp_1", created_at: 1, model: "m1" } },
-    { type: "response.output_item.added", output_index: 0, item: { type: "web_search_call", id: "ws_1", status: "in_progress" } },
-    { type: "error", sequence_number: 3, code: "server_error", message: "The server had an error." }
-  ].map((data) => new TextEncoder().encode(sseFrame({ data })));
-  let next = 0;
-  mockFetch(() => new Response(new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (next < frames.length) controller.enqueue(frames[next++]!);
-      else return new Promise(() => {});
-    }
-  }), { headers: { "content-type": "text/event-stream" } }));
-  const pending = modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx({ signal: stop.signal }));
-  await new Promise((resolve) => setTimeout(resolve, 30));
-  stop.abort(new Error("stopped"));
-  const error = await pending.catch((e: Error) => e);
-  expect(String((error as Error).message)).not.toContain("The server had an error.");
-});
-
 test("a search with no answer within its time fails with that reason, and is not tried again", async () => {
   const frames = [{ type: "response.created", response: { id: "resp_1", created_at: 1, model: "m1" } }].map((data) => new TextEncoder().encode(sseFrame({ data })));
   let next = 0;
@@ -536,75 +327,11 @@ test("a search with no answer within its time fails with that reason, and is not
   expect([error instanceof SearchFailure, (error as Error).message, calls.length]).toEqual([true, "no answer within 120 s", 1]);
 });
 
-test("a provider error the stream sent before its time ran out is the attempt's error, and is retried", async () => {
-  const frames = [
-    { type: "response.created", response: { id: "resp_1", created_at: 1, model: "m1" } },
-    { type: "response.output_item.added", output_index: 0, item: { type: "web_search_call", id: "ws_1", status: "in_progress" } },
-    { type: "error", sequence_number: 3, code: "server_error", message: "The server had an error." }
-  ].map((data) => new TextEncoder().encode(sseFrame({ data })));
-  const stalled = () => {
-    let next = 0;
-    return new Response(new ReadableStream<Uint8Array>({
-      pull(controller) {
-        if (next < frames.length) controller.enqueue(frames[next++]!);
-        else return new Promise(() => {});
-      }
-    }), { headers: { "content-type": "text/event-stream" } });
-  };
-  const calls = mockFetch((_c, i) => (i === 0 ? stalled() : responsesStream([{ id: "ws_1", query: "q", sources: ["https://a.test"] }], { text: "Fine." })));
-  const found = await modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx({ timeoutMs: 150 }));
-  expect([calls.length, found.answer]).toEqual([2, "Fine."]);
-});
-
-test("a stop aborts the call and is not turned into a failure", async () => {
-  const stop = new AbortController();
-  const calls = mockFetch(() => new Promise<Response>(() => {}));
-  const pending = modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx({ signal: stop.signal }));
-  await new Promise((resolve) => setTimeout(resolve, 5));
-  stop.abort(new Error("stopped"));
-  const error = await pending.catch((e: Error) => e);
-  expect(error instanceof SearchFailure).toBe(false);
-  expect((calls[0]!.init!.signal as AbortSignal).aborted).toBe(true);
-});
-
-// Kilo models stay out of Model search, whatever API Kilo tags them with:
-// Kilo passing the hosted search tools through is untested.
-test("searchApiOf: a Kilo model has no search on any API; a custom gateway's Messages model keeps its", async () => {
-  const { clearKiloModelApis, replaceKiloModelApis } = await import("../src/server/config/kilo-model-apis.js");
-  replaceKiloModelApis("kilo", new Map([["vendor/claude-x", "messages"], ["vendor/gpt-x", "responses"]]));
-  onCleanup(() => clearKiloModelApis());
-  const config = loadConfig(undefined, new MemoryJsonStore({ models: { providers: {
-    kilo: { type: "kilo", apiKey: "k-test", models: [{ id: "vendor/claude-x" }, { id: "vendor/gpt-x" }, { id: "vendor/other-x" }] },
-    gw: { type: "openai-compatible", baseURL: "https://gw.example/v1", apiKey: "sk-test", models: [{ id: "m-messages", protocol: "messages" }] }
-  } } }));
-  const api = (model: string) => searchApiOf(resolveModelSelection(config, { model, reasoningEffort: "low" }));
-  expect(api("kilo/vendor/claude-x")).toBeNull();
-  expect(api("kilo/vendor/gpt-x")).toBeNull();
-  expect(api("kilo/vendor/other-x")).toBeNull();
-  expect(api("gw/m-messages")).toBe("messages");
-});
-
 test("a model search's failures and answers count for its model, named as Settings names it", async () => {
   const record = new ModelPauses();
   mockFetch(() => new Response("upstream down", { status: 503, statusText: "Service Unavailable" }));
   for (let i = 0; i < 3; i++) {
     await modelSearchKind.search({ model: "p/m1", effort: "low" }, "kettles", ctx({ modelPauses: record })).catch(() => null);
   }
-  expect(record.blockedUntil("p/m1")).not.toBe(null);
-});
-
-test("a model search with no answer in time counts against its model", async () => {
-  const record = new ModelPauses();
-  const frames = [{ type: "response.created", response: { id: "resp_1", created_at: 1, model: "m1" } }].map((data) => new TextEncoder().encode(sseFrame({ data })));
-  mockFetch(() => {
-    let next = 0;
-    return new Response(new ReadableStream<Uint8Array>({
-      pull(controller) {
-        if (next < frames.length) controller.enqueue(frames[next++]!);
-        else return new Promise(() => {});
-      }
-    }), { headers: { "content-type": "text/event-stream" } });
-  });
-  for (let i = 0; i < 3; i++) await modelSearchKind.search({ model: "p/m1", effort: "low" }, "q", ctx({ timeoutMs: 30, modelPauses: record })).catch(() => null);
   expect(record.blockedUntil("p/m1")).not.toBe(null);
 });

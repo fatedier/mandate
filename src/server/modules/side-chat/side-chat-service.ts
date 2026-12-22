@@ -44,7 +44,8 @@ export interface SideChatServiceDeps {
    *  its turn are written into it before an end (so the file Send keeps has
    *  them), and the hand-over goes to the main conversation through it, in
    *  order with what the user writes there. */
-  queue: Pick<AgentUserMessageQueue, "flushQueuedIntoThread" | "submitThreadUserMessage">;
+  queue: Pick<AgentUserMessageQueue, "flushQueuedIntoThread" | "submitThreadUserMessage">
+    & Partial<Pick<AgentUserMessageQueue, "enqueueRecovered" | "nextArrivedAt">>;
   /** Sends whose message waits behind the main conversation's turn, kept in
    *  the database until it is in: a restart delivers them then. */
   sends: Pick<SideChatSendStore, "add" | "remove" | "list">;
@@ -81,6 +82,13 @@ export interface SideChatServiceDeps {
       metadata?: Record<string, unknown>;
     }) => Promise<{ text: string; cutOff: boolean }>;
   };
+  /** Optional callback invoked right after a new side chat copies the personal
+   *  conversation, allowing ACP backends to record a native session-fork seed. */
+  onSideChatOpened?: (input: {
+    parentThreadId: string;
+    sideChatId: string;
+    copiedSeqByOrigSeq: ReadonlyMap<number, number>;
+  }) => void;
   /** Where the side chats sent are kept, for the main conversation to read. */
   archiveDir: () => string;
   timeZone: string;
@@ -108,7 +116,7 @@ export class SideChatService {
 
   open(): SideChatDto {
     const store = this.deps.agentStore;
-    const id = store.transaction(() => {
+    const opened = store.transaction(() => {
       const personal = store.getOrCreatePersonalThread();
       const side = store.createSideChatThread();
       // The model the agent runs on now, at its effort and tier: the cached
@@ -116,16 +124,21 @@ export class SideChatService {
       const model = store.threadModelOverride(personal.id);
       if (model) store.setThreadModelOverride(side.id, model);
       store.setThreadModelSettings(side.id, store.threadModelSettings(personal.id));
-      store.copyConversation(personal.id, side.id);
+      const copy = store.copyConversation(personal.id, side.id);
       const boundary = store.appendMessage({
         threadId: side.id, role: "user", source: "side-chat-boundary",
         content: { type: "text", text: SIDE_CHAT_BOUNDARY }
       });
       // What it starts with was read in the main conversation.
       store.markThreadSeen(side.id, boundary.seq);
-      return side.id;
+      return {
+        parentThreadId: personal.id,
+        sideChatId: side.id,
+        copiedSeqByOrigSeq: copy.copiedSeqByOrigSeq
+      };
     });
-    return this.publish(id)!;
+    this.deps.onSideChatOpened?.(opened);
+    return this.publish(opened.sideChatId)!;
   }
 
   list(): SideChatDto[] {
@@ -304,7 +317,10 @@ export class SideChatService {
    *  goes into the main conversation through its queue (now when it rests,
    *  else behind its turn, in order with what the user writes there), and
    *  the side chat ends, its canvases passed on, once that message is in. */
-  async send(id: string, input: { summary: unknown; note: unknown }): Promise<SideChatResult<{ ok: true }>> {
+  async send(
+    id: string,
+    input: { summary: unknown; note: unknown }
+  ): Promise<SideChatResult<{ ok: true; queued?: boolean; personalThreadId?: string; requestId?: string }>> {
     const summary = typeof input.summary === "string" ? input.summary.trim() : "";
     const note = typeof input.note === "string" ? input.note.trim() : "";
     if (!summary) return { error: "a summary is required", status: 400 };
@@ -334,7 +350,7 @@ export class SideChatService {
     // Waiting behind the main conversation's turn: gone from every window's
     // list now, deleted once its message is in.
     this.deps.sse.emit(SSE_EVENTS.sideChatDeleted, { id });
-    return { ok: true };
+    return { ok: true, queued: true, personalThreadId: personal.id, requestId: send.requestId };
   }
 
   /** A message just written into a conversation: a Send's that waited ends
@@ -348,8 +364,11 @@ export class SideChatService {
   }
 
   /** At the server's start: each Send a restart caught waiting is delivered
-   *  now (its side chat was kept hidden: AgentStore.reopenSideChatsBeingEnded). */
-  recoverAtStartup(): void {
+   *  now (its side chat was kept hidden: AgentStore.reopenSideChatsBeingEnded).
+   *  With `deferFlush`, sends are merged into the user message queue in arrival
+   *  order so `AgentUserMessageQueue.recoverAtStartup()` or an active recovery
+   *  turn flushes them alongside ordinary persisted messages in FIFO order. */
+  recoverAtStartup(opts?: { deferFlush?: boolean }): void {
     const store = this.deps.agentStore;
     const waiting = this.deps.sends.list().filter((send) => {
       if (store.getThreadById(send.sideChatId)?.scope === "side_chat") return true;
@@ -359,18 +378,40 @@ export class SideChatService {
     // To the main conversation open now (it may have been replaced).
     const personal = store.getOrCreatePersonalThread();
     for (const send of waiting) {
-      const now = { ...send, personalThreadId: personal.id };
-      if (this.deliver(now)) this.finish(now);
+      const now: WaitingSend = { ...send, personalThreadId: personal.id };
+      if (opts?.deferFlush && this.deps.queue.enqueueRecovered) {
+        this.waitingSends.set(now.requestId, now);
+        this.deps.sends.add(now);
+        this.deps.queue.enqueueRecovered({
+          threadId: now.personalThreadId,
+          content: now.text,
+          source: "user",
+          clientRequestId: now.requestId,
+          sideChat: now.part,
+          arrivedAt: now.createdAt
+        });
+      } else if (this.deliver(now)) {
+        this.finish(now);
+      }
     }
   }
 
   /** Into the main conversation's queue, kept until it is in. True when it
    *  was written at once. */
   private deliver(send: WaitingSend): boolean {
-    this.waitingSends.set(send.requestId, send);
-    this.deps.sends.add(send);
+    const arrivedAt = send.createdAt
+      ?? this.deps.queue.nextArrivedAt?.(send.personalThreadId)
+      ?? new Date().toISOString();
+    const stamped: WaitingSend = { ...send, createdAt: arrivedAt };
+    this.waitingSends.set(stamped.requestId, stamped);
+    this.deps.sends.add(stamped);
     const result = this.deps.queue.submitThreadUserMessage({
-      threadId: send.personalThreadId, content: send.text, source: "user", clientRequestId: send.requestId, sideChat: send.part
+      threadId: stamped.personalThreadId,
+      content: stamped.text,
+      source: "user",
+      clientRequestId: stamped.requestId,
+      sideChat: stamped.part,
+      arrivedAt: stamped.createdAt
     });
     return !result.queued;
   }

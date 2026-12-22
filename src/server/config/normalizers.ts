@@ -1,5 +1,7 @@
 import {
   ACP_AGY_DEFAULT_APP_DATA_DIR,
+  ACP_CODEX_CLIENT_NAME_MAX,
+  ACP_CODEX_DEFAULT_CLIENT_NAME,
   ACP_CODEX_DEFAULT_MODEL_PROVIDER,
   ACP_PRESET_VALUES,
   ACP_RESERVED_ENV_KEYS,
@@ -15,6 +17,7 @@ import {
   isValidAcpAppDataDir,
   isValidAcpEnvKey,
   isValidAcpEnvValue,
+  isValidCodexClientName,
   isValidCodexIdentifier,
   reconcileAgyAppDataDirArgs,
   type AcpPreset,
@@ -38,13 +41,16 @@ export function normalizeModelInputs(value: unknown): ModelInputType[] {
   if (value === undefined || value === null) return [...DEFAULT_MODEL_INPUTS];
   const inputs = new Set<ModelInputType>(["text"]);
   if (!Array.isArray(value)) throw new Error("models[].input must be an array");
+  if (value.length === 0) {
+    throw new Error('models[].input cannot be empty; omit `input` for default ["text", "image"] or pass ["text"] for text-only');
+  }
   for (const item of value) {
     if (typeof item !== "string") throw new Error("models[].input entries must be strings");
     const normalized = item.trim().toLowerCase();
     if (!MODEL_INPUT_TYPES.has(normalized as ModelInputType)) {
       throw new Error(`unsupported model input: ${item}`);
     }
-    if (normalized === "image") inputs.add("image");
+    inputs.add(normalized as ModelInputType);
   }
   return [...inputs];
 }
@@ -52,6 +58,7 @@ export function normalizeModelInputs(value: unknown): ModelInputType[] {
 export function normalizeProviderType(value: unknown): string {
   if (typeof value !== "string") return "";
   const type = value.trim().toLowerCase();
+  if (type === "openai-compatible") return "custom";
   return PROVIDER_TYPES.has(type) ? type : "";
 }
 
@@ -126,6 +133,17 @@ export function assertValidAcpEnvPatch(value: unknown): void {
   }
 }
 
+export function assertValidCodexClientNamePatch(value: unknown): void {
+  if (value === undefined || value === null) return;
+  if (typeof value !== "string") {
+    throw new Error("Codex clientName must be a string.");
+  }
+  const trimmed = value.trim();
+  if (trimmed && !isValidCodexClientName(trimmed)) {
+    throw new Error(`Codex clientName must be 1-${ACP_CODEX_CLIENT_NAME_MAX} non-whitespace printable characters.`);
+  }
+}
+
 export function normalizeAcpProviderConfig(value: unknown): AcpProviderConfig {
   const raw = isJsonObject(value) ? value : {};
   const rawPreset = typeof raw.preset === "string" ? raw.preset.trim().toLowerCase() : "";
@@ -140,6 +158,11 @@ export function normalizeAcpProviderConfig(value: unknown): AcpProviderConfig {
   const rawModelProvider = typeof raw.modelProvider === "string" ? raw.modelProvider.trim() : "";
   const modelProvider = preset === "codex"
     ? (isValidCodexIdentifier(rawModelProvider) ? rawModelProvider : ACP_CODEX_DEFAULT_MODEL_PROVIDER)
+    : undefined;
+
+  const rawClientName = typeof raw.clientName === "string" ? raw.clientName.trim() : "";
+  const clientName = preset === "codex" && rawClientName && rawClientName !== ACP_CODEX_DEFAULT_CLIENT_NAME && isValidCodexClientName(rawClientName)
+    ? rawClientName
     : undefined;
 
   const command = typeof raw.command === "string" && raw.command.trim()
@@ -182,6 +205,7 @@ export function normalizeAcpProviderConfig(value: unknown): AcpProviderConfig {
     args,
     ...(appDataDir ? { appDataDir } : {}),
     ...(modelProvider ? { modelProvider } : {}),
+    ...(clientName ? { clientName } : {}),
     ...(env ? { env } : {})
   };
 }

@@ -86,16 +86,33 @@ export function NotificationsClient({ toast = sonnerToast as ToastApi, desktop =
     return () => setInAppEnv(null);
   }, [navigate, toast, desktop, shell, send]);
 
-  // Every page change is reported. A page opened in a window the user is
-  // looking at counts as touching it — a link followed from a notification,
-  // Back and Forward, which reach the page as no input event — so the matter
-  // it shows is seen at once.
+  // Every page change is reported, coalesced across the same microtask with
+  // `threadChat` updates fired when entering or leaving a thread route so a
+  // single navigation does not send two back-to-back presence POSTs.
+  const presencePending = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      presencePending.current = false;
+    };
+  }, []);
+  const schedulePresenceSend = useCallback(() => {
+    if (presencePending.current) return;
+    presencePending.current = true;
+    queueMicrotask(() => {
+      presencePending.current = false;
+      if (mountedRef.current) send();
+    });
+  }, [send]);
+
   useEffect(() => {
     const s = state.current;
     s.path = path;
     if (document.visibilityState === "visible" && document.hasFocus()) s.lastInputAt = new Date().toISOString();
-    send();
-  }, [path, send]);
+    schedulePresenceSend();
+  }, [path, schedulePresenceSend]);
 
   // The chat in sight changing (the panel maximized, the sheet pulled up) is
   // no page change and no input of its own: reported as it is.
@@ -103,8 +120,8 @@ export function NotificationsClient({ toast = sonnerToast as ToastApi, desktop =
     const s = state.current;
     if (s.threadChat === threadChat) return;
     s.threadChat = threadChat;
-    send();
-  }, [threadChat, send]);
+    schedulePresenceSend();
+  }, [threadChat, schedulePresenceSend]);
 
   useEffect(() => {
     const s = state.current;

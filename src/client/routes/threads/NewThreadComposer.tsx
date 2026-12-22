@@ -14,7 +14,7 @@ import { NEW_THREAD_DRAFT_KEY, useNewThreadDialogStore } from "@/store/new-threa
  *  thread's own composer, laid out inside NewThreadDialog: the same card and
  *  send button, its draft persists across close/reopen, and its first message
  *  can carry images and @ mentions. */
-const NEW_THREAD_MENTIONS = { excludeId: null };
+const NEW_THREAD_MENTIONS = { excludeId: null, skillScope: "manager" as const };
 
 export function NewThreadComposer({ autoFocus = false, focusKey, onCreated }: {
   autoFocus?: boolean;

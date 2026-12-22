@@ -11,8 +11,8 @@ export type BackgroundTaskStatus = "queued" | "running" | "finished" | "stopped"
 
 /** Who stopped a task: the user (its Stop), the agent that started it
  *  (stop_task), the archive of the conversation it belongs to, or (a
- *  command) its output passing its limit. */
-export type BackgroundTaskStoppedBy = "user" | "agent" | "archive" | "output";
+ *  command) its output or adopted runtime passing its limit. */
+export type BackgroundTaskStoppedBy = "user" | "agent" | "archive" | "output" | "timeout";
 
 export interface BackgroundTaskDto {
   /** "task_…" */
@@ -83,4 +83,10 @@ export const BACKGROUND_TASKS_PAGE = 50;
 /** Six of one conversation's subagents run at once (other conversations
  *  do not count); more wait their turn. A reply reaches the
  *  conversation cut at 20,000 characters, as a worker's relayed reply is. */
-export const SUBAGENT_LIMITS = { perThread: 6, replyMaxChars: 20_000 } as const;
+export const SUBAGENT_LIMITS = {
+  perThread: 6,
+  /** Maximum characters stored on the task row and UI result card metadata. */
+  replyMaxChars: 20_000,
+  /** Maximum characters inlined into the parent model's mail before spooling the full reply to disk. */
+  inlineReplyMaxChars: 6_000
+} as const;

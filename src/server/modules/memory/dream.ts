@@ -1,7 +1,7 @@
 import type { ModelPauses } from "../llm/model-pauses.js";
 import { isNonFallbackLlmError } from "../llm/retry-policy.js";
-import { llmAttemptMetadata, runLlmCandidates } from "../llm/run-candidates.js";
-import { LLM_STREAM_IDLE_TIMEOUT_MS } from "../llm/timeouts.js";
+import { llmAttemptMetadata, runLlmCandidates, type FallbackOrigin } from "../llm/run-candidates.js";
+import { ACP_STREAM_IDLE_TIMEOUT_MS } from "../llm/timeouts.js";
 import * as os from "node:os";
 import type { Database } from "bun:sqlite";
 import type {
@@ -24,6 +24,7 @@ import { isToolImageResultContent } from "../agent/wake-message-adapter.js";
 import { toolImageTurn, type ImageCapableCandidate } from "../agent/loop-images.js";
 import {
   cachedSystemMessage,
+  fallbackScopeForRecordedCall,
   recordedStepTurn,
   renderRecordedMessages,
   runRecordedLlmStep,
@@ -52,7 +53,7 @@ import type { LearnedSkillStore } from "../skills/learned-skill-store.js";
 import { learnedSkillReachScope } from "../skills/learned-skill-lines.js";
 import type { GitClient } from "../../platform/git/git.js";
 import {
-  arePossibleDuplicates,
+  arePossibleDuplicatesPrepared,
   briefBytes,
   briefRejection,
   userStatedAt,
@@ -61,6 +62,7 @@ import {
   partitionFilter,
   type MemoryDreamPartition
 } from "./dream-rules.js";
+import { prepareContentForComparison, type PreparedContent } from "./content-similarity.js";
 import { withoutKeptVersion } from "../../../shared/memory-last-update.js";
 import { LIST_SCHEMA, SEARCH_SCHEMA, READ_SCHEMA, READ_SKILL_SCHEMA, ACTION_SCHEMA, BRIEF_SCHEMA } from "./dream-schema.js";
 import {
@@ -169,6 +171,12 @@ interface DreamRunState {
    *  writes meanwhile is the next run's: the run's writes are refused on a
    *  memory not at the version here, and the brief's digest is of this. */
   known: Map<string, string>;
+  /** Cached available entries for this partition, kept in sync across applyAction
+   *  writes so concurrent `read_entry` calls avoid redundant full-partition SQL
+   *  reads and repeated lexical tokenization. */
+  partitionEntries: Map<string, MemoryEntry>;
+  orderedPartitionEntries: MemoryEntry[] | null;
+  preparedContent: Map<string, PreparedContent>;
   /** What each step called, kept with the run (nothing shows it). */
   steps: DreamStepLog[];
 }
@@ -258,6 +266,9 @@ export class MemoryDreamer {
       runId, trigger, partition, applied: 0, rejected: 0, failed: 0, actionCount: 0,
       roomTokens: dreamRoomTokens(this.options.contextLimitTokens), roomUsedUp: false, finished: false, finishReason: "", brief: null,
       known: new Map(entries.map((entry) => [entry.id, entry.updatedAt])),
+      partitionEntries: new Map(entries.map((entry) => [entry.id, entry])),
+      orderedPartitionEntries: entries,
+      preparedContent: new Map(),
       steps: []
     };
     const result = (status: MemoryDreamRunResult["status"]): MemoryDreamRunResult => ({
@@ -347,6 +358,7 @@ export class MemoryDreamer {
     const segments = splitCandidateSegments<RecordedLlmCandidate>(candidates);
     const pauses = this.options.modelPauses;
     const skipped: Array<{ model: string; until: string }> = [];
+    const fallbackOrigin: { current: FallbackOrigin | null } = { current: null };
 
     for (let segIdx = 0; segIdx < segments.length; segIdx++) {
       const segment = segments[segIdx]!;
@@ -370,7 +382,8 @@ export class MemoryDreamer {
           segment,
           hasLaterSegment,
           hasLaterUnpaused,
-          priorSkipped: skipped
+          priorSkipped: skipped,
+          fallbackOrigin
         });
         if (outcome === "fallback") continue;
         return;
@@ -392,7 +405,8 @@ export class MemoryDreamer {
         segment,
         hasLaterSegment,
         hasLaterUnpaused,
-        priorSkipped: skipped
+        priorSkipped: skipped,
+        fallbackOrigin
       });
       if (outcome === "fallback") continue;
       return;
@@ -410,6 +424,7 @@ export class MemoryDreamer {
     hasLaterSegment: boolean;
     hasLaterUnpaused: boolean;
     priorSkipped: ReadonlyArray<{ model: string; until: string }>;
+    fallbackOrigin: { current: FallbackOrigin | null };
   }): Promise<"done" | "fallback"> {
     const { state, maxSteps, opening, systemPrompt, registry, dispatcher, segment } = input;
     const system = cachedSystemMessage(systemPrompt);
@@ -434,6 +449,7 @@ export class MemoryDreamer {
           ...(canFallbackSegment && input.hasLaterUnpaused ? { hasExternalUnpaused: true } : {}),
           ...(segment.startIndex > 0 ? { candidateIndexOffset: segment.startIndex } : {}),
           ...(input.priorSkipped.length > 0 ? { priorSkipped: input.priorSkipped } : {}),
+          fallbackOrigin: input.fallbackOrigin,
           record: { purpose: "memory_dream", scopeType: "memory", scopeId: "global" },
           metadata: {
             runId: state.runId,
@@ -511,6 +527,7 @@ export class MemoryDreamer {
     hasLaterSegment: boolean;
     hasLaterUnpaused: boolean;
     priorSkipped: ReadonlyArray<{ model: string; until: string }>;
+    fallbackOrigin: { current: FallbackOrigin | null };
   }): Promise<"done" | "fallback"> {
     const { state, maxSteps, opening, systemPrompt, registry, dispatcher, segment } = input;
     const started = Date.now();
@@ -533,7 +550,13 @@ export class MemoryDreamer {
               pauses: {
                 record: pauses,
                 modelOf: (candidate: AcpBackgroundCandidate) => candidate.recorder.modelRef(),
-                ...(input.hasLaterUnpaused ? { hasExternalUnpaused: true } : {})
+                ...(input.hasLaterUnpaused ? { hasExternalUnpaused: true } : {}),
+                fallbackScope: fallbackScopeForRecordedCall({
+                  purpose: "memory_dream",
+                  scopeType: "memory",
+                  scopeId: "global"
+                }),
+                fallbackOrigin: input.fallbackOrigin
               }
             }
           : {}),
@@ -564,7 +587,7 @@ export class MemoryDreamer {
                 model: candidate.modelName
               })
             },
-            idleTimeoutMs: this.options.streamIdleTimeoutMs ?? LLM_STREAM_IDLE_TIMEOUT_MS,
+            idleTimeoutMs: this.options.streamIdleTimeoutMs ?? ACP_STREAM_IDLE_TIMEOUT_MS,
             totalTimeoutMs,
             failOnCutOff: true,
             onUsage: (inputTokens) => {
@@ -576,6 +599,7 @@ export class MemoryDreamer {
               dispatcher: filterDispatcherImagesForAcp(dispatcher, candidate),
               toolScope,
               maxSteps,
+              allowOnStepLimit: (call) => call.toolName === "write_brief",
               beforeToolCall: (call) => {
                 if (state.finished) return "the run has finished";
                 if (state.roomUsedUp && call.toolName !== "write_brief") return ROOM_USED_UP;
@@ -588,16 +612,29 @@ export class MemoryDreamer {
                 const output = !dispatched.isError && isToolImageResultContent(dispatched.result)
                   ? { type: "text" as const, value: dispatched.result.message }
                   : toolOutput(dispatched);
-                state.steps.push({ step: state.steps.length + 1, tools: [toolLog(event.call, dispatched, output)] });
+                const entry = toolLog(event.call, dispatched, output);
+                const stepNo = stepsBefore + event.step;
+                const last = state.steps[state.steps.length - 1];
+                if (last && last.step === stepNo && !last.failed) {
+                  last.tools.push(entry);
+                } else {
+                  state.steps.push({ step: stepNo, tools: [entry] });
+                }
               }
             }
           });
         }
       });
 
-      if (!state.finished && !outcome.stepLimitHit) {
-        state.finished = true;
-        state.finishReason ||= outcome.text.trim() ? "assistant_stopped" : "assistant_stopped_empty";
+      if (!state.finished) {
+        if (outcome.stepLimitHit) {
+          if (outcome.stepLimitKind === "tool_call") {
+            state.finishReason ||= "tool_call_budget_exhausted";
+          }
+        } else {
+          state.finished = true;
+          state.finishReason ||= outcome.text.trim() ? "assistant_stopped" : "assistant_stopped_empty";
+        }
       }
       return "done";
     } catch (error) {
@@ -638,7 +675,8 @@ export class MemoryDreamer {
     const tools: ToolDefinition[] = [
       {
         name: "list_entries",
-        description: "List this partition's available memories, one line each.",
+        description:
+          "List this partition's available memories, one line each. All initial memories are already included in full in the opening message, so do not call this at the start of a run — use it only to re-check after applying actions or to filter by type.",
         parameters: LIST_SCHEMA,
         handler: async (input) => {
           const { type } = LIST_SCHEMA.parse(input);
@@ -685,9 +723,7 @@ export class MemoryDreamer {
           }
           if (!entry || !partitionContains(entry, state.partition)) throw new Error(`memory not in this partition: ${memoryId}`);
           const vectors = memory.availableVectors();
-          const similar = memory.listAvailable(filter)
-            .filter((other) => other.id !== entry.id && arePossibleDuplicates(entry, other, vectors))
-            .slice(0, SIMILAR_LIMIT);
+          const similar = await this.findSimilarInPartition(state, entry, vectors);
           return {
             memory: { ...entry, metadata: withoutKeptVersion(entry.metadata), ...statedOf(entry), updated: describeAge(entry.updatedAt) },
             similar: similar.map((s) => ({ id: s.id, type: s.type, source: s.source, createdAt: s.createdAt, updatedAt: s.updatedAt, content: s.content })),
@@ -745,7 +781,7 @@ export class MemoryDreamer {
     ];
     // To look at a project's files: an agent's own shell and read.
     const look = [
-      createBashTool(this.options.shellRunner ? { runner: this.options.shellRunner } : {}),
+      createBashTool({ ...(this.options.shellRunner ? { runner: this.options.shellRunner } : {}), scope: "dream" }),
       buildReadFileTool({
         images: {
           supportsImages: () => activeCandidate()?.supportsImageInput !== false,
@@ -840,10 +876,89 @@ export class MemoryDreamer {
     if (!written) return refuse(leftForNext);
     state.applied += 1;
     for (const version of written.produced) {
-      if (version.status === "available" && partitionContains(version, state.partition)) state.known.set(version.id, version.updatedAt);
-      else state.known.delete(version.id);
+      if (version.status === "available" && partitionContains(version, state.partition)) {
+        state.known.set(version.id, version.updatedAt);
+        state.partitionEntries.set(version.id, version);
+      } else {
+        state.known.delete(version.id);
+        state.partitionEntries.delete(version.id);
+      }
+      state.orderedPartitionEntries = null;
     }
     return { status: "applied", memoryId: action.memoryId, actionType: action.type };
+  }
+
+  private preparedContentFor(state: DreamRunState, content: string): PreparedContent {
+    let prepared = state.preparedContent.get(content);
+    if (!prepared) {
+      prepared = prepareContentForComparison(content);
+      state.preparedContent.set(content, prepared);
+    }
+    return prepared;
+  }
+
+  private async findSimilarInPartition(
+    state: DreamRunState,
+    entry: MemoryEntry,
+    vectors: ReadonlyMap<string, ArrayLike<number>> | null
+  ): Promise<MemoryEntry[]> {
+    // Reconcile against live partition stamps (id + updatedAt only) so external
+    // archive/edit/insert writes made while this dream runs are reflected without
+    // re-reading full rows or rebuilding unchanged PreparedContent entries.
+    const stamps = this.options.memory.availableStamps(partitionFilter(state.partition));
+    const liveIds = new Set<string>();
+    let changed = false;
+    for (const stamp of stamps) {
+      liveIds.add(stamp.id);
+      const cached = state.partitionEntries.get(stamp.id);
+      if (!cached || cached.updatedAt !== stamp.updatedAt) {
+        const fresh =
+          stamp.id === entry.id && entry.status === "available" && entry.updatedAt === stamp.updatedAt
+            ? entry
+            : await this.options.memory.get(stamp.id);
+        if (fresh && fresh.status === "available" && partitionContains(fresh, state.partition)) {
+          state.partitionEntries.set(fresh.id, fresh);
+          changed = true;
+        } else if (cached) {
+          state.partitionEntries.delete(stamp.id);
+          changed = true;
+        }
+      }
+    }
+    for (const cachedId of state.partitionEntries.keys()) {
+      if (!liveIds.has(cachedId)) {
+        state.partitionEntries.delete(cachedId);
+        changed = true;
+      }
+    }
+    if (changed || !state.orderedPartitionEntries) {
+      state.orderedPartitionEntries = Array.from(state.partitionEntries.values()).sort((a, b) =>
+        b.updatedAt.localeCompare(a.updatedAt)
+      );
+    }
+    const candidates = state.orderedPartitionEntries;
+    const preparedEntry = this.preparedContentFor(state, entry.content);
+    const similar: MemoryEntry[] = [];
+    for (let i = 0; i < candidates.length; i += 1) {
+      if (i > 0 && (i & 255) === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      const other = candidates[i]!;
+      if (other.id === entry.id) continue;
+      if (
+        arePossibleDuplicatesPrepared(
+          entry,
+          other,
+          preparedEntry,
+          this.preparedContentFor(state, other.content),
+          vectors
+        )
+      ) {
+        similar.push(other);
+        if (similar.length >= SIMILAR_LIMIT) break;
+      }
+    }
+    return similar;
   }
 
   private sourceMessagesFor(entry: MemoryEntry): AgentMessage[] {

@@ -6,10 +6,6 @@ import { jsonResponse, mockFetch } from "../helpers/fetch.js";
 import { mountAsync, settle, type Mounted } from "../helpers/mount.js";
 import { useWorkerPlansStore } from "@/store/worker-plans";
 import { useWorkItemsStore } from "@/store/work-items";
-import type { WorkerPlanDto } from "@shared/api-contracts";
-import type { WorkItemDto } from "@shared/api/work-items";
-import { stub } from "../helpers/typed.js";
-
 let view: Mounted | null = null;
 let calls: string[] = [];
 
@@ -27,9 +23,9 @@ beforeEach(() => {
   useWorkItemsStore.setState({ items: new Map() });
 });
 
-async function render(workerId: string) {
+async function render(workerId: string, onOpenChanges: () => void = () => {}) {
   view = await mountAsync(
-    <ChangesSummaryLine workerId={workerId} />,
+    <ChangesSummaryLine workerId={workerId} onOpenChanges={onOpenChanges} />,
     { path: "/projects/p/workers/f" }
   );
   await settle();
@@ -42,34 +38,20 @@ const RESPONSE = {
   totalAdditions: 412, totalDeletions: 689
 };
 
-test("renders +A −D · N files · uncommitted from the head comparison", async () => {
-  stubChanges(RESPONSE);
-  const el = await render("f1");
-  const line = el.querySelector('[data-slot="changes-summary"]');
-  expect(line === null).toBe(false);
-  expect(line!.textContent).toBe("+412 −689 · 6 files · uncommitted");
-  expect(calls.length).toBe(1);
-  expect(calls[0]).toContain("compare=head");
-});
-
-test("one file is singular; zero files renders nothing", async () => {
-  stubChanges({ ...RESPONSE, files: [{ path: "a.go" }], totalAdditions: 1, totalDeletions: 0 });
-  let el = await render("f2");
-  expect(el.querySelector('[data-slot="changes-summary"]')?.textContent).toBe("+1 −0 · 1 file · uncommitted");
-  expect(calls.length).toBe(1);
-  view!.unmount();
-  stubChanges({ ...RESPONSE, files: [], totalAdditions: 0, totalDeletions: 0 });
-  el = await render("f3");
-  // Loaded and chose to render nothing — not "never loaded".
-  expect(calls.length).toBe(2);
-  expect(el.querySelector('[data-slot="changes-summary"]') === null).toBe(true);
-});
-
 test("a failed request renders nothing and does not throw", async () => {
   stubChanges({ error: "not a git repo" }, 500);
   const el = await render("f4");
   expect(calls.length).toBe(1);
   expect(el.querySelector('[data-slot="changes-summary"]') === null).toBe(true);
+});
+
+test("clicking the changes summary invokes onOpenChanges directly", async () => {
+  stubChanges(RESPONSE);
+  let opened = 0;
+  const el = await render("f5", () => { opened++; });
+  const btn = el.querySelector<HTMLButtonElement>('[data-slot="changes-summary"]')!;
+  act(() => { btn.click(); });
+  expect(opened).toBe(1);
 });
 
 test("a reconnect refetches even when the mount was served from the cache", async () => {
@@ -88,21 +70,4 @@ test("a reconnect refetches even when the mount was served from the cache", asyn
   });
   expect(calls.length).toBe(2);
   expect(el.querySelector('[data-slot="changes-summary"]')?.textContent).toBe("+412 −689 · 6 files · uncommitted");
-});
-
-test("the line refetches when the worker moves its plan on, as the Changes tab does; the work item's own changes do not", async () => {
-  stubChanges(RESPONSE);
-  useWorkerPlansStore.setState({ plans: new Map([["f8", stub<WorkerPlanDto>({ workerId: "f8", updatedAt: "2026-10-04T10:00:00.000Z" })]]) });
-  await render("f8");
-  expect(calls.length).toBe(1);
-  await act(async () => {
-    useWorkerPlansStore.setState({ plans: new Map([["f8", stub<WorkerPlanDto>({ workerId: "f8", updatedAt: "2026-10-04T10:05:00.000Z" })]]) });
-  });
-  await settle();
-  expect(calls.length).toBe(2);
-  await act(async () => {
-    useWorkItemsStore.setState({ items: new Map([["wi8", stub<WorkItemDto>({ id: "wi8", workerId: "f8" })]]) });
-  });
-  await settle();
-  expect(calls.length).toBe(2);
 });

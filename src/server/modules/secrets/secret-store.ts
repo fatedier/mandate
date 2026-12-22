@@ -55,6 +55,20 @@ export class SecretStore {
     return secrets.find((s) => s.name === name) ?? secrets.find((s) => s.name.toLowerCase() === folded) ?? null;
   }
 
+  /** Reads the raw value of a stored secret for server-side wiring (e.g. injecting
+   *  credentials into SettingsService without exposing the value to LLM context). */
+  readValue(requested: string): string | null {
+    if (!isSecretName(requested)) return null;
+    const kept = this.get(requested);
+    if (!kept) return null;
+    try {
+      const value = normalizeSecretValue(fs.readFileSync(path.join(this.deps.dir, kept.name), "utf8"));
+      return value.length > 0 ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Writes a secret: a new one needs its value; a kept one may change its
    *  value, what it is for, or both. `create`: refused when one of the name
    *  is kept. */

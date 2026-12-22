@@ -65,9 +65,8 @@ export function windowHref(windowId: string): string {
   return `/terminals/window/${encodeURIComponent(windowId)}`;
 }
 
-/** A session row's small text. */
-export function sessionLabel(session: SessionDto): string {
-  if (session.projectName) return `${session.projectName} · project`;
-  const n = session.windows.length;
-  return `${n} window${n === 1 ? "" : "s"}`;
+/** A session row's small badge: its project name when managed, null otherwise
+ *  (window and pane counts already appear at the right end of the row). */
+export function sessionLabel(session: SessionDto): string | null {
+  return session.projectName?.trim() || null;
 }

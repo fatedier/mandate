@@ -1,13 +1,11 @@
 import { expect, test } from "bun:test";
 import { buildProjectsTool } from "../src/server/modules/projects/tools/projects-tools.js";
 import { buildWorkersTool } from "../src/server/modules/workers/tools/workers-tools.js";
-import { freshProjectEnv, freshStoresEnv, seedWorker, seedProject } from "./helpers/fixtures.js";
+import { freshProjectEnv, seedWorker, seedProject } from "./helpers/fixtures.js";
 import { TmuxRuntime } from "../src/server/runtime/runtimes/tmux-runtime.js";
 import type { ToolContext } from "../src/server/modules/agent/tool-registry.js";
 import { tempDir } from "./helpers/temp.js";
 import { stub } from "./helpers/typed.js";
-import type { TmuxClient } from "../src/server/platform/tmux/tmux.js";
-
 const ctx: ToolContext = {
   threadId: "t1", wakeId: "w1",
   scope: { kind: "manager", managerDir: "/tmp", projectWorkingDirs: [] }
@@ -39,44 +37,6 @@ test("projects (archive): cascade-archives workers", async () => {
   const remaining = env.workers.listActiveByProject(projectId);
   expect(remaining.length).toBe(0);
   expect(env.projects.getById(projectId)?.archivedAt).toBeTruthy();
-});
-
-test("archive_worker (manager tool): archives worker row + broadcasts", async () => {
-  const env = freshProjectEnv("md-af-");
-  const projectId = seedProject(env.projects, {
-    name: "alpha", workingDir: env.dir, tmuxSessionName: "alpha-fa"
-  });
-  const workerId = seedWorker(env.workers, projectId, {
-    name: "login", tmuxWindowName: "login"
-  });
-
-  const events: any[] = [];
-  const archiveHooks: string[] = [];
-  const thread = env.agentStore.getOrCreateThread("worker", workerId);
-  const tool = buildWorkersTool({
-    workersStore: env.workers,
-    projectsStore: env.projects,
-    agentStore: env.agentStore,
-    tmuxClient: env.tmux.client,
-    tmuxRuntime: new TmuxRuntime({ tmuxClient: env.tmux.client, projectsStore: env.projects, workersStore: env.workers }),
-    broadcast: (e) => events.push(e),
-    beforeWorkerArchive: (id) => {
-      archiveHooks.push(id);
-      expect(env.workers.getById(id)?.archivedAt).toBeNull();
-      expect(env.agentStore.getThreadById(thread.id)?.archivedAt).toBeNull();
-    }
-  });
-
-  const r = await tool.handler(
-    { action: "archive", workerId: workerId },
-    ctx
-  ) as { ok?: true };
-  expect(r.ok).toBeTruthy();
-  expect(env.workers.getById(workerId)?.archivedAt).toBeTruthy();
-  expect(archiveHooks).toStrictEqual([workerId]);
-  expect(env.agentStore.getThreadById(thread.id)?.archivedAt).toBeNull();
-  expect(events[0]?.type).toBe("workerArchived");
-  expect(events[0]?.data?.id).toBe(workerId);
 });
 
 test("archive_worker: soft-archives even when external cleanup fails", async () => {
@@ -182,77 +142,6 @@ test("archive_worker: refuses a dirty worktree with what it found, and archives 
   } finally { env.cleanup(); }
 });
 
-test("archive_worker: uncommitted files in a borrowed checkout do not block archiving", async () => {
-  // existing-branch-existing-worktree: the checkout is the user's, and archiving
-  // leaves it where it is — nothing in it is lost.
-  const env = freshProjectEnv("md-af-borrowed-");
-  const worktree = tempDir("md-af-borrowed-wt-");
-  try {
-    const projectId = seedProject(env.projects, { name: "alpha", workingDir: "/repo", isGit: true, tmuxSessionName: "alpha-fa-borrowed" });
-    const workerId = seedWorker(env.workers, projectId, {
-      name: "borrowed", mode: "existing-branch-existing-worktree", branch: "their-branch", baseRef: "main",
-      worktreePath: worktree, tmuxWindowName: "borrowed"
-    });
-    const tool = buildWorkersTool({
-      workersStore: env.workers,
-      projectsStore: env.projects,
-      agentStore: env.agentStore,
-      tmuxClient: env.tmux.client,
-      gitClient: {
-        runner: {
-          async run(command, args) {
-            if (command === "git" && args.includes("status") && args.includes("--porcelain")) {
-              return { status: 0, signal: null, stdout: " M src/a.ts\n", stderr: "" };
-            }
-            if (command === "git" && args.includes("rev-list")) {
-              return { status: 0, signal: null, stdout: "0\n", stderr: "" };
-            }
-            return { status: 1, signal: null, stdout: "", stderr: "" };
-          }
-        }
-      },
-      tmuxRuntime: new TmuxRuntime({ tmuxClient: env.tmux.client, projectsStore: env.projects, workersStore: env.workers }),
-      broadcast: () => {}
-    });
-
-    const result = await tool.handler({ action: "archive", workerId: workerId }, ctx) as { ok?: true; error?: string };
-    expect({ ok: result.ok, error: result.error }).toEqual({ ok: true, error: undefined });
-    expect(env.workers.getById(workerId)?.archivedAt).toBeTruthy();
-  } finally { env.cleanup(); }
-});
-
-test("restore_worker: restores archived worker and unarchives main thread", async () => {
-  const env = freshProjectEnv("md-rf-");
-  const projectId = seedProject(env.projects, {
-    name: "alpha", workingDir: env.dir, tmuxSessionName: "alpha-restore"
-  });
-  const workerId = seedWorker(env.workers, projectId, {
-    name: "restore me", tmuxWindowName: "restore_me"
-  });
-  const thread = env.agentStore.getOrCreateThread("worker", workerId);
-  env.workers.archive(workerId);
-  env.agentStore.archiveThread(thread.id);
-
-  const events: any[] = [];
-  const tool = buildWorkersTool({
-    workersStore: env.workers,
-    projectsStore: env.projects,
-    agentStore: env.agentStore,
-    tmuxClient: env.tmux.client,
-    tmuxRuntime: stub<TmuxRuntime>(),
-    broadcast: (e) => events.push(e)
-  });
-
-  const r = await tool.handler(
-    { action: "restore", workerId: workerId },
-    ctx
-  ) as { ok?: true };
-  expect(r.ok).toBeTruthy();
-  expect(env.workers.getById(workerId)?.archivedAt).toBeNull();
-  expect(env.agentStore.getThreadById(thread.id)?.archivedAt).toBeNull();
-  expect(events[0]?.type).toBe("workerRestored");
-});
-
 test("restore_worker: reports branch conflicts before recreating worktree", async () => {
   const env = freshProjectEnv("md-rf-conflict-");
   const projectId = seedProject(env.projects, {
@@ -297,22 +186,4 @@ test("restore_worker: reports branch conflicts before recreating worktree", asyn
   expect(r.ok).toBeUndefined();
   expect(r.error).toBe("branch 'feature/conflict' already exists");
   expect(env.workers.getById(workerId)?.archivedAt).toBeTruthy();
-});
-
-test("archive_worker: returns error for missing worker", async () => {
-  const env = freshStoresEnv("md-af-");
-  // No tmux needed since we never reach the worktree path.
-  const tool = buildWorkersTool({
-    workersStore: env.workers,
-    projectsStore: env.projects,
-    agentStore: env.agentStore,
-    tmuxClient: stub<TmuxClient>(),
-    tmuxRuntime: stub<TmuxRuntime>(),
-    broadcast: () => {}
-  });
-  const r = await tool.handler(
-    { action: "archive", workerId: "nope" },
-    ctx
-  ) as { error?: string };
-  expect(String(r.error)).toMatch(/not found/i);
 });

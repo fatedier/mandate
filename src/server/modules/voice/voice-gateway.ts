@@ -227,6 +227,10 @@ export class VoiceSessionGateway {
         if (entry.ws !== ws) return;
         sendJson(ws, { type: VOICE_SERVER_MESSAGES.assistantState, state });
       },
+      onLiveActivity: (activity) => {
+        if (entry.ws !== ws) return;
+        sendJson(ws, { type: VOICE_SERVER_MESSAGES.liveActivity, activity });
+      },
       onCallEntry: (callEntry) => {
         if (entry.ws !== ws) return;
         sendJson(ws, { type: VOICE_SERVER_MESSAGES.callEntry, entry: callEntry });
@@ -268,7 +272,9 @@ export class VoiceSessionGateway {
         type: VOICE_SERVER_MESSAGES.ready,
         callId: ready.callId,
         model: ready.model,
-        assistantState: ready.assistantState
+        startedAtMs: ready.startedAtMs,
+        assistantState: ready.assistantState,
+        liveActivity: ready.liveActivity
       });
       return entry;
     } catch (err) {

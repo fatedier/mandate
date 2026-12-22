@@ -101,7 +101,6 @@ export function TelegramChannelDialog({ channel, onClose }: { channel: Notificat
             mono
             value={token}
             placeholder={tokenSaved ? "Saved — leave blank to keep" : undefined}
-            hint={tokenSaved ? "Token saved. Leave blank to keep it." : undefined}
             onChange={typeToken}
           />
           <div className="flex items-center gap-3 text-sm">

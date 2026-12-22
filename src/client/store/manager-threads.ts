@@ -14,10 +14,16 @@ interface ManagerThreadsState {
   threads: Map<string, ManagerThreadDto>;
   /** True once the SSE open burst delivered the list. */
   loaded: boolean;
+  /** Monotonic revision bumped on every duty report SSE event and full list
+   *  refresh so wake-history views react even when non-`sent` reports leave
+   *  `reportedSeq` and `running` unchanged. */
+  dutyReportRevision: number;
+  noteDutyReport(): void;
   replaceAll(threads: ManagerThreadDto[]): void;
   upsert(thread: ManagerThreadDto): void;
   create(input: { content?: string; title?: string; attachments?: AgentMessageAttachment[]; mentions?: Mention[] }): Promise<ManagerThreadDto>;
   rename(threadId: string, title: string): Promise<{ ok: true } | { error: string }>;
+  setLongLived(threadId: string, longLived: boolean): Promise<{ ok: true } | { error: string }>;
   /** With its workers. A refusal over work that would be lost names the
    *  workers and what was found in each. */
   /** Archives an open thread. One that is no open thread any more (archived
@@ -67,6 +73,12 @@ const archivedIds = new Set<string>();
  *  lacks the thread means it was archived meanwhile (its creation, if it is
  *  open, still arrives on the stream after the list). */
 let listGeneration = 0;
+/** Per-thread monotonic revision for `longLived` changes so a delayed PATCH
+ *  response cannot revert an ABA sequence (`false -> true -> false`). */
+const longLivedRevisions = new Map<string, number>();
+function bumpLongLivedRevision(threadId: string): void {
+  longLivedRevisions.set(threadId, (longLivedRevisions.get(threadId) ?? 0) + 1);
+}
 /** Threads deleted: an archived list read before the delete does not bring one back. */
 const deletedIds = new Set<string>();
 /** Each read of the archived list is numbered, and only the latest one's
@@ -120,15 +132,23 @@ export const useManagerThreadsStore = create<ManagerThreadsState>((set, get) => 
 
   threads: new Map(),
   loaded: false,
+  dutyReportRevision: 0,
+
+  noteDutyReport: () => set((state) => ({ dutyReportRevision: state.dutyReportRevision + 1 })),
 
   replaceAll: (threads) => set((state) => {
     // The first list a store receives starts its record of the server's marks.
-    if (!state.loaded) { serverSeen.clear(); archivedIds.clear(); deletedIds.clear(); }
+    if (!state.loaded) { serverSeen.clear(); archivedIds.clear(); deletedIds.clear(); longLivedRevisions.clear(); }
     listGeneration += 1;
-    for (const t of threads) confirmSeen(t.id, t.seenSeq);
+    for (const t of threads) {
+      confirmSeen(t.id, t.seenSeq);
+      const prev = state.threads.get(t.id);
+      if (prev && prev.longLived !== t.longLived) bumpLongLivedRevision(t.id);
+    }
     return {
     threads: new Map(threads.filter((t) => !t.archivedAt).map((t) => [t.id, forwardSeen(state.threads.get(t.id), t)])),
-    loaded: true
+    loaded: true,
+    dutyReportRevision: state.dutyReportRevision + 1
     };
   }),
 
@@ -138,9 +158,13 @@ export const useManagerThreadsStore = create<ManagerThreadsState>((set, get) => 
     const newlyArchived = Boolean(thread.archivedAt) && !deletedIds.has(thread.id) && !get().archived.some((t) => t.id === thread.id);
     set((state) => {
       const threads = new Map(state.threads);
+      const prev = state.threads.get(thread.id);
       confirmSeen(thread.id, thread.seenSeq);
       if (thread.archivedAt) { threads.delete(thread.id); archivedIds.add(thread.id); }
-      else threads.set(thread.id, forwardSeen(state.threads.get(thread.id), thread));
+      else {
+        if (prev && prev.longLived !== thread.longLived) bumpLongLivedRevision(thread.id);
+        threads.set(thread.id, forwardSeen(prev, thread));
+      }
       // Listed already: what it shows of itself is the thread's, as published
       // (a label put on from any tab); its counts stay the list's.
       if (!newlyArchived) {
@@ -250,6 +274,19 @@ export const useManagerThreadsStore = create<ManagerThreadsState>((set, get) => 
     const current = get().threads.get(threadId);
     if (current && current.title === before) {
       set((state) => ({ threads: new Map(state.threads).set(threadId, { ...current, title: result.thread.title, named: result.thread.named }) }));
+    }
+    return { ok: true };
+  },
+
+  setLongLived: async (threadId, longLived) => {
+    const startGeneration = listGeneration;
+    const startRev = longLivedRevisions.get(threadId) ?? 0;
+    const result = await patchThread(threadId, { longLived });
+    if ("error" in result) return result;
+    const current = get().threads.get(threadId);
+    if (current && listGeneration === startGeneration && (longLivedRevisions.get(threadId) ?? 0) === startRev) {
+      if (current.longLived !== result.thread.longLived) bumpLongLivedRevision(threadId);
+      set((state) => ({ threads: new Map(state.threads).set(threadId, { ...current, longLived: result.thread.longLived }) }));
     }
     return { ok: true };
   },

@@ -1,9 +1,11 @@
 import {
   DEFAULT_CHAT_MAX_TABLE_BYTES,
   DEFAULT_COMPRESSION_THRESHOLD_TOKENS,
-  DEFAULT_IDLE_COMPACTION_LEAD_MINUTES,
   DEFAULT_IDLE_COMPACTION_MIN_TOKENS,
-  DEFAULT_VOICE_CONTEXT_MESSAGE_COUNT
+  DEFAULT_OPENAI_VOICE_MODEL,
+  DEFAULT_OPENAI_VOICE_PRESET,
+  DEFAULT_QWEN_VOICE_MODEL,
+  DEFAULT_QWEN_VOICE_PRESET
 } from "../../shared/settings.js";
 import { DEFAULT_RUNTIME_CONFIG } from "./runtime-config.js";
 import type { Config, ResolvedProviderConfig } from "./types.js";
@@ -38,11 +40,6 @@ export const DEFAULT_CONFIG: Config = {
   pollIntervalMs: 5000,
   captureLines: 120,
   runtime: DEFAULT_RUNTIME_CONFIG,
-  logging: {
-    level: "info",
-    stacks: false,
-    streamTrace: true
-  },
   schedules: {
     enabled: true
   },
@@ -76,68 +73,27 @@ export const DEFAULT_CONFIG: Config = {
     dreamModel: { model: "", reasoningEffort: "provider-default" },
     dreamModelFallbacks: [],
     dreamFallbacks: [],
-    extractionModel: { model: "", reasoningEffort: "provider-default" },
-    extractionModelFallbacks: [],
-    extractionFallbacks: [],
-    subagentModel: { model: "", reasoningEffort: "provider-default" },
-    subagentModelFallbacks: [],
-    subagentFallbacks: [],
-    subagentRouteSet: false,
-    pageModel: { model: "", reasoningEffort: "provider-default" },
-    pageModelFallbacks: [],
-    pageFallbacks: [],
-    pageRouteSet: false,
-    skillReviewModel: { model: "", reasoningEffort: "provider-default" },
-    skillReviewModelFallbacks: [],
-    skillReviewFallbacks: [],
-    skillReviewRouteSet: false,
-    decisionsEnabled: false,
-    decisionsModel: { model: "", reasoningEffort: "provider-default" },
-    decisionsModelFallbacks: [],
-    decisionsFallbacks: [],
-    managerRequestCheckModel: { model: "", reasoningEffort: "provider-default" },
-    managerRequestCheckModelFallbacks: [],
-    managerRequestCheckFallbacks: [],
-    managerRequestCheckRouteSet: false,
-    managerRequestCheckEnabled: true,
-    managerStopCheckModel: { model: "", reasoningEffort: "provider-default" },
-    managerStopCheckModelFallbacks: [],
-    managerStopCheckFallbacks: [],
-    managerStopCheckRouteSet: false,
-    managerStopCheckEnabled: false,
-    memoryRepeatCheckModel: { model: "", reasoningEffort: "provider-default" },
-    memoryRepeatCheckModelFallbacks: [],
-    memoryRepeatCheckFallbacks: [],
-    memoryRepeatCheckRouteSet: false,
-    memoryRepeatCheckEnabled: false,
+    fastModel: { model: "", reasoningEffort: "provider-default" },
+    fastModelFallbacks: [],
+    fastFallbacks: [],
+    fastRouteSet: false,
+    decisionModel: { model: "", reasoningEffort: "provider-default" },
+    judgementLlmModel: { model: "", reasoningEffort: "provider-default" },
+    judgementLlmModelFallbacks: [],
+    judgementLlmFallbacks: [],
+    judgementLlmFollowFast: false,
     toolReviewEnabled: false,
     toolReviewRules: "",
-    toolReviewScreenModel: { model: "", reasoningEffort: "provider-default" },
-    toolReviewScreenModelFallbacks: [],
-    toolReviewScreenFallbacks: [],
-    toolReviewScreenRouteSet: false,
-    toolReviewSecondLookModel: { model: "", reasoningEffort: "provider-default" },
-    toolReviewSecondLookModelFallbacks: [],
-    toolReviewSecondLookFallbacks: [],
-    toolReviewSecondLookRouteSet: false,
     manager: emptyResolvedProvider(),
     worker: emptyResolvedProvider(),
     personal: emptyResolvedProvider(),
     voiceAssistant: emptyResolvedProvider(),
     dream: emptyResolvedProvider(),
-    extraction: emptyResolvedProvider(),
-    subagent: emptyResolvedProvider(),
-    page: emptyResolvedProvider(),
-    skillReview: emptyResolvedProvider(),
-    decisions: emptyResolvedProvider(),
-    managerRequestCheck: emptyResolvedProvider(),
-    managerStopCheck: emptyResolvedProvider(),
-    memoryRepeatCheck: emptyResolvedProvider(),
-    toolReviewScreen: emptyResolvedProvider(),
-    toolReviewSecondLook: emptyResolvedProvider(),
+    fast: emptyResolvedProvider(),
+    decision: emptyResolvedProvider(),
+    judgementLlm: emptyResolvedProvider(),
     compressionThresholdTokens: DEFAULT_COMPRESSION_THRESHOLD_TOKENS,
     idleCompactionEnabled: true,
-    idleCompactionLeadMinutes: DEFAULT_IDLE_COMPACTION_LEAD_MINUTES,
     idleCompactionMinTokens: DEFAULT_IDLE_COMPACTION_MIN_TOKENS,
     /** The personal agent's name; "" until the user names it (the guide shows). */
     personalAgentName: ""
@@ -170,17 +126,13 @@ export const DEFAULT_CONFIG: Config = {
     providerName: "",
     providerType: "openai",
     endpoint: "openai",
+    region: "cn-beijing",
+    workspaceId: "",
     apiKey: "",
-    model: "gpt-live-1",
-    voice: "marin",
+    model: DEFAULT_OPENAI_VOICE_MODEL,
+    voice: DEFAULT_OPENAI_VOICE_PRESET,
     language: "auto",
-    idleTimeoutMs: 5 * 60 * 1000,
     maxSessionMs: 25 * 60 * 1000,
-    /** Number of recent user/assistant dialogue messages from the personal agent's
-     *  thread to seed into the voice assistant when a voice call starts.
-     *  0 = full amnesia. Tool calls and summary messages are filtered out
-     *  before counting. Clamped to [0, 100]. */
-    contextMessageCount: DEFAULT_VOICE_CONTEXT_MESSAGE_COUNT,
     /** Override the Live API WebSocket base URL. Defaults to OpenAI's
      *  `wss://api.openai.com/v1/live/sessions`. Set to your Azure Foundry
      *  endpoint (`wss://<resource>.openai.azure.com/openai/v1/live/sessions`)
@@ -191,6 +143,42 @@ export const DEFAULT_CONFIG: Config = {
     deployment: "",
     /** Independent proxy override for live voice WebSocket calls: "" (system
      *  default), "direct", or an http(s)/socks5(h) proxy URL. */
-    proxy: ""
+    proxy: "",
+    /** Delegation mode for live voice: "client" runs Mandate's Voice assistant
+     *  route locally; "responses" delegates server-side via Responses API. */
+    delegationMode: "client",
+    /** Responses model ID used when `delegationMode` is `"responses"`. */
+    delegationModel: "",
+    /** Optional reasoning effort forwarded to Responses delegation (OpenAI/Azure). */
+    delegationReasoningEffort: "provider-default",
+    /** Attach server-side built-in `web_search` in Responses delegation. */
+    delegationWebSearch: false,
+    profiles: {
+      openai: {
+        endpoint: "openai",
+        apiKey: "",
+        model: DEFAULT_OPENAI_VOICE_MODEL,
+        voice: DEFAULT_OPENAI_VOICE_PRESET,
+        baseURL: "",
+        deployment: "",
+        proxy: "",
+        delegationMode: "client",
+        delegationModel: "",
+        delegationReasoningEffort: "provider-default",
+        delegationWebSearch: false
+      },
+      qwen: {
+        region: "cn-beijing",
+        workspaceId: "",
+        baseURL: "",
+        apiKey: "",
+        model: DEFAULT_QWEN_VOICE_MODEL,
+        voice: DEFAULT_QWEN_VOICE_PRESET,
+        proxy: "",
+        delegationMode: "client",
+        delegationModel: "",
+        delegationWebSearch: false
+      }
+    }
   }
 };

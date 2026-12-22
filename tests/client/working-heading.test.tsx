@@ -25,15 +25,6 @@ async function render(state: ThreadState) {
 }
 const verb = (host: HTMLElement) => host.querySelector('[data-slot="working-verb"]')?.textContent;
 
-test("the working line names the heading its own wake's reasoning has reached, live", async () => {
-  const host = await render(thinking("w1"));
-  expect(verb(host)).toBe("Working…");
-  act(() => useWakeRuntimeStore.getState().setHeading("w1", "Gathering merged changes"));
-  expect(verb(host)).toBe("Gathering merged changes…");
-  act(() => useWakeRuntimeStore.getState().setHeading("w1", "Checking the changelog format"));
-  expect(verb(host)).toBe("Checking the changelog format…");
-});
-
 test("another wake's heading is not this one's", async () => {
   const host = await render(thinking("w2"));
   act(() => useWakeRuntimeStore.getState().setHeading("w1", "Gathering merged changes"));

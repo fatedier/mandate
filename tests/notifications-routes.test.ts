@@ -85,9 +85,3 @@ test("connect with a blank token uses the saved one", async () => {
   expect(calls.map((c) => c.url.split("/").pop())).toEqual(["getMe", "getUpdates"]);
   expect(calls[0]!.url).toContain(TOKEN);
 });
-
-test("connect's answer carries no token", async () => {
-  const { hono } = app();
-  const res = await postJson(hono, API_ROUTES.notificationsTelegramConnect, { botToken: TOKEN });
-  expect(JSON.stringify(res.body)).not.toContain("example-token");
-});

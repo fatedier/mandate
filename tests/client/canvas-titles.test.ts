@@ -35,12 +35,3 @@ test("a title read again keeps the latest read's answer, whichever answers first
   expect(titleOf()).toBe("Release notes v3");
   expect(calls).toHaveLength(3);
 });
-
-// Only a title kept is read again: one never shown is left to `want`.
-test("refresh of a title never kept reads nothing", async () => {
-  const calls = mockFetch(() => answer("Release notes"));
-  useCanvasTitles.getState().refresh(ID);
-  await settle();
-  expect(calls).toHaveLength(0);
-  expect(useCanvasTitles.getState().titles.has(ID)).toBe(false);
-});

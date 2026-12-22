@@ -23,7 +23,7 @@ export const SideChatSummaryCard = memo(function SideChatSummaryCard({ part, ope
     >
       <div className="text-xs font-semibold text-chrome">Side chat summary</div>
       <div className={cn("relative mt-1", folded && "max-h-[6.4em] overflow-hidden [mask-image:linear-gradient(to_bottom,black_60%,transparent)]")}>
-        <MarkdownView text={part.summary} dense />
+        <MarkdownView text={part.summary} dense chatProse />
       </div>
       <div className="mt-1 flex items-center gap-3 text-xs">
         {foldable && (

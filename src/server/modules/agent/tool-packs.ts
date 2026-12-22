@@ -35,7 +35,7 @@ export function buildFileToolPacks(
     commands?: Pick<BackgroundCommandService, "start" | "adopt" | "stop">;
   } = {}
 ): ToolPack[] {
-  const bash = createBashTool({ ...(input.shellRunner ? { runner: input.shellRunner } : {}), commands: input.commands ?? null });
+  const bash = createBashTool({ ...(input.shellRunner ? { runner: input.shellRunner } : {}), commands: input.commands ?? null, scope });
   // Its read returns an image itself, when the thread's model and route take one.
   const read = buildReadFileTool({
     images: {
@@ -64,7 +64,7 @@ export function buildAlarmToolPacks(input: {
   alarmManager: AgentAlarmManager;
 }): ToolPack[] {
   return [
-    toolPack("agent.alarms", [input.scope], buildAlarmTools(input.alarmManager))
+    toolPack("agent.alarms", [input.scope], buildAlarmTools(input.alarmManager, { scope: input.scope }))
   ];
 }
 

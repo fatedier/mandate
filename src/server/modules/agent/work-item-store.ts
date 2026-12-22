@@ -112,6 +112,20 @@ export class WorkItemStore {
     return row ? this.toItem(row) : null;
   }
 
+  /** Bulk lookup of work items by worker id. */
+  listByWorkers(workerIds: readonly string[]): Map<string, WorkItem> {
+    const result = new Map<string, WorkItem>();
+    if (workerIds.length === 0) return result;
+    const rows = this.db
+      .prepare(`select * from work_items where worker_id in (select value from json_each(?))`)
+      .all(JSON.stringify([...new Set(workerIds)])) as RawWorkItem[];
+    for (const row of rows) {
+      const item = this.toItem(row);
+      result.set(item.workerId, item);
+    }
+    return result;
+  }
+
   /** Marks the item as having just moved (its plan changed, or the user
    *  acknowledged it) and tells the listeners. */
   touch(id: string): WorkItem | null {

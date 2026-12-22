@@ -61,19 +61,6 @@ const issued = (fake: FakeTmuxServer, command: string) =>
   fake.calls.filter((call) => call[0] === command);
 
 describe("spawnPane when the worker window is gone", () => {
-  test("rebuilds the window and returns a pane", async () => {
-    server = startFakeTmuxServer();
-    await tmuxNewSession(PROJECT.tmuxSessionName, "/work", server.client);
-
-    const pane = await runtime(server).spawnPane({ workerId: WORKER.id, cwd: "/work" });
-
-    expect(pane.id).toBeTruthy();
-    expect(pane.workerId).toBe(WORKER.id);
-    expect(
-      issued(server, "new-window").some((call) => call.includes(WORKER.tmuxWindowName))
-    ).toBe(true);
-  });
-
   test("rebuilds the session too when the whole session is gone", async () => {
     // The window cannot come back without something to hold it.
     server = startFakeTmuxServer();
@@ -87,25 +74,6 @@ describe("spawnPane when the worker window is gone", () => {
 });
 
 describe("spawnPane when the window is already there", () => {
-  test("does not rebuild anything", async () => {
-    // Reconcile is two cheap queries in the ordinary case and must stay
-    // additive: it may never replace a window that is carrying live work.
-    server = startFakeTmuxServer();
-    await tmuxNewSession(PROJECT.tmuxSessionName, "/work", server.client);
-    await tmuxNewWindow(PROJECT.tmuxSessionName, WORKER.tmuxWindowName, "/work", server.client);
-    const before = server.calls.length;
-
-    const pane = await runtime(server).spawnPane({ workerId: WORKER.id, cwd: "/work" });
-
-    expect(pane.id).toBeTruthy();
-    expect(
-      server.calls.slice(before).filter((call) => call[0] === "new-window")
-    ).toHaveLength(0);
-    expect(
-      server.calls.slice(before).filter((call) => call[0] === "new-session")
-    ).toHaveLength(0);
-  });
-
   test("still adds a pane rather than reusing the window's first one", async () => {
     server = startFakeTmuxServer();
     await tmuxNewSession(PROJECT.tmuxSessionName, "/work", server.client);

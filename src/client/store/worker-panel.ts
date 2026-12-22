@@ -120,7 +120,7 @@ export const useWorkerPanelStore = create<WorkerPanelState>()(persist((set, get)
       patch(threadId, (s) => ({
         ...s,
         open: true,
-        tabs: appendTab(s.tabs, workerId),
+        ...appendWorkerPanelRightPatch(threadId, s, workerId),
         active: workerId,
         workerTab: tab ? { ...s.workerTab, [workerId]: tab } : s.workerTab
       }));
@@ -128,20 +128,20 @@ export const useWorkerPanelStore = create<WorkerPanelState>()(persist((set, get)
     },
     openCanvas: (threadId, canvasId) => {
       const id = canvasTabId(canvasId);
-      patch(threadId, (s) => ({ ...s, open: true, tabs: appendTab(s.tabs, id), active: id }));
+      patch(threadId, (s) => ({ ...s, open: true, ...appendWorkerPanelRightPatch(threadId, s, id), active: id }));
       set({ narrowView: "panel" });
     },
     openFile: (threadId, target) => {
       const id = fileTabId(target.path);
       patch(threadId, (s) => ({
-        ...s, open: true, tabs: appendTab(s.tabs, id), active: id,
+        ...s, open: true, ...appendWorkerPanelRightPatch(threadId, s, id), active: id,
         fileLines: recordFileLines(s.fileLines, id, target)
       }));
       set({ narrowView: "panel" });
     },
     openTask: (threadId, taskId) => {
       const id = taskTabId(taskId);
-      patch(threadId, (s) => ({ ...s, open: true, tabs: appendTab(s.tabs, id), active: id }));
+      patch(threadId, (s) => ({ ...s, open: true, ...appendWorkerPanelRightPatch(threadId, s, id), active: id }));
       set({ narrowView: "panel" });
     },
     openReply: (threadId, tabId) => {
@@ -221,3 +221,17 @@ export const useWorkerPanelStore = create<WorkerPanelState>()(persist((set, get)
     return { ...current, byThread };
   }
 }));
+
+/** When a thread panel has reply tabs and no explicit `order` yet, freeze the
+ *  current row so newly opened canvas/file/task/worker tabs land at the far
+ *  right instead of inserting before existing reply tabs. */
+function appendWorkerPanelRightPatch(
+  threadId: string,
+  s: Pick<ThreadPanelState, "tabs" | "order">,
+  id: string
+): { tabs: string[]; order?: string[] } {
+  const tabs = appendTab(s.tabs, id);
+  if (s.tabs.includes(id) || s.order) return { tabs };
+  const replies = (useReplyTabsStore.getState().byThread.get(threadId) ?? []).map((tab) => replyTabId(tab.id));
+  return replies.length > 0 ? { tabs, order: [...s.tabs, ...replies, id] } : { tabs };
+}

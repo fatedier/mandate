@@ -6,7 +6,6 @@ import { flatFromFile } from "./file-layout.js";
 import { DEFAULT_CONFIG } from "./defaults.js";
 import { isObject, mergeConfig, withoutNulls } from "./json.js";
 import type { Config, JsonObject as ConfigJsonObject, MemoryConfig } from "./types.js";
-import { normalizeLogLevel } from "../platform/logger.js";
 import { startOverrides } from "./start-overrides.js";
 import {
   normalizeAgentModelConfig,
@@ -43,7 +42,6 @@ const DB_APP_SECTIONS = [
   "webSearch",
   "notifications",
   "retention",
-  "logging",
   "schedules",
   "skills"
 ] as const;
@@ -65,6 +63,9 @@ export function loadConfig(
       if (Object.hasOwn(dbClean.models, "prices")) fileModels.prices = dbClean.models.prices;
       if (options?.dbProvidersAuthoritative || Object.hasOwn(dbClean.models, "providers")) {
         fileModels.providers = isObject(dbClean.models.providers) ? dbClean.models.providers : {};
+        if (Array.isArray(dbClean.models.providerOrder)) {
+          fileModels.providerOrder = dbClean.models.providerOrder.filter((id): id is string => typeof id === "string");
+        }
       }
       effectiveConfig.models = fileModels;
     } else if (options?.dbProvidersAuthoritative) {
@@ -77,18 +78,13 @@ export function loadConfig(
     }
   }
   const fileAgent = isObject(effectiveConfig.agent) ? effectiveConfig.agent : {};
+  const fileVoice = isObject(effectiveConfig.voice) ? effectiveConfig.voice : {};
   const merged = mergeConfig(DEFAULT_CONFIG, effectiveConfig);
 
   merged.host = merged.host.trim();
   const flags = startOverrides();
   if (flags.host) merged.host = flags.host;
   if (flags.port !== undefined) merged.port = flags.port;
-  merged.logging = isObject(merged.logging)
-    ? { ...(merged.logging as Config["logging"]) }
-    : { ...DEFAULT_CONFIG.logging };
-  merged.logging.level = flags.logLevel ?? normalizeLogLevel(merged.logging.level, DEFAULT_CONFIG.logging.level);
-  merged.logging.stacks = merged.logging.stacks === true;
-  merged.logging.streamTrace = merged.logging.streamTrace !== false;
   // Only `false` turns schedules off. SQLite overlay in `effectiveConfig`
   // takes precedence over legacy config.json entries.
   merged.schedules = { enabled: !(isObject(effectiveConfig.schedules) && effectiveConfig.schedules.enabled === false) };
@@ -116,7 +112,7 @@ export function loadConfig(
 
   merged.webSearch = normalizeWebSearchConfig(merged.webSearch);
   merged.notifications = normalizeNotificationsConfig(merged.notifications);
-  normalizeVoiceConfig(merged);
+  normalizeVoiceConfig(merged, fileVoice);
 
   return merged;
 }

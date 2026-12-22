@@ -77,7 +77,7 @@ export function PaneCardShell({
       {/* 44px on a touch screen: the card clips, and the menu's touch area
           needs the room above it. */}
       <header className="flex h-9 items-center gap-2 border-b border-border-soft px-3.5 pointer-coarse:h-11">
-        <span data-slot="pane-name" className={cn("min-w-0 truncate text-xs font-medium text-foreground", titleMono && "font-mono")}>{title}</span>
+        <span data-slot="pane-name" title={title} className={cn("min-w-0 truncate text-xs font-medium text-foreground", titleMono && "font-mono")}>{title}</span>
         {statusIndicator && <span data-slot="pane-dot" className="shrink-0">{statusIndicator}</span>}
         <div className="ml-auto shrink-0">
           <DropdownMenu>

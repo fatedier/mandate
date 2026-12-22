@@ -1,6 +1,5 @@
 import { useLocation, useNavigate, useParams } from "react-router";
 import { useIsMobile } from "@/hooks/useIsMobile";
-import { PaneHeaderTitle } from "@/shell/pane-header-slots";
 import { hasAppStepBehind, OPENED_IN_APP, taskHref } from "./task-links";
 import { TaskBoard } from "./TaskBoard";
 import { useLabelFilterFromAddress } from "./task-open";
@@ -22,10 +21,7 @@ export function TasksPage() {
   };
   return (
     <div data-slot="tasks-page" className="flex min-h-0 w-full flex-1 flex-col">
-      <PaneHeaderTitle>
-        <h1 className="truncate text-sm font-semibold text-foreground">Tasks</h1>
-      </PaneHeaderTitle>
-      <TaskBoard selected={taskId ?? null} onSelect={(id) => { if (id) void navigate(taskHref(id), { state: OPENED_IN_APP }); else close(); }} />
+      <TaskBoard inPageHeader selected={taskId ?? null} onSelect={(id) => { if (id) void navigate(taskHref(id), { state: OPENED_IN_APP }); else close(); }} />
     </div>
   );
 }

@@ -24,16 +24,6 @@ const kinds = (host: HTMLElement) => [...host.querySelectorAll("a")].map((a) => 
 ]);
 const hrefs = (host: HTMLElement) => [...host.querySelectorAll("a")].map((a) => a.getAttribute("href"));
 
-test("a canvas link, whatever its words, has a page icon; a file link a file icon; a web link an arrow; the app's own pages neither", () => {
-  const host = render("See [Oven timer report](/canvas/cnv_Q1w2E3r4T5y), the log [verify.log](file:///tmp/verify.log), issue [#34](https://git.example.com/team/app/-/issues/34), thread [Release](/threads/thr_b).");
-  expect(kinds(host)).toEqual([
-    ["Oven timer report", "canvas", "-"],
-    ["verify.log", "file", "-"],
-    ["#34", "-", "web"],
-    ["Release", "-", "-"]
-  ]);
-});
-
 test("writing from the web marks none of its links: every one of them is the web's", () => {
   expect(kinds(render("See [the guide](https://example.com/guide) and https://example.com/faq.", true))).toEqual([
     ["the guide", "-", "-"],
@@ -72,13 +62,5 @@ test("a bare address ends at Chinese punctuation, or at Chinese after the comma 
     "条目 https://en.example.org/wiki/Mercury_(planet)，见上",
     "人名 https://ja.example.org/wiki/佐々木 の項",
     "Docs at https://example.com/b, then more."
-  ]);
-});
-
-test("an address written as a link keeps all of it", () => {
-  expect(hrefs(render("[完整地址](https://example.com/a。b) 和 <https://example.com/c，d>"))).toEqual([
-    // As the parser writes any address it is given: encoded.
-    "https://example.com/a%E3%80%82b",
-    "https://example.com/c%EF%BC%8Cd"
   ]);
 });

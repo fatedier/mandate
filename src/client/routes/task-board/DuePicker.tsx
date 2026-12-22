@@ -12,7 +12,7 @@ const chipClass = (on: boolean) => cn(
   "inline-flex h-7 items-center rounded-full border px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
   on ? "border-ring/60 bg-sel text-foreground" : "border-border-soft text-muted-foreground hover:bg-sel hover:text-foreground"
 );
-const FIELD = "h-7 rounded-md border border-border-soft bg-background px-2 text-xs text-foreground outline-none focus:border-ring";
+const FIELD = "h-7 rounded-md border border-border-soft bg-background px-2 text-xs text-foreground outline-none focus:border-ring pointer-coarse:h-9";
 
 /** A day from the platform's own date field. */
 function DateField({ value, onChange }: { value: Due; onChange: (due: Due) => void }) {
@@ -99,7 +99,7 @@ export function DuePicker({ value, onChange, now, children }: { value: Due; onCh
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>{children}</PopoverTrigger>
-      <PopoverContent align="start" className="flex w-auto flex-col gap-2.5 p-3">
+      <PopoverContent align="start" collisionPadding={8} className="flex w-auto flex-col gap-2.5 p-3">
         <div className="flex flex-wrap gap-1.5">
           {quickDays(now).map(([label, day]) => (
             <button key={label} type="button" className={chipClass(value.dueDate === day)} onClick={() => choose({ dueDate: day, dueTime: value.dueTime })}>{label}</button>

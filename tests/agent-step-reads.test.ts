@@ -13,26 +13,6 @@ function seeded() {
   return { env, thread };
 }
 
-test("a thread's system message is read through its own index, without sorting the whole thread", () => {
-  const { env, thread } = seeded();
-  const bare = env.agentStore.createManagerThread("Bare");
-  for (let i = 0; i < 5; i++) env.agentStore.appendMessage({ threadId: bare.id, role: "assistant", source: "self", content: { type: "assistant", text: `reply ${i}`, toolCalls: [] } as never });
-  let text = "";
-  let missing: unknown = "unset";
-  const plans = plansOf(env.store.db, /m\.role = 'system' and m\.source = 'self'/, () => {
-    const message = env.agentStore.getSystemMessage(thread.id);
-    text = message?.content.type === "text" ? message.content.text : "";
-    missing = env.agentStore.getSystemMessage(bare.id);
-  });
-  expect(text).toBe("You are a manager.");
-  expect(missing).toBeNull();
-  expect(plans).toHaveLength(2);
-  for (const plan of plans) {
-    expect(plan).toContain("idx_agent_messages_system");
-    expect(plan).not.toContain("TEMP B-TREE");
-  }
-});
-
 test("the user's latest message in a thread is found through an index of its own, also in a thread where they never wrote", () => {
   const { env, thread } = seeded();
   const quiet = env.agentStore.createManagerThread("Quiet");

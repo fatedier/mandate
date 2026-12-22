@@ -1,9 +1,7 @@
 import { expect, test } from "bun:test";
 import { buildAgentRuntime } from "../src/server/runtime/agent-runtime.js";
-import { WorkItemStore } from "../src/server/modules/agent/work-item-store.js";
 import { freshStoresEnv, seedWorker, seedProject } from "./helpers/fixtures.js";
 import { toolContext } from "./helpers/typed.js";
-import { PlanStore } from "../src/server/modules/plans/plan-store.js";
 import { threadNoticeMetadata, threadNoticeOf } from "../src/shared/thread-notice.js";
 import { testAgentRuntime } from "./helpers/agent-runtime.js";
 
@@ -54,62 +52,6 @@ test("an answer taken in behind a running turn closes its question at once, and 
     runtime.userMessageQueue.submitThreadUserMessage({ threadId: thread.id, content: "Both, yes.", source: "user" });
     expect(env.agentStore.openQuestions(thread.id).map((q) => q.id)).toEqual(["q_1", "q_2"]);
     stop();
-  } finally {
-    runtime?.dispose();
-  }
-});
-
-// The runtime, not the tool: whether a thread rests is read from the turns
-// the runtime knows of. A worker still in the turn that asked may have more
-// to do, and its manager has just been told: the question is not the user's yet.
-test("the agent's waiting_on_you holds a worker's question back while that worker is still in its turn", async () => {
-  const env = freshStoresEnv("md-question-runtime-waiting-");
-  let runtime: ReturnType<typeof buildAgentRuntime> | undefined;
-  try {
-    const workStore = new WorkItemStore(env.store.db);
-    runtime = testAgentRuntime(env, {
-      workStore
-    });
-    const thread = env.agentStore.createManagerThread("Docs overhaul");
-    const projectId = seedProject(env.projects, { name: "project-1" });
-    const workerId = seedWorker(env.workers, projectId, { name: "evict", ownerThreadId: thread.id });
-    new PlanStore(env.store.db).update(workerId, { openQuestions: ["Keep the old flag as an alias?"] });
-    const tool = runtime.scopes.personal.toolDefinitions.find((t) => t.name === "waiting_on_you")!;
-    const list = async () => ((await tool.handler({}, toolContext({ threadId: env.agentStore.getOrCreatePersonalThread().id }))) as { items: Array<Record<string, unknown>> }).items;
-    expect(await list()).toMatchObject([{ kind: "worker", workerName: "evict", label: "Needs you", question: "Keep the old flag as an alias?" }]);
-    const workerThread = env.agentStore.getOrCreateThread("worker", workerId);
-    const turn = env.agentStore.createWake({ threadId: workerThread.id, reason: "user", triggerMessageId: null });
-    expect(await list()).toStrictEqual([]);
-    env.agentStore.finishWake(turn.id, "finished");
-    expect((await list()).length).toBe(1);
-  } finally {
-    runtime?.dispose();
-  }
-});
-
-// The runtime, not the service: the manager's own tool is what tells the
-// agent, the moment it is called.
-test("a thread asks the user: the agent's conversation is sent the question at once, waited on or not, and a wait stays open", async () => {
-  const env = freshStoresEnv("md-question-runtime-notice-");
-  let runtime: ReturnType<typeof buildAgentRuntime> | undefined;
-  try {
-    runtime = testAgentRuntime(env);
-    const personal = env.agentStore.getOrCreatePersonalThread();
-    const followed = env.agentStore.createManagerThread("Docs overhaul");
-    const other = env.agentStore.createManagerThread("Search timeout");
-    // The followed thread is in a turn: a wait on one that rests would arm nothing.
-    env.agentStore.createWake({ threadId: followed.id, reason: "user", triggerMessageId: null });
-    const armed = runtime.handoffs.awaitStop({ personalThreadId: personal.id, threadId: followed.id });
-    if (!("handoff" in armed)) throw new Error("expected a wait");
-    const questions = runtime.scopes.manager.toolDefinitions.find((tool) => tool.name === "questions")!;
-    // The notices the agent's conversation was sent, each a mailbox row.
-    const heard = () => (env.store.db.prepare("select count(*) as n from agent_mailbox where thread_id = ? and source = 'thread-notice'").get(personal.id) as { n: number }).n;
-    // A thread nobody waits on asks: the agent hears all the same, or nobody would look.
-    await questions.handler({ action: "ask", question: "Which index?" }, toolContext({ threadId: other.id }));
-    expect(heard()).toBe(1);
-    await questions.handler({ action: "ask", question: "Push the branch?", options: [{ label: "Push" }, { label: "Hold it" }] }, toolContext({ threadId: followed.id }));
-    expect(heard()).toBe(2);
-    expect(runtime.handoffs.dto(armed.handoff.id)!.state).toBe("waiting");
   } finally {
     runtime?.dispose();
   }

@@ -2,14 +2,31 @@ import type { ProviderModelCatalogItem } from "@shared/api-contracts";
 import type { AgentRoute } from "./routing-form";
 import type { AcpPreset, AgentModelSelection, ProviderType, SettingsConfigResponse } from "@shared/settings";
 
+/** The two groups the providers' list shows: a local agent CLI, or
+ *  everything that reaches a model API (keys and plan sign-ins). A provider
+ *  moves within its own. */
+export type ProviderGroup = "acp" | "api";
+
+export function providerGroupOf(provider: { type: ProviderType }): ProviderGroup {
+  return provider.type === "acp" ? "acp" : "api";
+}
+
+const GROUP_LABELS: Record<ProviderGroup, string> = { acp: "Local agent CLIs", api: "API & subscriptions" };
+
+export function providerGroupLabel(group: ProviderGroup): string {
+  return GROUP_LABELS[group];
+}
+
 /** The provider type in words, said once under the provider's name. */
 const PROVIDER_TYPE_LABELS: Record<ProviderType, string> = {
   openai: "OpenAI API",
-  anthropic: "Anthropic",
   google: "Google",
   kilo: "Kilo Gateway",
+  "opencode-go": "OpenCode Go",
+  opencode: "OpenCode Console",
   codex: "ChatGPT plan",
-  "openai-compatible": "OpenAI compatible",
+  cindy: "Cindy",
+  custom: "Custom API",
   acp: "ACP CLI"
 };
 
@@ -29,9 +46,10 @@ export function providerTypeLabel(type: ProviderType, acpPreset?: AcpPreset): st
 /** Where each provider hands out its API keys, as its own docs link it. */
 export const API_KEY_PAGES: Partial<Record<ProviderType, string>> = {
   openai: "https://platform.openai.com/api-keys",
-  anthropic: "https://platform.claude.com/settings/keys",
   google: "https://aistudio.google.com/apikey",
-  kilo: "https://app.kilo.ai"
+  kilo: "https://app.kilo.ai",
+  "opencode-go": "https://opencode.ai/auth",
+  opencode: "https://opencode.ai/auth"
 };
 
 /** The letter a mark shows: the first letter or digit, upper-cased. */
@@ -56,7 +74,6 @@ const VENDOR_LABELS: Record<string, string> = {
 const PROVIDER_VENDOR: Partial<Record<ProviderType, string>> = {
   openai: "openai",
   codex: "openai",
-  anthropic: "anthropic",
   google: "google"
 };
 
@@ -72,25 +89,22 @@ export function modelVendor(
   return { prefix, label, letter: markLetter(label || modelId) };
 }
 
-export type RoutingUse = "default" | "fallback" | AgentRoute | "decisions";
+export type RoutingUse = "default" | "fallback" | AgentRoute | "decision" | "judgementLlm";
 
 /** The agents' routes: only a chat model can serve them. */
-const OWN_ROUTES: readonly AgentRoute[] = ["personal", "voiceAssistant", "manager", "worker", "subagent", "page", "skillReview", "dream", "extraction"];
-const ROUTING_ORDER: readonly RoutingUse[] = ["default", "fallback", ...OWN_ROUTES, "decisions", "managerRequestCheck", "managerStopCheck", "memoryRepeatCheck"];
+const OWN_ROUTES: readonly AgentRoute[] = ["personal", "voiceAssistant", "manager", "worker", "fast", "dream"];
+const ROUTING_ORDER: readonly RoutingUse[] = ["default", "fallback", ...OWN_ROUTES, "decision", "judgementLlm"];
 
 /** What Routing uses a model for: the default model, a fallback (of the
- *  default route or of a route of its own that is on), or the first model of
- *  a route of its own; Decisions while it is on, each use of Decisions
- *  (manager request check, manager stop check, memory repeat check) while it
- *  is on and its own route is. The subagent route off holds nothing: a subagent then runs on
- *  the asking agent's route, whose models count there; nor does the page
- *  updates' route off. */
+ *  default route, an agent route that is on, or Judgement LLM), the first
+ *  model of an agent route, Decision model, or Judgement LLM. */
 export function modelRoutingUses(config: SettingsConfigResponse, modelRef: string): RoutingUse[] {
   return routingUses(config, modelRef, { judgements: true });
 }
 
-/** The uses of a model that only a chat model can serve: the default route's
- *  and the agents' own. A model with one cannot become a decision model. */
+/** The uses of a model that only a chat model can serve: the default route,
+ *  the agents' own routes, and Judgement LLM. A model with one cannot become
+ *  a decision model. */
 export function modelAgentUses(config: SettingsConfigResponse, modelRef: string): RoutingUse[] {
   return routingUses(config, modelRef, { judgements: false });
 }
@@ -102,18 +116,20 @@ function routingUses(config: SettingsConfigResponse, modelRef: string, opts: { j
   const fallbacks = [...models.default.modelFallbacks];
   const routes: Array<{ use: RoutingUse; first: AgentModelSelection; rest: readonly AgentModelSelection[] }> = OWN_ROUTES
     .filter((route) => agent.modelOverrides[route])
-    .map((route) => ({ use: route, first: agent[`${route}Model` as const], rest: agent[`${route}ModelFallbacks` as const] }));
-  if (opts.judgements && agent.decisionsEnabled) {
-    routes.push({ use: "decisions", first: agent.decisionsModel, rest: agent.decisionsModelFallbacks });
+    .map((route) => ({
+      use: route,
+      first: agent[`${route}Model` as const] ?? { model: "", reasoningEffort: "provider-default" },
+      rest: agent[`${route}ModelFallbacks` as const] ?? []
+    }));
+  if (agent.judgementLlmModel?.model || agent.judgementLlmModelFallbacks?.length) {
+    routes.push({
+      use: "judgementLlm",
+      first: agent.judgementLlmModel ?? { model: "", reasoningEffort: "provider-default" },
+      rest: agent.judgementLlmModelFallbacks ?? []
+    });
   }
-  if (opts.judgements && agent.modelOverrides.managerRequestCheck && agent.managerRequestCheckEnabled) {
-    routes.push({ use: "managerRequestCheck", first: agent.managerRequestCheckModel, rest: agent.managerRequestCheckModelFallbacks });
-  }
-  if (opts.judgements && agent.modelOverrides.managerStopCheck && agent.managerStopCheckEnabled) {
-    routes.push({ use: "managerStopCheck", first: agent.managerStopCheckModel, rest: agent.managerStopCheckModelFallbacks });
-  }
-  if (opts.judgements && agent.modelOverrides.memoryRepeatCheck && agent.memoryRepeatCheckEnabled) {
-    routes.push({ use: "memoryRepeatCheck", first: agent.memoryRepeatCheckModel, rest: agent.memoryRepeatCheckModelFallbacks });
+  if (opts.judgements && agent.decisionModel?.model) {
+    routes.push({ use: "decision", first: agent.decisionModel, rest: [] });
   }
   for (const route of routes) {
     if (route.first.model === modelRef) uses.add(route.use);
@@ -140,17 +156,10 @@ const ROUTING_LABELS: Record<RoutingUse, { tag: string; subline: string }> = {
   voiceAssistant: { tag: "Voice assistant", subline: "voice assistant" },
   manager: { tag: "Manager", subline: "manager" },
   worker: { tag: "Worker", subline: "worker" },
-  subagent: { tag: "Subagents", subline: "subagents" },
-  page: { tag: "Page updates", subline: "page updates" },
-  skillReview: { tag: "Skill review", subline: "skill reviews" },
-  dream: { tag: "Dream", subline: "dream" },
-  extraction: { tag: "Memory extraction", subline: "memory extraction" },
-  decisions: { tag: "Decisions", subline: "decisions" },
-  managerRequestCheck: { tag: "Manager request check", subline: "manager request check" },
-  managerStopCheck: { tag: "Manager stop check", subline: "manager stop check" },
-  memoryRepeatCheck: { tag: "Memory repeat check", subline: "memory repeat check" },
-  toolReviewScreen: { tag: "Tool-call review: screen", subline: "tool-call review screen" },
-  toolReviewSecondLook: { tag: "Tool-call review: second look", subline: "tool-call review second look" }
+  fast: { tag: "Fast tasks", subline: "fast tasks" },
+  dream: { tag: "Dream & Skills", subline: "dream & skills" },
+  decision: { tag: "Decision model", subline: "decision model" },
+  judgementLlm: { tag: "Judgement LLM", subline: "judgement LLM" }
 };
 
 export function routingUseLabel(use: RoutingUse, form: "tag" | "subline"): string {

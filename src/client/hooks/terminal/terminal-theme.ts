@@ -21,3 +21,20 @@ export const TERMINAL_THEME = {
   brightCyan: "#67e8f9",
   brightWhite: "#f8fafc"
 };
+
+/** Softened dark slate for light mode so terminals blend smoothly beside light
+ *  chrome without a harsh pitch-black cutout. Matches `:root --terminal-bg`. */
+export const TERMINAL_THEME_LIGHT = {
+  ...TERMINAL_THEME,
+  background: "#181b22",
+  cursorAccent: "#181b22",
+  black: "#181b22"
+};
+
+export function isDocumentDarkTheme(): boolean {
+  return typeof document !== "undefined" && document.documentElement.dataset.theme === "dark";
+}
+
+export function terminalThemeForMode(dark: boolean) {
+  return dark ? TERMINAL_THEME : TERMINAL_THEME_LIGHT;
+}

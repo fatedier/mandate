@@ -1,3 +1,7 @@
+import {
+  isOpenCodeProviderType,
+  providerSupportsOrganizationId
+} from "../../shared/settings.js";
 import type { AgentProviderConfig } from "../modules/agent/llm-provider.js";
 import type { AgentRoute, Config, ResolvedProviderConfig } from "../config.js";
 
@@ -40,9 +44,13 @@ export function agentProviderConfigFromResolved(
     apiKey: resolved.apiKey,
     baseURL: resolved.baseURL || undefined,
     ...(resolved.proxy ? { proxy: resolved.proxy } : {}),
-    organizationId: resolved.providerType === "kilo" ? resolved.organizationId : undefined,
+    organizationId: providerSupportsOrganizationId(resolved.providerType) ? resolved.organizationId : undefined,
     serviceTier: resolved.serviceTier || undefined,
-    openaiModelApi: resolved.protocol === "chat" ? "chat" : undefined,
+    openaiModelApi:
+      resolved.protocol === "chat"
+      || ((resolved.providerType === "cindy" || isOpenCodeProviderType(resolved.providerType)) && resolved.api === "chat")
+        ? "chat"
+        : undefined,
     ...(resolved.api ? { api: resolved.api } : {}),
     reasoningEffort: resolved.reasoningEffort,
     supportsReasoning: resolved.supportsReasoning

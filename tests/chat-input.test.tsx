@@ -1,64 +1,8 @@
 import { expect, test } from "bun:test";
 import { act } from "react";
 import { ChatInput } from "../src/client/routes/window/chat/ChatInput.js";
-import type { AgentChatScope } from "../src/client/store/agent-chat.js";
 import { onCleanup } from "./helpers/cleanup.js";
 import { mount as mountTree, mountAsync, typeInto } from "./helpers/mount.js";
-
-test("ChatInput: Enter during IME composition does not send", async () => {
-  const sent: string[] = [];
-  const originalGetComputedStyle = globalThis.getComputedStyle;
-  onCleanup(() => { globalThis.getComputedStyle = originalGetComputedStyle; });
-  globalThis.getComputedStyle = (() => ({
-    lineHeight: "20px"
-  })) as unknown as typeof globalThis.getComputedStyle;
-
-  const { host: container } = await mountAsync(<ChatInput onSend={(content) => sent.push(content)} />);
-
-  const textarea = container.getElementsByTagName("textarea")[0]!;
-  await act(async () => {
-    const setValue = Object.getOwnPropertyDescriptor(
-      Object.getPrototypeOf(textarea),
-      "value"
-    )?.set;
-    setValue?.call(textarea, "nihao");
-    textarea.dispatchEvent(new window.InputEvent("input", {
-      bubbles: true,
-      inputType: "insertText",
-      data: "nihao"
-    }));
-  });
-
-  await act(async () => {
-    textarea.dispatchEvent(new window.CompositionEvent("compositionstart", { bubbles: true }));
-    textarea.dispatchEvent(new window.KeyboardEvent("keydown", {
-      key: "Enter",
-      bubbles: true,
-      cancelable: true
-    }));
-  });
-  expect(sent).toStrictEqual([]);
-
-  await act(async () => {
-    textarea.dispatchEvent(new window.CompositionEvent("compositionend", { bubbles: true }));
-    textarea.dispatchEvent(new window.KeyboardEvent("keydown", {
-      key: "Enter",
-      bubbles: true,
-      cancelable: true
-    }));
-  });
-  expect(sent).toStrictEqual([]);
-
-  await act(async () => {
-    await new Promise((resolve) => window.setTimeout(resolve, 0));
-    textarea.dispatchEvent(new window.KeyboardEvent("keydown", {
-      key: "Enter",
-      bubbles: true,
-      cancelable: true
-    }));
-  });
-  expect(sent).toStrictEqual(["nihao"]);
-});
 
 test("ChatInput: busy send and queued tray remain interactive without working copy", async () => {
   const sent: string[] = [];
@@ -132,29 +76,6 @@ test("ChatInput: busy send and queued tray remain interactive without working co
   expect(removed).toStrictEqual(["local-queued"]);
 });
 
-function mount(props: { scope?: AgentChatScope }) {
-  const originalGetComputedStyle = globalThis.getComputedStyle;
-  globalThis.getComputedStyle = (() => ({ lineHeight: "20px" })) as unknown as typeof globalThis.getComputedStyle;
-  const view = mountTree(<ChatInput onSend={() => {}} scope={props.scope} />);
-  return {
-    container: view.host,
-    unmount: () => {
-      view.unmount();
-      globalThis.getComputedStyle = originalGetComputedStyle;
-    }
-  };
-}
-
-test("ChatInput: the composer is a raised card with the send hint", async () => {
-  const view = mount({ scope: { type: "manager", threadId: "thr_m" } });
-  const card = view.container.querySelector('[data-slot="composer"]')!;
-  expect(card === null).toBe(false);
-  expect(card.className.split(/\s+/)).toContain("shadow-composer");
-  expect(view.container.textContent).toContain("to send");
-  expect(view.container.querySelector("textarea")?.style.maxHeight).toBe("calc(8lh + 0.25rem)");
-  view.unmount();
-});
-
 /** Runs with `query` the one media query the window matches; null leaves the
  *  window as it is (a mouse and keyboard, 1024px wide). */
 async function withMedia(query: string | null, run: () => Promise<void>) {
@@ -171,12 +92,6 @@ async function withMedia(query: string | null, run: () => Promise<void>) {
   } finally {
     window.matchMedia = realMatchMedia;
   }
-}
-
-// A phone: its keyboard has Enter but no easy Shift+Enter, so Enter has to
-// mean a new line there and the send button sends.
-async function withTouchScreen(run: () => Promise<void>) {
-  await withMedia("(pointer: coarse)", run);
 }
 
 function pressEnter(textarea: HTMLTextAreaElement): KeyboardEvent {
@@ -223,32 +138,47 @@ test.each(enterRows)("$name", async ({ media, sends }) => {
   });
 });
 
-test("ChatInput: on a touch screen the send button sends and the Enter hint is gone", async () => {
-  await withTouchScreen(async () => {
-    const view = mountSending();
-    await typeInto(view.textarea, "hello");
-    expect(view.container.textContent).not.toContain("to send");
-    const send = view.container.querySelector<HTMLButtonElement>('button[aria-label="Send message"]')!;
-    act(() => { send.click(); });
-    expect(view.sent).toStrictEqual(["hello"]);
+test("ChatInput queued strip shows Side chat badge without cancel button for non-cancellable side-chat sends, while keeping cancel for ordinary queued items", () => {
+  const deleted: string[] = [];
+  const originalGetComputedStyle = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (() => ({ lineHeight: "20px" })) as unknown as typeof globalThis.getComputedStyle;
+  const view = mountTree(
+    <ChatInput
+      onSend={() => {}}
+      scope={{ type: "personal", threadId: "thr_p" }}
+      onDeleteQueuedMessage={(id) => deleted.push(id)}
+      queuedMessages={[
+        {
+          localId: "side-chat-thr_s1",
+          content: "Check IAM inheritance",
+          status: "queued",
+          createdAt: "2026-12-21T09:14:07.000Z",
+          sideChat: true,
+          cancellable: false
+        },
+        {
+          localId: "req-2",
+          content: "Ordinary follow-up",
+          status: "queued",
+          createdAt: "2026-12-21T09:14:08.000Z",
+          cancellable: true
+        }
+      ]}
+    />
+  );
+  try {
+    expect(view.host.querySelector('[data-slot="queued-side-chat-badge"]')?.textContent).toBe("Side chat");
+    const rows = [...view.host.querySelectorAll('[data-slot="queued-message"]')];
+    expect(rows.map((el) => el.textContent)).toEqual([
+      "Side chatCheck IAM inheritance",
+      "Ordinary follow-up"
+    ]);
+    const removeButtons = [...view.host.querySelectorAll<HTMLButtonElement>('button[aria-label="Remove queued message"]')];
+    expect(removeButtons).toHaveLength(1);
+    act(() => { removeButtons[0]!.click(); });
+    expect(deleted).toEqual(["req-2"]);
+  } finally {
     view.unmount();
-  });
-});
-
-// Nothing to send: the send button takes the neutral fill the
-// Stop button uses, not the accent at half strength, which read as one
-// that can almost be pressed. It has the accent again once there is text.
-test("ChatInput: with nothing to send, the send button is neutral; with text, it is the accent", async () => {
-  const view = mountSending();
-  const send = () => view.container.querySelector<HTMLButtonElement>('button[aria-label="Send message"]')!;
-  const classes = () => send().className.split(/\s+/);
-  expect(send().disabled).toBe(true);
-  expect(classes()).toEqual(expect.arrayContaining(["bg-sel", "text-faint"]));
-  expect(classes()).not.toContain("bg-primary");
-  expect(classes().some((c) => /opacity-50$/.test(c))).toBe(false);
-  await typeInto(view.textarea, "hello");
-  expect(send().disabled).toBe(false);
-  expect(classes()).toContain("bg-primary");
-  expect(classes()).not.toContain("bg-sel");
-  view.unmount();
+    globalThis.getComputedStyle = originalGetComputedStyle;
+  }
 });

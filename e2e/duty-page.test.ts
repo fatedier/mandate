@@ -39,13 +39,20 @@ beforeAll(async () => {
           schedules.ensureDutyThread(thread.id, "investigate", `${dataDir}/notes-${thread.id}`, at);
           return { threadId: thread.id, scheduleId: schedule.id };
         };
-        duty("Greenhouse sensor watch", "sensors", "Odd readings from the bed sensors.", "active", "0 9 * * *");
+        const sensors = duty("Greenhouse sensor watch", "sensors", "Odd readings from the bed sensors.", "active", "0 9 * * *");
         duty("Compost bin", "compost", "Fill level of the compost bin.", "paused", "0 9 * * 1");
         // A title as long as a thread's gets (60 characters), and a long brief, with a windowed cron.
         const windowed = duty("Nightly seed count for every tray and pot in the potting hut", "seeds", "New pests on the leaves of every bed in the greenhouse, with the spray and dose each one needs.", "active", "5 9-21/3 * * *");
-        // Seed an unread duty report on the windowed duty so /threads verifies dutyMark.
+        // Seed an unread duty report on the windowed duty so /duty and /threads verify it stays idle.
         const reportMsg = agents.appendMessage({ threadId: windowed.threadId, role: "assistant", source: "self", content: { type: "assistant", text: "Seed count updated." } });
         schedules.recordReport(reportMsg.id, windowed.threadId, "sent", at);
+        // Seed past runs for the Wakes tab: one quiet (omitted), one woke paired with the report above, and one failed check.
+        const wokeAt = new Date(Date.parse(at) - 30_000).toISOString();
+        const wokeDone = new Date(Date.parse(at) - 28_000).toISOString();
+        const failAt = new Date(Date.now() - 2 * 3_600_000).toISOString();
+        schedules.recordRun({ scheduleId: sensors.scheduleId, threadId: sensors.threadId, dueAt: wokeAt, startedAt: wokeAt, finishedAt: wokeDone, outcome: "quiet", exitCode: 0, durationMs: 400, line: "all quiet", missed: 0 });
+        schedules.recordRun({ scheduleId: windowed.scheduleId, threadId: windowed.threadId, dueAt: wokeAt, startedAt: wokeAt, finishedAt: wokeDone, outcome: "woke", exitCode: 0, durationMs: 2000, line: "seed tray #4 low", missed: 0 });
+        schedules.recordRun({ scheduleId: sensors.scheduleId, threadId: sensors.threadId, dueAt: failAt, startedAt: failAt, finishedAt: failAt, outcome: "failed", exitCode: 1, durationMs: 1500, line: "sensor probe timed out", missed: 0 });
       } finally {
         store.db.close();
       }
@@ -91,7 +98,26 @@ test("the page lists the duty threads; a check runs, pauses and resumes; a threa
   const page = await open({ width: 1440, height: 900 });
   try {
     expect(await page.locator('[data-slot="duty-row"]').evaluateAll((rows) => rows.map((r) => r.getAttribute("data-thread-id")))).toHaveLength(3);
-    expect(await page.locator('[data-slot="duty-head"] > span').allTextContents()).toEqual(["", "Duty", "Last check", "Next & schedule", ""]);
+    await waitFor(page.locator('[data-slot="duty-timeline"]'));
+    await waitFor(page.locator('[data-slot="duty-density"]'));
+    expect(await page.locator('[data-slot="duty-timeline-item"]').count()).toBe(2);
+    // Wakes tab shows past woken + failed checks (quiet omitted) with report badges and expandable trigger detail.
+    await page.locator('[data-slot="duty-rail-tab"][data-tab="wakes"]').click();
+    await waitFor(page.locator('[data-slot="duty-wake-item"]').first(), { timeout: 10_000 });
+    expect(await page.locator('[data-slot="duty-wake-item"]').count()).toBe(2);
+    expect(await page.locator('[data-slot="duty-wake-badge"]').allTextContents()).toEqual(["Failed", "Reported"]);
+    await page.locator('[data-slot="duty-wake-item"]').first().click();
+    await waitFor(page.locator('[data-slot="duty-wake-detail"]').getByText("sensor probe timed out"), { timeout: 5_000 });
+    expect(await pageOverflow(page)).toEqual([]);
+    await page.locator('[data-slot="duty-rail-tab"][data-tab="upcoming"]').click();
+    await waitFor(page.locator('[data-slot="duty-timeline-item"]').first(), { timeout: 5_000 });
+    // Live search narrows both cards and timeline (matching title + brief), and Escape restores them.
+    const search = page.locator('[data-slot="duty-search"]');
+    await search.fill("sensor");
+    expect(await page.locator('[data-slot="duty-row"]').count()).toBe(1);
+    expect(await page.locator('[data-slot="duty-timeline-item"]').count()).toBe(1);
+    await search.press("Escape");
+    expect(await page.locator('[data-slot="duty-row"]').count()).toBe(3);
     await waitFor(row(page, "Greenhouse sensor watch").getByText("Odd readings from the bed sensors."));
     await waitFor(row(page, "Compost bin").getByText("Mon 09:00"));
     await waitFor(row(page, "Nightly seed count").getByText("Every 3h, 09:05–21:05"));
@@ -121,12 +147,14 @@ test("the page lists the duty threads; a check runs, pauses and resumes; a threa
     await row(page, "Greenhouse sensor watch").locator('[data-slot="duty-last"]').click();
     await waitFor(page.locator('[data-slot="duty-runs"]').getByText("Run now · nothing new"), { timeout: 10_000 });
     await look(page, "desktop");
-    // On /threads, the duty thread with an unread report carries its dutyMark dot.
+    // An unread duty report stays idle on /duty and /threads (reports are read in the personal agent).
+    expect(await row(page, "Nightly seed count").locator('[role="img"]').getAttribute("data-mark")).toBeNull();
+    expect(await row(page, "Nightly seed count").locator('[role="img"]').getAttribute("aria-label")).toBe("state: idle");
     await page.goto(`${server.baseUrl}/threads`);
     await waitFor(page.locator('[data-slot="thread-row"]').first(), { timeout: 15_000 });
     const dutyRow = page.locator('[data-slot="thread-row"]', { hasText: "Nightly seed count" }).first();
-    expect(await dutyRow.locator('[role="img"]').getAttribute("data-mark")).toBe("dot");
-    expect(await dutyRow.locator('[role="img"]').getAttribute("aria-label")).toBe("state: result to read");
+    expect(await dutyRow.locator('[role="img"]').getAttribute("data-mark")).toBeNull();
+    expect(await dutyRow.locator('[role="img"]').getAttribute("aria-label")).toBe("state: idle");
     await page.goto(`${server.baseUrl}/duty`);
     await waitFor(page.locator('[data-slot="duty-row"]').first(), { timeout: 15_000 });
     // The title opens the thread.
@@ -150,6 +178,13 @@ test("the page lists the duty threads; a check runs, pauses and resumes; a threa
     await waitFor(phone.getByRole("menu"), { state: "detached", timeout: 5_000 });
     await card.locator('[data-slot="duty-outcome"]').click();
     await waitFor(phone.locator('[data-slot="duty-runs"]'), { timeout: 5_000 });
+    // Stacked mobile tabs include Wakes without nested rail tabs.
+    await phone.locator('[data-slot="duty-view-tab"][data-tab="wakes"]').click();
+    await waitFor(phone.locator('[data-slot="duty-wake-item"]').first(), { timeout: 10_000 });
+    expect(await phone.locator('[data-slot="duty-wake-item"]').count()).toBe(2);
+    expect(await phone.locator('[data-slot="duty-rail-tab"]').count()).toBe(0);
+    expect(await pageOverflow(phone)).toEqual([]);
+    await phone.locator('[data-slot="duty-view-tab"][data-tab="duties"]').click();
     await look(phone, "phone");
     // The drawer carries the page's entry.
     await phone.getByRole("button", { name: "Open navigation" }).click();
@@ -164,7 +199,7 @@ test("the page lists the duty threads; a check runs, pauses and resumes; a threa
   attachPageDiagnostics(tablet);
   try {
     await tablet.goto(`${server.baseUrl}/duty`);
-    await waitFor(tablet.locator('[data-slot="duty-head"]'), { timeout: 15_000 });
+    await waitFor(tablet.locator('[data-slot="duty-timeline"]'), { timeout: 15_000 });
     await row(tablet, "Greenhouse sensor watch").getByRole("button", { name: "More actions" }).tap();
     expect(await tablet.getByRole("menuitem").allTextContents()).toEqual(["Checks", "Run now", "Pause", "Show in sidebar", "Open"]);
     await tablet.keyboard.press("Escape");

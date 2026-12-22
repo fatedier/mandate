@@ -57,18 +57,25 @@ declare module "bun" {
   }
 }
 
+interface BunServerHandle {
+  port: number;
+  /** `true` closes at once, without waiting for open connections. */
+  stop?: (closeActiveConnections?: boolean) => void;
+  /** Per-request idle timeout override in seconds (Bun max 255). */
+  timeout?: (request: Request, seconds: number) => void;
+}
+
 declare const Bun: {
   serve(options: {
     port?: number | string;
     hostname?: string;
-    fetch: (request: Request) => Response | Promise<Response>;
+    /** Idle connection timeout in seconds (Bun default is 10, max 255). */
+    idleTimeout?: number;
+    fetch: (request: Request, server: BunServerHandle) => Response | Promise<Response>;
     websocket?: unknown;
-  }): {
-    port: number;
-    /** `true` closes at once, without waiting for open connections. */
-    stop?: (closeActiveConnections?: boolean) => void;
-  };
+  }): BunServerHandle;
   file(path: string): Blob;
+  which(bin: string, options?: { PATH?: string; cwd?: string }): string | null;
   /** A glob pattern; `match` tells whether a path answers to it. */
   Glob: new (pattern: string) => { match(path: string): boolean };
   /** Bun's image pipeline (Bun 1.3.14+): only what the server uses. */

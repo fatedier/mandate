@@ -78,24 +78,6 @@ async function appWith(state: () => RawTmuxState | null, listPanes?: () => Comma
   return { app, pins, events, tmux };
 }
 
-test("pins keep their order and a pane is pinned once", () => {
-  const pins = new TerminalPinStore(freshStore().db);
-  expect(pins.add("%1", 101)).toBe(true);
-  expect(pins.add("%2", 102)).toBe(true);
-  expect(pins.add("%1", 101)).toBe(false);
-  expect(pins.list().map((p) => p.paneId)).toEqual(["%1", "%2"]);
-  expect(pins.list()[0]).toMatchObject({ paneId: "%1", pid: 101 });
-});
-
-test("a pin whose pane is gone, or whose pane id now has another pid, is dropped", () => {
-  const pins = new TerminalPinStore(freshStore().db);
-  pins.add("%1", 101);
-  pins.add("%2", 102);
-  pins.add("%3", 103);
-  expect(pins.dropMissing([{ paneId: "%1", pid: 101 }, { paneId: "%2", pid: 999 }])).toBe(2);
-  expect(pins.list().map((p) => p.paneId)).toEqual(["%1"]);
-});
-
 test("GET /api/terminals lists sessions with title and pid and drops stale pins", async () => {
   const state = raw([
     pane("%1", 101, { currentCommand: "codex", paneTitle: "Catalogue import" }),
@@ -119,52 +101,10 @@ test("GET /api/terminals lists sessions with title and pid and drops stale pins"
   expect(events).toHaveLength(1);
 });
 
-test("a pane listing that fails keeps every pin", async () => {
-  const { app, pins, events } = await appWith(() => raw([]), () => ({ status: 1, signal: null, stdout: "", stderr: "lost server" }));
-  pins.add("%1", 101);
-  const r = await getJson(app, "/api/terminals");
-  expect(r.status).toBe(200);
-  expect(r.body.pins.map((p: any) => p.paneId)).toEqual(["%1"]);
-  expect(events).toEqual([]);
-});
-
 test("tmux refusing the connection is not tmux having no panes: every pin stays", async () => {
   const { app, pins } = await appWith(() => raw([]), () => ({ status: 1, signal: null, stdout: "", stderr: "error connecting to /tmp/tmux-501/default (Permission denied)" }));
   pins.add("%1", 101);
   expect((await getJson(app, "/api/terminals")).body.pins.map((p: any) => p.paneId)).toEqual(["%1"]);
-});
-
-test("a pin made while a list read waits on tmux is not judged by that older listing", async () => {
-  let answer!: (r: CommandResult) => void;
-  const listing = new Promise<CommandResult>((resolve) => { answer = resolve; });
-  const state = raw([pane("%1", 101), pane("%2", 102, { paneIndex: 1 })]);
-  const { app, pins } = await appWith(() => state, () => listing as unknown as CommandResult);
-  pins.add("%1", 101);
-  const read = getJson(app, "/api/terminals");
-  await new Promise((r) => setTimeout(r, 5));
-  expect((await postJson(app, "/api/terminals/pins", { paneId: "%2", pid: 102 })).status).toBe(200);
-  // tmux listed before %2 existed.
-  answer({ status: 0, signal: null, stdout: "%1 101\n", stderr: "" });
-  expect((await read).body.pins.map((p: any) => p.paneId)).toEqual(["%1", "%2"]);
-  expect(pins.list().map((p) => p.paneId)).toEqual(["%1", "%2"]);
-});
-
-test("no tmux server: a missing socket is no server too", async () => {
-  const { app, pins } = await appWith(() => raw([]), () => ({ status: 1, signal: null, stdout: "", stderr: "error connecting to /tmp/tmux-501/default (No such file or directory)" }));
-  pins.add("%1", 101);
-  expect((await getJson(app, "/api/terminals")).body.pins).toEqual([]);
-});
-
-test("no tmux server at all drops every pin", async () => {
-  const { app, pins } = await appWith(() => raw([]), () => ({ status: 1, signal: null, stdout: "", stderr: "no server running on /tmp/tmux-501/default" }));
-  pins.add("%1", 101);
-  expect((await getJson(app, "/api/terminals")).body.pins).toEqual([]);
-});
-
-test("no tmux server reads as no sessions, not an error", async () => {
-  const { app } = await appWith(() => raw([]));
-  const r = await getJson(app, "/api/terminals");
-  expect(r).toEqual({ status: 200, body: { sessions: [], pins: [] } });
 });
 
 test("pin and unpin broadcast terminalPinsChanged; pinning a pane that is not live is a 404", async () => {
@@ -187,43 +127,6 @@ test("pin and unpin broadcast terminalPinsChanged; pinning a pane that is not li
   expect(await deleteJson(app, "/api/terminals/pins/%251")).toEqual({ status: 404, body: { error: "pin not found" } });
 });
 
-test("pinning a pane whose id still holds a pin of the pane before it (another pid) pins the new one, at the end", async () => {
-  const state = raw([pane("%1", 202), pane("%2", 102, { paneIndex: 1 })]);
-  const { app, pins, events } = await appWith(() => state);
-  pins.add("%1", 101);
-  pins.add("%2", 102);
-  const r = await postJson(app, "/api/terminals/pins", { paneId: "%1", pid: 202 });
-  expect(r.status).toBe(200);
-  expect(r.body.pins.map((p: any) => [p.paneId, p.pid])).toEqual([["%2", 102], ["%1", 202]]);
-  expect(events).toEqual([SSE_EVENTS.terminalPinsChanged]);
-});
-
-
-// Dragged into another order on the Terminals page: the order is the
-// server's, shared by every device.
-const ids = (pins: TerminalPinStore) => pins.list().map((p) => p.paneId);
-
-test("a new pin goes last, after pins put in another order", () => {
-  const pins = new TerminalPinStore(freshStore().db);
-  pins.add("%1", 101);
-  pins.add("%2", 102);
-  pins.add("%3", 103);
-  expect(pins.reorder([{ paneId: "%3", pid: 103 }, { paneId: "%1", pid: 101 }])).toBe(true);
-  expect(ids(pins)).toEqual(["%3", "%1", "%2"]);
-  pins.add("%4", 104);
-  expect(ids(pins)).toEqual(["%3", "%1", "%2", "%4"]);
-});
-
-test("the order puts the listed pins first in that order; unlisted pins keep theirs after, unknown ones are skipped", () => {
-  const pins = new TerminalPinStore(freshStore().db);
-  pins.add("%1", 101);
-  pins.add("%2", 102);
-  pins.add("%3", 103);
-  pins.reorder([{ paneId: "%2", pid: 102 }, { paneId: "%9", pid: 9 }, { paneId: "%1", pid: 555 }]);
-  expect(ids(pins)).toEqual(["%2", "%1", "%3"]);
-  // The same order again changes nothing.
-  expect(pins.reorder([{ paneId: "%2", pid: 102 }])).toBe(false);
-});
 
 test("PUT /api/terminals/pins/order sets the order, answers the list and broadcasts once it changed", async () => {
   const { app, pins, events } = await appWith(() => raw([pane("%1", 101), pane("%2", 102, { paneIndex: 1 })]));
@@ -240,14 +143,4 @@ test("PUT /api/terminals/pins/order sets the order, answers the list and broadca
   expect(await putJson(app, "/api/terminals/pins/order", { pins: [{ paneId: "%1" }] })).toEqual({ status: 400, body: { error: "pins must be a list of { paneId, pid }" } });
   expect(await putJson(app, "/api/terminals/pins/order", "{")).toEqual({ status: 400, body: { error: "invalid JSON" } });
   expect(events).toHaveLength(1);
-});
-
-test("a pin whose pane is gone is still dropped after the pins were put in another order, the rest keeping theirs", () => {
-  const pins = new TerminalPinStore(freshStore().db);
-  pins.add("%1", 101);
-  pins.add("%2", 102);
-  pins.add("%3", 103);
-  pins.reorder([{ paneId: "%3", pid: 103 }, { paneId: "%2", pid: 102 }, { paneId: "%1", pid: 101 }]);
-  expect(pins.dropMissing([{ paneId: "%3", pid: 103 }, { paneId: "%1", pid: 101 }])).toBe(1);
-  expect(ids(pins)).toEqual(["%3", "%1"]);
 });

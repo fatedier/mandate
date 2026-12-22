@@ -127,7 +127,7 @@ function BriefCard({ brief }: { brief: { content: string; previous: string | nul
           <button
             type="button"
             aria-expanded={showPrevious}
-            className="self-start text-2xs font-medium text-chrome underline underline-offset-2 hover:text-foreground pointer-coarse:min-h-11"
+            className="hit relative self-start text-2xs font-medium text-chrome underline underline-offset-2 hover:text-foreground pointer-coarse:min-h-8"
             onClick={() => setShowPrevious((prev) => !prev)}
           >
             {showPrevious ? "Hide previous version" : "Show previous version"}
@@ -204,7 +204,7 @@ function DreamActionCard({
           <button
             type="button"
             aria-expanded={showPrevious}
-            className="font-medium underline underline-offset-2 hover:text-foreground pointer-coarse:min-h-11"
+            className="hit relative font-medium underline underline-offset-2 hover:text-foreground pointer-coarse:min-h-8"
             onClick={() => setShowPrevious((prev) => !prev)}
           >
             {showPrevious ? "Hide previous version" : "Show previous version"}
@@ -309,7 +309,7 @@ function Expandable({
         <button
           type="button"
           aria-expanded={open}
-          className="mt-0.5 text-2xs font-medium text-chrome underline underline-offset-2 hover:text-foreground pointer-coarse:min-h-11"
+          className="hit relative mt-0.5 text-2xs font-medium text-chrome underline underline-offset-2 hover:text-foreground pointer-coarse:min-h-8"
           onClick={() => setOpen((prev) => !prev)}
         >
           {open ? "Show less" : "Show more"}

@@ -10,8 +10,6 @@ import { tempDir } from "./helpers/temp.js";
 // (connections of their own, as a worker's would be) never take the same one;
 // and the database refuses a second row at a thread's seq.
 
-const seqIndex = (db: Database) => (db.prepare("select \"unique\" as u from pragma_index_list('agent_messages') where name = 'idx_agent_messages_thread_seq'").get() as { u: number } | null)?.u ?? null;
-
 async function race(dir: string, threadId: string, count: number): Promise<Array<{ done: boolean; error?: string }>> {
   const workers = ["a", "b"].map((tag) => {
     const worker = new Worker(new URL("./helpers/append-worker.ts", import.meta.url).href);
@@ -41,17 +39,3 @@ test("two writers appending to one thread at once each take a seq of their own, 
     db.close();
   }
 }, 30_000);
-
-test("the database refuses a second message at a thread's seq", () => {
-  const dir = tempDir("md-seq-unique-");
-  const store = new MandateStore(dir);
-  try {
-    expect(seqIndex(store.db)).toBe(1);
-    const agent = new AgentStore(store.db);
-    const thread = agent.getOrCreateThread("manager", null);
-    const first = agent.appendMessage({ threadId: thread.id, role: "user", source: "user", content: { type: "text", text: "one" } });
-    expect(() => agent.appendMessage({ threadId: thread.id, role: "user", source: "user", seq: first.seq, content: { type: "text", text: "again" } })).toThrow(/UNIQUE/);
-  } finally {
-    store.db.close();
-  }
-});

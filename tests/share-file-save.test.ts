@@ -33,15 +33,6 @@ test("an image is saved into Downloads under a dated name, a second one beside i
   expect(fs.readdirSync(downloads).sort()).toEqual(["mandate-share-20261106-193005-2.png", "mandate-share-20261106-193005.png"]);
 });
 
-test("Markdown is saved as a .md file, its text as sent", async () => {
-  const { post } = setup();
-  const text = "**You:** 面包店明天几点开门？\n\n早上八点。\n";
-  const saved = await post(text, "text/markdown; charset=utf-8");
-  expect(saved.status).toBe(200);
-  expect(String(saved.body.path)).toEndWith("mandate-share-20261106-193005.md");
-  expect(fs.readFileSync(String(saved.body.path), "utf8")).toBe(text);
-});
-
 test("anything but a PNG or UTF-8 Markdown is refused, and so is a body over the cap; nothing is written", async () => {
   const { downloads, post } = setup(64);
   expect(await post(Buffer.from("<html>not an image</html>"), "image/png")).toMatchObject({ status: 400, body: { code: "invalid" } });

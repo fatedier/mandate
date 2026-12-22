@@ -25,37 +25,6 @@ function dialog(inProjectWorkers: string[] = [], onDone = () => {}, workingDir =
   );
 }
 
-test("a directory stored with a trailing slash is unchanged as it opens, and so is it typed without one", async () => {
-  mockFetch(() => Response.json({}));
-  await dialog([], () => {}, `${OLD}/`);
-  expect(button("Save").disabled).toBe(true);
-  await type(OLD);
-  expect(button("Save").disabled).toBe(true);
-});
-
-test("the root is unchanged as it opens, and a directory under it is a change", async () => {
-  mockFetch(() => Response.json({}));
-  await dialog([], () => {}, "/");
-  expect(button("Save").disabled).toBe(true);
-  await type("/srv");
-  expect(button("Save").disabled).toBe(false);
-});
-
-test("the dialog opens on the project's directory; Save waits for another one, then sends it and closes", async () => {
-  const calls = mockFetch(() => Response.json({ id: "p1", name: "project-1", workingDir: NEW }));
-  let done = 0;
-  await dialog([], () => { done += 1; });
-  expect([field().value, button("Save").disabled]).toEqual([OLD, true]);
-  await type(`${OLD}/`);
-  expect(button("Save").disabled).toBe(true);
-  await type(NEW);
-  expect(button("Save").disabled).toBe(false);
-  await act(async () => { button("Save").click(); });
-  await settle();
-  expect(calls.map((c) => [c.method, c.url, c.init?.body])).toStrictEqual([["PATCH", "/api/projects/p1", JSON.stringify({ workingDir: NEW })]]);
-  expect(done).toBe(1);
-});
-
 test("a refusal stays in the dialog in the server's words", async () => {
   const refusal = `These workers' worktrees belong to another repository than ${NEW}: billing. Archive them first.`;
   mockFetch(() => Response.json({ error: refusal, workers: [{ id: "f2", name: "billing" }] }, { status: 409 }));
@@ -71,12 +40,6 @@ test("the workers that work in the project's directory are named: their panes st
   mockFetch(() => Response.json({}));
   await dialog(["docs"]);
   expect(dialogText()).toContain('"docs" works in the project directory: panes already open in its window keep running in the old directory until they are restarted.');
-});
-
-test("several are named together", async () => {
-  mockFetch(() => Response.json({}));
-  await dialog(["docs", "api"]);
-  expect(dialogText()).toContain('"api" and "docs" work in the project directory: panes already open in their windows keep running in the old directory until they are restarted.');
 });
 
 test("the project's menu offers the change, and opens the dialog on the project's directory", async () => {

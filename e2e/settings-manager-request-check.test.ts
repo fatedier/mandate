@@ -5,7 +5,7 @@ import { pageOverflow } from "./helpers/page-overflow.js";
 import { startServer, type RunningServer } from "./helpers/server.js";
 import { browserForFile } from "./helpers/browser.js";
 import { trackPageErrors } from "./helpers/page-diagnostics.js";
-import { laneSummary, openLane } from "./helpers/routing.js";
+import { laneSummary, openGroup, openTrigger, pickModelOption } from "./helpers/routing.js";
 import { fileFromFlat, flatFromFile } from "../src/server/config/file-layout.js";
 import { waitFor } from "./helpers/wait.js";
 
@@ -26,7 +26,7 @@ beforeAll(async () => {
       const file = path.join(dataDir, "config.json");
       const config = (flatFromFile(JSON.parse(fs.readFileSync(file, "utf8"))) as unknown as Record<string, any>);
       config.models.providers["provider-1"] = {
-        type: "openai-compatible",
+        type: "custom",
         baseURL: "http://127.0.0.1:9/v1",
         apiKey: "not-a-real-key",
         models: [{ id: "deepseek/deepseek-flash", input: ["text"] }, { id: "vendor/judge-1", input: ["text"] }]
@@ -67,22 +67,22 @@ test("a custom provider's model is marked a decision model; one the default rout
   const errors = trackPageErrors(page);
   try {
     await page.goto(`${server.baseUrl}/settings?tab=providers&provider=provider-1`);
-    const dialog = page.getByRole("dialog");
+    const editor = page.locator('[data-slot="model-editor"]');
 
     // The fallback's model: Decision model is off, and says why.
-    await page.locator('[data-model-row="deepseek/deepseek-flash"] button').first().click();
-    expect(await dialog.getByRole("radio", { name: "Decision model" }).isDisabled()).toBe(true);
-    await waitFor(dialog.getByText("In use by Routing (fallback). Change that first."));
-    await dialog.getByRole("button", { name: "Cancel" }).click();
-    await waitFor(dialog, { state: "detached" });
+    await page.locator('[data-model-row="deepseek/deepseek-flash"] button[aria-expanded]').click();
+    expect(await editor.getByRole("radio", { name: "Decision model" }).isDisabled()).toBe(true);
+    await waitFor(editor.getByText("In use by Routing (fallback). Change that first."));
+    await editor.getByRole("button", { name: "Cancel" }).click();
+    await waitFor(editor, { state: "detached" });
 
-    await page.locator('[data-model-row="vendor/judge-1"] button').first().click();
-    await dialog.getByRole("radio", { name: "Decision model" }).click();
-    await waitFor(dialog.getByText("Answers typed questions through OpenRouter's Decisions API instead of chatting. Only Decisions can use it."));
-    expect([await dialog.getByText("Protocol", { exact: true }).count(), await dialog.getByRole("switch", { name: "Reasoning" }).count()]).toEqual([0, 0]);
-    await dialog.getByRole("button", { name: "Save" }).click();
-    await waitFor(dialog, { state: "detached" });
-    await waitFor(page.locator('[data-model-row="vendor/judge-1"]').getByText("Decision model", { exact: true }));
+    await page.locator('[data-model-row="vendor/judge-1"] button[aria-expanded]').click();
+    await editor.getByRole("radio", { name: "Decision model" }).click();
+    await waitFor(editor.getByText("Used for Decisions API only (not chat)."));
+    expect([await editor.getByText("Protocol", { exact: true }).count(), await editor.getByRole("switch", { name: "Reasoning" }).count()]).toEqual([0, 0]);
+    await editor.getByRole("button", { name: "Save" }).click();
+    await waitFor(editor, { state: "detached" });
+    await waitFor(page.locator('[data-model-row="vendor/judge-1"]').getByText("Decision", { exact: true }));
     const config = await savedWhen((c) => c.models.providers["provider-1"]!.models.some((m) => m.kind === "decision"));
     expect(config.models.providers["provider-1"]!.models.map((m) => [m.id, m.kind ?? "chat"])).toEqual([["deepseek/deepseek-flash", "chat"], ["vendor/judge-1", "decision"]]);
     expect(errors).toEqual([]);
@@ -91,73 +91,54 @@ test("a custom provider's model is marked a decision model; one the default rout
   }
 }, 30_000);
 
-test("Decisions is given the decision model and switched on; Manager request check then uses it, and the agents' menus never list it", async () => {
+test("Decision model is picked for Quick judgements, Judgement LLM gets a chat model, and agent menus never list the decision model", async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   const errors = trackPageErrors(page);
   try {
     await page.goto(`${server.baseUrl}/settings?tab=routing`);
-    const decisions = page.locator('[data-route="decisions"]');
-    const managerRequestCheck = page.locator('[data-route="managerRequestCheck"]');
-    await openLane(page, "decisions");
-    await waitFor(decisions.locator("[data-step]").first());
-    // Decisions off and without a model: the request check's row reads Off.
-    expect(await laneSummary(page, "managerRequestCheck").textContent()).toBe("Off");
+    await openGroup(page, "judgements");
+    await waitFor(laneSummary(page, "decision"));
+    expect(await laneSummary(page, "decision").textContent()).toBe("Off");
+    expect(await page.locator('[data-route="judgementLlm"] [data-slot="judgement-mode"] [aria-pressed="true"]').textContent()).toBe("Off");
 
-    // A fresh chain asks for a model: the decision model is picked, and has no effort.
-    await decisions.locator("[data-step]").first().click();
-    const editor = page.locator('[data-slot="step-editor"]');
-    await editor.getByRole("button", { name: "Model" }).click();
-    await page.locator(`[role="menuitem"][data-ref="${JUDGE}"]`).click();
-    expect(await editor.getByText("Reasoning effort").count()).toBe(0);
-    await editor.getByRole("button", { name: "Done" }).click();
-    await waitFor(decisions.locator('[data-step]').first().locator('[data-slot="step-provider"]', { hasText: "provider-1" }));
-    await waitFor(decisions.locator("[data-step]").first().getByText("Decision model", { exact: true }));
+    await openTrigger(page, "decision");
+    await pickModelOption(page, JUDGE);
+    await waitFor(laneSummary(page, "decision").filter({ hasText: "vendor/judge-1" }));
+    const config = await savedWhen((c) => (c.agent.decisionModel as { model: string }).model === JUDGE);
+    expect((config.agent.decisionModel as { model: string }).model).toBe(JUDGE);
 
-    await decisions.getByRole("switch", { name: "Decisions on" }).click();
-    await waitFor(laneSummary(page, "managerRequestCheck").getByText("Decisions", { exact: true }));
-    const config = await savedWhen((c) => c.agent.decisionsEnabled === true);
-    expect([config.agent.decisionsEnabled, (config.agent.decisionsModel as { model: string }).model]).toEqual([true, JUDGE]);
-
-    // An agent's menu leaves it out: the default route's + has nothing left
-    // to add, and a step's model menu lists every chat model but it.
-    const defaultLane = page.locator('[data-route="default"]');
-    await openLane(page, "default");
-    expect(await defaultLane.getByRole("button", { name: "Add a step" }).isDisabled()).toBe(true);
-    await defaultLane.locator("[data-step]").first().click();
-    await editor.getByRole("button", { name: "Model" }).click();
-    await waitFor(page.locator(`[role="menuitem"][data-ref="${FLASH}"]`));
-    expect(await page.locator(`[role="menuitem"][data-ref="${JUDGE}"]`).count()).toBe(0);
+    // An agent's compound picker leaves the decision model out.
+    await openTrigger(page, "default");
+    await waitFor(page.locator(`[data-slot="route-model-picker"] [role="option"][data-ref="${FLASH}"]`));
+    expect(await page.locator(`[data-slot="route-model-picker"] [role="option"][data-ref="${JUDGE}"]`).count()).toBe(0);
     await page.keyboard.press("Escape");
-    await editor.getByRole("button", { name: "Done" }).click();
-    await waitFor(editor, { state: "detached" });
+    await waitFor(page.locator('[data-slot="route-model-picker"]'), { state: "detached" });
 
-    // Manager request check's own route starts from Decisions' chain and saves as its own.
-    await openLane(page, "managerRequestCheck");
-    await waitFor(managerRequestCheck.getByText("Not set: uses Decisions."));
-    await managerRequestCheck.getByRole("switch", { name: "Own route for manager request check" }).click();
-    await managerRequestCheck.getByRole("button", { name: "Save" }).click();
-    const own = await savedWhen((c) => c.agent.modelOverrides.managerRequestCheck === true);
-    expect([own.agent.modelOverrides.managerRequestCheck, (own.agent.managerRequestCheckModel as { model: string }).model]).toEqual([true, JUDGE]);
+    // Judgement LLM picks the chat model and saves at once.
+    await openTrigger(page, "judgementLlm");
+    await pickModelOption(page, FLASH);
+    const savedLlm = await savedWhen((c) => (c.agent.judgementLlmModel as { model: string }).model === FLASH);
+    expect((savedLlm.agent.judgementLlmModel as { model: string }).model).toBe(FLASH);
     expect(errors).toEqual([]);
   } finally {
     await page.close();
   }
 }, 30_000);
 
-test("on a phone Decisions and each use of it fit the screen, each with its switches", async () => {
+test("on a phone Quick judgements rows fit the screen without horizontal overflow", async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   try {
     await page.goto(`${server.baseUrl}/settings?tab=routing`);
-    // Each lane opened in turn: the lane, and every switch in it, inside the screen.
-    for (const route of ["decisions", "managerRequestCheck", "managerStopCheck", "memoryRepeatCheck"]) {
-      await openLane(page, route);
+    await openGroup(page, "judgements", "tap");
+    for (const route of ["decision", "judgementLlm"]) {
       const lane = page.locator(`[data-route="${route}"]`);
-      await waitFor(lane.locator('[role="switch"]').first());
+      await waitFor(lane);
       await lane.scrollIntoViewIfNeeded();
       expect(await pageOverflow(page)).toEqual([]);
-      const outside = await lane.evaluate((root, name) => [root, ...root.querySelectorAll('[role="switch"]')]
-        .filter((el) => { const box = el.getBoundingClientRect(); return box.left < 0 || box.right > window.innerWidth; })
-        .map((el) => `${name}: ${el.getAttribute("aria-label") ?? "lane"}`), route);
+      const outside = await lane.evaluate((root, name) => {
+        const box = root.getBoundingClientRect();
+        return box.left < 0 || box.right > window.innerWidth ? [name] : [];
+      }, route);
       expect(outside).toEqual([]);
     }
   } finally {

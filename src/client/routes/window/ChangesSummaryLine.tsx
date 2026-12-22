@@ -1,19 +1,12 @@
-import { useSearchParams } from "react-router";
 import { useChangesSummary } from "./changes/useChangesSummary";
 import { usePlanStamp } from "./changes/use-plan-stamp";
 
 /** One line under the Summary: how much the worker has changed, as a link to
  *  the Changes tab. Absent when there is nothing to say — no data, or nothing
  *  changed — never an empty container. */
-export function ChangesSummaryLine({ workerId }: { workerId: string }) {
+export function ChangesSummaryLine({ workerId, onOpenChanges }: { workerId: string; onOpenChanges: () => void }) {
   const { summary } = useChangesSummary(workerId, usePlanStamp(workerId));
-  const [searchParams, setSearchParams] = useSearchParams();
   if (!summary || summary.files === 0) return null;
-  const openChanges = () => {
-    const next = new URLSearchParams(searchParams);
-    next.set("tab", "changes");
-    setSearchParams(next, { replace: false });
-  };
   return (
     <section className="flex flex-col gap-2">
       <div className="flex items-center gap-2.5">
@@ -29,7 +22,7 @@ export function ChangesSummaryLine({ workerId }: { workerId: string }) {
       <button
         type="button"
         data-slot="changes-summary"
-        onClick={openChanges}
+        onClick={onOpenChanges}
         className="w-fit text-left text-xs text-muted-foreground transition-colors hover:text-foreground pointer-coarse:min-h-11"
       >
         <span className="font-mono text-diff-add-fg">+{summary.additions}</span>{" "}

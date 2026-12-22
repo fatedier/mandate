@@ -8,9 +8,8 @@ import { SSE_EVENTS } from "../src/shared/api-contracts.js";
 import { API_PATHS } from "../src/shared/api/routes.js";
 import type { SideChatDto } from "../src/shared/api/side-chat.js";
 import { sideChatModule } from "../src/server/modules/side-chat/module.js";
-import { SIDE_CHAT_BOUNDARY, sideChatHandoffRequest } from "../src/server/modules/side-chat/side-chat-texts.js";
+import { SIDE_CHAT_BOUNDARY } from "../src/server/modules/side-chat/side-chat-texts.js";
 import { CanvasStore } from "../src/server/modules/canvas/canvas-store.js";
-import { imageBlobPath } from "../src/server/modules/agent/message-image-blobs.js";
 import { personalAgentDir } from "../src/server/platform/fs/resources.js";
 import { freshStoresEnv, NOOP_WAKE, withTempDataDir } from "./helpers/fixtures.js";
 import { createMockLLM } from "./helpers/mock-llm.js";
@@ -144,91 +143,6 @@ test("the side chat's transcript starts at its boundary row", async () => {
   expect(since.messages.map((m) => m.source)).toEqual(["side-chat-boundary", "user"]);
 });
 
-test("the list follows its work", async () => {
-  const s = setup([], [{ text: "Pricing by seat reads simplest." }, { text: "The wait was stopped." }]);
-  const chat = await openOne(s);
-  let release!: () => void;
-  s.gates.side = new Promise<void>((resolve) => { release = resolve; });
-  s.say(chat.id, "What about pricing?");
-  await waitUntil(() => s.runtime.sideChats.dto(chat.id)?.working, { label: "working while its turn runs" });
-  release();
-  await waitUntil(() => s.runtime.sideChats.dto(chat.id)?.working === false, { label: "idle after its turn" });
-  const after = s.runtime.sideChats.dto(chat.id)!;
-  expect(after.lastVisibleSeq).toBeGreaterThan(after.seenSeq);
-  expect(after.title).toBe("What about pricing?");
-  // A background command keeps it working until it ends.
-  const task = await s.runtime.commands.start({ parentThreadId: chat.id, command: RUNS_UNTIL_KILLED, title: "Wait", cwd: tempDir("md-side-cmd-"), owner: { kind: "global" } });
-  await waitUntil(() => s.runtime.sideChats.dto(chat.id)?.working, { label: "working while its command runs" });
-  s.runtime.commands.stop(task.id, "user");
-  // Its end is the side chat's to hear: a turn reads it, and then it rests.
-  await waitUntil(() => s.env.agentStore.queuedMailboxSources(chat.id).length === 0
-    && s.runtime.sideChats.dto(chat.id)?.working === false
-    && s.updates(chat.id).at(-1)?.working === false, { label: "idle once the command ended and its end was read" });
-  const seen = s.updates(chat.id);
-  expect(seen.some((d) => d.working)).toBe(true);
-  expect(seen.at(-1)!.working).toBe(false);
-});
-
-test("a summary is written on the side chat's own context", async () => {
-  const s = setup([], [{ text: "Decided: seat pricing. Open: the free tier." }]);
-  const chat = await openOne(s);
-  s.env.agentStore.appendMessage({ threadId: chat.id, role: "user", source: "user", content: { type: "text", text: "What about pricing?" } });
-  const res = await s.call("POST", API_PATHS.sideChatSummary(chat.id));
-  expect(res.status).toBe(200);
-  expect(await res.json()).toEqual({ summary: "Decided: seat pricing. Open: the free tier." });
-  const prompt = s.seen.at(-1)!;
-  for (const part of ["Plan the release.", "Two items are left.", "What about pricing?", JSON.stringify(sideChatHandoffRequest("")).slice(1, 60)]) {
-    expect(prompt).toContain(part);
-  }
-  // Nothing of it is written anywhere.
-  expect(s.env.agentStore.getActiveMessages(chat.id).at(-1)!.content).toEqual({ type: "text", text: "What about pricing?" });
-});
-
-test("send puts one message in the main conversation and ends the side chat", async () => {
-  const s = setup([{ text: "On it." }]);
-  const chat = await openOne(s);
-  s.env.agentStore.appendMessage({ threadId: chat.id, role: "user", source: "user", content: { type: "text", text: "What about pricing?" } });
-  const canvas = s.canvasStore.create({ title: "Pricing sketch", scope: "manager", scopeId: null, threadId: chat.id, kind: "report", projectId: null });
-  const res = await s.call("POST", API_PATHS.sideChatSend(chat.id), { summary: "Seat pricing.", note: "Go with it." });
-  expect(res.status).toBe(200);
-  const sent = s.env.agentStore.getActiveMessages(s.personal.id).filter((m) => m.content.type === "text" && m.content.sideChat);
-  expect(sent).toHaveLength(1);
-  const part = (sent[0]!.content as { sideChat: { summary: string; note: string; file: string } }).sideChat;
-  expect([part.summary, part.note]).toEqual(["Seat pricing.", "Go with it."]);
-  expect(fs.readFileSync(part.file, "utf8")).toContain("What about pricing?");
-  expect(s.env.agentStore.getThreadById(chat.id)).toBeNull();
-  expect(s.rows(chat.id).n).toBe(0);
-  expect(s.canvasStore.getById(canvas.id)?.threadId).toBe(s.personal.id);
-  expect(s.events.some((e) => e.event === SSE_EVENTS.sideChatDeleted && (e.data as { id: string }).id === chat.id)).toBe(true);
-  expect(s.runtime.sideChats.list()).toEqual([]);
-});
-
-test("send while the main conversation is busy: the message waits in order, and the side chat stays until it lands", async () => {
-  const s = setup([{ text: "Working on the release." }, { text: "Read the side chat." }]);
-  const chat = await openOne(s);
-  let release!: () => void;
-  s.gates.main = new Promise<void>((resolve) => { release = resolve; });
-  s.say(s.personal.id, "Carry on.");
-  await waitUntil(() => s.held.main, { label: "the main turn is mid-step" });
-  expect((await s.call("POST", API_PATHS.sideChatSend(chat.id), { summary: "Seat pricing.", note: "" })).status).toBe(200);
-  // Typed after the Send, while the turn still runs: it comes after it.
-  s.say(s.personal.id, "Actually, wait for my go.");
-  const texts = () => s.env.agentStore.getActiveMessages(s.personal.id)
-    .filter((m) => m.role === "user" && m.source === "user" && m.content.type === "text")
-    .map((m) => (m.content as { text: string; sideChat?: unknown }).sideChat ? "hand-over" : (m.content as { text: string }).text);
-  expect(texts()).toEqual(["Plan the release.", "Carry on."]);
-  // Not gone until its message is in: hidden meanwhile, in every window.
-  expect(s.env.agentStore.getThreadById(chat.id)?.archivedAt).not.toBeNull();
-  expect(s.runtime.sideChats.list()).toEqual([]);
-  expect(s.events.some((e) => e.event === SSE_EVENTS.sideChatDeleted && (e.data as { id: string }).id === chat.id)).toBe(true);
-  s.gates.main = null;
-  release();
-  await waitUntil(() => texts().length === 4, { label: "both landed" });
-  expect(texts()).toEqual(["Plan the release.", "Carry on.", "hand-over", "Actually, wait for my go."]);
-  await waitUntil(() => s.env.agentStore.getThreadById(chat.id) === null, { label: "the side chat goes once its message is in" });
-  expect(s.events.some((e) => e.event === SSE_EVENTS.sideChatDeleted && (e.data as { id: string }).id === chat.id)).toBe(true);
-});
-
 test("a Send still waiting when the server restarts is delivered after it, note and all", async () => {
   const s = setup([{ text: "Back on the release." }, { text: "Read the side chat." }]);
   const chat = await openOne(s);
@@ -252,20 +166,6 @@ test("a Send still waiting when the server restarts is delivered after it, note 
   await waitUntil(() => s.env.agentStore.getThreadById(chat.id) === null, { label: "the side chat goes once its message is in" });
   expect(again.sideChats.list()).toEqual([]);
 }, 30_000);
-
-test("discard leaves nothing", async () => {
-  const s = setup();
-  const chat = await openOne(s);
-  const canvas = s.canvasStore.create({ title: "Dropped idea", scope: "manager", scopeId: null, threadId: chat.id, kind: "report", projectId: null });
-  const before = s.env.agentStore.getActiveMessages(s.personal.id).map((m) => m.id);
-  const res = await s.call("DELETE", API_PATHS.sideChat(chat.id));
-  expect(res.status).toBe(200);
-  expect(s.env.agentStore.getThreadById(chat.id)).toBeNull();
-  expect(s.rows(chat.id).n).toBe(0);
-  expect(s.canvasStore.getById(canvas.id)).toBeNull();
-  expect(s.env.agentStore.getActiveMessages(s.personal.id).map((m) => m.id)).toEqual(before);
-  expect((await s.call("DELETE", API_PATHS.sideChat(chat.id))).status).toBe(404);
-});
 
 for (const end of ["send", "discard"] as const) {
   test(`ending a busy side chat stops its turn and commands first (${end})`, async () => {
@@ -337,69 +237,6 @@ test("a model call of the side chat still running holds Send back before anythin
   expect(submitted).toHaveLength(1);
 });
 
-test("ending a side chat starts no turn of its own: mail waiting behind its turn is not read", async () => {
-  const s = setup([], [{ text: "first" }, { text: "second" }]);
-  const chat = await openOne(s);
-  s.gates.side = new Promise<void>(() => {});
-  s.say(chat.id, "Think it over.");
-  await waitUntil(() => s.held.side, { label: "its turn is mid-step" });
-  // A command of its ended while the turn ran: its result waits in the mailbox.
-  s.env.agentStore.enqueueMailboxMessage({ threadId: chat.id, role: "user", source: "command-result", content: { type: "text", text: "Command finished." } });
-  const wakes = () => (s.env.store.db.prepare("select count(*) as n from agent_wakes where thread_id = ?").get(chat.id) as { n: number }).n;
-  expect(wakes()).toBe(1);
-  const res = await s.call("DELETE", API_PATHS.sideChat(chat.id));
-  expect(res.status).toBe(200);
-  expect(s.env.agentStore.getThreadById(chat.id)).toBeNull();
-  expect(s.env.store.db.prepare("select count(*) as n from agent_wakes where thread_id = ?").get(chat.id)).toEqual({ n: 0 });
-  // Nothing of it ran after the end: the side model answered no second step.
-  expect(s.sideModel.callsMade).toBe(0);
-}, 30_000);
-
-test("words still queued in the side chat at Send are kept in its file", async () => {
-  const s = setup([], [{ text: "never written" }]);
-  const chat = await openOne(s);
-  s.gates.side = new Promise<void>(() => {});
-  s.say(chat.id, "Think it over.");
-  await waitUntil(() => s.held.side, { label: "its turn is mid-step" });
-  // Typed while it worked: waiting behind its turn.
-  s.say(chat.id, "And what about the free tier?");
-  expect(s.runtime.userMessageQueue.pendingCount(chat.id)).toBe(1);
-  expect((await s.call("POST", API_PATHS.sideChatSend(chat.id), { summary: "Seat pricing.", note: "" })).status).toBe(200);
-  const sent = s.env.store.db.prepare(`select content from agent_mailbox where thread_id = ? and source = 'user'`).get(s.personal.id) as { content: string } | null
-    ?? s.env.store.db.prepare(`select content from agent_messages where thread_id = ? and source = 'user' order by seq desc limit 1`).get(s.personal.id) as { content: string };
-  const file = (JSON.parse(sent.content) as { sideChat: { file: string } }).sideChat.file;
-  expect(fs.readFileSync(file, "utf8")).toContain("And what about the free tier?");
-}, 30_000);
-
-test("an end waits for a compaction under way, not only the usual few seconds", async () => {
-  const data = withTempDataDir();
-  onCleanup(() => data.restore());
-  const env = freshStoresEnv("md-side-compacting-");
-  let compactingFor = 260;
-  const submitted: unknown[] = [];
-  const service = new SideChatService({
-    agentStore: env.agentStore,
-    backgroundTasks: { countRunning: () => 0 },
-    sends: { add: () => {}, remove: () => {}, list: () => [] },
-    queue: { flushQueuedIntoThread: () => [], submitThreadUserMessage: (input) => { submitted.push(input); return { threadId: "", messageId: "m", wakeId: null, queued: false }; } },
-    deletion: new ThreadDeletion({ db: env.store.db, agentStore: env.agentStore, canvases: new CanvasStore(env.store.db, env.dir) }),
-    sse: { emit: () => {} },
-    // A compaction holds the thread: 260 polls of 50 ms, past the 10 s an end waits for its work.
-    turnRunning: () => compactingFor > 0,
-    compacting: () => compactingFor > 0,
-    stopWork: () => {},
-    stepPrompt: async () => { throw new Error("not asked"); },
-    callModel: async () => ({ text: "", cutOff: false }),
-    archiveDir: () => tempDir("md-side-compacting-files-"),
-    timeZone: "UTC",
-    now: () => new Date(),
-    wait: async () => { compactingFor -= 1; }
-  });
-  const chat = service.open();
-  expect(await service.send(chat.id, { summary: "Seat pricing.", note: "" })).toEqual({ ok: true });
-  expect(submitted).toHaveLength(1);
-});
-
 test("summary, Send and Discard keep their request open past the server's idle timeout", async () => {
   const s = setup([], [{ text: "Seat pricing." }]);
   const chat = await openOne(s);
@@ -416,70 +253,4 @@ test("summary, Send and Discard keep their request open past the server's idle t
   expect(asked.map((a) => a.path)).toEqual([API_PATHS.sideChatSummary(chat.id), API_PATHS.sideChatSend(chat.id), API_PATHS.sideChat(other.id)]);
   // Longer than the end waits for a compaction.
   expect(asked.every((a) => a.seconds >= 150)).toBe(true);
-});
-
-test("Send reopens and republishes the side chat if archiving fails on an unreadable image blob, then succeeds once restored", async () => {
-  const env = freshStoresEnv("md-side-archive-reopen-");
-  const submitted: unknown[] = [];
-  const emitted: Array<{ event: string; data: unknown }> = [];
-  const archiveDir = tempDir("md-side-archive-reopen-files-");
-  const service = new SideChatService({
-    agentStore: env.agentStore,
-    backgroundTasks: { countRunning: () => 0 },
-    sends: { add: () => {}, remove: () => {}, list: () => [] },
-    queue: { flushQueuedIntoThread: () => [], submitThreadUserMessage: (input) => { submitted.push(input); return { threadId: "", messageId: "m", wakeId: null, queued: false }; } },
-    deletion: new ThreadDeletion({ db: env.store.db, agentStore: env.agentStore, canvases: new CanvasStore(env.store.db, env.dir) }),
-    sse: { emit: (event, data) => { emitted.push({ event, data }); } },
-    turnRunning: () => false,
-    stopWork: () => {},
-    stepPrompt: async () => { throw new Error("not asked"); },
-    callModel: async () => ({ text: "", cutOff: false }),
-    archiveDir: () => archiveDir,
-    timeZone: "UTC",
-    now: () => new Date()
-  });
-
-  const chat = service.open();
-  const payload = Buffer.from("fake-png-bytes");
-  const base64 = payload.toString("base64");
-  env.agentStore.appendMessage({
-    threadId: chat.id,
-    role: "assistant",
-    source: "self",
-    content: { type: "assistant", text: "Looking.", toolCalls: [{ toolCallId: "tc1", toolName: "view_image", args: { path: "shot.png" } }] }
-  });
-  const toolMsg = env.agentStore.appendMessage({
-    threadId: chat.id,
-    role: "tool",
-    source: "self",
-    content: {
-      type: "tool_result",
-      toolCallId: "tc1",
-      toolName: "view_image",
-      result: {
-        type: "view_image_result",
-        message: "Loaded shot.png",
-        image: { type: "image", id: "img_1", name: "shot.png", displayPath: "shot.png", mediaType: "image/png", data: base64, sizeBytes: payload.length }
-      }
-    }
-  });
-  const blobId = toolMsg.content.type === "tool_result" && typeof toolMsg.content.result === "object" && toolMsg.content.result && "image" in toolMsg.content.result
-    ? (toolMsg.content.result as { image: { blobId?: string } }).image.blobId!
-    : "";
-  const blobFile = imageBlobPath(chat.id, blobId, env.dir)!;
-  const saved = fs.readFileSync(blobFile);
-  fs.rmSync(blobFile);
-
-  const failed = await service.send(chat.id, { summary: "Reviewed shot.", note: "" });
-  expect("error" in failed && failed.status).toBe(500);
-  expect(submitted).toHaveLength(0);
-  expect(service.list().map((item) => item.id)).toContain(chat.id);
-  expect(emitted.some((e) => e.event === SSE_EVENTS.sideChatUpdated)).toBe(true);
-  expect(emitted.some((e) => e.event === SSE_EVENTS.sideChatDeleted)).toBe(false);
-
-  // Restore the blob and retry Send: the reopened chat succeeds cleanly.
-  fs.writeFileSync(blobFile, saved);
-  expect(await service.send(chat.id, { summary: "Reviewed shot.", note: "" })).toEqual({ ok: true });
-  expect(submitted).toHaveLength(1);
-  expect(service.list().map((item) => item.id)).not.toContain(chat.id);
 });

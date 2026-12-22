@@ -1,17 +1,28 @@
 import type { ModelPauses } from "../modules/llm/model-pauses.js";
+import type { FailoverEventStore } from "../modules/activity/failover-store.js";
 import { createTaskCommentPoster } from "../modules/task-board/task-comment.js";
 import type { TaskBoardService } from "../modules/task-board/task-board-service.js";
 import type { StickyNotesService } from "../modules/sticky-notes/sticky-notes-service.js";
+import type { BookmarksService } from "../modules/bookmarks/bookmarks-service.js";
 import type { SecretStore } from "../modules/secrets/secret-store.js";
 import type { SecretRequests } from "../modules/secrets/secret-requests.js";
+import type { SettingsService } from "../modules/settings/settings-service.js";
+import type { AppSettingsStore } from "../modules/settings/app-settings-store.js";
 import * as fs from "node:fs";
 import type { HeldBackSignal, ThreadStop, WaitKind } from "../../shared/thread-dot.js";
 import type { MandateStore } from "../app/store.js";
 import { logError } from "../platform/logger.js";
 import { createWebTools, type WebTools } from "../modules/web/web-tools.js";
+import type { McpService } from "../modules/mcp/mcp-service.js";
 import type { ProjectsStore } from "../modules/projects/projects-store.js";
 import type { WorkersStore } from "../modules/workers/workers-store.js";
-import type { AgentMessage, AgentStore, AgentScope } from "../modules/agent/agent-store.js";
+import type {
+  AgentMessage,
+  AgentScope,
+  AgentStore,
+  AgentThread,
+  CurrentTurnBoundaryOptions
+} from "../modules/agent/agent-store.js";
 import { normalizeThreadTitle } from "../modules/agent/manager-threads.js";
 import type { WorkItem, WorkItemStore } from "../modules/agent/work-item-store.js";
 import { broadcastWorkItemCreated } from "../modules/agent/work-item-created-broadcast.js";
@@ -21,7 +32,8 @@ import { CacheSealer } from "../modules/agent/cache-seal/cache-sealer.js";
 import { CacheSealLedger } from "../modules/agent/cache-seal/seal-ledger.js";
 import { SqliteSealLedgerStore } from "../modules/agent/cache-seal/seal-ledger-store.js";
 import { createSealSender } from "../modules/agent/cache-seal/send-seal.js";
-import { AgentUserMessageQueue } from "../modules/agent/user-message-queue.js";
+import { AgentUserMessageQueue, type QueuedUserMessage } from "../modules/agent/user-message-queue.js";
+import { SqliteQueuedUserMessageStore } from "../modules/agent/queued-user-message-store.js";
 import type { SkillRegistry } from "../modules/skills/skill-registry.js";
 import type { Analyzer } from "../modules/analysis/analyzer.js";
 import type { TmuxClient } from "../platform/tmux/tmux.js";
@@ -39,11 +51,14 @@ import type { ScopeRuntime } from "./scope.js";
 import { PaneMonitorManager } from "../modules/agent/pane-monitor-manager.js";
 import { AgentAlarmManager } from "../modules/agent/agent-alarm-manager.js";
 import { CommandMonitorManager, monitorRunnerFrom } from "../modules/agent/command-monitor-manager.js";
+import { reviewCommandMonitor } from "../modules/agent/command-monitor-review.js";
+import { judgeAcpFallback } from "../modules/agent/fallback-judge.js";
 import { noteWorkerMessageToManager } from "./worker-direct-note.js";
 import { createPendingMonitorFeed, type AllPendingMonitorsSnapshot, type PendingMonitorsSnapshot } from "../modules/agent/pending-monitors.js";
 import { nodeShellCommandRunner, type ShellCommandRunner } from "../platform/process/shell-command-runner.js";
 import type { TmuxSnapshot } from "../platform/tmux/tmux-types.js";
 import { createAgentCompressionController, planAcpCompaction } from "./agent-compression-controller.js";
+import { latestWakeTokenSignalForThread, resolveActiveAcpTarget, resolveActiveNativeModelRef } from "./agent-compression-planning.js";
 import type { ManualCompactionOutcome } from "../modules/agent/compression.js";
 import { createAgentRuntimeLlmRecorders } from "./agent-llm-recorders.js";
 import { createAgentRuntimeScopes } from "./agent-scopes.js";
@@ -52,6 +67,7 @@ import { WorkerRecordStore } from "../modules/plans/record-store.js";
 import { PlanStore } from "../modules/plans/plan-store.js";
 import { appendPlanReminderIfDue } from "../modules/plans/plan-reminder.js";
 import { dropClearedQuestions, questionsToClear } from "../modules/agent/clear-worker-questions.js";
+import { formatModelSwitchText, modelSwitchMetadata, type ModelSwitchNotice } from "../../shared/model-switch.js";
 import { questionsClearedMetadata, questionsClearedOf } from "../../shared/questions-cleared.js";
 import { planForPage } from "../../shared/plan-rounds.js";
 import type { WorkerPlanDto } from "../../shared/api/plans.js";
@@ -79,7 +95,6 @@ import { ownStopOf, stopOfTarget } from "../modules/personal/thread-signals.js";
 import { createManagerRequestCheck, type ManagerRequestCheck } from "../modules/manager-checks/request/manager-request-check.js";
 import { createManagerStopCheck, type ManagerStopCheck } from "../modules/manager-checks/stop/manager-stop-check.js";
 import { createManagerStopCheckStore } from "../modules/manager-checks/stop/store.js";
-import { leadWait } from "../../shared/thread-dot.js";
 import { formatThreadNoticeText, threadNoticeMetadata, type ThreadNotice } from "../../shared/thread-notice.js";
 import { mailboxWakeReason, startupMailboxWakeReason } from "./mailbox-wake-reason.js";
 import { createUpwardInbox, type UpwardRoute } from "../modules/agent/upward-inbox.js";
@@ -91,9 +106,10 @@ import { createSubagentService, type PageRunHooks, type SubagentService } from "
 import { createBackgroundCommandService, type BackgroundCommandService } from "./background-commands.js";
 import { listTasksFor, tasksContext, type TaskList } from "./task-list.js";
 import { BackgroundTaskStore } from "../modules/agent/background-task-store.js";
-import { managerStopCheckChain, toolReviewAvailable } from "../config/model-resolution.js";
+import { managerStopCheckChain, modelContextWindowTokens, toolReviewAvailable } from "../config/model-resolution.js";
 import { HandoffStore } from "../modules/personal/handoff-store.js";
 import { ToolReviewGate } from "../modules/tool-review/gate.js";
+import { DecisionScreenCalibrationStore } from "../modules/manager-checks/screen-calibration.js";
 import { ToolReviewStreaks } from "../modules/tool-review/streak-store.js";
 import { savedDecisionQuotes } from "../modules/tool-review/saved-quotes.js";
 import { IdleCompactor } from "../modules/agent/idle-compaction/idle-compactor.js";
@@ -109,7 +125,7 @@ import { DEFAULT_SCHEDULE_CLOCK, ScheduleManager, scheduleRunnerFrom, type DutyT
 import { ScheduleStore } from "../modules/schedules/schedule-store.js";
 import { CalendarService } from "../modules/calendar/calendar-service.js";
 import { CalendarStore } from "../modules/calendar/calendar-store.js";
-import { createDutyReports } from "../modules/schedules/duty-reports.js";
+import { createDutyReports, isNoReport } from "../modules/schedules/duty-reports.js";
 import { dutyInputReminder } from "../modules/schedules/schedule-messages.js";
 import { createTaskNotices, openTasksOf } from "../modules/task-board/task-notices.js";
 import type { DutyLevel, DutySummaryDto } from "../../shared/api/schedules.js";
@@ -118,12 +134,14 @@ import { SideChatService, startSideChatBroadcast } from "../modules/side-chat/si
 import { SideChatSendStore } from "../modules/side-chat/side-chat-sends.js";
 import { ThreadDeletion } from "../modules/agent/thread-delete.js";
 import { sideChatModelCall } from "../modules/side-chat/side-chat-model.js";
-import { sideChatArchiveDir, threadNotesDir, threadScratchDir } from "../platform/fs/resources.js";
+import * as path from "node:path";
+import { personalAgentDir, sideChatArchiveDir, threadNotesDir, threadScratchDir } from "../platform/fs/resources.js";
 import { AgentLlmCallRecorder } from "../modules/activity/llm-call-recorder.js";
 import { AcpClientManager } from "../modules/acp/acp-client-manager.js";
 import { AcpSessionStore, acpBackendKey } from "../modules/acp/acp-session-store.js";
 import { AcpTaskRunner } from "../modules/acp/acp-task-runner.js";
 import { AcpTurnRunner } from "../modules/acp/acp-turn-runner.js";
+import { summarizeOmittedAcpReplay } from "../modules/acp/acp-replay-digest.js";
 import { MandateMcpServer } from "../modules/acp/mandate-mcp-server.js";
 
 /** How long a thread's stop notice waits for the manager stop check's verdict. */
@@ -139,10 +157,14 @@ const TASK_NOTICE_VERDICT_WAIT_MS = 10 * 60_000;
 const STEP_RETRY_DELAYS_MS: readonly number[] = [500, 1000, 2000, 4000, 8000, 16000, 30000, 60000];
 
 interface AgentRuntimeDeps {
+  /** Shared adaptive threshold store for two-stage decision screens. */
+  decisionCalibration?: DecisionScreenCalibrationStore;
   config: Config;
   /** The models paused now (model-pauses.ts), one for the server: every
    *  model call this runtime makes reads and feeds it. Absent, none is skipped. */
   modelPauses?: ModelPauses;
+  /** Persisted model switch and pause/recovery event store for Activity -> Failover. */
+  failoverEvents?: FailoverEventStore;
   ready?: Promise<void>;
   store: MandateStore;
   projectsStore: ProjectsStore;
@@ -177,14 +199,23 @@ interface AgentRuntimeDeps {
   taskBoard?: TaskBoardService;
   /** The sticky notes the personal agent leaves for the user: its tool, and its runtime section. */
   stickyNotes?: StickyNotesService;
+  /** The user's saved bookmarks: the personal agent's bookmarks tool. */
+  bookmarks?: BookmarksService;
   /** The user's secrets: every agent's `secrets` tool; managers and the personal agent ask through it. */
   secrets?: { store: SecretStore; requests: SecretRequests };
+  /** Mandate settings & providers: the personal agent's `settings` tool. */
+  settings?: {
+    service: SettingsService;
+    appSettingsStore?: Pick<AppSettingsStore, "getPinnedModels" | "setPinnedModel" | "setPinnedModels">;
+  };
   /** The projects a thread's workers ran in: a thread a manager renames is published with them. */
   threadProjects?: (threadId: string) => readonly string[];
   /** What runs background commands; the login-shell runner unless a test's. */
   commandRunner?: ShellCommandRunner;
   /** web_search and web_fetch; built on the live config unless a test's. */
   web?: WebTools;
+  /** User-configured external MCP servers (`stdio` and Streamable HTTP). */
+  mcp?: McpService;
   /** Optional shared ACP subprocess manager, MCP server, and task runner owned by the container. */
   acpClientManager?: AcpClientManager;
   mandateMcpServer?: MandateMcpServer;
@@ -229,6 +260,7 @@ export interface AgentRuntime {
   compaction: {
     start(threadId: string): ManualCompactionOutcome;
     inFlight(threadId: string): boolean;
+    contextBudgetTokensForThread(threadId: string): number;
   };
   userMessageQueue: AgentUserMessageQueue;
   /** What a conversation holds behind its running turn changed. Such a
@@ -266,9 +298,14 @@ export interface AgentRuntime {
   /** Whether a conversation is at work (a turn, or a message to start one),
    *  and what it sleeps on: what Home's and the page's states are read from. */
   threadActivity: {
-    isBusy(threadId: string): boolean; waitKind(threadId: string): WaitKind | null; heldBack(threadId: string): HeldBackSignal | null;
+    isBusy(threadId: string): boolean;
+    waitKind(threadId: string): WaitKind | null;
+    waitKinds(): ReadonlyMap<string, WaitKind>;
+    heldBack(threadId: string): HeldBackSignal | null;
+    heldBackByThread(): ReadonlyMap<string, HeldBackSignal>;
     /** What a thread's open secret requests say; absent without secrets. */
     secretAsks?(threadId: string): readonly string[];
+    secretAsksByThread?(): ReadonlyMap<string, readonly string[]>;
   };
   /** Every thread that waits on something, as of one revision. */
   allPendingMonitors(): AllPendingMonitorsSnapshot;
@@ -329,6 +366,7 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     tmuxRuntime
   } = deps;
   const planStore = deps.planStore ?? new PlanStore(store.db);
+  const decisionCalibration = deps.decisionCalibration ?? new DecisionScreenCalibrationStore(store.db);
   const workerRecordStore = deps.workerRecordStore ?? new WorkerRecordStore(store.db);
   // The runtime's one task store, made before the model router, which reads
   // it: a subagent's thread routes as its parent's.
@@ -350,7 +388,8 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
   // whose Send waits stays hidden: it goes once its message is in.
   const sideChatSends = new SideChatSendStore(store.db);
   agentStore.reopenSideChatsBeingEnded(new Set(sideChatSends.list().map((send) => send.sideChatId)));
-  agentStore.recoverInterruptedWakes("Mandate server restarted before this wake finished.", (thread) => {
+  const canRecoverThread = (thread: AgentThread): boolean => {
+    if (thread.archivedAt) return false;
     if (thread.scope === "manager" || thread.scope === "personal" || thread.scope === "side_chat") return true;
     // A subagent's run is never resumed: its task ends interrupted and its
     // parent is told (subagents.recoverAtStartup, below).
@@ -358,7 +397,8 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     const worker = thread.scopeId ? workersStore.getById(thread.scopeId) : null;
     const project = worker ? projectsStore.getById(worker.projectId) : null;
     return Boolean(worker && !worker.archivedAt && project && !project.archivedAt);
-  });
+  };
+  agentStore.recoverInterruptedWakes("Mandate server restarted before this wake finished.", canRecoverThread);
 
   // Forward declaration: scopes' onWake closures need wakeScheduler.wake,
   // but the scheduler needs the scopes (for prompt + dispatcher). Capture
@@ -423,6 +463,7 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
   const queueChanged = new Set<(threadId: string) => void>();
   const userMessageQueue = new AgentUserMessageQueue({
     agentStore,
+    store: new SqliteQueuedUserMessageStore(store.db),
     sse,
     wakeScheduler: {
       wake: scheduleWake,
@@ -435,10 +476,25 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     // plan asks: the message carries those questions, and they leave the
     // plan in the message's own write. A Continue sent for them answers
     // nothing.
-    metadataOnLanding: (threadId, message) => {
+    metadataOnLanding: (threadId, message, previewed) => {
       if (message.source !== "user" || message.control !== null) return null;
+      if (previewed !== undefined) {
+        if (!previewed) return null;
+        const thread = agentStore.getThreadById(threadId);
+        const workerId = thread?.scope === "worker" ? thread.scopeId : null;
+        const named = Array.isArray(previewed.questionsCleared)
+          ? previewed.questionsCleared.filter((q): q is string => typeof q === "string")
+          : [];
+        if (!workerId || named.length === 0) return null;
+        return dropClearedQuestions(planStore, workerId, named) ? questionsClearedMetadata(named) : null;
+      }
       const asked = questionsToClear({ agentStore, planStore }, threadId);
       return asked && dropClearedQuestions(planStore, asked.workerId, asked.questions) ? questionsClearedMetadata(asked.questions) : null;
+    },
+    previewMetadataOnLanding: (threadId, message) => {
+      if (message.source !== "user" || message.control !== null) return null;
+      const asked = questionsToClear({ agentStore, planStore }, threadId);
+      return asked ? questionsClearedMetadata(asked.questions) : null;
     },
     onQueueChanged: (threadId) => { for (const listener of queueChanged) listener(threadId); },
     // The user's reply waiting behind a running turn ends a run of holds at once.
@@ -452,23 +508,85 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
   // thread has stopped" and "the thread rests" are read from.
   // Each conversation's run of holds by the tool-call review.
   const toolReviewStreaks = new ToolReviewStreaks({ db: store.db, agentStore, workers: workersStore, onChanged: () => deps.status?.poke() });
+  const computeWaitKind = (id: string): WaitKind | null => {
+    if (paneMonitorManager.list(id).length > 0) return "pane";
+    if (commandMonitorManager.hasOpen(id)) return "command";
+    let hasBgCommand = false;
+    for (const task of backgroundTasks.listOpen()) {
+      if (task.parentThreadId !== id || task.type === "page") continue;
+      if (task.status !== "queued" && task.status !== "running") continue;
+      if (task.kind !== "command") return "subagent";
+      hasBgCommand = true;
+    }
+    if (hasBgCommand) return "background-command";
+    if (alarmManager.listWaitedOn(id).some((alarm) => alarm.status !== "canceled")) return "alarm";
+    return null;
+  };
+  const computeWaitKinds = (): Map<string, WaitKind> => {
+    const result = new Map<string, WaitKind>();
+    for (const id of paneMonitorManager.threadIds()) result.set(id, "pane");
+    for (const id of commandMonitorManager.threadIds()) {
+      if (!result.has(id)) result.set(id, "command");
+    }
+    const openTasks = backgroundTasks.listOpen();
+    for (const task of openTasks) {
+      if (task.type === "page" || (task.status !== "queued" && task.status !== "running")) continue;
+      if (task.kind !== "command" && !result.has(task.parentThreadId)) {
+        result.set(task.parentThreadId, "subagent");
+      }
+    }
+    for (const task of openTasks) {
+      if (task.type === "page" || (task.status !== "queued" && task.status !== "running")) continue;
+      if (task.kind === "command" && !result.has(task.parentThreadId)) {
+        result.set(task.parentThreadId, "background-command");
+      }
+    }
+    for (const id of alarmManager.threadIds()) {
+      if (!result.has(id)) result.set(id, "alarm");
+    }
+    return result;
+  };
   const threadActivity = {
     // A thread whose follow-up is to be tried again is about to start what queued.
     isBusy: (id: string) => turnRunning(id) || userMessageQueue.pendingCount(id) > 0
       || wakeScheduler.hasFollowUpDue(id),
-    waitKind: (id: string) => leadWait(monitorFeed.snapshot(id).monitors),
+    waitKind: computeWaitKind,
+    waitKinds: computeWaitKinds,
     heldBack: (id: string) => toolReviewStreaks.mark(id),
+    heldBackByThread: () => toolReviewStreaks.allMarks(),
     // A request for a secret waits on the user as a question does: the thread has not merely stopped.
-    ...(deps.secrets ? { secretAsks: (id: string) => deps.secrets!.requests.openLines(id) } : {})
+    ...(deps.secrets
+      ? {
+          secretAsks: (id: string) => deps.secrets!.requests.openLines(id),
+          secretAsksByThread: () => deps.secrets!.requests.openLinesByThread()
+        }
+      : {})
   };
   // Made before the waits: which threads are duty threads decides how they stop.
   const scheduleStore = new ScheduleStore(store.db);
-  // A duty thread is judged on its own, since each of its turns reports: its
-  // workers and what it watches hold neither its report nor the personal
-  // agent's waits on it. Any other thread stops when all of it has.
-  const waitStopOf = (threadId: string): ThreadStop | null => {
+  const dutyTurnIsNoReport = (threadId: string): boolean => {
+    const reply = agentStore.latestTurnEnd(threadId);
+    if (!reply || reply.content.type !== "assistant") return false;
+    if (agentStore.latestPersonMessageSeq(threadId) > reply.seq) return false;
+    return isNoReport((reply.content.text ?? "").trim());
+  };
+  // A duty thread is judged on its own for reporting, since each of its turns
+  // reports independently of active workers or background tasks.
+  const dutyStopOf = (threadId: string): ThreadStop | null => {
     const signals = { agentStore, workersStore, workStore, planStore, ...threadActivity };
     return scheduleStore.isDutyThread(threadId) ? ownStopOf(signals, threadId) : stopOfTarget(signals, threadId);
+  };
+  // Open handoff waits on a duty thread also settle on the thread's own turn,
+  // except when that turn explicitly ends with NO_REPORT while background work
+  // (a command, monitor, subagent, or active worker) is still running: keep the
+  // wait open so the intermediate note is not sent as the final handoff reply.
+  const handoffStopOf = (threadId: string): ThreadStop | null => {
+    const signals = { agentStore, workersStore, workStore, planStore, ...threadActivity };
+    if (!scheduleStore.isDutyThread(threadId)) return stopOfTarget(signals, threadId);
+    const own = ownStopOf(signals, threadId);
+    if (own !== "stopped") return own;
+    if (dutyTurnIsNoReport(threadId) && stopOfTarget(signals, threadId) === null) return null;
+    return own;
   };
   const handoffs = new HandoffService({
     db: store.db,
@@ -477,7 +595,7 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     queue: userMessageQueue,
     emit: (handoff) => sse.emit(SSE_EVENTS.personalHandoffUpdated, { handoff }),
     agentName: () => displayPersonalAgentName(config.agent.personalAgentName),
-    stopOf: waitStopOf,
+    stopOf: handoffStopOf,
     ...(deps.ownerInThread ? { ownerInThread: deps.ownerInThread } : {}),
     // A thread's stop notice says what the manager stop check found, waiting for it
     // up to STOP_NOTICE_WAIT_MS; with the check off it goes at once.
@@ -685,7 +803,13 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     onWake: (threadId, reason, triggerMessageId) => scheduleWake(threadId, reason, triggerMessageId),
     isThreadBusy: (threadId) => wakeScheduler.isThreadBusy(threadId),
     retryRefused: (threadId, who, err) => wakeScheduler.retryFollowUp(threadId, who, err),
-    isThreadRetired: retiredThreads.isThreadRetired
+    isThreadRetired: retiredThreads.isThreadRetired,
+    reviewRegistration: (input) => reviewCommandMonitor(input, {
+      agentStore,
+      models: () => modelRouter.monitorCheck(),
+      calibration: decisionCalibration,
+      ...(deps.modelPauses ? { modelPauses: deps.modelPauses } : {})
+    })
   });
   // The calendar: a due entry's message goes through the inbox and wakes the
   // personal agent. Started below, after the start-up wakes, the scheduler built.
@@ -789,8 +913,8 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     agentStore,
     workersStore,
     inbox: upwardInbox,
-    stopOf: waitStopOf,
-    waitsOn: (threadId) => handoffs.waitsOn(threadId),
+    stopOf: dutyStopOf,
+    waitsOn: (threadId) => (handoffStopOf(threadId) !== null ? handoffs.waitsOn(threadId) : 0),
     ...(deps.taskBoard ? { tasksOf: openTasksOf(deps.taskBoard) } : {}),
     agentName: () => displayPersonalAgentName(config.agent.personalAgentName),
     onRecorded: (threadId, messageId, outcome) => {
@@ -807,7 +931,8 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
   const mandateMcpServer = deps.mandateMcpServer ?? new MandateMcpServer();
   const acpTaskRunner = deps.acpTaskRunner ?? new AcpTaskRunner({
     clientManager: acpClientManager,
-    mcpServer: mandateMcpServer
+    mcpServer: mandateMcpServer,
+    compressionThresholdTokens: () => config.agent.compressionThresholdTokens
   });
 
   const memoryManager = createAgentRuntimeMemoryManager({ config, store });
@@ -821,6 +946,7 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     recorders: () => recorders,
     store,
     acpTaskRunner,
+    stickyFallbackOf: (threadId) => agentStore.getThreadFallbackState(threadId)?.stickyModelRef ?? null,
     ...threadRouteSources({ agentStore, backgroundTasks })
   });
   // A request of the personal agent's that a busy thread says is done ends then,
@@ -830,7 +956,8 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     agentStore,
     handoffs,
     stopOf: (threadId) => stopOfTarget({ agentStore, workersStore, workStore, planStore, ...threadActivity }, threadId),
-    candidates: () => modelRouter.managerRequestCheck()
+    candidates: () => modelRouter.managerRequestCheck(),
+    ignoreReply: (threadId, text) => scheduleStore.isDutyThread(threadId) && isNoReport(text)
   });
   // What a stopped thread's latest reply leaves the user, judged once per
   // reply; a verdict turns the thread blue while it stands.
@@ -982,13 +1109,16 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     // Read through the live config: a change on the Settings page reaches the
     // next model step.
     web: deps.web ?? createWebTools({ getConfig: () => config, store, ...(deps.modelPauses ? { modelPauses: deps.modelPauses } : {}) }),
+    ...(deps.mcp ? { mcp: deps.mcp } : {}),
     ...(deps.page ? { pageDir: deps.page.dir } : {}),
     threadArchive: deps.threadArchive,
     ...(deps.threadLabels ? { threadLabels: deps.threadLabels } : {}),
     ...(deps.notifications ? { notifications: deps.notifications } : {}),
     ...(deps.taskBoard ? { taskBoard: deps.taskBoard } : {}),
     ...(deps.stickyNotes ? { stickyNotes: deps.stickyNotes } : {}),
+    ...(deps.bookmarks ? { bookmarks: deps.bookmarks } : {}),
     ...(deps.secrets ? { secrets: deps.secrets } : {}),
+    ...(deps.settings ? { settings: deps.settings } : {}),
     calendar,
     beforeWorkerArchive,
     supportsInputForScope,
@@ -1005,7 +1135,12 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
   const buildSystemPromptForThread = async (threadId: string) =>
     withMessageTimes((await scopeForThread(threadId)?.buildSystemPrompt(threadId)) ?? "", timeZone);
   const buildRuntimeContextForThread = async (threadId: string) => {
-    return (await scopeForThread(threadId)?.buildRuntimeContext?.(threadId)) ?? null;
+    const scope = scopeForThread(threadId);
+    if (!scope) return null;
+    if (scope.buildRuntimeContextSections) {
+      return (await scope.buildRuntimeContextSections(threadId)) ?? null;
+    }
+    return (await scope.buildRuntimeContext?.(threadId)) ?? null;
   };
   const buildInitialContextForThread = async (threadId: string) => {
     return (await scopeForThread(threadId)?.buildInitialContext?.(threadId)) ?? null;
@@ -1078,6 +1213,41 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
       await dispatcher.dispatch(call, { threadId, wakeId, scope: scope.buildToolScope(threadId) });
     }
   });
+  const labelOfModelRef = (ref: string): string => {
+    const slash = ref.indexOf("/");
+    if (slash < 0) return ref;
+    return `${providerDisplayName(config, ref.slice(0, slash))}/${ref.slice(slash + 1)}`;
+  };
+  const kindOfModelRef = (ref: string): "acp" | "native" => {
+    const slash = ref.indexOf("/");
+    if (slash < 0) return "native";
+    return config.models.providers[ref.slice(0, slash)]?.type === "acp" ? "acp" : "native";
+  };
+  const appendThreadModelSwitchNotice = (threadId: string, notice: ModelSwitchNotice): void => {
+    const msg = agentStore.appendMessage({
+      threadId,
+      role: "system",
+      source: "model-switch",
+      content: {
+        type: "text",
+        text: formatModelSwitchText(notice),
+        metadata: modelSwitchMetadata(notice)
+      }
+    });
+    sse.emit(SSE_EVENTS.agentMessageAppended, { threadId, message: msg });
+  };
+  const acpTurnBoundaryForThread = (threadId: string): CurrentTurnBoundaryOptions => {
+    const runningWake = agentStore.getRunningWakeForThread(threadId);
+    const activeWakeIds = runningWake
+      ? [runningWake.id, ...(runningWake.metadata?.recovery?.wakeIds ?? [])]
+      : undefined;
+    const pending = acpRunner?.getPendingInterleavedBoundary(threadId) ?? null;
+    return {
+      ...(runningWake?.triggerMessageId ? { triggerMessageId: runningWake.triggerMessageId } : {}),
+      ...(activeWakeIds ? { activeWakeIds } : {}),
+      ...(pending ?? {})
+    };
+  };
   const compressionController = createAgentCompressionController({
     ...(deps.modelPauses ? { modelPauses: deps.modelPauses } : {}),
     config,
@@ -1086,6 +1256,8 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     agentStore,
     sse,
     compressionForThread,
+    fastColdCompactionCandidates: () => modelRouter.coldCompactionFastCandidates(),
+    acpTurnBoundaryForThread,
     buildSystemPrompt: buildSystemPromptForThread,
     supportsInputForThread,
     extractWindow,
@@ -1100,7 +1272,56 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     // reads that step's prompt cache. Read from the scheduler when called.
     stepPromptForThread: (threadId) => wakeScheduler.stepPromptFor(threadId),
     cacheSeal: cacheSealer,
-    onCompacted: (threadId) => acpRunner?.invalidateSession(threadId),
+    nativeContextWindowForThread: (threadId, opts) => {
+      const modelRef = opts?.modelRef ?? resolveActiveNativeModelRef({
+        turnCandidates: modelRouter.turnCandidatesFor(threadId),
+        activeMessages: agentStore.getActiveMessages(threadId),
+        includeImages: supportsInputForThread(threadId, "image"),
+        includeToolResultImages: supportsToolResultImagesForThread(threadId),
+        acpTurnBoundary: acpTurnBoundaryForThread(threadId),
+        ...(deps.modelPauses ? { isBlocked: (ref: string) => deps.modelPauses!.blockedUntil(ref) !== null } : {}),
+        ...(opts?.nativeOnly ? { nativeOnly: true } : {})
+      });
+      return modelRef ? (modelContextWindowTokens(config, modelRef) ?? null) : null;
+    },
+    onCompacted: (threadId, meta) => {
+      acpRunner?.invalidateSession(threadId);
+      const prevSticky = agentStore.getThreadFallbackState(threadId)?.stickyModelRef ?? null;
+      agentStore.clearThreadFallbackState(threadId);
+      if (prevSticky) {
+        const nextRef = modelRouter.firstModelFor(threadId).ref;
+        if (nextRef && nextRef !== prevSticky) {
+          const fromLabel = labelOfModelRef(prevSticky);
+          const toLabel = labelOfModelRef(nextRef);
+          appendThreadModelSwitchNotice(threadId, {
+            fromRef: prevSticky,
+            toRef: nextRef,
+            fromLabel,
+            toLabel,
+            fromKind: kindOfModelRef(prevSticky),
+            toKind: kindOfModelRef(nextRef),
+            reason: "after compaction",
+            sticky: false,
+            returned: true,
+            ...(meta?.idle ? { idle: true } : {})
+          });
+          deps.failoverEvents?.record({
+            kind: "return",
+            group: "switch",
+            modelRef: nextRef,
+            modelLabel: toLabel,
+            fromRef: prevSticky,
+            fromLabel,
+            reason: "after compaction",
+            detail: "sticky unlocked",
+            sticky: false,
+            scopeType: "agent_thread",
+            scopeId: threadId
+          });
+        }
+        sse.emit(SSE_EVENTS.agentThreadModelChanged, { threadId });
+      }
+    },
     acpCompaction: {
       planForThread: (threadId) =>
         planAcpCompaction({
@@ -1110,6 +1331,93 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
       compactSession: (input) => {
         if (!acpRunner) throw new Error("ACP runner is unavailable");
         return acpRunner.compactSession(input);
+      },
+      contextWindowForThread: (threadId) => {
+        const live = acpRunner?.liveSessionInfo(threadId) ?? null;
+        const activeTarget = resolveActiveAcpTarget({
+          turnCandidates: modelRouter.turnCandidatesFor(threadId),
+          activeMessages: agentStore.getActiveMessages(threadId),
+          includeImages: supportsInputForThread(threadId, "image"),
+          includeToolResultImages: supportsToolResultImagesForThread(threadId),
+          acpTurnBoundary: acpTurnBoundaryForThread(threadId),
+          ...(deps.modelPauses ? { isBlocked: (ref: string) => deps.modelPauses!.blockedUntil(ref) !== null } : {})
+        });
+        if (!activeTarget || !activeTarget.acp) return null;
+        const expectedKey = acpBackendKey(activeTarget.providerName, activeTarget.acp);
+        if (live && live.backendKey === expectedKey && live.model === activeTarget.model && live.contextWindowTokens) {
+          return live.contextWindowTokens;
+        }
+        const signal = latestWakeTokenSignalForThread(store, threadId);
+        if (
+          signal.latestProvider === "acp" &&
+          signal.latestProviderName === activeTarget.providerName &&
+          signal.latestModel === activeTarget.model &&
+          signal.acpContextWindowTokens
+        ) {
+          return signal.acpContextWindowTokens;
+        }
+        const forkBaseline = acpRunner?.pendingForkBaseline(threadId, activeTarget) ?? null;
+        if (forkBaseline) {
+          if (forkBaseline.contextWindowTokens) return forkBaseline.contextWindowTokens;
+          const parentSignal = latestWakeTokenSignalForThread(store, forkBaseline.sourceThreadId);
+          if (
+            parentSignal.latestProvider === "acp" &&
+            parentSignal.latestProviderName === activeTarget.providerName &&
+            parentSignal.latestModel === activeTarget.model &&
+            parentSignal.acpContextWindowTokens
+          ) {
+            return parentSignal.acpContextWindowTokens;
+          }
+        }
+        return null;
+      },
+      willReplayFullHistory: (threadId) => {
+        const activeTarget = resolveActiveAcpTarget({
+          turnCandidates: modelRouter.turnCandidatesFor(threadId),
+          activeMessages: agentStore.getActiveMessages(threadId),
+          includeImages: supportsInputForThread(threadId, "image"),
+          includeToolResultImages: supportsToolResultImagesForThread(threadId),
+          acpTurnBoundary: acpTurnBoundaryForThread(threadId),
+          ...(deps.modelPauses ? { isBlocked: (ref: string) => deps.modelPauses!.blockedUntil(ref) !== null } : {})
+        });
+        if (!activeTarget || !activeTarget.acp) {
+          // Switching from an ACP CLI session back to a native/API model always
+          // sends the full active SQLite transcript, even when the CLI had
+          // compacted its own session internally.
+          return latestWakeTokenSignalForThread(store, threadId).latestProvider === "acp";
+        }
+        return acpRunner ? acpRunner.willReplayFullHistory(threadId, activeTarget) : false;
+      },
+      forkTokenBaselineForThread: (threadId) => {
+        const activeTarget = resolveActiveAcpTarget({
+          turnCandidates: modelRouter.turnCandidatesFor(threadId),
+          activeMessages: agentStore.getActiveMessages(threadId),
+          includeImages: supportsInputForThread(threadId, "image"),
+          includeToolResultImages: supportsToolResultImagesForThread(threadId),
+          acpTurnBoundary: acpTurnBoundaryForThread(threadId),
+          ...(deps.modelPauses ? { isBlocked: (ref: string) => deps.modelPauses!.blockedUntil(ref) !== null } : {})
+        });
+        if (!activeTarget || !activeTarget.acp || !acpRunner) return null;
+        const baseline = acpRunner.pendingForkBaseline(threadId, activeTarget);
+        if (!baseline) return null;
+        let previousInputTokens = baseline.previousInputTokens;
+        if (previousInputTokens === null) {
+          const parentSignal = latestWakeTokenSignalForThread(store, baseline.sourceThreadId);
+          if (
+            parentSignal.latestProvider === "acp" &&
+            parentSignal.latestProviderName === activeTarget.providerName &&
+            parentSignal.latestModel === activeTarget.model &&
+            typeof parentSignal.previousInputTokens === "number" &&
+            parentSignal.previousInputTokens > 0
+          ) {
+            previousInputTokens = parentSignal.previousInputTokens;
+          }
+        }
+        if (previousInputTokens === null || previousInputTokens <= 0) return null;
+        return {
+          previousInputTokens,
+          previousPromptMaxSeq: baseline.previousPromptMaxSeq
+        };
       }
     },
     timeZone
@@ -1132,7 +1440,9 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
   };
   const toolReview = new ToolReviewGate({
     ...(deps.modelPauses ? { modelPauses: deps.modelPauses } : {}),
+    calibration: decisionCalibration,
     config: () => config,
+    ...(deps.mcp ? { mcpServers: () => deps.mcp!.list() } : {}),
     available: toolReviewAvailable,
     agentStore,
     workers: workersStore,
@@ -1172,13 +1482,34 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     clientManager: acpClientManager,
     mcpServer: mandateMcpServer,
     sse,
+    midTurnSteer: {
+      subscribe: (listener) => {
+        queueChanged.add(listener);
+        return () => { queueChanged.delete(listener); };
+      },
+      claimQueued: (threadId) => userMessageQueue.claimQueuedForSteer(threadId),
+      commitSteered: (threadId, items, wakeId) => {
+        const result = userMessageQueue.commitSteeredQueued(threadId, items as QueuedUserMessage[]);
+        if (result.written.length > 0) {
+          wakeScheduler.notePersonMessages(threadId, wakeId);
+        }
+        return result;
+      },
+      releaseSteered: (items) => userMessageQueue.releaseSteeredQueued(items as QueuedUserMessage[]),
+      selectionKey: (threadId) => {
+        const first = modelRouter.firstModelFor(threadId);
+        return `${first.ref}\0${first.routeReasoningEffort}\0${first.routeServiceTier}`;
+      }
+    },
     toolReview,
     timeZone,
+    compressionThresholdTokens: () => config.agent.compressionThresholdTokens,
     supportsImageForThread: (threadId, target) =>
       target?.modelRef
         ? modelSupportsInput(config, target.modelRef, "image")
         : supportsInputForThread(threadId, "image"),
     stepRecordingForThread,
+    inputNoteForThread: (threadId) => (scheduleStore.isDutyThread(threadId) ? dutyInputReminder(displayPersonalAgentName(config.agent.personalAgentName)) : null),
     buildSystemPrompt: buildSystemPromptForThread,
     buildToolScope: (threadId) => {
       const scope = scopeForThread(threadId);
@@ -1192,8 +1523,21 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     },
     toolDispatcherForThread: (threadId) => {
       const scope = scopeForThread(threadId) ?? scopes.worker;
-      return scope.dispatcherForThread?.(threadId) ?? scope.wrappedDispatcher;
+      const base = scope.dispatcherForThread?.(threadId) ?? scope.wrappedDispatcher;
+      return wakeScheduler.wrapToolDispatcherForRuntimeContext(threadId, base);
     },
+    summarizeOmittedReplay: ({ threadId, wakeId, omittedMessages, omittedText, maxOutputBytes, signal }) =>
+      summarizeOmittedAcpReplay({
+        threadId,
+        wakeId,
+        threadScope: agentStore.getThreadById(threadId)?.scope ?? null,
+        omittedCount: omittedMessages.length,
+        omittedText,
+        maxOutputBytes,
+        signal,
+        candidates: modelRouter.acpReplayDigestCandidates(),
+        ...(deps.modelPauses ? { modelPauses: deps.modelPauses } : {})
+      }),
     createCallRecorder: (target) => new AgentLlmCallRecorder({
       store,
       provider: "acp",
@@ -1213,8 +1557,45 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     agentStore,
     toolReview,
     acpTurnForThread: modelRouter.acpTargetFor,
+    routePrimaryRefForThread: (threadId) => modelRouter.routeModelRefFor(threadId),
     acpRunner,
+    judgeAcpFallback: (input) =>
+      judgeAcpFallback(input, {
+        models: () => modelRouter.fallbackJudge(),
+        ...(deps.modelPauses ? { modelPauses: deps.modelPauses } : {})
+      }),
     providerDisplayName: (providerId) => providerDisplayName(config, providerId),
+    onAcpCompacted: (threadId, extractedThroughSeq) => {
+      paneReadCursors.resetThread(threadId);
+      windowExtractor.extractCliCompactedPrefix(threadId, extractedThroughSeq);
+    },
+    onBeforeFullReplay: (threadId, wakeId, opts) =>
+      compressionController.compactBeforeFullReplay(threadId, wakeId, opts),
+    ...(deps.failoverEvents
+      ? {
+          onModelSwitch: ({ threadId, notice }) => {
+            const detailParts: string[] = [];
+            if (notice.returned) detailParts.push("temporary bridge ended");
+            else if (notice.sticky) detailParts.push("sticky");
+            else detailParts.push("temporary bridge");
+            deps.failoverEvents!.record({
+              kind: notice.returned ? "return" : "switch",
+              group: "switch",
+              modelRef: notice.toRef,
+              modelLabel: notice.toLabel,
+              fromRef: notice.fromRef,
+              fromLabel: notice.fromLabel,
+              reason: notice.reason,
+              detail: detailParts.join(" · "),
+              sticky: notice.sticky,
+              scopeType: "agent_thread",
+              scopeId: threadId,
+              // Non-sticky temporary bridges re-announce on each wake while the primary stays paused.
+              ...(!notice.returned && !notice.sticky ? { dedupeWindowMs: 15 * 60_000 } : {})
+            });
+          }
+        }
+      : {}),
     isThreadRetired: retiredThreads.isThreadRetired,
     onRetiredWakeRefused: retiredThreads.onRetiredWakeRefused,
     ready: deps.ready,
@@ -1224,9 +1605,9 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     // Read only for a first context: after a compaction, what still runs.
     buildTasksContext: (threadId) => tasksContext(taskList.list(threadId)),
     buildRuntimeContext: buildRuntimeContextForThread,
-    // Personal, manager, and worker digests carry standing sections that
-    // change a few lines at a time: after a window's full digest, send only
-    // the changed lines until changes outweigh a fresh full digest.
+    // Personal, manager, and worker runtime state carries independent sections:
+    // after a window's initial snapshot, send only the sections that changed
+    // or cleared.
     contextChangesOnly: (threadId) => {
       const scope = agentStore.getThreadById(threadId)?.scope;
       return scope === "personal" || scope === "manager" || scope === "worker";
@@ -1238,14 +1619,25 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
       const scope = agentStore.getThreadById(threadId)?.scope;
       return scope === "worker" || scope === "manager";
     },
+    notesIndexPathForThread: (threadId) => {
+      const scope = agentStore.getThreadById(threadId)?.scope;
+      if (scope === "personal") return path.join(personalAgentDir(), "notes", "index.md");
+      if (scope === "manager") {
+        const notesDir = scheduleStore.dutyThread(threadId)?.notesDir ?? threadNotesDir(threadId);
+        return path.join(notesDir, "index.md");
+      }
+      return null;
+    },
     timeZone,
     // A scope may give each thread its own: a subagent's is its parent's set.
     toolDispatcherForThread: (threadId) => {
       const scope = scopeForThread(threadId) ?? scopes.worker;
-      return scope.dispatcherForThread?.(threadId) ?? scope.wrappedDispatcher;
+      const base = scope.dispatcherForThread?.(threadId) ?? scope.wrappedDispatcher;
+      return wakeScheduler.wrapToolDispatcherForRuntimeContext(threadId, base);
     },
     llmModel: providers.workerProvider.model,
-    contextBudgetTokens: () => compressionController.contextBudgetTokens,
+    contextBudgetTokens: (threadId) =>
+      threadId ? compressionController.contextBudgetTokensForThread(threadId) : compressionController.contextBudgetTokens,
     llmForThread: modelRouter.llmForThread,
     stepRecordingForThread,
     supportsInputForThread,
@@ -1496,34 +1888,6 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     workersStore.onWorkItemChange((event) => managerSweeps?.notifyWorkerChanged(event.workerId)),
     broadcastWorkItemCreated({ workStore, workersStore, sse })
   ];
-  for (const threadId of agentStore.listThreadIdsWithQueuedMailboxMessages()) {
-    // A subagent starts by its queue alone (just below), never by its mail.
-    if (agentStore.getThreadById(threadId)?.scope === "subagent") continue;
-    // Refused, the start goes on and the thread's follow-up wakes it for its mail.
-    wakeScheduler.wakeForMail(threadId, startupMailboxWakeReason(agentStore.queuedMailboxSources(threadId)));
-  }
-  // The subagents the restart cut short (their wakes were ended above, and
-  // none is resumed): each task ends interrupted and its parent is told, then
-  // the queued ones start. After the wakes above, so a parent that was
-  // mid-turn resumes as its recovery, under its own reason, and reads the
-  // result at its next step.
-  subagents.recoverAtStartup();
-  // The commands the restart cut short: killed by their groups, each ended
-  // interrupted, its conversation told and woken.
-  commands.recoverAtStartup();
-  // Passive cross-thread secret withdrawals left queued if the server stopped
-  // before a turn released land now on resting threads, without waking them.
-  for (const threadId of agentStore.listThreadIdsWithPassiveMailboxSource("secret")) {
-    if (!turnRunning(threadId)) {
-      deps.secrets?.requests.flushQueuedWithdrawals(threadId);
-    }
-  }
-  // After those wakes have started: a thread recovering from the restart is
-  // busy, so its waits stay open; so is a parent woken for its results.
-  handoffs.cleanupAtStartup();
-  // Due times passed while Mandate was not running, then the calendar's timer.
-  calendar.start();
-
   const beforeThreadArchive = (threadId: string) => {
     extractWindow(threadId, "thread_archive", agentStore.getActiveMessages(threadId));
   };
@@ -1550,7 +1914,9 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
 
   // Side chats: the personal agent's conversation forked into threads of
   // their own; one ends by Send (a message into the main conversation) or
-  // Discard, either stopping its work first.
+  // Discard, either stopping its work first. Constructed before startup
+  // recovery so waiting side-chat sends merge into the user message queue in
+  // original arrival order alongside ordinary persisted messages.
   const sideChats = new SideChatService({
     ...(deps.modelPauses ? { modelPauses: deps.modelPauses } : {}),
     agentStore,
@@ -1581,13 +1947,51 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
         return acpRunner.summarizeSideChat(input);
       }
     },
+    onSideChatOpened: (info) => {
+      acpRunner?.registerForkSeed(info);
+    },
     archiveDir: () => sideChatArchiveDir(),
     timeZone,
     now: () => new Date()
   });
   const stopSideChatBroadcast = startSideChatBroadcast({ sse, service: sideChats, agentStore });
   sideChatLanded = (message) => sideChats.landed(message);
-  sideChats.recoverAtStartup();
+  // Merge waiting side-chat sends into the queue before any startup wakes or
+  // flushes run, preserving FIFO order with ordinary persisted messages.
+  sideChats.recoverAtStartup({ deferFlush: true });
+
+  for (const threadId of agentStore.listThreadIdsWithQueuedMailboxMessages()) {
+    // A subagent starts by its queue alone (just below), never by its mail.
+    if (agentStore.getThreadById(threadId)?.scope === "subagent") continue;
+    // Refused, the start goes on and the thread's follow-up wakes it for its mail.
+    wakeScheduler.wakeForMail(threadId, startupMailboxWakeReason(agentStore.queuedMailboxSources(threadId)));
+  }
+  // The subagents the restart cut short (their wakes were ended above, and
+  // none is resumed): each task ends interrupted and its parent is told, then
+  // the queued ones start. After the wakes above, so a parent that was
+  // mid-turn resumes as its recovery, under its own reason, and reads the
+  // result at its next step.
+  subagents.recoverAtStartup();
+  // The commands the restart cut short: killed by their groups, each ended
+  // interrupted, its conversation told and woken.
+  commands.recoverAtStartup();
+  // Queued user messages (including merged waiting side-chat sends) left behind
+  // when the server stopped: prune rows for unrecoverable threads, and
+  // flush+wake idle recoverable ones.
+  userMessageQueue.recoverAtStartup(canRecoverThread);
+  // Passive cross-thread secret withdrawals left queued if the server stopped
+  // before a turn released land now on resting threads, without waking them.
+  for (const threadId of agentStore.listThreadIdsWithPassiveMailboxSource("secret")) {
+    if (!turnRunning(threadId)) {
+      deps.secrets?.requests.flushQueuedWithdrawals(threadId);
+    }
+  }
+  // After those wakes have started: a thread recovering from the restart is
+  // busy, so its waits stay open; handoffs whose persisted messages are still
+  // waiting behind a running recovery turn stay queued until flushed.
+  handoffs.cleanupAtStartup(userMessageQueue.queuedHandoffIds());
+  // Due times passed while Mandate was not running, then the calendar's timer.
+  calendar.start();
   idleCompactor.recoverAtStartup();
 
   // The user's direct chats, told once they go quiet: as a stop the hand-off
@@ -1611,7 +2015,8 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     toolReview,
     compaction: {
       start: (threadId) => compressionController.compactNow(threadId),
-      inFlight: (threadId) => compressionController.isCompacting(threadId)
+      inFlight: (threadId) => compressionController.isCompacting(threadId),
+      contextBudgetTokensForThread: (threadId) => compressionController.contextBudgetTokensForThread(threadId)
     },
     userMessageQueue,
     onUserQueueChanged(listener) {
@@ -1634,7 +2039,46 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     pendingMonitors: monitorFeed.snapshot,
     threadModels: createThreadModels({
       config: () => config, agentStore, router: modelRouter, sse,
-      ...(deps.modelPauses ? { pausedUntil: (ref: string) => deps.modelPauses!.pausedUntil(ref) } : {})
+      acpTurnBoundaryForThread,
+      contextUsageForThread: (threadId) =>
+        agentStore.getContextUsage(threadId, compressionController.contextBudgetTokensForThread(threadId)),
+      ...(deps.modelPauses
+        ? {
+            pausedUntil: (ref: string) => deps.modelPauses!.pausedUntil(ref),
+            isBlocked: (ref: string) => deps.modelPauses!.blockedUntil(ref) !== null,
+            clearModelPause: (ref: string) => {
+              deps.modelPauses!.clearModel(ref, { source: "thread_switch" });
+            }
+          }
+        : {}),
+      onStickyCleared: ({ threadId, fromRef, toRef, returnedToDefault }) => {
+        const fromLabel = labelOfModelRef(fromRef);
+        const toLabel = labelOfModelRef(toRef);
+        appendThreadModelSwitchNotice(threadId, {
+          fromRef,
+          toRef,
+          fromLabel,
+          toLabel,
+          fromKind: kindOfModelRef(fromRef),
+          toKind: kindOfModelRef(toRef),
+          reason: "manual",
+          sticky: false,
+          ...(returnedToDefault ? { returned: true } : {})
+        });
+        deps.failoverEvents?.record({
+          kind: "return",
+          group: "switch",
+          modelRef: toRef,
+          modelLabel: toLabel,
+          fromRef,
+          fromLabel,
+          reason: returnedToDefault ? "manual reset to Default" : "manual model switch",
+          detail: "manual",
+          sticky: false,
+          scopeType: "agent_thread",
+          scopeId: threadId
+        });
+      }
     }),
     voiceAssistantCandidates: () => modelRouter.llmForVoiceAssistant(),
     supportsInputForThread,
@@ -1678,6 +2122,7 @@ export function buildAgentRuntime(deps: AgentRuntimeDeps): AgentRuntime {
     },
     dispose() {
       stepsDisposed = true;
+      decisionCalibration.shutdown();
       // No seal goes out after the runtime is gone.
       cacheSealer.dispose();
       stopVoiceDrops();

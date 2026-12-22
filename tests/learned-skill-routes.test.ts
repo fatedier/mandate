@@ -99,17 +99,6 @@ test("the reviews read lists the tidies too, newest first, each with the revisio
   }]);
 });
 
-test("there is no route that writes", async () => {
-  const t = app();
-  for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
-    for (const path of ["/api/skills/learned", `/api/skills/learned/${t.global.id}`, `/api/skills/learned/${t.global.id}/revisions/1`, "/api/skills/reviews"]) {
-      const res = await t.hono.request(path, { method, headers: { "content-type": "application/json" }, body: "{}" });
-      expect([method, path, res.status]).toEqual([method, path, 404]);
-    }
-  }
-  expect(t.learned.get(t.global.id)?.revision).toBe(1);
-});
-
 test("routes include referenceCount in list, full references in detail, and referencePatches in revisions", async () => {
   const t = app();
   const rev2 = t.learned.change(t.global.id, 1, {

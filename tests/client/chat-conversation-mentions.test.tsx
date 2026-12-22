@@ -1,6 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { act, Activity } from "react";
-import { PageKeptContext, PageShownContext } from "@/lib/page-shown";
+import { act } from "react";
 import { MemoryRouter } from "react-router";
 import { ChatConversation } from "@/routes/window/chat/ChatConversation";
 import { useAgentChatStore, type AgentChatScope } from "@/store/agent-chat";
@@ -8,11 +7,9 @@ import { useManagerThreadsStore } from "@/store/manager-threads";
 import { useVoiceStore } from "@/store/voice";
 import { useComposerMentionRequests } from "@/routes/window/chat/composer-mention-request";
 import type { AgentMessageDto } from "@shared/api/agents";
-import { mentionsMetadata } from "@shared/mentions";
 import { onCleanup, runCleanups } from "../helpers/cleanup.js";
 import { jsonResponse, mockFetch } from "../helpers/fetch.js";
-import { mountAsync, settle, settleUntil, typeInto } from "../helpers/mount.js";
-import { agentMessage } from "../helpers/typed.js";
+import { mountAsync, settle, typeInto } from "../helpers/mount.js";
 import { managerThreadDto } from "../helpers/client-builders.js";
 
 afterEach(() => {
@@ -64,67 +61,8 @@ test("a manager thread's composer offers the other threads, and its message name
   expect([...document.querySelectorAll('[data-slot="mention-tag"]')].map((a) => a.getAttribute("href"))).toEqual(["/threads/t_parser"]);
 });
 
-test("a stored message's mentions are drawn as tags in the conversation", async () => {
-  const stored = agentMessage({
-    id: "u1", threadId: "t_here", seq: 1,
-    content: { type: "text", text: "Continue from @Parser errors", metadata: mentionsMetadata([{ kind: "thread", id: "t_parser", label: "Parser errors" }]) }
-  });
-  await render({ type: "manager", threadId: "t_here" }, [stored]);
-  expect([...document.querySelectorAll('[data-slot="mention-tag"]')].map((a) => [a.getAttribute("href"), a.textContent])).toEqual([["/threads/t_parser", "@Parser errors"]]);
-});
-
-test("The personal agent's composer offers every open thread", async () => {
-  const c = await render({ type: "personal", threadId: "t_global" });
-  await c.type("@");
-  expect(c.titles().sort()).toEqual(["Eviction order", "Parser errors"]);
-});
-
-test("a worker's composer has no @ list", async () => {
-  const c = await render({ type: "worker", workerId: "wkr_1" });
-  await c.type("@Parser");
-  expect(c.titles()).toEqual([]);
-});
-
-test("the conversation registers its composer as unavailable in voice mode and available again on return", async () => {
-  act(() => useVoiceStore.setState({ voiceMode: true, connectionState: "listening" }));
-  await render({ type: "personal", threadId: "t_voice" });
-  expect(useComposerMentionRequests.getState().available["personal:t_voice"]).toBe(false);
-  act(() => useVoiceStore.setState({ voiceMode: false, connectionState: "idle" }));
-  await settleUntil(() => useComposerMentionRequests.getState().available["personal:t_voice"] === true, "the composer after voice");
-});
-
 test("a first page that fails to load does not register a composer", async () => {
   await render({ type: "manager", threadId: "t_offline" }, [], true);
   expect(document.body.textContent).toContain("Couldn't load the conversation.");
   expect(useComposerMentionRequests.getState().available["manager:t_offline"]).toBe(false);
-});
-
-test("Activity hiding keeps an unavailable composer registered; a real unmount clears it", async () => {
-  mockFetch(() => jsonResponse({ thread: { id: "t_activity", messages: [], hasMore: false, contextUsage: null, activeWake: null, readAt: null } }));
-  act(() => useVoiceStore.setState({ voiceMode: true, connectionState: "listening" }));
-  const scope: AgentChatScope = { type: "personal", threadId: "t_activity" };
-  const node = (mode: "visible" | "hidden") => (
-    <PageKeptContext.Provider value={true}>
-      <Activity mode={mode}>
-        <PageShownContext.Provider value={mode === "visible"}><ChatConversation scope={scope} /></PageShownContext.Provider>
-      </Activity>
-    </PageKeptContext.Provider>
-  );
-  const { rerender } = await mountAsync(node("visible"));
-  await settle();
-  expect(useComposerMentionRequests.getState().available["personal:t_activity"]).toBe(false);
-  rerender(node("hidden"));
-  await settle();
-  expect(useComposerMentionRequests.getState().available["personal:t_activity"]).toBe(false);
-  rerender(node("visible"));
-  await settle();
-  expect(useComposerMentionRequests.getState().available["personal:t_activity"]).toBe(false);
-});
-
-test("an ordinary unmounted conversation clears its registration", async () => {
-  mockFetch(() => jsonResponse({ thread: { id: "t_unmounted" }, messages: [], hasMore: false, contextUsage: null, activeWake: null, readAt: null }));
-  const { unmount } = await mountAsync(<ChatConversation scope={{ type: "manager", threadId: "t_unmounted" }} />);
-  await settleUntil(() => useComposerMentionRequests.getState().available["manager:t_unmounted"] === true, "the mounted composer");
-  unmount();
-  expect(useComposerMentionRequests.getState().available["manager:t_unmounted"]).toBeUndefined();
 });

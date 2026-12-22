@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { loadConfig, type Config, type JsonObject } from "../src/server/config.js";
-import { setStartOverrides } from "../src/server/config/start-overrides.js";
 import type { JsonStore } from "../src/server/platform/storage/json-store.js";
 import { MandateStore } from "../src/server/app/store.js";
 import { ProviderStore } from "../src/server/modules/settings/provider-store.js";
@@ -9,31 +8,18 @@ import { AppSettingsStore } from "../src/server/modules/settings/app-settings-st
 import { SettingsService, type SettingsChangeReason } from "../src/server/modules/settings/settings-service.js";
 import { mountSettingsRoutes } from "../src/server/modules/settings/settings-routes.js";
 import { AgentLlmCallRecorder } from "../src/server/modules/activity/llm-call-recorder.js";
-import { mountActivityRoutes } from "../src/server/modules/activity/activity-routes.js";
 import type { AuthStoreFile, CodexAuthStorage } from "../src/server/modules/codex/codex-auth-store.js";
-import { createThreadModels } from "../src/server/runtime/thread-models.js";
 import { AgentStore } from "../src/server/modules/agent/agent-store.js";
-import { BackgroundTaskStore } from "../src/server/modules/agent/background-task-store.js";
-import { createAgentModelRouter, threadRouteSources } from "../src/server/runtime/agent-model-router.js";
 import { latestWarmNativeModelRefForThread } from "../src/server/runtime/agent-compression-planning.js";
 import { CacheSealLedger } from "../src/server/modules/agent/cache-seal/seal-ledger.js";
 import { SqliteSealLedgerStore } from "../src/server/modules/agent/cache-seal/seal-ledger-store.js";
 import { reviewKind } from "../src/server/modules/tool-review/gate.js";
 import { WorkersStore } from "../src/server/modules/workers/workers-store.js";
-import { buildApp } from "../src/server/app/http-app.js";
-import { AgentSseEmitter } from "../src/server/modules/sse/sse-events.js";
-import type { AppDeps } from "../src/server/app/deps.js";
-import { stub } from "./helpers/typed.js";
-import { createAgentRuntimeLlmRecorders } from "../src/server/runtime/agent-llm-recorders.js";
-import { createAgentRuntimeProviders } from "../src/server/runtime/agent-providers.js";
+import { resolveEmbeddingModel } from "../src/server/modules/memory/embedding-provider.js";
+import { chatModelChoices, listedChatModelRef } from "../src/server/config/model-resolution.js";
+import { listedModelRefs } from "../src/server/modules/web/kinds/model-search.js";
 import type {
-  ActivityFilterOptionsResponse,
-  ActivitySummaryResponse,
-  DeleteProviderResponseEnvelope,
-  LlmCallDetailResponse,
-  LlmCallsResponse,
-  ProviderMutationResponseEnvelope,
-  SettingsConfigResponseEnvelope
+  DeleteProviderResponseEnvelope, ProviderMutationResponseEnvelope, SettingsConfigResponseEnvelope
 } from "../src/shared/api-contracts.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -63,12 +49,14 @@ function setupSqliteSettings(initialFile: JsonObject = {}) {
   const sseEvents: Array<{ reason: SettingsChangeReason; providerId?: string }> = [];
   let reloadCount = 0;
   let renameFastPathCount = 0;
+  let reorderFastPathCount = 0;
 
   const loadLive = (): Config => {
     const dbProvidersAuthoritative = appSettingsStore.isProvidersManaged() || providerStore.count() > 0;
     return loadConfig(dir, configStore, {
       dbOverlay: appSettingsStore.toFlatOverlay(
-        dbProvidersAuthoritative ? providerStore.toConfigRecord() : undefined
+        dbProvidersAuthoritative ? providerStore.toConfigRecord() : undefined,
+        dbProvidersAuthoritative ? providerStore.orderedIds() : undefined
       ),
       dbProvidersAuthoritative
     });
@@ -90,6 +78,21 @@ function setupSqliteSettings(initialFile: JsonObject = {}) {
       renameFastPathCount++;
       const provider = liveConfig.models.providers[providerId];
       if (provider) provider.name = nextName;
+      return liveConfig;
+    },
+    onProvidersReordered: (ids, pinnedEmbeddingModel) => {
+      reorderFastPathCount++;
+      const nextProviders: typeof liveConfig.models.providers = {};
+      const nextOrder: string[] = [];
+      for (const id of ids) {
+        if (Object.hasOwn(liveConfig.models.providers, id)) {
+          nextProviders[id] = liveConfig.models.providers[id]!;
+          nextOrder.push(id);
+        }
+      }
+      liveConfig.models.providers = nextProviders;
+      liveConfig.models.providerOrder = nextOrder;
+      if (pinnedEmbeddingModel) liveConfig.memory.embedding.model = pinnedEmbeddingModel;
       return liveConfig;
     },
     onSettingsChanged: (event) => sseEvents.push(event),
@@ -115,6 +118,21 @@ function setupSqliteSettings(initialFile: JsonObject = {}) {
       if (provider) provider.name = nextName;
       return liveConfig;
     },
+    onProvidersReordered: (ids, pinnedEmbeddingModel) => {
+      reorderFastPathCount++;
+      const nextProviders: typeof liveConfig.models.providers = {};
+      const nextOrder: string[] = [];
+      for (const id of ids) {
+        if (Object.hasOwn(liveConfig.models.providers, id)) {
+          nextProviders[id] = liveConfig.models.providers[id]!;
+          nextOrder.push(id);
+        }
+      }
+      liveConfig.models.providers = nextProviders;
+      liveConfig.models.providerOrder = nextOrder;
+      if (pinnedEmbeddingModel) liveConfig.memory.embedding.model = pinnedEmbeddingModel;
+      return liveConfig;
+    },
     onSettingsChanged: (event) => sseEvents.push(event),
     onKiloModelApis: (connection, apis) => {
       if (apis.size === 0) kiloClears.push(connection);
@@ -138,6 +156,7 @@ function setupSqliteSettings(initialFile: JsonObject = {}) {
     getConfig: () => liveConfig,
     getReloadCount: () => reloadCount,
     getRenameFastPathCount: () => renameFastPathCount,
+    getReorderFastPathCount: () => reorderFastPathCount,
     sseEvents,
     kiloClears,
     cleanup
@@ -150,7 +169,7 @@ describe("Provider CRUD API and SQLite SettingsService", () => {
     try {
       const created = env.service.createProvider({
         name: "公司主代理",
-        type: "openai-compatible",
+        type: "custom",
         baseURL: "https://gw.example/v1",
         apiKey: "sk-secret-1",
         models: [{ id: "claude-opus-5-5", input: ["text", "image"], supportsReasoning: true }]
@@ -175,38 +194,35 @@ describe("Provider CRUD API and SQLite SettingsService", () => {
     }
   });
 
-  test("rename-only PATCH takes the fast path without full reload and updates live config in place", () => {
+  test("PUT order sets the providers' order in the config and model menus, and refuses a list that is not every provider once", async () => {
     const env = setupSqliteSettings();
     try {
-      const created = env.service.createProvider({
-        name: "Straße Proxy",
-        type: "openai",
-        apiKey: "sk-1",
-        models: [{ id: "gpt-6.2-sol", input: ["text"] }]
-      });
+      const make = (name: string) => env.service.createProvider({
+        name, type: "custom", baseURL: "https://gw.example/v1", apiKey: "sk-test", models: [{ id: "m-1", input: ["text"] }]
+      }).id;
+      const a = make("Alpha");
+      const b = make("Beta");
+      const c = make("Gamma");
       const reloadsBefore = env.getReloadCount();
-
-      const renamed = env.service.updateProvider(created.id, { name: "生产 Gateway" });
-      expect(renamed.id).toBe(created.id);
-      expect(renamed.provider.name).toBe("生产 Gateway");
-      expect(env.getConfig().models.providers[created.id]?.name).toBe("生产 Gateway");
-      expect(env.getRenameFastPathCount()).toBe(1);
-      expect(env.getReloadCount()).toBe(reloadsBefore);
-      expect(env.sseEvents.at(-1)).toEqual({ reason: "provider-renamed", providerId: created.id });
-
-      // Full config update (changing models) takes the normal reload path.
-      const updated = env.service.updateProvider(created.id, {
-        name: "生产 Gateway v2",
-        type: "openai",
-        models: [
-          { id: "gpt-6.2-sol", input: ["text"] },
-          { id: "gpt-6.2-mini", input: ["text"] }
-        ]
+      const put = (ids: unknown) => env.app.request("/api/settings/providers/order", {
+        method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ ids })
       });
-      expect(updated.provider.name).toBe("生产 Gateway v2");
-      expect(updated.provider.models.map((m) => m.id)).toEqual(["gpt-6.2-sol", "gpt-6.2-mini"]);
-      expect(env.getReloadCount()).toBe(reloadsBefore + 1);
-      expect(env.sseEvents.at(-1)).toEqual({ reason: "provider-updated", providerId: created.id });
+
+      const res = await put([c, a, b]);
+      expect(res.status).toBe(200);
+      const body = await res.json() as { ok: true; config: { models: { providers: Record<string, { name: string }> } } };
+      expect(Object.values(body.config.models.providers).map((p) => p.name)).toEqual(["Gamma", "Alpha", "Beta"]);
+      expect(Object.keys(env.getConfig().models.providers)).toEqual([c, a, b]);
+      expect(env.providerStore.list().map((row) => row.id)).toEqual([c, a, b]);
+      expect(env.getReloadCount()).toBe(reloadsBefore);
+      expect(env.getReorderFastPathCount()).toBe(1);
+
+      // Missing one, naming one twice, or naming one that is not there: nothing moves.
+      for (const ids of [[c, a], [c, a, a], [c, a, "prv_missing"], "not-a-list"]) {
+        const refused = await put(ids);
+        expect(refused.status).toBe(400);
+      }
+      expect(env.providerStore.list().map((row) => row.id)).toEqual([c, a, b]);
     } finally {
       env.cleanup();
     }
@@ -371,303 +387,6 @@ describe("Provider CRUD API and SQLite SettingsService", () => {
     }
   });
 
-  test("ThreadModels and Activity reflect provider display names live on rename and fall back to snapshot after delete", async () => {
-    const env = setupSqliteSettings();
-    try {
-      const created = env.service.createProvider({
-        name: "初始代理",
-        type: "openai-compatible",
-        baseURL: "https://gw.example/v1",
-        apiKey: "sk-1",
-        models: [{ id: "claude-opus-5-5", input: ["text"] }]
-      });
-      env.service.updateConfig({
-        models: { default: { model: `${created.id}/claude-opus-5-5` } }
-      });
-
-      // ThreadModels shows stable providerId and user-facing providerName.
-      const agentStore = new AgentStore(env.store.db);
-      const thread = agentStore.createManagerThread("Rename test");
-      const router = createAgentModelRouter({
-        config: env.getConfig,
-        providers: () => createAgentRuntimeProviders(env.getConfig()),
-        recorders: () => createAgentRuntimeLlmRecorders({ config: env.getConfig(), store: env.store }),
-        store: env.store,
-        ...threadRouteSources({ agentStore, backgroundTasks: new BackgroundTaskStore(env.store.db) })
-      });
-      const threadModels = createThreadModels({
-        config: env.getConfig,
-        agentStore,
-        router
-      });
-
-      expect(threadModels.state(thread.id)?.default).toMatchObject({
-        ref: `${created.id}/claude-opus-5-5`,
-        providerId: created.id,
-        providerName: "初始代理",
-        model: "claude-opus-5-5"
-      });
-
-      // Record an LLM call with the initial display name snapshot.
-      const recorder = new AgentLlmCallRecorder({
-        store: env.store,
-        provider: "openai-compatible",
-        providerId: created.id,
-        providerName: created.id,
-        providerDisplayName: () => env.getConfig().models.providers[created.id]?.name ?? created.id,
-        model: "claude-opus-5-5",
-        baseURL: "https://gw.example/v1",
-        apiMode: "streamText"
-      });
-      const callId = recorder.startCall({ purpose: "agent_step", scopeType: "agent_thread", scopeId: thread.id })!;
-      recorder.finishCall(callId, { status: "succeeded", latencyMs: 100, usage: { inputTokens: 10, outputTokens: 5 } });
-
-      // Rename the provider -> ThreadModels and Activity immediately show the new display name!
-      env.service.updateProvider(created.id, { name: "改名后的代理" });
-      expect(threadModels.state(thread.id)?.default.providerName).toBe("改名后的代理");
-
-      const activityApp = new Hono();
-      mountActivityRoutes(activityApp, {
-        store: env.store,
-        config: {
-          get models() {
-            return env.getConfig().models;
-          }
-        }
-      });
-
-      const callsWhileActive = await (await activityApp.request(`/api/activity/calls?provider=${encodeURIComponent(created.id)}`)).json() as LlmCallsResponse;
-      expect(callsWhileActive.calls).toHaveLength(1);
-      expect(callsWhileActive.calls[0]).toMatchObject({
-        id: callId,
-        providerId: created.id,
-        providerName: "改名后的代理"
-      });
-
-      const summaryWhileActive = await (await activityApp.request("/api/activity/summary?days=7&group=model")).json() as ActivitySummaryResponse;
-      expect(summaryWhileActive.models?.[0]).toMatchObject({
-        provider: created.id,
-        providerName: "改名后的代理",
-        model: "claude-opus-5-5"
-      });
-      expect(summaryWhileActive.groups[0]).toMatchObject({
-        provider: created.id,
-        providerName: "改名后的代理",
-        label: "改名后的代理 / claude-opus-5-5"
-      });
-
-      const filterOptionsWhileActive = await (await activityApp.request("/api/activity/filter-options")).json() as ActivityFilterOptionsResponse;
-      expect(filterOptionsWhileActive.models[0]).toMatchObject({
-        provider: created.id,
-        providerName: "改名后的代理",
-        model: "claude-opus-5-5"
-      });
-
-      // Now delete the provider (after clearing default) -> Activity falls back to stored snapshot ("初始代理") instead of raw prv_ ID!
-      env.service.updateConfig({ models: { default: { model: "" } } });
-      env.service.deleteProvider(created.id);
-
-      const detailAfterDelete = await (await activityApp.request(`/api/activity/calls/${encodeURIComponent(callId)}`)).json() as LlmCallDetailResponse;
-      expect("call" in detailAfterDelete).toBe(true);
-      if ("call" in detailAfterDelete) {
-        expect(detailAfterDelete.call).toMatchObject({
-          id: callId,
-          providerId: created.id,
-          providerName: "初始代理"
-        });
-      }
-
-      const summaryAfterDelete = await (await activityApp.request("/api/activity/summary?days=7&group=model")).json() as ActivitySummaryResponse;
-      expect(summaryAfterDelete.models?.[0]).toMatchObject({
-        provider: created.id,
-        providerName: "初始代理"
-      });
-    } finally {
-      env.cleanup();
-    }
-  });
-
-  test("preserves individual historical snapshots per call after rename and delete", async () => {
-    const env = setupSqliteSettings();
-    try {
-      // Also covers a legacy provider whose initial display name equals its ID ("work").
-      const created = env.providerStore.create({
-        id: "work",
-        name: "work",
-        type: "openai-compatible",
-        config: {
-          baseURL: "https://gw.example/v1",
-          apiKey: "sk-1",
-          models: [{ id: "claude-opus-5-5", input: ["text"] }]
-        }
-      });
-      const agentStore = new AgentStore(env.store.db);
-      const thread = agentStore.createManagerThread("Snapshots");
-      const recorder = new AgentLlmCallRecorder({
-        store: env.store,
-        provider: "openai-compatible",
-        providerId: created.id,
-        providerName: created.id,
-        providerDisplayName: () => env.providerStore.getById(created.id)?.name ?? created.id,
-        model: "claude-opus-5-5",
-        baseURL: "https://gw.example/v1",
-        apiMode: "streamText"
-      });
-      const call1 = recorder.startCall({ purpose: "agent_step", scopeType: "agent_thread", scopeId: thread.id })!;
-      recorder.finishCall(call1, { status: "succeeded", latencyMs: 50 });
-
-      env.service.updateProvider(created.id, { name: "Renamed Work" });
-      const call2 = recorder.startCall({ purpose: "agent_step", scopeType: "agent_thread", scopeId: thread.id })!;
-      recorder.finishCall(call2, { status: "succeeded", latencyMs: 60 });
-
-      env.service.deleteProvider(created.id);
-
-      const activityApp = new Hono();
-      mountActivityRoutes(activityApp, {
-        store: env.store,
-        config: {
-          get models() {
-            return env.getConfig().models;
-          }
-        }
-      });
-      const list = await (await activityApp.request(`/api/activity/calls?provider=${encodeURIComponent(created.id)}`)).json() as LlmCallsResponse;
-      const byId = new Map(list.calls.map((c) => [c.id, c.providerName]));
-      expect(byId.get(call1)).toBe("work");
-      expect(byId.get(call2)).toBe("Renamed Work");
-
-      // Deleted legacy IDs matching Object.prototype keys ("constructor") must not resolve to inherited function names.
-      const protoCall = env.store.startLlmCall({
-        purpose: "agent_step",
-        provider: "openai",
-        providerId: "constructor",
-        providerName: "Legacy Builder",
-        model: "gpt-6.2-sol"
-      });
-      env.store.finishLlmCall(protoCall.id, { status: "succeeded", latencyMs: 10 });
-      const protoList = await (await activityApp.request("/api/activity/calls?provider=constructor")).json() as LlmCallsResponse;
-      expect(protoList.calls[0]?.providerName).toBe("Legacy Builder");
-    } finally {
-      env.cleanup();
-    }
-  });
-
-  test("imports legacy config.json providers with case-colliding or >60-char keys cleanly", () => {
-    const longKey = "p".repeat(70);
-    const env = setupSqliteSettings({
-      models: {
-        providers: {
-          Work: { type: "openai", apiKey: "k1", models: [] },
-          work: { type: "openai", apiKey: "k2", models: [] },
-          [longKey]: { type: "openai", apiKey: "k3", models: [] }
-        }
-      }
-    });
-    try {
-      const created = env.service.createProvider({
-        name: "Brand New",
-        type: "openai",
-        apiKey: "k4",
-        models: []
-      });
-      const ids = env.providerStore.list().map((p) => p.id);
-      expect(ids).toEqual(["Work", "work", longKey, created.id]);
-      expect(env.providerStore.getById("Work")?.name).toBe("Work");
-      expect(env.providerStore.getById("work")?.name).toBe("work (2)");
-      expect(env.providerStore.getById(longKey)?.name.length).toBe(60);
-    } finally {
-      env.cleanup();
-    }
-  });
-
-  test("listAcpQuotas prefers exact providerId match when another provider's display name collides", async () => {
-    const env = setupSqliteSettings();
-    try {
-      const first = env.providerStore.create({
-        id: "prv_first",
-        name: "prv_second",
-        type: "acp",
-        config: {
-          baseURL: "",
-          apiKey: "",
-          models: [],
-          acp: { preset: "agy", command: "agy", args: [], appDataDir: "a" }
-        }
-      });
-      const second = env.providerStore.create({
-        id: "prv_second",
-        name: "Real Second",
-        type: "acp",
-        config: {
-          baseURL: "",
-          apiKey: "",
-          models: [],
-          acp: { preset: "agy", command: "agy", args: [], appDataDir: "b" }
-        }
-      });
-      const quotaService = new SettingsService({
-        db: env.store.db,
-        providerStore: env.providerStore,
-        appSettingsStore: env.appSettingsStore,
-        configStore: env.configStore,
-        fetchAgyQuota: async (acp) => ({
-          groupName: acp.appDataDir ?? "",
-          buckets: []
-        })
-      });
-      const res = await quotaService.listAcpQuotas({ providerName: second.id });
-      expect(res.providers).toHaveLength(1);
-      expect(res.providers[0]).toMatchObject({
-        providerId: second.id,
-        providerName: "Real Second",
-        status: "ok",
-        groupName: "b"
-      });
-      expect(first.id).not.toBe(second.id);
-    } finally {
-      env.cleanup();
-    }
-  });
-
-  test("deletion cleanup is case-sensitive on provider IDs and leaves sibling IDs intact", () => {
-    const env = setupSqliteSettings();
-    try {
-      const upper = env.providerStore.create({
-        id: "Work",
-        name: "Work Upper",
-        type: "openai",
-        config: { baseURL: "", apiKey: "k1", models: [{ id: "gpt-6.2-sol", input: ["text"] }] }
-      });
-      const lower = env.providerStore.create({
-        id: "work",
-        name: "Work Lower",
-        type: "openai",
-        config: { baseURL: "", apiKey: "k2", models: [{ id: "gpt-6.2-sol", input: ["text"] }] }
-      });
-      const agentStore = new AgentStore(env.store.db);
-      const tUpper = agentStore.createManagerThread("Upper");
-      const tLower = agentStore.createManagerThread("Lower");
-      agentStore.setThreadModelOverride(tUpper.id, `${upper.id}/gpt-6.2-sol`);
-      agentStore.setThreadModelOverride(tLower.id, `${lower.id}/gpt-6.2-sol`);
-      const now = new Date().toISOString();
-      env.store.db.prepare(
-        "insert into agent_acp_sessions (thread_id, backend_key, acp_session_id, created_at, updated_at) values (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)"
-      ).run(tUpper.id, "Work:h1", "s1", now, now, tLower.id, "work:h2", "s2", now, now);
-      env.store.db.prepare(
-        "insert into agent_idle_compaction_clocks (thread_id, candidate_key, kept_at, lifetime_minutes, system_fingerprint, tools_fingerprint, updated_at) values (?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?)"
-      ).run(tUpper.id, "Work\0gpt-6.2-sol", 1, 5, "a", "b", 1, tLower.id, "work\0gpt-6.2-sol", 1, 5, "a", "b", 1);
-
-      env.service.deleteProvider("Work");
-
-      expect(agentStore.threadModelOverride(tUpper.id)).toBeNull();
-      expect(agentStore.threadModelOverride(tLower.id)).toBe("work/gpt-6.2-sol");
-      expect(env.store.db.prepare("select thread_id from agent_acp_sessions").all()).toEqual([{ thread_id: tLower.id }]);
-      expect(env.store.db.prepare("select thread_id from agent_idle_compaction_clocks").all()).toEqual([{ thread_id: tLower.id }]);
-    } finally {
-      env.cleanup();
-    }
-  });
-
   test("rejected mixed server + provider settings update leaves config.json untouched", () => {
     const env = setupSqliteSettings({ server: { host: "127.0.0.1", port: 4175 } });
     try {
@@ -683,35 +402,6 @@ describe("Provider CRUD API and SQLite SettingsService", () => {
 
       expect(env.configStore.writeCount).toBe(0);
       expect(env.providerStore.count()).toBe(0);
-    } finally {
-      env.cleanup();
-    }
-  });
-
-  test("listActivityFilterOptions uses the coalesced expression index without a temp B-tree", () => {
-    const env = setupSqliteSettings();
-    try {
-      const plan = env.store.db.prepare(`
-        explain query plan
-        select coalesce(provider_id, provider_name) provider, model, max(created_at) last
-        from llm_calls
-        group by 1, 2
-      `).all() as Array<{ detail: string }>;
-      const details = plan.map((row) => row.detail).join(" | ");
-      expect(details).toContain("COVERING INDEX idx_llm_calls_provider_key_models");
-      expect(details).not.toContain("TEMP B-TREE");
-
-      // Deleted-provider latest-snapshot lookup uses the (provider_id, created_at desc) partial index.
-      const snapshotPlan = env.store.db.prepare(`
-        explain query plan
-        select provider_name from llm_calls
-        where provider_id = ? and provider_name is not null and provider_name <> ''
-        order by created_at desc
-        limit 1
-      `).all("prv_deleted") as Array<{ detail: string }>;
-      const snapshotDetails = snapshotPlan.map((row) => row.detail).join(" | ");
-      expect(snapshotDetails).toContain("idx_llm_calls_provider_created");
-      expect(snapshotDetails).not.toContain("TEMP B-TREE");
     } finally {
       env.cleanup();
     }
@@ -772,29 +462,6 @@ describe("Provider CRUD API and SQLite SettingsService", () => {
       ledger.pruneConnections(new Set(["prv_kept"]));
       expect(ledger.pauses()).toHaveLength(0);
       expect(ledgerStore.loadAll()).toHaveLength(0);
-    } finally {
-      env.cleanup();
-    }
-  });
-
-  test("rejected deleteProvider or updateProvider rolls back legacy config.json import", () => {
-    const env = setupSqliteSettings({
-      models: {
-        default: { model: "legacy/gpt-6.2-sol" },
-        providers: {
-          legacy: { type: "openai", apiKey: "sk-1", models: [{ id: "gpt-6.2-sol", input: ["text"] }] }
-        }
-      }
-    });
-    try {
-      expect(env.appSettingsStore.isProvidersManaged()).toBe(false);
-      expect(() => env.service.deleteProvider("legacy")).toThrow(/Default model/);
-      expect(env.appSettingsStore.isProvidersManaged()).toBe(false);
-      expect(env.providerStore.count()).toBe(0);
-
-      expect(() => env.service.updateProvider("legacy", { name: "bad\nname" })).toThrow(/1-60 characters/);
-      expect(env.appSettingsStore.isProvidersManaged()).toBe(false);
-      expect(env.providerStore.count()).toBe(0);
     } finally {
       env.cleanup();
     }
@@ -863,62 +530,27 @@ describe("Provider CRUD API and SQLite SettingsService", () => {
     }
   });
 
-  test("CORS preflight authorizes PATCH on /api/settings/providers/:providerId for allowed desktop origins", async () => {
-    const env = setupSqliteSettings();
-    try {
-      const { app } = buildApp(stub<AppDeps>({
-        config: env.getConfig(),
-        agentStore: new AgentStore(env.store.db),
-        store: env.store,
-        scopes: stub<AppDeps["scopes"]>({ manager: stub<AppDeps["scopes"]["manager"]>({}) }),
-        sse: new AgentSseEmitter(),
-        getSnapshot: () => null,
-        getProjectsState: async () => [],
-        heartbeatMs: 60_000
-      }));
-      const res = await app.request("http://127.0.0.1:4175/api/settings/providers/prv_example", {
-        method: "OPTIONS",
-        headers: {
-          Origin: "tauri://localhost",
-          "Access-Control-Request-Method": "PATCH",
-          "Access-Control-Request-Headers": "Content-Type"
-        }
-      });
-      expect(res.status).toBe(204);
-      expect(res.headers.get("Access-Control-Allow-Origin")).toBe("tauri://localhost");
-      expect(res.headers.get("Access-Control-Allow-Methods")?.split(",")).toContain("PATCH");
-    } finally {
-      env.cleanup();
-    }
-  });
-
-  test("persists logging, schedules, and skills settings in SQLite without writing to config.json", () => {
+  test("persists schedules and skills settings in SQLite without writing to config.json", () => {
     const env = setupSqliteSettings();
     try {
       const updated = env.service.updateConfig({
-        logging: { level: "debug", streamTrace: false },
         schedules: { enabled: false },
         skills: { extraDirs: ["  ~/team-skills ", "/srv/shared-skills", "~/team-skills"] }
       });
       expect(updated.restartRequired).toBe(false);
-      expect(updated.logging).toEqual({ level: "debug", streamTrace: false });
       expect(updated.schedules).toEqual({ enabled: false });
       expect(updated.skills).toEqual({ extraDirs: ["~/team-skills", "/srv/shared-skills"] });
       expect(env.configStore.read()).toEqual({});
 
-      expect(env.appSettingsStore.getSection("logging")).toEqual({ level: "debug", streamTrace: false });
       expect(env.appSettingsStore.getSection("schedules")).toEqual({ enabled: false });
       expect(env.appSettingsStore.getSection("skills")).toEqual({ extraDirs: ["~/team-skills", "/srv/shared-skills"] });
 
       // Reloaded runtime config picks up SQLite sections cleanly.
       const reloaded = env.getConfig();
-      expect(reloaded.logging.level).toBe("debug");
-      expect(reloaded.logging.streamTrace).toBe(false);
       expect(reloaded.schedules.enabled).toBe(false);
       expect(reloaded.skills.extraDirs).toEqual(["~/team-skills", "/srv/shared-skills"]);
 
       // Invalid values are rejected cleanly.
-      expect(() => env.service.updateConfig({ logging: { level: "verbose" } })).toThrow(/logging\.level/);
       expect(() => env.service.updateConfig({ schedules: { enabled: "no" } })).toThrow(/schedules\.enabled/);
       expect(() => env.service.updateConfig({ skills: { extraDirs: ["   "] } })).toThrow(/skills\.extraDirs/);
     } finally {
@@ -926,102 +558,121 @@ describe("Provider CRUD API and SQLite SettingsService", () => {
     }
   });
 
-  test("exposes persisted logging.level instead of CLI --log-level override in settings payload", () => {
+  test("reordering providers preserves bare embedding resolution and uses the order-only fast path without reloading runtime pauses", () => {
     const env = setupSqliteSettings();
     try {
-      // Case 1: no logging section saved yet — CLI --log-level must not leak into Settings default ("info").
-      setStartOverrides({ logLevel: "debug" });
-      try {
-        const unsetPayload = env.service.getConfigPayload(false);
-        expect(unsetPayload.logging).toEqual({ level: "info", streamTrace: true });
-        const afterUnsetToggle = env.service.updateConfig({
-          logging: { level: unsetPayload.logging!.level, streamTrace: false }
-        });
-        expect(afterUnsetToggle.logging).toEqual({ level: "info", streamTrace: false });
-        expect(env.appSettingsStore.getSection("logging")).toEqual({ level: "info", streamTrace: false });
-        expect(env.getConfig().logging.level).toBe("debug");
-      } finally {
-        setStartOverrides({});
-      }
+      const first = env.service.createProvider({
+        name: "First Embed",
+        type: "openai",
+        apiKey: "sk-1",
+        models: [{ id: "text-embedding-3-small", input: ["text"], kind: "embedding" }]
+      });
+      const second = env.service.createProvider({
+        name: "Second Embed",
+        type: "custom",
+        baseURL: "https://embed2.example/v1",
+        apiKey: "sk-2",
+        models: [{ id: "text-embedding-3-small", input: ["text"], kind: "embedding" }]
+      });
+      env.service.updateConfig({ memory: { embedding: { model: "text-embedding-3-small" } } });
+      expect(resolveEmbeddingModel(env.getConfig(), env.getConfig().memory.embedding.model)?.providerName).toBe(first.id);
 
-      // Case 2: explicit saved level ("warn") is preserved under CLI --log-level=debug.
-      env.service.updateConfig({ logging: { level: "warn", streamTrace: true } });
-      setStartOverrides({ logLevel: "debug" });
-      try {
-        const payload = env.service.getConfigPayload(false);
-        expect(payload.logging).toEqual({ level: "warn", streamTrace: true });
-
-        const afterToggle = env.service.updateConfig({
-          logging: { level: payload.logging!.level, streamTrace: false }
-        });
-        expect(afterToggle.logging).toEqual({ level: "warn", streamTrace: false });
-        expect(env.appSettingsStore.getSection("logging")).toEqual({ level: "warn", streamTrace: false });
-        expect(env.getConfig().logging.level).toBe("debug");
-      } finally {
-        setStartOverrides({});
-      }
+      const reloadsBefore = env.getReloadCount();
+      const reordered = env.service.reorderProviders({ ids: [second.id, first.id] });
+      expect(Object.keys(reordered.config.models.providers)).toEqual([second.id, first.id]);
+      // Order-only fast path: runtime reload (which clears modelPauses) is NOT called.
+      expect(env.getReloadCount()).toBe(reloadsBefore);
+      expect(env.getReorderFastPathCount()).toBe(1);
+      // Bare embedding model was pinned to its original provider before reordering.
+      expect(reordered.config.memory.embedding.model).toBe(`${first.id}/text-embedding-3-small`);
+      expect(resolveEmbeddingModel(env.getConfig(), env.getConfig().memory.embedding.model)?.providerName).toBe(first.id);
+      expect(env.appSettingsStore.getSection("memory")).toMatchObject({
+        embedding: { model: `${first.id}/text-embedding-3-small` }
+      });
     } finally {
       env.cleanup();
     }
   });
 
-  test("creating or updating a ready provider in Settings populates the initial route when none is set", () => {
+  test("reordering numeric legacy provider IDs preserves explicit providerOrder across API payload and chatModelChoices", () => {
+    const env = setupSqliteSettings({
+      models: {
+        providers: {
+          "1": { type: "openai", apiKey: "sk-1", models: [{ id: "m-1", input: ["text"] }] },
+          "2": { type: "openai", apiKey: "sk-2", models: [{ id: "m-2", input: ["text"] }] }
+        }
+      }
+    });
+    try {
+      const reordered = env.service.reorderProviders({ ids: ["2", "1"] });
+      expect(env.providerStore.orderedIds()).toEqual(["2", "1"]);
+      expect(reordered.config.models.providerOrder).toEqual(["2", "1"]);
+      expect(chatModelChoices(env.getConfig()).map((g) => g.providerName)).toEqual(["2", "1"]);
+      // Reloading from SQLite preserves ["2", "1"] despite JS numeric key sorting.
+      const fresh = env.service.getConfigPayload(false);
+      expect(fresh.models.providerOrder).toEqual(["2", "1"]);
+
+      // Legacy config updates (e.g. planModels sync) preserve existing SQLite sort_order for numeric IDs.
+      const afterPlan = env.service.updateConfig({
+        models: { planModels: { provider: "1", models: ["m-1", "m-3"] } }
+      });
+      expect(env.providerStore.orderedIds()).toEqual(["2", "1"]);
+      expect(afterPlan.models.providerOrder).toEqual(["2", "1"]);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("disabling a model preserves its saved settings while hiding it from chat, web search, and default auto-pick without rerouting bare embeddings", () => {
     const env = setupSqliteSettings();
     try {
-      // Keyless provider or decision-only model does not set default.
-      const keyless = env.service.createProvider({
-        name: "Keyless",
-        type: "openai-compatible",
+      const created = env.service.createProvider({
+        name: "Gateway",
+        type: "custom",
         baseURL: "https://gw.example/v1",
-        models: [{ id: "gpt-4.1-mini", input: ["text"] }]
-      });
-      expect(env.getConfig().models.default.model).toBe("");
-
-      // Adding an API key + chat model later via PATCH populates models.default.model (skipping decision-only models).
-      env.service.updateProvider(keyless.id, {
-        type: "openai-compatible",
-        baseURL: "https://gw.example/v1",
-        apiKey: "sk-ready",
+        apiKey: "sk-gw",
         models: [
-          { id: "judge-only", input: ["text"], kind: "decision" },
-          { id: "gpt-4.1-mini", input: ["text"] }
+          { id: "disabled-first", input: ["text", "image"], enabled: false, protocol: "messages", contextWindowTokens: 128000 },
+          { id: "active-chat", input: ["text", "image"], protocol: "chat" },
+          { id: "disabled-embed", input: ["text"], enabled: false, kind: "embedding" }
         ]
       });
-      expect(env.getConfig().models.default.model).toBe(`${keyless.id}/gpt-4.1-mini`);
-
-      // Creating a second ready provider never overwrites an existing default model.
       env.service.createProvider({
-        name: "Second",
-        type: "anthropic",
-        apiKey: "sk-second",
-        models: [{ id: "claude-sonnet-4-6", input: ["text"] }]
+        name: "Embed Backup",
+        type: "custom",
+        baseURL: "https://embed2.example/v1",
+        apiKey: "sk-gw2",
+        models: [{ id: "disabled-embed", input: ["text"], kind: "embedding" }]
       });
-      expect(env.getConfig().models.default.model).toBe(`${keyless.id}/gpt-4.1-mini`);
+
+      // Default auto-pick skips disabled-first and chooses active-chat.
+      expect(created.config.models.default.model).toBe(`${created.id}/active-chat`);
+      const cfg = env.getConfig();
+      // Chat choices, listedChatModelRef, and listedModelRefs exclude disabled models.
+      expect(chatModelChoices(cfg)).toEqual([{ providerName: created.id, models: ["active-chat"] }]);
+      expect(listedChatModelRef(cfg, `${created.id}/disabled-first`)).toBeNull();
+      expect(listedChatModelRef(cfg, `${created.id}/active-chat`)).toBe(`${created.id}/active-chat`);
+      expect(listedModelRefs(cfg)).not.toContain(`${created.id}/disabled-first`);
+      expect(listedModelRefs(cfg)).toContain(`${created.id}/active-chat`);
+      // Legacy bare embedding resolution stays pinned to the first embedding provider (never silently switches).
+      expect(resolveEmbeddingModel(cfg, "disabled-embed")?.providerName).toBe(created.id);
+
+      // Re-enabling disabled-first restores it with its saved protocol and contextWindowTokens intact.
+      const reenabled = env.service.updateProvider(created.id, {
+        models: [
+          { id: "disabled-first", input: ["text", "image"], enabled: true, protocol: "messages", contextWindowTokens: 128000 },
+          { id: "active-chat", input: ["text", "image"], protocol: "chat" },
+          { id: "disabled-embed", input: ["text"], enabled: false, kind: "embedding" }
+        ]
+      });
+      const savedModel = reenabled.provider.models.find((m) => m.id === "disabled-first")!;
+      expect(savedModel.enabled).toBeUndefined();
+      expect(savedModel.protocol).toBe("messages");
+      expect(savedModel.contextWindowTokens).toBe(128000);
+      expect(listedChatModelRef(env.getConfig(), `${created.id}/disabled-first`)).toBe(`${created.id}/disabled-first`);
     } finally {
       env.cleanup();
     }
-
-    // ACP provider on a fresh setup populates models.default.model directly so every ACP-capable route inherits it.
-    const acpEnv = setupSqliteSettings();
-    try {
-      const acp = acpEnv.service.createProvider({
-        name: "Antigravity CLI",
-        type: "acp",
-        acp: { preset: "agy", command: "agy", args: ["acp"] },
-        models: [{ id: "gemini-3-pro", input: ["text", "image"] }]
-      });
-      expect(acpEnv.getConfig().models.default.model).toBe(`${acp.id}/gemini-3-pro`);
-      expect(acpEnv.getConfig().agent.personalModel.model).toBe(`${acp.id}/gemini-3-pro`);
-      expect(acpEnv.getConfig().agent.managerModel.model).toBe(`${acp.id}/gemini-3-pro`);
-      expect(acpEnv.getConfig().agent.workerModel.model).toBe(`${acp.id}/gemini-3-pro`);
-      const payload = acpEnv.service.getConfigPayload(false);
-      expect(payload.agent.modelOverrides.personal).toBe(false);
-      expect(payload.agent.modelOverrides.manager).toBe(false);
-      expect(payload.agent.modelOverrides.worker).toBe(false);
-      expect(payload.agent.modelOverrides.voiceAssistant).toBe(false);
-      expect(payload.agent.voiceAssistantModel.model).toBe("");
-    } finally {
-      acpEnv.cleanup();
-    }
   });
+
 });

@@ -35,8 +35,8 @@ export function ThreadTabView({ threadId, inSight }: { threadId: string; inSight
   }, [navigate, threadId]);
   return (
     <div data-slot="thread-tab-view" className="flex min-h-0 flex-1 flex-col">
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border-soft pl-3 pr-2 pointer-coarse:gap-3">
-        <span data-slot="thread-tab-title" className="min-w-0 truncate text-sm font-semibold text-foreground">{title}</span>
+      <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border-soft pl-3 pr-2 pointer-coarse:h-11 pointer-coarse:gap-3">
+        <span data-slot="thread-tab-title" className="min-w-0 truncate text-xs font-medium text-muted-foreground">{title}</span>
         {archivedAt && <span className="shrink-0 text-2xs text-faint">Archived {formatCalendarDate(archivedAt)}</span>}
         <div className="min-w-0 flex-1" />
         <NavButton

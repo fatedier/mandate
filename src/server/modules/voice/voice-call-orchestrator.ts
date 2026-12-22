@@ -1,12 +1,15 @@
 import { errorText } from "../../../shared/error-text.js";
-import type { VoiceAssistantState, VoiceCallEntryDto } from "../../../shared/api/voice.js";
+import type { VoiceAssistantState, VoiceCallEntryDto, VoiceLiveActivityDto } from "../../../shared/api/voice.js";
 import { SSE_EVENTS } from "../../../shared/api-contracts.js";
 import type { AgentStore } from "../agent/agent-store.js";
 import type { AgentSseEmitter } from "../sse/sse-events.js";
+import type { VoiceDelegationMode } from "../../../shared/settings.js";
 import type {
   VoiceAudioFrame,
   VoiceFrontDelegation,
   VoiceFrontEvents,
+  VoiceFrontFunctionCall,
+  VoiceFrontResponseUsage,
   VoiceFrontSession,
   VoiceReplayTurn,
   VoiceTranscriptDelta
@@ -21,6 +24,7 @@ import {
   voiceCallFallbackSummary,
   voiceCallSummaryMessage
 } from "./voice-texts.js";
+import { VoiceLiveActivityTracker, voiceToolDoneLabel } from "./voice-live-activity.js";
 
 const DEFAULT_RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10000, 30000];
 const DEFAULT_FAST_ACK_THRESHOLD_MS = 400;
@@ -30,28 +34,12 @@ const LIVE_MUTE_SILENCE_INTERVAL_MS = 100;
 const LIVE_MUTE_SILENCE_BYTES = 24_000 * 2 * (LIVE_MUTE_SILENCE_INTERVAL_MS / 1000);
 const REPLAY_TURN_LIMIT = 8;
 
-const TOOL_PLAIN_LABELS: Record<string, string> = {
-  waiting_on_you: "Checked waiting items",
-  threads: "Checked threads",
-  task_board: "Checked task board",
-  calendar: "Checked calendar",
-  canvas: "Read canvas",
-  projects: "Checked projects",
-  workers: "Checked workers",
-  read_plan: "Read plan",
-  schedules: "Checked schedules",
-  alarms: "Checked alarms",
-  chat_history: "Checked chat history",
-  memory: "Checked memory",
-  web_search: "Searched the web",
-  web_fetch: "Read web page"
-};
-
 export interface VoiceCallClientEvents {
   onAudio: (frame: VoiceAudioFrame) => void;
   onTranscript: (delta: VoiceTranscriptDelta) => void;
   onOutputActive: (speaking: boolean) => void;
   onAssistantState: (state: VoiceAssistantState) => void;
+  onLiveActivity?: (activity: VoiceLiveActivityDto | null) => void;
   onCallEntry: (entry: VoiceCallEntryDto) => void;
   onError: (message: string, opts?: { recoverable?: boolean }) => void;
   onClose: (reason: string, afterMs?: number) => void;
@@ -77,6 +65,17 @@ export interface VoiceCallOrchestratorDeps {
     signal?: AbortSignal
   ) => Promise<VoiceFrontSession>;
   handleDelegation: (input: HandleDelegationInput) => Promise<HandleDelegationOutput>;
+  /** Delegation strategy for this call ("client" = VoiceAssistantRunner, "responses" = server-side Responses API). */
+  delegationMode?: VoiceDelegationMode;
+  /** Optional server delegation model label shown in live progress UI. */
+  delegationModel?: string;
+  /** Executes a single custom `function_call` emitted by server-side Responses delegation. */
+  executeServerToolCall?: (
+    call: VoiceFrontFunctionCall,
+    signal: AbortSignal
+  ) => Promise<{ ok: boolean; output: string }>;
+  /** Records token/tool usage from a completed server-side delegated response. */
+  onServerDelegationUsage?: (usage: VoiceFrontResponseUsage) => void;
   summarizeCall: (input: {
     entries: readonly VoiceCallEntryDto[];
     durationMs: number;
@@ -114,7 +113,19 @@ export class VoiceCallOrchestrator {
   private hasUsage = false;
   private hasOpenedOnce = false;
   private delegationSeq = 0;
+  private activeServerDelegationId: string | null = null;
+  private activeServerDelegationRunning = false;
+  private serverToolAbort: AbortController | null = null;
+  private foregroundTools: {
+    front: VoiceFrontSession;
+    abort: AbortController;
+    queue: Promise<void>;
+    pending: number;
+  } | null = null;
+  private readonly pendingServerToolCallIds = new Set<string>();
+  private pendingServerContinuation: { front: VoiceFrontSession; seq: number } | null = null;
   private currentAssistantState: VoiceAssistantState = "idle";
+  private readonly liveActivity: VoiceLiveActivityTracker;
   private pendingSpokenUpdates: Array<{ text: string; key?: string }> = [];
   private readonly closingListeners: Array<(reason: string) => void> = [];
   private readonly endedListeners: Array<(reason: string) => void> = [];
@@ -129,6 +140,7 @@ export class VoiceCallOrchestrator {
   private stopUpdates: (() => void) | null = null;
 
   private partialUserText = "";
+  private userUtteranceOpen = false;
   private lastUserEntrySeq = 0;
   private lastAssistantEntrySeq = 0;
   private lastDelegatedUserSeq = 0;
@@ -152,6 +164,14 @@ export class VoiceCallOrchestrator {
       startedAt: new Date(this.startedAtMs).toISOString()
     });
     this.callId = created.id;
+    this.liveActivity = new VoiceLiveActivityTracker({
+      now: this.now,
+      onEmit: (activity) => {
+        if (!this.ended && !this.closing) {
+          this.clientEvents?.onLiveActivity?.(activity);
+        }
+      }
+    });
   }
 
   get model(): string {
@@ -210,7 +230,9 @@ export class VoiceCallOrchestrator {
   async attach(events: VoiceCallClientEvents): Promise<{
     callId: string;
     model: string;
+    startedAtMs: number;
     assistantState: VoiceAssistantState;
+    liveActivity: VoiceLiveActivityDto | null;
   }> {
     if (this.ended || this.closing) throw new Error("voice call already ended");
     this.clientEvents = events;
@@ -247,7 +269,9 @@ export class VoiceCallOrchestrator {
     return {
       callId: this.callId,
       model: this.activeModel,
-      assistantState: this.currentAssistantState
+      startedAtMs: this.startedAtMs,
+      assistantState: this.currentAssistantState,
+      liveActivity: this.liveActivity.snapshot
     };
   }
 
@@ -260,9 +284,36 @@ export class VoiceCallOrchestrator {
     }
   }
 
+  private clearServerDelegationState(): void {
+    this.activeServerDelegationId = null;
+    this.activeServerDelegationRunning = false;
+    this.serverToolAbort?.abort();
+    this.serverToolAbort = null;
+    this.foregroundTools?.abort.abort();
+    this.foregroundTools = null;
+    this.pendingServerToolCallIds.clear();
+    this.pendingServerContinuation = null;
+    if (this.deps.delegationMode === "responses") {
+      this.liveActivity.clear();
+      this.setAssistantState("idle");
+    }
+  }
+
+  private maybeTriggerServerContinuation(originFront: VoiceFrontSession): void {
+    if (this.ended || this.closing || this.front !== originFront) return;
+    if (this.pendingServerToolCallIds.size > 0) return;
+    const pending = this.pendingServerContinuation;
+    if (!pending || pending.front !== originFront || pending.seq !== this.delegationSeq) return;
+    this.pendingServerContinuation = null;
+    this.liveActivity.noteContinuation();
+    this.setAssistantState("checking");
+    originFront.submitToolOutputs?.([], { triggerResponse: true });
+  }
+
   private closeFrontTracked(target: VoiceFrontSession, reason: string): Promise<void> {
     if (this.front === target) {
       this.front = null;
+      this.clearServerDelegationState();
       this.stopLiveMutePacer();
     }
     this.requeueUnackedCommentaryFor(target);
@@ -370,7 +421,17 @@ export class VoiceCallOrchestrator {
     // count user turns and archive.
     this.closing = true;
     this.delegationSeq += 1;
+    this.activeServerDelegationId = null;
+    this.activeServerDelegationRunning = false;
+    this.serverToolAbort?.abort();
+    this.serverToolAbort = null;
+    this.foregroundTools?.abort.abort();
+    this.foregroundTools = null;
+    this.pendingServerToolCallIds.clear();
+    this.pendingServerContinuation = null;
     this.unackedDelegatedCommentary = null;
+    this.userUtteranceOpen = false;
+    this.liveActivity.clear();
     this.currentAssistantState = "idle";
     this.wakeUserTranscriptWaiters();
     for (const listener of [...this.closingListeners]) {
@@ -543,10 +604,17 @@ export class VoiceCallOrchestrator {
           });
         }
         if (delta.speaker === "user") {
+          const hasText = delta.text.trim().length > 0;
           if (!this.closing) this.noteUserSpeech();
           if (delta.isFinal) {
+            const wasOpen = this.userUtteranceOpen;
+            this.userUtteranceOpen = false;
             const trimmed = delta.text.trim();
             this.partialUserText = "";
+            if (!this.closing && hasText && !wasOpen) {
+              // Standalone final user transcript (no preceding partial) starts a new turn.
+              this.liveActivity.clearIfCompleted();
+            }
             if (trimmed) {
               const entry = this.deps.callStore.appendEntry(this.callId, {
                 kind: "user",
@@ -559,6 +627,10 @@ export class VoiceCallOrchestrator {
               if (!this.closing) this.clientEvents?.onCallEntry(entry);
             }
           } else {
+            if (!this.closing && hasText && !this.userUtteranceOpen) {
+              this.userUtteranceOpen = true;
+              this.liveActivity.clearIfCompleted();
+            }
             this.partialUserText += delta.text;
           }
           this.wakeUserTranscriptWaiters();
@@ -580,7 +652,134 @@ export class VoiceCallOrchestrator {
       },
       onDelegation: (delegation) => {
         if (isStaleSession()) return;
-        if (!this.ended && !this.closing) void this.runDelegation(delegation);
+        if (this.ended || this.closing) return;
+        if (this.deps.delegationMode === "responses" || delegation.target === "responses") {
+          this.delegationSeq += 1;
+          this.activeServerDelegationId = delegation.delegationId;
+          this.activeServerDelegationRunning = true;
+          this.pendingServerContinuation = null;
+          this.serverToolAbort?.abort();
+          this.serverToolAbort = null;
+          this.setAssistantState("checking");
+          this.liveActivity.start({
+            delegationId: delegation.delegationId,
+            mode: "responses",
+            model: this.deps.delegationModel
+          });
+          return;
+        }
+        void this.runDelegation(delegation);
+      },
+      onDelegationProgress: (event) => {
+        if (isStaleSession() || this.ended || this.closing) return;
+        if (this.deps.delegationMode !== "responses") return;
+        const isForegroundProgress = event.kind === "function-call-started" && event.foreground === true;
+        if (
+          !isForegroundProgress &&
+          this.activeServerDelegationId &&
+          event.delegationId &&
+          event.delegationId !== this.activeServerDelegationId
+        ) {
+          return;
+        }
+        if (!this.liveActivity.snapshot?.active) {
+          this.liveActivity.start({
+            delegationId: event.delegationId || this.activeServerDelegationId || `del_${this.delegationSeq}`,
+            mode: "responses",
+            model: event.kind === "response-started" ? (event.model ?? this.deps.delegationModel) : this.deps.delegationModel
+          });
+        }
+        this.liveActivity.applyServerProgress(event);
+      },
+      onFunctionCalls: ({ delegationId, calls, cancelled, cancelReason, foreground }) => {
+        if (isStaleSession() || this.ended || this.closing) return;
+        if (this.deps.delegationMode !== "responses" || !this.deps.executeServerToolCall) return;
+        const originFront = thisSession;
+        if (!originFront) return;
+        if (foreground) {
+          if (cancelled) {
+            const reason = cancelReason ?? "Foreground tool call cancelled.";
+            originFront.submitToolOutputs?.(
+              calls.map((c) => ({
+                callId: c.callId,
+                output: JSON.stringify({ cancelled: true, reason })
+              })),
+              { triggerResponse: false }
+            );
+            for (const call of calls) {
+              this.liveActivity.noteToolEnd({ toolName: call.name, callId: call.callId, ok: false });
+            }
+            if ((!this.foregroundTools || this.foregroundTools.pending === 0) && !this.activeServerDelegationRunning) {
+              this.liveActivity.complete(false);
+              this.setAssistantState("idle");
+            }
+            return;
+          }
+          this.enqueueForegroundToolCalls(originFront, delegationId, calls);
+          return;
+        }
+        for (const call of calls) {
+          this.pendingServerToolCallIds.add(call.callId);
+        }
+        // If the response terminated incomplete/failed or was already superseded
+        // while the session is still open, resolve pending call_ids with
+        // cancellation outputs without executing tools or triggering response.create.
+        const superseded = Boolean(
+          this.activeServerDelegationId && delegationId && delegationId !== this.activeServerDelegationId
+        );
+        if (cancelled || superseded) {
+          const reason = cancelled
+            ? (cancelReason ?? "Delegated response did not complete.")
+            : "Superseded by a newer user turn.";
+          originFront.submitToolOutputs?.(
+            calls.map((c) => ({
+              callId: c.callId,
+              output: JSON.stringify({ cancelled: true, reason })
+            })),
+            { triggerResponse: false }
+          );
+          for (const call of calls) {
+            this.pendingServerToolCallIds.delete(call.callId);
+          }
+          this.maybeTriggerServerContinuation(originFront);
+          return;
+        }
+        void this.runServerToolCalls(originFront, delegationId, calls);
+      },
+      onDelegationResponseComplete: (usage) => {
+        const isFlushingClose = thisSession !== null && this.closingFront === thisSession;
+        if (isStaleSession() && !isFlushingClose) return;
+        try {
+          this.deps.onServerDelegationUsage?.(usage);
+        } catch {
+          // Usage recording must never disrupt an active voice call.
+        }
+        if (this.ended || this.closing || isFlushingClose) return;
+        if ((usage.hostedWebSearchCalls ?? 0) > 0 || usage.webSearchRequests > 0) {
+          const webSearchStepId = this.liveActivity.latestStepIdForPhase("web-search");
+          const entry = this.deps.callStore.appendEntry(this.callId, {
+            kind: "tool",
+            text: voiceToolDoneLabel("web_search"),
+            meta: {
+              tool: "web_search",
+              ok: usage.status === "completed",
+              serverBuiltIn: true,
+              ...(usage.delegationId ? { delegationId: usage.delegationId } : {}),
+              ...(webSearchStepId ? { activityStepId: webSearchStepId } : {})
+            }
+          });
+          this.clientEvents?.onCallEntry(entry);
+        }
+        if (
+          !usage.hasFunctionCalls &&
+          (!this.activeServerDelegationId || !usage.delegationId || usage.delegationId === this.activeServerDelegationId)
+        ) {
+          this.activeServerDelegationRunning = false;
+          if (!this.foregroundTools || this.foregroundTools.pending === 0) {
+            this.liveActivity.complete(usage.status === "completed");
+            this.setAssistantState("idle");
+          }
+        }
       },
       onOutputActiveChange: (speaking) => {
         if (isStaleSession()) return;
@@ -603,14 +802,15 @@ export class VoiceCallOrchestrator {
         }
         this.clientEvents?.onError(err.message, { recoverable });
       },
-      onClose: () => {
+      onClose: (reason) => {
         if (isStaleSession() || this.ended || this.closing || !this.clientEvents) return;
         const dropped = thisSession;
         this.front = null;
+        this.clearServerDelegationState();
         this.stopLiveMutePacer();
         if (dropped) this.requeueUnackedCommentaryFor(dropped);
         this.commitCurrentSessionUsage();
-        this.scheduleProviderReconnect();
+        this.scheduleProviderReconnect(0, this.reconnectGeneration, reason === "reasoning-summary-refused");
       }
     };
 
@@ -633,6 +833,205 @@ export class VoiceCallOrchestrator {
   private hasFreshUserInput(): boolean {
     if (this.partialUserText.trim()) return true;
     return this.lastUserEntrySeq > this.lastDelegatedUserSeq && this.lastUserEntrySeq > this.lastAssistantEntrySeq;
+  }
+
+  /** Runs foreground session tool calls (such as Qwen Live `session.tools`) in a
+   *  session-scoped sequential queue independent of backend Responses delegation
+   *  IDs so sibling calls never abort each other, backend delegations never
+   *  falsely supersede foreground lookups, and reconnecting detaches obsolete work. */
+  private enqueueForegroundToolCalls(
+    originFront: VoiceFrontSession,
+    delegationId: string,
+    calls: readonly VoiceFrontFunctionCall[]
+  ): void {
+    const execute = this.deps.executeServerToolCall;
+    if (!execute || calls.length === 0) return;
+    if (!this.foregroundTools || this.foregroundTools.front !== originFront) {
+      this.foregroundTools = {
+        front: originFront,
+        abort: new AbortController(),
+        queue: Promise.resolve(),
+        pending: 0
+      };
+    }
+    const state = this.foregroundTools;
+    state.pending += calls.length;
+
+    const runBatch = async () => {
+      const isSessionGone = () =>
+        this.ended ||
+        this.closing ||
+        this.front !== originFront ||
+        this.foregroundTools !== state ||
+        state.abort.signal.aborted;
+      const outputs: Array<{ callId: string; output: string }> = [];
+      let allOk = true;
+      for (const call of calls) {
+        if (isSessionGone()) {
+          state.pending = Math.max(0, state.pending - 1);
+          continue;
+        }
+        if (!this.liveActivity.snapshot?.active) {
+          this.liveActivity.start({
+            delegationId: delegationId || call.callId,
+            mode: "responses",
+            model: this.deps.delegationModel
+          });
+        }
+        this.setAssistantState(call.name === HANDOFF_TOOL_NAME ? "handing-off" : "checking");
+        const stepId = this.liveActivity.noteToolStart({
+          toolName: call.name,
+          callId: call.callId,
+          args: call.argumentsJson
+        });
+        let ok = false;
+        let output: string;
+        try {
+          const res = await execute(call, state.abort.signal);
+          ok = res.ok;
+          output = res.output;
+        } catch (err) {
+          ok = false;
+          output = JSON.stringify({ error: errorText(err) });
+        }
+        if (!ok) allOk = false;
+        if (!isSessionGone()) {
+          this.liveActivity.noteToolEnd({ stepId, toolName: call.name, callId: call.callId, ok });
+        }
+        if (!this.ended && !this.closing && this.foregroundTools === state && call.name !== HANDOFF_TOOL_NAME) {
+          const label = voiceToolDoneLabel(call.name);
+          const entry = this.deps.callStore.appendEntry(this.callId, {
+            kind: "tool",
+            text: ok ? label : `${label} (failed)`,
+            meta: {
+              tool: call.name,
+              ok,
+              ...(delegationId ? { delegationId } : {}),
+              ...(stepId ? { activityStepId: stepId } : {})
+            }
+          });
+          this.clientEvents?.onCallEntry(entry);
+        }
+        outputs.push({ callId: call.callId, output });
+        state.pending = Math.max(0, state.pending - 1);
+      }
+
+      if (isSessionGone()) return;
+      if (outputs.length > 0) {
+        originFront.submitToolOutputs?.(outputs, { triggerResponse: false });
+      }
+      if (state.pending === 0 && !this.activeServerDelegationRunning) {
+        this.liveActivity.complete(allOk);
+        this.setAssistantState("idle");
+      }
+    };
+
+    state.queue = state.queue.then(runBatch, runBatch);
+  }
+
+  private async runServerToolCalls(
+    originFront: VoiceFrontSession,
+    delegationId: string,
+    calls: readonly VoiceFrontFunctionCall[]
+  ): Promise<void> {
+    const execute = this.deps.executeServerToolCall;
+    if (!execute || calls.length === 0) return;
+
+    const mySeq = this.delegationSeq;
+    const controller = new AbortController();
+    this.serverToolAbort?.abort();
+    this.serverToolAbort = controller;
+
+    const isSessionGone = () => this.ended || this.closing || this.front !== originFront;
+    const isSuperseded = () =>
+      mySeq !== this.delegationSeq ||
+      (Boolean(this.activeServerDelegationId) && Boolean(delegationId) && delegationId !== this.activeServerDelegationId);
+
+    // Execute sequentially (matching VoiceAssistantRunner) so duplicate
+    // handoffs deduplicate cleanly. If superseded while the same session stays
+    // open, skip remaining tools and still emit cancellation outputs so every
+    // call_id is resolved on the Responses backend.
+    const outputs: Array<{ callId: string; output: string }> = [];
+    for (const call of calls) {
+      if (isSessionGone()) {
+        if (this.serverToolAbort === controller) {
+          this.serverToolAbort = null;
+        }
+        return;
+      }
+      if (isSuperseded()) {
+        outputs.push({
+          callId: call.callId,
+          output: JSON.stringify({ cancelled: true, reason: "Superseded by a newer user turn." })
+        });
+        continue;
+      }
+      if (call.name === HANDOFF_TOOL_NAME) {
+        this.setAssistantState("handing-off");
+      }
+      const stepId = this.liveActivity.noteToolStart({
+        toolName: call.name,
+        callId: call.callId,
+        args: call.argumentsJson
+      });
+      let ok = false;
+      let output: string;
+      try {
+        const res = await execute(call, controller.signal);
+        ok = res.ok;
+        output = res.output;
+      } catch (err) {
+        ok = false;
+        output = JSON.stringify({ error: errorText(err) });
+      }
+      if (!isSessionGone() && !isSuperseded()) {
+        this.liveActivity.noteToolEnd({ stepId, toolName: call.name, callId: call.callId, ok });
+      }
+      if (!this.ended && !this.closing && call.name !== HANDOFF_TOOL_NAME) {
+        const label = voiceToolDoneLabel(call.name);
+        const entry = this.deps.callStore.appendEntry(this.callId, {
+          kind: "tool",
+          text: ok ? label : `${label} (failed)`,
+          meta: {
+            tool: call.name,
+            ok,
+            ...(delegationId ? { delegationId } : {}),
+            ...(stepId ? { activityStepId: stepId } : {})
+          }
+        });
+        this.clientEvents?.onCallEntry(entry);
+      }
+      outputs.push({ callId: call.callId, output });
+    }
+
+    if (this.serverToolAbort === controller) {
+      this.serverToolAbort = null;
+    }
+    if (isSessionGone()) {
+      for (const call of calls) this.pendingServerToolCallIds.delete(call.callId);
+      return;
+    }
+    for (const o of outputs) {
+      this.pendingServerToolCallIds.delete(o.callId);
+    }
+    if (isSuperseded()) {
+      originFront.submitToolOutputs?.(outputs, { triggerResponse: false });
+      this.maybeTriggerServerContinuation(originFront);
+      return;
+    }
+
+    // Only request `response.create` once every pending call_id on this live
+    // session (including any superseded non-abortable tool still finishing) has
+    // an output submitted; otherwise defer continuation until the last one lands.
+    if (this.pendingServerToolCallIds.size === 0) {
+      this.pendingServerContinuation = null;
+      this.liveActivity.noteContinuation();
+      this.setAssistantState("checking");
+      originFront.submitToolOutputs?.(outputs, { triggerResponse: true });
+    } else {
+      this.pendingServerContinuation = { front: originFront, seq: mySeq };
+      originFront.submitToolOutputs?.(outputs, { triggerResponse: false });
+    }
   }
 
   private async runDelegation(delegation: VoiceFrontDelegation): Promise<void> {
@@ -671,24 +1070,41 @@ export class VoiceCallOrchestrator {
     }
 
     this.setAssistantState("checking");
+    this.liveActivity.start({ delegationId: delegation.delegationId, mode: "client" });
+    const activeToolSteps: Array<{ toolName: string; stepId: string }> = [];
     try {
       const result = await this.deps.handleDelegation({
         delegationId: delegation.delegationId,
         transcriptWindow: recent,
         beforeHandoff: async () => !this.ended && !this.closing && mySeq === this.delegationSeq,
-        onToolStart: (toolName) => {
+        onToolStart: (toolName, args) => {
           if (this.ended || this.closing || mySeq !== this.delegationSeq) return;
           if (toolName === HANDOFF_TOOL_NAME) {
             this.setAssistantState("handing-off");
           }
+          const stepId = this.liveActivity.noteToolStart({ toolName, args });
+          activeToolSteps.push({ toolName, stepId });
         },
         onToolEnd: (toolName, ok) => {
-          if (this.ended || this.closing || toolName === HANDOFF_TOOL_NAME) return;
-          const label = TOOL_PLAIN_LABELS[toolName] ?? `Checked ${toolName}`;
+          if (this.ended || this.closing) return;
+          let matchedStepId: string | undefined;
+          if (mySeq === this.delegationSeq) {
+            const matchIdx = activeToolSteps.findIndex((item) => item.toolName === toolName);
+            const matched = matchIdx !== -1 ? activeToolSteps.splice(matchIdx, 1)[0] : undefined;
+            matchedStepId = matched?.stepId;
+            this.liveActivity.noteToolEnd({ stepId: matchedStepId, toolName, ok });
+          }
+          if (toolName === HANDOFF_TOOL_NAME) return;
+          const label = voiceToolDoneLabel(toolName);
           const entry = this.deps.callStore.appendEntry(this.callId, {
             kind: "tool",
             text: ok ? label : `${label} (failed)`,
-            meta: { tool: toolName, ok }
+            meta: {
+              tool: toolName,
+              ok,
+              delegationId: delegation.delegationId,
+              ...(matchedStepId ? { activityStepId: matchedStepId } : {})
+            }
           });
           this.clientEvents?.onCallEntry(entry);
         }
@@ -696,9 +1112,11 @@ export class VoiceCallOrchestrator {
 
       if (this.ended || this.closing || mySeq !== this.delegationSeq) return;
       if (result.stale) {
+        this.liveActivity.clear();
         this.setAssistantState("idle");
         return;
       }
+      this.liveActivity.complete(!result.failed);
       this.setAssistantState("idle");
 
       const f = this.front;
@@ -763,6 +1181,7 @@ export class VoiceCallOrchestrator {
       }
     } catch (err) {
       if (!this.ended && !this.closing && mySeq === this.delegationSeq) {
+        this.liveActivity.complete(false);
         this.setAssistantState("idle");
         const message = errorText(err);
         const notice = this.deps.callStore.appendEntry(this.callId, {
@@ -883,7 +1302,7 @@ export class VoiceCallOrchestrator {
     if (this.maxTimer) { clearTimeout(this.maxTimer); this.maxTimer = null; }
   }
 
-  private scheduleProviderReconnect(attempt = 0, gen = this.reconnectGeneration): void {
+  private scheduleProviderReconnect(attempt = 0, gen = this.reconnectGeneration, immediate = false): void {
     if (this.ended || this.closing || !this.clientEvents || gen !== this.reconnectGeneration) return;
     const delays = this.deps.reconnectDelaysMs ?? DEFAULT_RECONNECT_DELAYS_MS;
     if (attempt >= delays.length) {
@@ -891,6 +1310,7 @@ export class VoiceCallOrchestrator {
       return;
     }
     if (attempt === 0) this.clientEvents.onReconnecting();
+    const delayMs = immediate && attempt === 0 ? 0 : delays[attempt]!;
     this.reconnectTimer = setTimeout(async () => {
       this.reconnectTimer = null;
       if (this.ended || this.closing || !this.clientEvents || gen !== this.reconnectGeneration) return;
@@ -907,7 +1327,7 @@ export class VoiceCallOrchestrator {
         if (gen !== this.reconnectGeneration) return;
         this.scheduleProviderReconnect(attempt + 1, gen);
       }
-    }, delays[attempt]!);
+    }, delayMs);
   }
 
   private cancelReconnect(): void {

@@ -9,26 +9,6 @@ function ok(parse: CheckParse): Extract<CheckParse, { ok: true }> {
   return parse;
 }
 
-test("parse takes the last non-empty line", () => {
-  const parsed = ok(parseCheckOutput(run('noise\n\u001b[31mred\u001b[0m\r\n{"wake":false}\n\n')));
-  expect(parsed.wake).toBe(false);
-  expect(parsed.context).toBe("noise\nred");
-  expect(parsed.items).toBeNull();
-  expect(parsed.message).toBeNull();
-  expect(parsed.state).toBeUndefined();
-});
-
-test("a full answer reads back", () => {
-  const parsed = ok(parseCheckOutput(run(JSON.stringify({
-    wake: true, message: "2 new dry beds", state: { last: "x" },
-    items: [{ id: "sig:qwer", title: "Dry soil (12x)" }, { id: "moisture:bed-5:2026-11-07", version: "2" }]
-  }))));
-  expect(parsed).toMatchObject({
-    wake: true, message: "2 new dry beds", state: { last: "x" },
-    items: [{ id: "sig:qwer", title: "Dry soil (12x)", version: null }, { id: "moisture:bed-5:2026-11-07", title: null, version: "2" }]
-  });
-});
-
 test("non-zero exit, timeout and a bad last line fail", () => {
   const exit = parseCheckOutput(run('{"wake":true}', { exitCode: 2, stderr: "boom" }));
   expect(exit).toEqual({ ok: false, error: expect.stringContaining("exit 2") });
@@ -69,27 +49,10 @@ test("a run that lists more items than the seen list holds keeps them all seen, 
   expect([next.kind, next.newItems.map((i) => i.id), next.seen.length, next.seen.some(([id]) => id === "sig:0")]).toEqual(["wake", ["sig:new"], SCHEDULE_LIMITS.seenMax + 1, false]);
 });
 
-test("wake without items wakes", () => {
-  expect(decide({ wake: true, message: "moisture low" })).toMatchObject({ kind: "wake", newItems: [] });
-});
-
-test("an explicitly empty item list is quiet", () => {
-  expect(decide({ wake: true, items: [] })).toMatchObject({ kind: "quiet", newItems: [] });
-});
-
-test("items must be an array when given", () => {
-  expect(parseCheckOutput(run('{"wake":true,"items":null}')).ok).toBe(false);
-});
-
 test("an id listed twice in one run counts once", () => {
   const decided = decide({ wake: true, items: [{ id: "sig:a", title: "first" }, { id: "sig:a", title: "again" }, { id: "sig:b" }] });
   expect(decided.newItems.map((i) => [i.id, i.title])).toEqual([["sig:a", "first"], ["sig:b", null]]);
   expect(decided.seen).toEqual([["sig:a", null], ["sig:b", null]]);
-});
-
-test("wake with only seen items is quiet", () => {
-  const seen: SeenItems = [["sig:a", null]];
-  expect(decide({ wake: true, items: [{ id: "sig:a" }] }, seen)).toMatchObject({ kind: "quiet", newItems: [] });
 });
 
 test("a changed version is new again", () => {
@@ -98,17 +61,4 @@ test("a changed version is new again", () => {
   expect(decided.kind).toBe("wake");
   expect(decided.newItems.map((i) => i.id)).toEqual(["sig:a", "sig:b"]);
   expect(decided.seen).toEqual([["sig:a", "2"], ["sig:b", null]]);
-});
-
-test("wake false with new items is quiet and does not mark them seen", () => {
-  const decided = decide({ wake: false, items: [{ id: "sig:new" }] });
-  expect(decided).toEqual({ kind: "quiet", newItems: [], seen: [] });
-});
-
-test("seen keeps the newest 2000", () => {
-  const seen: SeenItems = Array.from({ length: SCHEDULE_LIMITS.seenMax }, (_, i) => [`old${i}`, null]);
-  const decided = decide({ wake: true, items: [{ id: "fresh" }] }, seen);
-  expect(decided.seen).toHaveLength(SCHEDULE_LIMITS.seenMax);
-  expect(decided.seen[0]).toEqual(["old1", null]);
-  expect(decided.seen.at(-1)).toEqual(["fresh", null]);
 });

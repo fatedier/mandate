@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@/store/agent-chat";
 import { isQuestionAskToolName, isQuestionWithdrawToolName, answersOf, askedOf, skippedOf, withdrawnOf, type OpenQuestion } from "@shared/questions";
+import { unwrapDeferredToolCall } from "@shared/deferred-tools";
 import type { ToolCallSpec, ToolResultSpec } from "./tool-run-summary";
 import type { TranscriptItem } from "./transcript-rows";
 
@@ -69,18 +70,20 @@ export function answeredQuestions(messages: readonly AgentMessage[]): Map<string
 
 /** The question a call asked: only what the ask tool accepted. A call that
  *  was refused, or is still on its way, asked nothing yet and stays a call. */
-export function askedBy(call: ToolCallSpec, result: ToolResultSpec | null | undefined): OpenQuestion | null {
+export function askedBy(rawCall: ToolCallSpec, result: ToolResultSpec | null | undefined): OpenQuestion | null {
+  const call = unwrapDeferredToolCall(rawCall);
   if (!isQuestionAskToolName(call.toolName) || !result) return null;
   return askedOf(
-    { type: "tool_result", toolCallId: call.toolCallId, toolName: call.toolName, result: result.result, isError: result.isError },
+    { type: "tool_result", toolCallId: rawCall.toolCallId, toolName: call.toolName, result: result.result, isError: result.isError },
     result.createdAt ?? ""
   );
 }
 
 /** The question a call took back: only a withdrawal that went through. */
-export function withdrawnBy(call: ToolCallSpec, result: ToolResultSpec | null | undefined): string | null {
+export function withdrawnBy(rawCall: ToolCallSpec, result: ToolResultSpec | null | undefined): string | null {
+  const call = unwrapDeferredToolCall(rawCall);
   if (!isQuestionWithdrawToolName(call.toolName) || !result) return null;
-  return withdrawnOf({ type: "tool_result", toolCallId: call.toolCallId, toolName: call.toolName, result: result.result, isError: result.isError });
+  return withdrawnOf({ type: "tool_result", toolCallId: rawCall.toolCallId, toolName: call.toolName, result: result.result, isError: result.isError });
 }
 
 /** Where the open questions are not known, a question reads as answered. */

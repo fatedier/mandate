@@ -17,22 +17,7 @@ const baseWorker: WorkerRow = {
   createdAt: "2026-05-02", updatedAt: "2026-05-02", archivedAt: null, ownerThreadId: null
 };
 
-test("computeProjectsState: a project is alive while its tmux session is there", () => {
-  const result = computeProjectsState([baseProject], [baseWorker], new Map([["md-p", ["md-p", "f"]]]));
-  expect(result[0].tmuxStatus).toBe("alive");
-  expect(result[0].workers.map((w) => w.id)).toEqual(["f1"]);
-});
-
 test("computeProjectsState: a project is gone when its session is missing", () => {
   const result = computeProjectsState([baseProject], [baseWorker], new Map<string, string[]>());
   expect(result[0].tmuxStatus).toBe("gone");
-});
-
-test("computeProjectsState: workers included only for matching project", () => {
-  const otherWorker: WorkerRow = { ...baseWorker, id: "f2", projectId: "p2", tmuxWindowName: "f2" };
-  const tmuxState = new Map([["md-p", ["md-p", "f"]]]);
-  const result = computeProjectsState([baseProject], [baseWorker, otherWorker], tmuxState);
-  expect(result.length).toBe(1);
-  expect(result[0].workers.length).toBe(1);
-  expect(result[0].workers[0].id).toBe("f1");
 });

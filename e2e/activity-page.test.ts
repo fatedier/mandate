@@ -177,7 +177,10 @@ test("the model filter finds a model by what is typed, and the log is that model
   const page = await openActivity("?tab=logs");
   try {
     await waitFor(page.locator("[data-log-row]").first());
-    await page.getByRole("button", { name: "Model", exact: true }).click();
+    // Default view has no active filter bar.
+    expect(await page.locator('[data-slot="log-filter-bar"]').count()).toBe(0);
+    await page.locator('[data-slot="log-filter-trigger"]').click();
+    await page.locator('[data-filter-field="model"]').click();
     await page.getByPlaceholder("Search models…").fill("5.5");
     // One match left, ready for Enter.
     expect(await page.locator("[cmdk-item]").allTextContents()).toEqual(["direct-codex / gpt-5.5"]);
@@ -185,7 +188,8 @@ test("the model filter finds a model by what is typed, and the log is that model
     await page.waitForURL(/model=gpt-5\.5/);
     const params = new URL(page.url()).searchParams;
     expect([params.get("provider"), params.get("model")]).toEqual(["direct-codex", "gpt-5.5"]);
-    // Every fifth seeded call: the whole answer fits one page.
+    // Active filter pill appears and every fifth seeded call fits one page.
+    await waitFor(page.locator('[data-filter-pill="model"]'));
     await page.waitForFunction(() => document.querySelectorAll("[data-log-row]").length === 8);
     expect(new Set(await page.locator("[data-log-model]").allTextContents())).toEqual(new Set(["gpt-5.5"]));
   } finally {
@@ -315,7 +319,7 @@ describe("the activity log row", () => {
           return el ? Math.round(el.getBoundingClientRect().right) : null;
         };
         return nodes.map((row) => ({
-          plain: !row.querySelector("[data-log-verdict], [data-log-reason], [data-log-not-used]"),
+          plain: !row.querySelector("[data-log-reason]"),
           height: row.getBoundingClientRect().height,
           tokens: right(row, "[data-log-tokens]"),
           duration: right(row, "[data-log-duration]"),
@@ -471,9 +475,13 @@ describe("the log's model filter on a short phone screen", () => {
     try {
       await page.goto(`${server.baseUrl}/activity?tab=logs`);
       await waitFor(page.locator("[data-log-row]").first());
-      await page.getByRole("button", { name: "Model", exact: true }).tap();
+      await page.locator('[data-slot="log-filter-trigger"]').tap();
+      await waitFor(page.locator('[data-filter-field="model"]'));
+      await page.locator('[data-filter-field="model"]').tap();
       const input = page.getByPlaceholder("Search models…");
       await waitFor(input);
+      // Wait for the mobile BottomSheet slide-in transition to settle before reading boxes.
+      await settle(page);
       const [inputBox, listBox] = await Promise.all([input.boundingBox(), page.locator("[cmdk-root]").boundingBox()]);
       expect(inputBox!.y).toBeGreaterThanOrEqual(0);
       expect(listBox!.y).toBeGreaterThanOrEqual(0);
@@ -485,4 +493,196 @@ describe("the log's model filter on a short phone screen", () => {
       await page.close();
     }
   }, TEST_TIMEOUT_MS);
+
+  test("on a short desktop window (1280x400), the desktop model filter flyout fits inside the viewport", async () => {
+    const page = await openActivity("?tab=logs", { width: 1280, height: 400 });
+    try {
+      await waitFor(page.locator("[data-log-row]").first());
+      await page.locator('[data-slot="log-filter-trigger"]').click();
+      await page.locator('[data-filter-field="model"]').click();
+      const flyout = page.locator('[data-slot="log-filter-flyout"]');
+      await waitFor(flyout);
+      await settle(page);
+      const box = await flyout.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.y).toBeGreaterThanOrEqual(0);
+      expect(box!.y + box!.height).toBeLessThanOrEqual(400);
+      expect(box!.x).toBeGreaterThanOrEqual(0);
+    } finally {
+      await page.close();
+    }
+  }, TEST_TIMEOUT_MS);
+});
+
+describe("the redesigned Failover tab", () => {
+  const todayNoon = new Date();
+  todayNoon.setUTCHours(12, 30, 0, 0);
+  const todayEarlier = new Date(todayNoon.getTime() - 20 * 60_000);
+  const yesterdayNoon = new Date(todayNoon.getTime() - 24 * 3_600_000);
+
+  const MOCK_FAILOVER = {
+    days: 30,
+    pausedCount: 1,
+    models: [
+      {
+        ref: "team-proxy/codex/gpt-5.6-sol",
+        label: "team-proxy/codex/gpt-5.6-sol",
+        status: "paused",
+        kind: "other",
+        pausedUntil: new Date(Date.now() + 28 * 60_000).toISOString(),
+        reason: "timed out",
+        routes: ["Personal #1", "Manager #1"]
+      },
+      {
+        ref: "direct-codex/gpt-5.5",
+        label: "direct-codex/gpt-5.5",
+        status: "degraded",
+        failureCount: 2,
+        failureThreshold: 3,
+        reason: "503 upstream overloaded",
+        routes: ["Personal #2", "Manager #2"]
+      },
+      {
+        ref: "backup/claude-sonnet",
+        label: "backup/claude-sonnet",
+        status: "healthy",
+        routes: ["Personal #3", "Worker #1"]
+      }
+    ],
+    stickyThreads: Array.from({ length: 6 }, (_, i) => ({
+      threadId: `thr_fb_${i + 1}`,
+      title: `Fallback duty thread #${i + 1}`,
+      scope: "manager",
+      link: { to: "thread", threadId: `thr_fb_${i + 1}` },
+      fromRef: "team-proxy/codex/gpt-5.6-sol",
+      fromLabel: "team-proxy/codex/gpt-5.6-sol",
+      toRef: i < 5 ? "direct-codex/gpt-5.5" : "backup/claude-sonnet",
+      toLabel: i < 5 ? "direct-codex/gpt-5.5" : "backup/claude-sonnet",
+      updatedAt: new Date(Date.now() - (i + 1) * 3_600_000).toISOString(),
+      reason: i < 5 ? "model paused" : "timed out"
+    })),
+    events: [
+      {
+        id: "mfe_e2e_1",
+        kind: "paused",
+        group: "status",
+        createdAt: todayNoon.toISOString(),
+        modelRef: "team-proxy/codex/gpt-5.6-sol",
+        modelLabel: "team-proxy/codex/gpt-5.6-sol",
+        fromRef: null,
+        fromLabel: null,
+        reason: "timed out",
+        detail: "10m cooldown",
+        pauseKind: "other",
+        durationMs: 600_000,
+        sticky: false,
+        scopeLabel: null,
+        link: null
+      },
+      {
+        id: "mfe_e2e_1b",
+        kind: "paused",
+        group: "status",
+        createdAt: todayEarlier.toISOString(),
+        modelRef: "team-proxy/codex/gpt-5.6-sol",
+        modelLabel: "team-proxy/codex/gpt-5.6-sol",
+        fromRef: null,
+        fromLabel: null,
+        reason: "timed out",
+        detail: "10m cooldown",
+        pauseKind: "other",
+        durationMs: 600_000,
+        sticky: false,
+        scopeLabel: null,
+        link: null
+      },
+      {
+        id: "mfe_e2e_2",
+        kind: "switch",
+        group: "switch",
+        createdAt: yesterdayNoon.toISOString(),
+        modelRef: "direct-codex/gpt-5.5",
+        modelLabel: "direct-codex/gpt-5.5",
+        fromRef: "team-proxy/codex/gpt-5.6-sol",
+        fromLabel: "team-proxy/codex/gpt-5.6-sol",
+        reason: "model paused",
+        detail: "sticky",
+        pauseKind: null,
+        durationMs: null,
+        sticky: true,
+        scopeLabel: "Fallback duty thread #1",
+        link: { to: "thread", threadId: "thr_fb_1" }
+      }
+    ],
+    eventModels: [
+      { ref: "team-proxy/codex/gpt-5.6-sol", label: "team-proxy/codex/gpt-5.6-sol" },
+      { ref: "direct-codex/gpt-5.5", label: "direct-codex/gpt-5.5" }
+    ],
+    totalEvents: 3,
+    hasMore: false,
+    summary: {
+      switches: 5,
+      pauses: 2,
+      mostPaused: { ref: "team-proxy/codex/gpt-5.6-sol", label: "team-proxy/codex/gpt-5.6-sol", count: 2 }
+    }
+  };
+
+  for (const spec of [
+    { width: 390, height: 844, isMobile: true, hasTouch: true },
+    { width: 1280, height: 900, isMobile: false, hasTouch: false }
+  ]) {
+    test(`at ${spec.width}px: renders Attention needed, grouped fallback modal, and day-grouped history with no horizontal overflow`, async () => {
+      const page = await browser.newPage({
+        viewport: { width: spec.width, height: spec.height },
+        isMobile: spec.isMobile,
+        hasTouch: spec.hasTouch
+      });
+      attachPageDiagnostics(page);
+      page.setDefaultTimeout(WAIT_MS);
+      await page.route("**/api/activity/failover?*", async (route) => {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(MOCK_FAILOVER) });
+      });
+      try {
+        await page.goto(`${server.baseUrl}/activity?tab=failover`);
+        expect(page.viewportSize()?.width).toBe(spec.width);
+        await waitFor(page.locator('[data-slot="failover-model-row"]').first());
+        await waitFor(page.getByText("2/3 before pause", { exact: true }));
+        await waitFor(page.locator('[data-slot="failover-sticky-group"]').first());
+        expect(await page.locator('[data-slot="failover-sticky-group"]').count()).toBe(2);
+        expect(await page.locator('[data-slot="failover-day-head"]').count()).toBe(2);
+        const repeatPill = page.locator('[data-slot="failover-repeat-pill"]').first();
+        await waitFor(repeatPill);
+        expect(await repeatPill.textContent()).toBe("×2");
+        await repeatPill.click();
+        await waitFor(page.locator('[data-slot="failover-repeat-occurrences"]'));
+        expect(await pageOverflow(page)).toEqual([]);
+
+        // Expand route chain matrix and verify no horizontal overflow
+        await page.locator('[data-slot="failover-healthy-toggle"]').click();
+        await waitFor(page.locator('[data-slot="failover-route-matrix"]'));
+        expect(await page.locator('[data-slot="failover-route-row"]').count()).toBe(3);
+        expect(await pageOverflow(page)).toEqual([]);
+
+        // Open Inspect modal (Dialog on desktop, BottomSheet on phone) by clicking the model group row
+        const inspectBtn = page.locator('[data-slot="failover-sticky-group"]').first();
+        await inspectBtn.click();
+        const modal = page.locator('[data-slot="failover-inspect-modal"]');
+        await waitFor(modal);
+        await settle(page);
+        expect(await modal.locator('[data-slot="bottom-sheet-body"]').count()).toBe(spec.isMobile ? 1 : 0);
+        expect(await modal.locator('[data-slot="failover-modal-row"]').count()).toBe(5);
+        await modal.locator('[data-slot="failover-modal-search"]').fill("#3");
+        expect(await modal.locator('[data-slot="failover-modal-row"]').count()).toBe(1);
+        expect(await pageOverflow(page)).toEqual([]);
+
+        // Closing via Escape restores keyboard focus to the opening Inspect button
+        await page.keyboard.press("Escape");
+        await waitFor(modal, { state: "hidden" });
+        await settle(page);
+        expect(await inspectBtn.evaluate((el) => document.activeElement === el)).toBe(true);
+      } finally {
+        await page.close();
+      }
+    }, TEST_TIMEOUT_MS);
+  }
 });

@@ -1,18 +1,23 @@
 import type { MandateStore } from "../app/store.js";
 import { modelSupportsInput, providerDisplayName, type AgentRoute, type Config } from "../config.js";
 import {
+  fallbackJudgeChain,
   listedChatModelRef,
   managerRequestCheckChain,
+  modelContextWindowTokens,
   resolveModelSelection,
   managerStopCheckChain,
   memoryRepeatCheckChain,
   modelServiceTiers,
+  monitorCheckScreenChain,
+  monitorCheckSecondLookChain,
   toolReviewScreenChain,
   toolReviewSecondLookChain
 } from "../config/model-resolution.js";
 import { createAgentProvider } from "../modules/agent/llm-provider.js";
 import { agentProviderConfigFromResolved } from "./agent-provider-config.js";
 import type { AcpTaskRunner } from "../modules/acp/acp-task-runner.js";
+import type { AcpReplayDigestCandidate } from "../modules/acp/acp-replay-digest.js";
 import type { ResolvedProviderConfig } from "../config/types.js";
 import type { ExtractionCandidate } from "../modules/memory/extraction.js";
 import { judgementCandidatesOf, type JudgementCandidate } from "../modules/manager-checks/judge.js";
@@ -25,6 +30,7 @@ import type { AgentProviderInstance } from "../modules/agent/llm-provider.js";
 import type { createAgentRuntimeProviders } from "./agent-providers.js";
 import { providerInstanceSupportsToolResultImages } from "./agent-scopes.js";
 import type { WakeTurnCandidate } from "../modules/agent/wake-loop.js";
+import type { CompressionCandidate } from "./agent-compression-planning.js";
 
 type ModelInput = Parameters<typeof modelSupportsInput>[2];
 
@@ -48,6 +54,9 @@ interface AgentModelRouterSources {
   modelOverrideOf?: (threadId: string) => string | null;
   /** The thread's own reasoning effort and service tier; null: its route's. */
   modelSettingsOf?: (threadId: string) => ThreadModelSettings;
+  /** Persisted sticky automatic-fallback model ref for `threadId` (`provider/model`),
+   *  placed ahead of the route primary so ACP fallback threads do not ping-pong. */
+  stickyFallbackOf?: (threadId: string) => string | null;
   /** The conversation whose prompt cache a thread's calls read, when not its
    *  own: a side chat's, the personal agent's open thread. */
   cacheThreadOf?: (threadId: string) => string | null;
@@ -56,7 +65,7 @@ interface AgentModelRouterSources {
 }
 
 /** The routes a thread's own turns and compaction run on. */
-type ThreadRoute = Extract<AgentRoute, "manager" | "worker" | "personal" | "subagent" | "page">;
+type ThreadRoute = Extract<AgentRoute, "manager" | "worker" | "personal" | "fast">;
 
 /** The router's two thread lookups, read from the stores. */
 export function threadRouteSources(stores: {
@@ -77,9 +86,10 @@ export function threadRouteSources(stores: {
 
 /** Which model, fallbacks and Activity recorder each kind of call a thread
  *  makes uses: a manager thread the manager's, the personal agent's its own, a
- *  worker's the worker's. A subagent runs on the subagent route when that is
- *  set, and otherwise on the route of the agent that started it. Memory
- *  extraction runs on its own route, whatever the thread. */
+ *  worker's the worker's. A general subagent always inherits the route of the
+ *  agent that started it; a page subagent runs on its own route (or Fast tasks)
+ *  when set, else Personal agent's route. Memory extraction runs on its own
+ *  route, whatever the thread. */
 export function createAgentModelRouter(sources: AgentModelRouterSources) {
   /** A thread that is gone, and a subagent whose task or parent is, runs as a worker. */
   const routeOf = (threadId: string): ThreadRoute => {
@@ -87,18 +97,18 @@ export function createAgentModelRouter(sources: AgentModelRouterSources) {
     // A side chat is the personal agent's conversation, forked: its route too.
     if (scope === "side_chat") return "personal";
     if (scope !== "subagent") return scope ?? "worker";
-    // A page subagent on its own route when that is set, else as subagents run.
-    if (sources.config().agent.pageRouteSet && sources.isPageSubagent?.(threadId)) return "page";
-    if (sources.config().agent.subagentRouteSet) return "subagent";
+    // A page subagent uses Fast tasks when set; else inherits Personal agent's
+    // route like any other subagent.
+    if (sources.config().agent.fastRouteSet && sources.isPageSubagent?.(threadId)) return "fast";
     const parentThreadId = sources.parentOf(threadId);
     const parentScope = parentThreadId ? sources.scopeOf(parentThreadId) : undefined;
     return parentScope && parentScope !== "subagent" && parentScope !== "side_chat" ? parentScope : "worker";
   };
 
   /** Whose composer choices a thread runs on: its own, or a subagent's on
-   *  its parent's route its parent's; a subagent on a route of its own, none. */
+   *  its parent's route its parent's; a page subagent on Fast tasks, none. */
   const ownerOf = (threadId: string): string | undefined => sources.scopeOf(threadId) === "subagent"
-    ? (routeOf(threadId) === "subagent" || routeOf(threadId) === "page" ? undefined : sources.parentOf(threadId))
+    ? (routeOf(threadId) === "fast" ? undefined : sources.parentOf(threadId))
     : threadId;
 
   /** Thread scopes that execute main turns via WakeScheduler and may run ACP. */
@@ -194,7 +204,10 @@ export function createAgentModelRouter(sources: AgentModelRouterSources) {
   const firstOf = (threadId: string, pickGiven?: string | null) => {
     const steps = effectiveStepsOf(threadId);
     const pick = pickGiven === undefined ? pickOf(threadId) : pickGiven;
-    const ref = pick ?? steps[0]!.modelRef;
+    // Sticky automatic fallback applies only on Default threads (no manual pick).
+    const stickyRaw = pickGiven === undefined && !pick ? (sources.stickyFallbackOf?.(threadId) ?? null) : null;
+    const sticky = stickyRaw && steps.some((s) => s.modelRef === stickyRaw) ? stickyRaw : null;
+    const ref = pick ?? sticky ?? steps[0]!.modelRef;
     const step = steps.find((s) => s.modelRef === ref);
     const routeReasoningEffort = (step ?? steps[0]!).reasoningEffort;
     const { serviceTiers, providerServiceTier } = modelServiceTiers(sources.config(), ref);
@@ -204,6 +217,7 @@ export function createAgentModelRouter(sources: AgentModelRouterSources) {
     return {
       ref,
       pick,
+      sticky,
       routeReasoningEffort,
       routeServiceTier,
       serviceTiers,
@@ -235,7 +249,7 @@ export function createAgentModelRouter(sources: AgentModelRouterSources) {
         ? defaultNativeCandidates()
         : provider.candidates;
     const first = firstOf(threadId);
-    if (!first.pick && first.own.reasoningEffort === null && first.own.serviceTier === null) {
+    if (!first.pick && !first.sticky && first.own.reasoningEffort === null && first.own.serviceTier === null) {
       const filtered = nativeOnly(baseCandidates);
       return filtered.length > 0 ? filtered : baseCandidates;
     }
@@ -248,6 +262,10 @@ export function createAgentModelRouter(sources: AgentModelRouterSources) {
       const filtered = nativeOnly(baseCandidates);
       return filtered.length > 0 ? filtered : baseCandidates;
     }
+    // A manually picked model runs strictly on itself without falling back to route steps.
+    if (first.pick) {
+      return [lead];
+    }
     const combined = [lead, ...baseCandidates.filter((candidate) => refOf(candidate) !== first.ref)];
     const filtered = nativeOnly(combined);
     return filtered.length > 0 ? filtered : combined;
@@ -256,6 +274,8 @@ export function createAgentModelRouter(sources: AgentModelRouterSources) {
   const nativeChainFor = (threadId: string, provider: { meta: AgentProviderInstance["meta"]; candidates: AgentProviderInstance[] }) => {
     const chain = chainFor(threadId, provider).filter((c) => c.meta.providerType !== "acp");
     if (chain.length > 0) return chain;
+    const routeNative = provider.candidates.filter((c) => c.meta.providerType !== "acp");
+    if (routeNative.length > 0) return routeNative;
     const fallback = defaultNativeCandidates();
     return fallback.length > 0 ? fallback : provider.candidates;
   };
@@ -294,15 +314,10 @@ export function createAgentModelRouter(sources: AgentModelRouterSources) {
         wake: recorders.personalWakeRecorder,
         compression: recorders.compressionPersonalRecorder
       },
-      subagent: {
-        provider: providers.subagentProvider,
-        wake: recorders.subagentWakeRecorder,
-        compression: recorders.compressionSubagentRecorder
-      },
-      page: {
-        provider: providers.pageProvider,
-        wake: recorders.pageWakeRecorder,
-        compression: recorders.compressionPageRecorder
+      fast: {
+        provider: providers.fastProvider,
+        wake: recorders.fastWakeRecorder,
+        compression: recorders.compressionFastRecorder
       }
     } satisfies Record<ThreadRoute, unknown>;
     return routes[routeOf(threadId)];
@@ -394,9 +409,10 @@ export function createAgentModelRouter(sources: AgentModelRouterSources) {
     const orderedSteps: ReturnType<typeof resolveModelSelection>[] = [];
     const seen = new Set<string>();
     if (first.ref) {
+      const matchingStep = steps.find((s) => s.modelRef === first.ref);
       const lead =
-        !first.pick && first.own.reasoningEffort === null && first.own.serviceTier === null && steps[0]?.modelRef === first.ref
-          ? steps[0]
+        !first.pick && first.own.reasoningEffort === null && first.own.serviceTier === null && matchingStep
+          ? matchingStep
           : resolveModelSelection(config, {
               model: first.ref,
               reasoningEffort: first.reasoningEffort,
@@ -407,10 +423,14 @@ export function createAgentModelRouter(sources: AgentModelRouterSources) {
         seen.add(lead.modelRef);
       }
     }
-    for (const step of steps) {
-      if (!step.modelRef || seen.has(step.modelRef)) continue;
-      seen.add(step.modelRef);
-      orderedSteps.push(step);
+    // A manually picked model never auto-falls back to route alternatives;
+    // only Default threads walk the configured fallback chain.
+    if (!first.pick) {
+      for (const step of steps) {
+        if (!step.modelRef || seen.has(step.modelRef)) continue;
+        seen.add(step.modelRef);
+        orderedSteps.push(step);
+      }
     }
 
     const out: WakeTurnCandidate[] = [];
@@ -522,6 +542,20 @@ export function createAgentModelRouter(sources: AgentModelRouterSources) {
     managerStopCheck(): JudgementCandidate[] {
       return judgementCandidates(managerStopCheckChain(sources.config()));
     },
+    /** Command-monitor registration check's models now: reuses the Decisions
+     *  route for screening, and chat fallbacks (Decisions → tool-review
+     *  second look → extraction) for the advisory warning. */
+    monitorCheck(): { screen: JudgementCandidate[]; secondLook: JudgementCandidate[] } {
+      const config = sources.config();
+      return {
+        screen: judgementCandidates(monitorCheckScreenChain(config)),
+        secondLook: judgementCandidates(monitorCheckSecondLookChain(config))
+      };
+    },
+    /** ACP fallback judge chat models now (Judgement LLM chain; empty when off). */
+    fallbackJudge(): JudgementCandidate[] {
+      return judgementCandidates(fallbackJudgeChain(sources.config()));
+    },
     /** The tool-call review's models now: its screen's, its second look's,
      *  and the thread's own first model, asked last when the second look's
      *  all fail. */
@@ -546,9 +580,9 @@ export function createAgentModelRouter(sources: AgentModelRouterSources) {
      *  is off), which reads each memory before it is stored. */
     memoryExtraction(): { candidates: ExtractionCandidate[]; repeatCheck: JudgementCandidate[] } {
       const config = sources.config();
-      const provider = sources.providers().extractionProvider;
+      const provider = sources.providers().fastProvider;
       const primaryRecorder = sources.recorders().memoryExtractionRecorder;
-      const resolvedSteps = [config.agent.extraction, ...config.agent.extractionFallbacks];
+      const resolvedSteps = [config.agent.fast, ...config.agent.fastFallbacks];
       const candidates: ExtractionCandidate[] = [];
       const acpRecorder = (target: ResolvedProviderConfig) => new AgentLlmCallRecorder({
         store: sources.store,
@@ -592,6 +626,87 @@ export function createAgentModelRouter(sources: AgentModelRouterSources) {
         repeatCheck: judgementCandidates(memoryRepeatCheckChain(config))
       };
     },
+    /** Fast-route candidates for summarizing budget-omitted ACP replay history
+     *  (reuses the same `fast` + `fastFallbacks` tier as memory extraction). */
+    acpReplayDigestCandidates(): AcpReplayDigestCandidate[] {
+      const config = sources.config();
+      const provider = sources.providers().fastProvider;
+      const resolvedSteps = [config.agent.fast, ...config.agent.fastFallbacks];
+      const candidates: AcpReplayDigestCandidate[] = [];
+      const acpRecorder = (target: ResolvedProviderConfig) => new AgentLlmCallRecorder({
+        store: sources.store,
+        provider: "acp",
+        providerType: "acp",
+        providerId: target.providerName,
+        providerName: target.providerName,
+        providerDisplayName: () => providerDisplayName(sources.config(), target.providerName),
+        requestedServiceTier: target.serviceTier || undefined,
+        model: target.model,
+        baseURL: "",
+        apiMode: "acp"
+      });
+      for (let index = 0; index < resolvedSteps.length; index++) {
+        const resolved = resolvedSteps[index]!;
+        const contextWindowTokens = resolved.modelRef
+          ? modelContextWindowTokens(config, resolved.modelRef)
+          : undefined;
+        if (resolved.providerType === "acp") {
+          if (sources.acpTaskRunner && resolved.acp?.command?.trim() && resolved.model.trim()) {
+            candidates.push({
+              kind: "acp",
+              provider: "acp",
+              modelName: resolved.model,
+              target: resolved,
+              runner: sources.acpTaskRunner,
+              ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+              recorder: acpRecorder(resolved)
+            });
+          }
+          continue;
+        }
+        const native = provider.candidates[index];
+        if (!native || !resolved.provider || !resolved.model) continue;
+        candidates.push({
+          model: native.model,
+          provider: native.meta.provider,
+          reasoningEffort: native.meta.reasoningEffort,
+          supportsReasoning: native.meta.supportsReasoning,
+          ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+          recorder: fallbackRecorder(native, "streamText")
+        });
+      }
+      return candidates;
+    },
+    /** Native candidates from the `Fast tasks` route (`fast` + `fastFallbacks`)
+     *  for cold compaction (0% prompt cache). Returns empty when `Fast tasks`
+     *  is not explicitly configured (`fastRouteSet === false`) so default
+     *  installs keep compacting on each thread's own route. */
+    coldCompactionFastCandidates(): CompressionCandidate[] {
+      const config = sources.config();
+      if (!config.agent.fastRouteSet) return [];
+      const provider = sources.providers().fastProvider;
+      const resolvedSteps = [config.agent.fast, ...config.agent.fastFallbacks];
+      const candidates: CompressionCandidate[] = [];
+      for (let index = 0; index < resolvedSteps.length; index++) {
+        const resolved = resolvedSteps[index]!;
+        if (resolved.providerType === "acp") continue;
+        const native = provider.candidates[index];
+        if (!native || !resolved.provider || !resolved.model) continue;
+        const modelRef = resolved.modelRef || refOf(native);
+        const contextWindowTokens = modelRef ? modelContextWindowTokens(config, modelRef) : undefined;
+        candidates.push({
+          model: native.model,
+          provider: native.meta.provider,
+          reasoningEffort: native.meta.reasoningEffort,
+          supportsReasoning: native.meta.supportsReasoning,
+          supportsImageInput: modelSupportsInput(config, modelRef, "image"),
+          supportsToolResultImages: providerInstanceSupportsToolResultImages(native),
+          ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+          recorder: fallbackRecorder(native, "streamText")
+        });
+      }
+      return candidates;
+    },
     supportsInputForScope,
     supportsInputForThread,
     supportsToolResultImagesForThread(threadId: string) {
@@ -613,6 +728,13 @@ export function createAgentModelRouter(sources: AgentModelRouterSources) {
     /** The thread's pick as it runs now: null when it has none, or one
      *  Settings no longer lists. */
     pickFor: pickOf,
+    /** Thread whose composer choices this thread runs on (parent for an
+     *  inheriting subagent, undefined for an independent subagent). */
+    ownerOf,
+    /** Effective sticky automatic-fallback model ref for this thread, if active. */
+    stickyFor(threadId: string): string | null {
+      return firstOf(threadId).sticky;
+    },
     /** The model the thread runs first (or would, with `pick`: null for
      *  Default), what its Default effort and tier are, and the tiers its API
      *  takes. */

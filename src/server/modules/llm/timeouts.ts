@@ -7,6 +7,12 @@ const MINUTE_MS = 60_000;
  *  the same for all. */
 export const LLM_STREAM_IDLE_TIMEOUT_MS = 2 * MINUTE_MS;
 
+/** How long an ACP CLI prompt or task may go quiet before it is cut.
+ *  Longer than native HTTP streams because ACP CLIs (for example Droid
+ *  during extended reasoning blocks) do not always emit intermediate
+ *  thinking chunks over ACP while the upstream model is still working. */
+export const ACP_STREAM_IDLE_TIMEOUT_MS = 3 * MINUTE_MS;
+
 export const AGENT_WAKE_STEP_LLM_TIMEOUT = {
   totalMs: 5 * MINUTE_MS,
   chunkMs: LLM_STREAM_IDLE_TIMEOUT_MS

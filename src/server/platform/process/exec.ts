@@ -17,6 +17,8 @@ export async function execFileText(
     });
     if (result.status !== 0 || result.error) {
       const error = new Error(result.stderr || result.stdout || result.error?.message || `${command} failed`) as ExecFileException;
+      const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== undefined) error.code = code;
       error.stderr = result.stderr;
       error.stdout = result.stdout;
       throw error;

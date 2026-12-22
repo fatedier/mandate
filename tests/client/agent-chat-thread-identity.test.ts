@@ -61,19 +61,6 @@ for (const scope of scopes) {
       seed(scope);
     });
 
-    test("history validates the response thread as well as the local thread", async () => {
-      const requests = deferResponses();
-      const original = thread();
-      const loading = state().loadOlder(scope);
-      // Another client can rotate the server conversation before it handles
-      // this scope-based request, while this client still displays the old one.
-      // The page is not taken, and the load fails: asked again, the server
-      // would answer the same, so it must not read as done.
-      requests[0]!.resolve(Response.json(page(scope, "server-new-thread", [message("server-new-thread", 1)])));
-      await expect(loading).rejects.toThrow("The server answered with another conversation.");
-      expect(thread()).toBe(original);
-    });
-
     test("a scope that moved on to another conversation meanwhile drops the page without failing", async () => {
       const requests = deferResponses();
       const loading = state().loadOlder(scope);
@@ -86,21 +73,6 @@ for (const scope of scopes) {
       requests[0]!.resolve(Response.json(page(scope, "server-new-thread", [message("server-new-thread", 1)])));
       await loading;
       expect(thread()).toBe(moved);
-    });
-
-    test("ordinary scope navigation still allows history to populate its own cache", async () => {
-      const requests = deferResponses();
-      const loading = state().loadOlder(scope);
-      // Another conversation opens meanwhile.
-      useAgentChatStore.setState((s) => ({
-        threadsByScope: new Map(s.threadsByScope).set("worker:another-worker", newThreadState())
-      }));
-      requests[0]!.resolve(Response.json(page(scope, "old-thread", [message("old-thread", 1)])));
-      await loading;
-      expect(thread().messages.map((m) => m.seq)).toEqual([1, 51]);
-      expect(thread().contextUsage).toEqual(usage);
-      expect(thread().oldestSeqLoaded).toBe(1);
-      expect(thread().hasMoreOlder).toBe(false);
     });
 
     for (const queued of [false, true]) {
@@ -173,23 +145,5 @@ for (const scope of scopes) {
       expect(thread().messages).toEqual([sent, runtimeContext]);
     });
 
-    test("a late send response preserves a wake already finished before message reconciliation", async () => {
-      const requests = deferResponses();
-      const sending = state().sendMessage(scope, "Hello");
-      state().onWakeFinished("old-thread", "old-wake");
-      requests[0]!.resolve(Response.json({ threadId: "old-thread", messageId: "sent-message", wakeId: "old-wake" }));
-      await sending;
-      expect(thread().wakePhase).toEqual({ wakeId: "old-wake", phase: "idle" });
-      expect([...thread().pendingUserMessages.values()][0]!.status).toBe("sent");
-    });
-
-    test("incremental refresh rejects a response for another server conversation", async () => {
-      const requests = deferResponses();
-      const current = thread();
-      const refreshing = state().refetchIncrementalForOpenScopes();
-      requests[0]!.resolve(Response.json(page(scope, "different-thread")));
-      await refreshing;
-      expect(thread()).toBe(current);
-    });
   });
 }

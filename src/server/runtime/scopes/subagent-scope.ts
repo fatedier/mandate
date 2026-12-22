@@ -13,38 +13,55 @@ import { renderPromptFile } from "../../platform/prompts/prompt-template.js";
 import type { ScopeRuntime, WrappedDispatcher } from "../scope.js";
 import { registerToolPacks, toolPack, type ToolPack } from "../tool-packs.js";
 import { wrapReadOnlyMemoryTool } from "../../modules/memory/tools/memory.js";
+import { wrapReadOnlySkillTool } from "../../modules/skills/skill-tool.js";
+import { withLearnedSkillGuidance } from "../../modules/skills/learned-skill-guidance.js";
+import type { SkillRegistry } from "../../modules/skills/skill-registry.js";
 import promptPath from "../../modules/agent/prompts/subagent.md" with { type: "file" };
 import pagePromptPath from "../../modules/page/prompts/page-subagent.md" with { type: "file" };
 import { pageContract } from "../../modules/page/page-contract.js";
 
 /** A subagent's tools: the working set of the agent that started it — its
- *  files and its shell, and the reads of memory and chat history. Nothing
- *  that watches, waits, asks the user, messages another thread, writes
- *  memory, makes canvases or starts another subagent. */
+ *  files and its shell, and the reads of skills, memory and chat history.
+ *  Nothing that watches, waits, asks the user, messages another thread, writes
+ *  memory or skills, makes canvases or starts another subagent. */
 export const SUBAGENT_TOOLS: ReadonlySet<string> = new Set([
   "read",
   "write",
   "edit",
   "bash",
+  "skill",
   "memory",
   "chat_history",
   "web_search",
-  "web_fetch"
+  "web_fetch",
+  "mcp"
 ]);
+
+const SKILLS_REFRESH_THROTTLE_MS = 5 * 60 * 1000;
 
 /** The parent's own instances of SUBAGENT_TOOLS, from the packs its scope
  *  registers, so each keeps the parent's deps and the description and
  *  parameters its parent's model reads. One its parent lacks the subagent
- *  lacks too. Its `bash`, when given, is its own:
- *  one with no background. */
-export function pickSubagentTools(parentScope: ConversationScope, parentToolPacks: readonly ToolPack[], bash?: ToolDefinition): ToolPack {
+ *  lacks too. Its `bash` (and any extra overrides such as foreground-only
+ *  `mcp`), when given, take the place of the parent's: no background tasks. */
+export function pickSubagentTools(
+  parentScope: ConversationScope,
+  parentToolPacks: readonly ToolPack[],
+  bash?: ToolDefinition,
+  extraOverrides: readonly ToolDefinition[] = []
+): ToolPack {
+  const overrides = new Map<string, ToolDefinition>();
+  for (const tool of extraOverrides) overrides.set(tool.name, tool);
+  if (bash) overrides.set(bash.name, bash);
   const tools = parentToolPacks
     .filter((pack) => pack.scopes.includes(parentScope))
     .flatMap((pack) => pack.tools)
     .filter((tool) => SUBAGENT_TOOLS.has(tool.name))
     .map((tool) => {
-      if (bash && tool.name === "bash") return bash;
+      const override = overrides.get(tool.name);
+      if (override) return override;
       if (tool.name === "memory") return wrapReadOnlyMemoryTool(tool);
+      if (tool.name === "skill") return wrapReadOnlySkillTool(tool);
       return tool;
     });
   return toolPack(`subagent.${parentScope}`, ["subagent"], tools);
@@ -73,7 +90,9 @@ export interface SubagentScopeDeps {
   agentStore: Pick<AgentStore, "getThreadById">;
   backgroundTasks: Pick<BackgroundTaskStore, "getByChildThread">;
   workersStore: Pick<WorkersStore, "getById">;
-  projectsStore: Pick<ProjectsStore, "getById">;
+  projectsStore: Pick<ProjectsStore, "getById"> & Partial<Pick<ProjectsStore, "listActive">>;
+  /** Skills available to the parent's scope, listed read-only in general subagents' initial context. */
+  skillRegistry?: SkillRegistry;
   /** Each kind of parent's own tools of SUBAGENT_TOOLS (pickSubagentTools). */
   toolPacks: Record<ConversationScope, ToolPack>;
   /** The tool scope the parent's own scope runtime builds for it: a
@@ -175,6 +194,25 @@ export function buildSubagentScope(deps: SubagentScopeDeps): ScopeRuntime {
         prompt = renderPromptFile(promptPath, {}).trim();
       }
       return [prompt, rules].filter(Boolean).join("\n\n");
+    },
+
+    async buildInitialContext(threadId) {
+      if (!deps.skillRegistry || (deps.page && isPage(threadId))) return null;
+      const parent = subagentParentOf(deps, threadId);
+      if (!parent) return null;
+      await deps.skillRegistry.maybeRefresh(SKILLS_REFRESH_THROTTLE_MS);
+      let manifest: string;
+      if (parent.scope === "worker") {
+        const worker = parent.scopeId ? deps.workersStore.getById(parent.scopeId) : null;
+        manifest = deps.skillRegistry.renderManifest("worker", { projectIds: worker ? [worker.projectId] : [] });
+      } else if (parent.scope === "manager") {
+        manifest = deps.skillRegistry.renderManifest("manager", { threadId: parent.id });
+      } else {
+        const projectIds = deps.projectsStore.listActive?.().map((p) => p.id) ?? [];
+        manifest = deps.skillRegistry.renderManifest("personal", { projectIds });
+      }
+      const skills = withLearnedSkillGuidance("worker", manifest);
+      return skills ? `## Available skills\n\n${skills}` : null;
     },
 
     buildToolScope(threadId) {

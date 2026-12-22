@@ -18,19 +18,25 @@ export function scrollEdges({ scrollLeft, clientWidth, scrollWidth }: {
 export const EDGE_FADE_PX = 24;
 
 /** The scrollLeft that brings a child spanning [start, end) of a row's
- *  scroll width clear of the edge fades; the current one when it already
- *  is. Never past the row's ends. */
-export function revealScrollLeft({ start, end, scrollLeft, clientWidth, scrollWidth }: {
+ *  scroll width clear of the edge fades (and any sticky left-pinned tab);
+ *  the current one when it already is. Never past the row's ends. */
+export function revealScrollLeft({ start, end, scrollLeft, clientWidth, scrollWidth, leftInset = EDGE_FADE_PX }: {
   start: number;
   end: number;
   scrollLeft: number;
   clientWidth: number;
   scrollWidth: number;
+  leftInset?: number;
 }): number {
   if (fitsButForRounding(clientWidth, scrollWidth)) return 0;
   const max = Math.max(0, scrollWidth - clientWidth);
-  if (start < scrollLeft + EDGE_FADE_PX) return Math.min(max, Math.max(0, start - EDGE_FADE_PX));
-  if (end > scrollLeft + clientWidth - EDGE_FADE_PX) return Math.max(0, Math.min(max, end - clientWidth + EDGE_FADE_PX));
+  if (start < scrollLeft + leftInset) return Math.min(max, Math.max(0, start - leftInset));
+  if (end > scrollLeft + clientWidth - EDGE_FADE_PX) {
+    // Never push the child's start under a sticky left-pinned tab when the
+    // available space between `leftInset` and the right fade is tighter than the child.
+    const want = Math.min(end - clientWidth + EDGE_FADE_PX, start - leftInset);
+    return Math.max(0, Math.min(max, want));
+  }
   return scrollLeft;
 }
 

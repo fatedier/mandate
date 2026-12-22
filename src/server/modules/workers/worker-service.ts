@@ -56,7 +56,7 @@ type CreateWorkerResult =
 
 type ArchiveWorkerResult =
   | { ok: true; worker: WorkerRow; cleanupFailures?: ArchiveWorkerCleanupFailure[] }
-  | { ok: false; status: number; error: string; cleanupFailures?: ArchiveWorkerCleanupFailure[]; check?: ArchiveCheckDto };
+  | { ok: false; status: number; error: string; cleanupFailures?: ArchiveWorkerCleanupFailure[]; check?: ArchiveCheckDto; branchTip?: string };
 
 type RestoreWorkerResult =
   | { ok: true; worker: WorkerRow }
@@ -101,6 +101,9 @@ interface ArchiveWorkerInput {
   cleanup?: ArchiveWorkerCleanupOptions;
   /** The user said to archive despite what the check found. */
   confirmed?: boolean;
+  /** Force-delete the worker's local branch only if it still points at this
+   *  exact verified branch/tip (protecting commits made after verification). */
+  forceDeleteBranchIfAt?: { branch: string; tip: string };
 }
 
 interface RestoreWorkerInput {
@@ -295,6 +298,12 @@ export class WorkerService {
     return check ? checkDto(check) : null;
   }
 
+  /** Server-internal check that retains the verified branch tip for
+   *  tip-bound force-deletion retries. */
+  archiveCheckWithTip(id: string): Promise<GitArchiveCheck | null> {
+    return this.checkForArchive(id);
+  }
+
   private async checkForArchive(id: string): Promise<GitArchiveCheck | null> {
     const row = this.deps.workers.getById(id);
     const project = row ? this.deps.projects.getById(row.projectId) : null;
@@ -348,7 +357,13 @@ export class WorkerService {
       if (!input.confirmed) throw error;
     }
     if (!input.confirmed && check && check.findings.length > 0) {
-      return { ok: false, status: 409, error: check.findings.join(" "), check: checkDto(check) };
+      return {
+        ok: false,
+        status: 409,
+        error: check.findings.join(" "),
+        check: checkDto(check),
+        ...(check.branchTip ? { branchTip: check.branchTip } : {})
+      };
     }
     // The name the worker's branch goes by now, when it renamed it.
     const branch = check?.branch ?? row.branch;
@@ -392,11 +407,16 @@ export class WorkerService {
     } else if (cleanup.deleteBranch && project?.workingDir && branch) {
       await this.tryCleanup(input.id, failures, async () => {
         if (await gitBranchExists(project.workingDir, branch, gitClient)) {
-          // Found merged, and still at the commit it was found merged at:
+          // Found merged, or explicitly verified by caller at this exact tip:
           // deleting it loses nothing, though git's safe delete refuses a
-          // squash or rebase merge.
-          const merged = check?.merged?.branch === branch && await gitBranchTip(project.workingDir, branch, gitClient) === check.merged.tip;
-          await gitBranchDelete(project.workingDir, branch, { force: cleanup.forceDeleteBranch || merged }, gitClient);
+          // squash or rebase merge. If the branch moved since verification,
+          // fall back to safe delete so newer commits are preserved.
+          const verifiedAt = input.forceDeleteBranchIfAt;
+          const needTipCheck = check?.merged?.branch === branch || verifiedAt?.branch === branch;
+          const currentTip = needTipCheck ? await gitBranchTip(project.workingDir, branch, gitClient) : null;
+          const merged = Boolean(check?.merged?.branch === branch && currentTip === check.merged.tip);
+          const verifiedTipMatch = Boolean(verifiedAt?.branch === branch && currentTip === verifiedAt.tip);
+          await gitBranchDelete(project.workingDir, branch, { force: cleanup.forceDeleteBranch || merged || verifiedTipMatch }, gitClient);
         }
       }, (error) => ({ kind: "branch", branch, error }));
     }
@@ -795,7 +815,7 @@ async function removeAddedWorktree(projectDir: string, mode: WorkerMode, worktre
 }
 
 /** The check as the page and the agent read it. */
-function checkDto({ merged: _merged, ...dto }: GitArchiveCheck): ArchiveCheckDto {
+function checkDto({ merged: _merged, branchTip: _branchTip, ...dto }: GitArchiveCheck): ArchiveCheckDto {
   return dto;
 }
 

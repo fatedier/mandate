@@ -25,5 +25,5 @@ export function writeSetupSessionActive(active: boolean) {
 }
 
 export function shouldResumePartialSetup(status: SetupStatusResponse, hasProjects: boolean): boolean {
-  return !hasProjects && status.models.providerCount > 0 && !status.models.ready;
+  return !status.models.ready && (!hasProjects || status.models.providerCount === 0);
 }

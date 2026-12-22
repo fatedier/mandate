@@ -711,7 +711,7 @@ test("WakeScheduler: system prompt is immutable and runtime context is append-on
   expect(initialText).toContain("[initial_context]");
   expect(initialText).toContain("skills-v1");
   expect(initialText).toContain("context-v1");
-  expect(updateText).toContain("[runtime_context]");
+  expect(updateText).toContain("<runtime_state>");
   expect(updateText).toContain("context-v2");
   expect(updateText).not.toContain("skills-v2");
   expect(contentOf(contexts[0]!, "text").metadata?.runtimeContextMode).toBe("compact");
@@ -821,7 +821,7 @@ test("WakeScheduler: appends at most one runtime context update during one tool 
   );
   expect(contexts.length).toBe(2);
   const updateText = contexts[1]!.content.type === "text" ? contexts[1]!.content.text : "";
-  expect(updateText).toContain("[runtime_context]");
+  expect(updateText).toContain("<runtime_state>");
   expect(updateText).toContain("context-v2");
   expect(updateText).not.toContain("context-v3");
   expect(contentOf(contexts[0]!, "text").metadata?.runtimeContextMode).toBe("compact");

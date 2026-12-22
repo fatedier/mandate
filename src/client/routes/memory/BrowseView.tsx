@@ -1,33 +1,32 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Brain, Search, X } from "lucide-react";
 import type { MemoryEntriesResponse, MemoryEntryDto, MemoryStatsResponse } from "@shared/api-contracts";
 import { MEMORY_ENTRY_SORTS } from "@shared/api-contracts";
 import { Button } from "@/components/ui/button";
-import { MarkdownView } from "@/components/MarkdownView";
 import { SimpleSelect } from "@/components/ui/select";
 import { api } from "@/lib/api-paths";
 import { readJson } from "@/lib/api-json";
 import { formatRelativeTime } from "@/lib/format";
-import { useScrollEdges } from "@/hooks/useScrollEdges";
+import { useElementWidth } from "@/hooks/useElementWidth";
+import { useInfiniteScroll } from "@/hooks/useInfiniteScroll";
+import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { cn } from "@/lib/utils";
-import { EntryLine, MemoryDetailDialog } from "./MemoryEntryDetail";
-import { entryReason, projectNameResolver, SOURCE_LABEL } from "./memory-entry";
+import { EntryLine, MemoryDetailDialog, MemoryEntryDetailPanel } from "./MemoryEntryDetail";
+import { MemoryFilterBar, MemoryFilterMenu } from "./MemoryFilterControls";
+import { entryReason, projectNameResolver } from "./memory-entry";
 import {
   DEFAULT_FILTERS,
-  SOURCE_FILTERS,
-  TYPE_FILTERS,
   SORT_LABEL,
   activeChips,
   entriesQuery,
-  scopeOptions,
-  hasActiveFilters,
-  withoutFilter,
   type MemoryFilters
 } from "./memory-filters";
 import { errorText } from "@shared/error-text";
 import { InlineError, LoadingLine } from "@/components/ViewState";
 
 const PAGE_SIZE = 50;
+/** Matches Memory → Skills' `@min-[48rem]` (768px) container split breakpoint. */
+const SPLIT_MIN_WIDTH_PX = 768;
 
 /**
  * The one list surface. Everything that narrows it lives in the URL, so the
@@ -52,9 +51,26 @@ export function BrowseView({
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(false);
   const [appending, setAppending] = useState(false);
+  const [exhausted, setExhausted] = useState(false);
+  const requestKey = `${JSON.stringify(filters)}:${refreshKey}`;
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   // The last read that failed, and which: the list itself, or its next page.
   const [failure, setFailure] = useState<{ message: string; mode: "replace" | "append" } | null>(null);
-  const [selected, setSelected] = useState<MemoryEntryDto | null>(null);
+  const splitListScrollRef = useRef<HTMLDivElement | null>(null);
+  const entriesRef = useRef<MemoryEntryDto[]>([]);
+  const loadingRef = useRef(false);
+  const appendingRef = useRef(false);
+  const appendAbortRef = useRef<AbortController | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [dialogEntry, setDialogEntry] = useState<MemoryEntryDto | null>(null);
+  const [hostRef, hostWidth] = useElementWidth<HTMLDivElement>();
+  const viewportSplit = useMediaQuery("(min-width: 960px)");
+  const isSplit = hostWidth > 0 ? hostWidth >= SPLIT_MIN_WIDTH_PX : viewportSplit;
+  // Release narrow-mode modal state when entering the split workbench so
+  // narrowing the viewport later never reopens a stale memory dialog.
+  if (isSplit && dialogEntry !== null) {
+    setDialogEntry(null);
+  }
   const [draftQuery, setDraftQuery] = useState(filters.q);
   const [committedQuery, setCommittedQuery] = useState(filters.q);
 
@@ -100,9 +116,21 @@ export function BrowseView({
   const readSeq = useRef(0);
   const load = useCallback(
     async (nextOffset: number, mode: "replace" | "append", signal?: AbortSignal) => {
+      if (mode === "replace") {
+        appendAbortRef.current?.abort();
+        appendAbortRef.current = null;
+        setExhausted(false);
+      }
       const seq = ++readSeq.current;
-      if (mode === "replace") setLoading(true);
-      else setAppending(true);
+      if (mode === "replace") {
+        loadingRef.current = true;
+        appendingRef.current = false;
+        setLoading(true);
+        setAppending(false);
+      } else {
+        appendingRef.current = true;
+        setAppending(true);
+      }
       setFailure(null);
       try {
         const params = entriesQuery(filters, { limit: PAGE_SIZE, offset: nextOffset });
@@ -111,7 +139,20 @@ export function BrowseView({
         if (seq !== readSeq.current) return;
         setTotal(payload.total);
         setOffset(nextOffset);
-        setEntries((prev) => (mode === "append" ? [...prev, ...payload.entries] : payload.entries));
+        if (mode === "append") {
+          const seen = new Set(entriesRef.current.map((e) => e.id));
+          const fresh = payload.entries.filter((e) => !seen.has(e.id));
+          const nextEntries = fresh.length > 0 ? [...entriesRef.current, ...fresh] : entriesRef.current;
+          entriesRef.current = nextEntries;
+          setEntries(nextEntries);
+          if (payload.entries.length === 0 || fresh.length === 0) {
+            setExhausted(true);
+          }
+        } else {
+          entriesRef.current = payload.entries;
+          setEntries(payload.entries);
+          setLoadedKey(requestKey);
+        }
         setFailure(null);
       } catch (err) {
         if ((err as Error)?.name === "AbortError" || seq !== readSeq.current) return;
@@ -119,22 +160,32 @@ export function BrowseView({
         // The rows on screen were read under other filters: none of them is
         // an answer to this one.
         if (mode === "replace") {
+          entriesRef.current = [];
           setEntries([]);
           setTotal(0);
+          setLoadedKey(requestKey);
         }
       } finally {
         if (seq === readSeq.current) {
+          loadingRef.current = false;
+          appendingRef.current = false;
           setLoading(false);
           setAppending(false);
         }
       }
     },
-    [filters]
+    [filters, requestKey]
   );
+
+  useEffect(() => () => {
+    appendAbortRef.current?.abort();
+  }, []);
 
   // Deferred by a zero timer, matching the rest of this page: calling load
   // straight from the effect sets loading state during the commit.
   useEffect(() => {
+    appendAbortRef.current?.abort();
+    appendAbortRef.current = null;
     const controller = new AbortController();
     const timer = window.setTimeout(() => void load(0, "replace", controller.signal), 0);
     return () => {
@@ -157,133 +208,151 @@ export function BrowseView({
   const chips = activeChips(filters, {
     project: filters.projectId ? resolveProject(filters.projectId) : undefined
   });
-  const hasMore = entries.length < total;
+  const matchesCurrentRequest = loadedKey === requestKey;
+  const hasMore = matchesCurrentRequest && entries.length < total && !exhausted;
+  const loadMore = useCallback(() => {
+    if (!hasMore || loadingRef.current || appendingRef.current) return;
+    appendAbortRef.current?.abort();
+    const controller = new AbortController();
+    appendAbortRef.current = controller;
+    void load(offset + PAGE_SIZE, "append", controller.signal);
+  }, [hasMore, load, offset]);
+  const loadMoreSentinelRef = useInfiniteScroll({
+    enabled: hasMore && !loading && !appending && failure === null,
+    onLoadMore: loadMore,
+    rootRef: isSplit ? splitListScrollRef : undefined,
+    rootKey: isSplit
+  });
   const narrowed = chips.length > 0 || filters.q.trim().length > 0;
   const clearAll = useCallback(() => {
     cancelDebounce();
     setDraftQuery("");
     setFilters({ ...DEFAULT_FILTERS });
   }, [cancelDebounce, setFilters]);
-  const { ref: filterRowRef, more: filterRowMore, onFocus: revealFilter } = useScrollEdges<HTMLDivElement>();
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
+        return;
+      }
+      if (!searchRef.current) return;
+      event.preventDefault();
+      searchRef.current.focus();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const activeSplitEntry = isSplit ? (entries.find((e) => e.id === selectedId) ?? entries[0] ?? null) : null;
+
+  const handleSelectEntry = useCallback((entry: MemoryEntryDto) => {
+    setSelectedId(entry.id);
+    if (!isSplit) setDialogEntry(entry);
+  }, [isSplit]);
+
+  const handleListKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
+    if (!isSplit || entries.length === 0) return;
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    const currentIndex = entries.findIndex((e) => e.id === activeSplitEntry?.id);
+    const delta = event.key === "ArrowDown" ? 1 : -1;
+    const nextIndex = currentIndex === -1
+      ? 0
+      : (currentIndex + delta + entries.length) % entries.length;
+    const nextEntry = entries[nextIndex];
+    if (!nextEntry) return;
+    setSelectedId(nextEntry.id);
+    const rowButton = [...event.currentTarget.querySelectorAll<HTMLElement>("[data-memory-id]")]
+      .find((el) => el.dataset.memoryId === nextEntry.id);
+    rowButton?.focus();
+    rowButton?.scrollIntoView?.({ block: "nearest" });
+  }, [activeSplitEntry?.id, entries, isSplit]);
+
+  const filterControlProps = {
+    filters,
+    stats,
+    resolveProject,
+    onChange: setFilters,
+    onClearAll: clearAll
+  };
 
   return (
-    <div className="flex flex-col gap-3">
-      {/* Wrapped rows of selects sit 16px apart on a touch screen, so their
-          44px touch areas do not overlap. Narrow, the search takes a row of
-          its own under the selects; one column, not wrapped: a wrapped
-          column stretches its items to the widest one's full length, the
-          selects' row, rather than to the screen. */}
-      <div className="flex flex-wrap items-center gap-2 pointer-coarse:gap-y-4 @max-[34rem]:flex-col @max-[34rem]:flex-nowrap @max-[34rem]:items-stretch">
-        {/* Narrow, the four selects keep to one row that scrolls sideways
-            and fades on the side with more, rather than wrapping into three.
-            It reaches 4px past each side for the focus rings and 8px above
-            and below for the touch areas, which its overflow would clip; a
-            select reached by keyboard scrolls clear of the fades. Wider, the
-            row is no box at all (contents): the selects and the search wrap
-            as one line of items, as they always did. */}
-        <div
-          ref={filterRowRef}
-          data-slot="memory-filters"
-          data-more={filterRowMore === "none" ? undefined : filterRowMore}
-          onFocus={revealFilter}
-          className="fade-x-edges contents @max-[34rem]:relative @max-[34rem]:-mx-1 @max-[34rem]:-my-2 @max-[34rem]:flex @max-[34rem]:flex-nowrap @max-[34rem]:items-center @max-[34rem]:gap-2 @max-[34rem]:overflow-x-auto @max-[34rem]:overscroll-x-contain @max-[34rem]:px-1 @max-[34rem]:py-2 @max-[34rem]:[scrollbar-width:none] @max-[34rem]:[&::-webkit-scrollbar]:hidden"
-        >
-          {/* Where: the user's memories, any project, or one project. */}
-          <FilterSelect
-            label="Scope"
-            width="w-36"
-            value={filters.projectId ? `project:${filters.projectId}` : filters.scope}
-            options={scopeOptions(stats, filters.projectId)}
-            onChange={(value) => setFilters(
-              value.startsWith("project:")
-                ? { ...filters, scope: "all", projectId: value.slice("project:".length) }
-                : { ...filters, scope: value as never, projectId: "" }
-            )}
-          />
-          <FilterSelect
-            label="Type"
-            width="w-32"
-            value={filters.type}
-            options={TYPE_FILTERS.map((v) => ({ value: v, label: TYPE_OPTION[v] }))}
-            onChange={(type) => setFilters({ ...filters, type: type as never })}
-          />
-          <FilterSelect
-            label="Source"
-            width="w-36"
-            value={filters.source}
-            options={SOURCE_FILTERS.map((v) => ({ value: v, label: SOURCE_OPTION[v] }))}
-            onChange={(source) => setFilters({ ...filters, source: source as never })}
-          />
-          <FilterSelect
-            label="Sort"
-            width="w-40"
-            value={filters.sort}
-            options={MEMORY_ENTRY_SORTS.map((v) => ({ value: v, label: SORT_LABEL[v] }))}
-            onChange={(sort) => setFilters({ ...filters, sort: sort as never })}
-          />
-        </div>
+    <div ref={hostRef} className="flex flex-col gap-3">
+      <div
+        data-slot="memory-filters"
+        className="flex flex-wrap items-center gap-2 pointer-coarse:gap-y-3"
+      >
+        <MemoryFilterMenu {...filterControlProps} />
+
+        {failure?.mode !== "replace" && (
+          <span data-slot="memory-count" className="num text-xs text-faint">
+            {loading
+              ? "Loading…"
+              : `${total.toLocaleString()} ${total === 1 ? "memory" : "memories"}${entries.length > 0 && entries.length < total ? ` · showing ${entries.length}` : ""}`}
+          </span>
+        )}
+
+        <span className="flex-1" />
+
+        <SimpleSelect
+          aria-label="Sort"
+          className="h-8 w-40 shrink-0 px-2 text-xs pointer-coarse:h-10"
+          value={filters.sort}
+          options={MEMORY_ENTRY_SORTS.map((v) => ({ value: v, label: SORT_LABEL[v] }))}
+          onValueChange={(sort) => setFilters({ ...filters, sort: sort as MemoryFilters["sort"] })}
+        />
 
         <form
-          className="relative ml-auto flex items-center @max-[34rem]:ml-0"
+          className="relative flex w-56 items-center @max-[34rem]:order-last @max-[34rem]:w-full @max-[34rem]:basis-full"
           onSubmit={(event) => {
             event.preventDefault();
             cancelDebounce();
             if (filters.q !== draftQuery) setFilters({ ...filters, q: draftQuery });
           }}
         >
-          <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-chrome" aria-hidden />
+          <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-faint" aria-hidden />
           <input
+            ref={searchRef}
             type="search"
             value={draftQuery}
             aria-label="Search memories"
             placeholder="Search memories…"
-            className="h-8 w-56 @max-[34rem]:w-full rounded-md border border-border bg-background pl-8 pr-7 text-xs outline-none placeholder:text-chrome focus:border-ring [&::-webkit-search-cancel-button]:hidden"
+            className="h-8 w-full rounded-md border border-border-soft bg-panel pl-8 pr-7 text-xs outline-none transition-colors placeholder:text-faint focus:border-ring pointer-coarse:h-10 pointer-coarse:pr-9 [&::-webkit-search-cancel-button]:hidden"
             onChange={(event) => setDraftQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (event.key === "Escape" && draftQuery) {
+                event.preventDefault();
+                cancelDebounce();
+                setDraftQuery("");
+                if (filters.q !== "") setFilters({ ...filters, q: "" });
+              }
+            }}
           />
-          {draftQuery && (
+          {draftQuery ? (
             <button
               type="button"
               aria-label="Clear search"
-              className="hit absolute right-2 text-chrome hover:text-foreground"
+              className="hit absolute right-2 inline-flex size-5 items-center justify-center rounded-xs text-faint hover:bg-sel hover:text-foreground"
               onClick={() => {
                 cancelDebounce();
                 setDraftQuery("");
                 if (filters.q !== "") setFilters({ ...filters, q: "" });
+                searchRef.current?.focus();
               }}
             >
               <X className="h-3 w-3" />
             </button>
+          ) : (
+            <kbd aria-hidden className="pointer-events-none absolute right-2 hidden rounded border border-border-soft bg-background px-1 font-mono text-[10px] text-faint sm:inline">/</kbd>
           )}
         </form>
       </div>
 
-      {chips.length > 0 && (
-        // On a touch screen 28px between wrapped rows, and 20px below the
-        // filters: a 22px chip's touch area reaches 11px past it, Clear
-        // all's 14px, the search field's clear 6px below the field.
-        <div className="flex flex-wrap items-center gap-2 pointer-coarse:mt-2 pointer-coarse:gap-y-7">
-          {chips.map((chip) => (
-            <button
-              key={chip.key}
-              type="button"
-              className="hit relative inline-flex items-center gap-1 rounded-md border border-border bg-sel px-2 py-0.5 text-2xs text-foreground"
-              onClick={() => setFilters(withoutFilter(filters, chip.key))}
-            >
-              {chip.label}
-              <X className="h-3 w-3" aria-hidden />
-            </button>
-          ))}
-          {hasActiveFilters(filters) && (
-            <button
-              type="button"
-              className="hit relative text-2xs text-chrome underline underline-offset-2 hover:text-foreground"
-              onClick={clearAll}
-            >
-              Clear all
-            </button>
-          )}
-        </div>
-      )}
+      <MemoryFilterBar {...filterControlProps} />
 
       {failure?.mode === "replace" ? (
         // Said alone: a count or "No memories match" beside it would claim
@@ -293,40 +362,96 @@ export function BrowseView({
         </InlineError>
       ) : (
         <>
-          <div className="flex items-baseline justify-between gap-3">
-            <span className="text-xs text-chrome">
-              {loading ? "Loading…" : `${total.toLocaleString()} ${total === 1 ? "memory" : "memories"}`}
-            </span>
-            {entries.length > 0 && entries.length < total && (
-              <span className="text-2xs text-chrome">showing {entries.length}</span>
-            )}
-          </div>
-
-          <EntryList
-            entries={entries}
-            loading={loading}
-            narrowed={narrowed}
-            onClearFilters={chips.length === 0 && narrowed ? clearAll : undefined}
-            resolveProject={resolveProject}
-            onSelect={setSelected}
-          />
+          {isSplit && entries.length > 0 ? (
+            <div
+              data-slot="memory-browse-workbench"
+              className="grid min-h-[min(560px,max(360px,calc(100dvh-16rem)))] min-w-0 grid-cols-1 overflow-hidden rounded-lg border border-border bg-background @min-[48rem]:grid-cols-[320px_minmax(0,1fr)] @min-[60rem]:grid-cols-[360px_minmax(0,1fr)]"
+            >
+              <div
+                data-slot="memory-browse-list"
+                className="flex min-h-0 min-w-0 flex-col border-b border-border bg-sidebar @min-[48rem]:max-h-[max(360px,calc(100dvh-16rem))] @min-[48rem]:border-r @min-[48rem]:border-b-0"
+              >
+                <div
+                  ref={splitListScrollRef}
+                  onKeyDown={handleListKeyDown}
+                  className={cn(
+                    "min-h-0 flex-1 divide-y divide-border-soft overflow-y-auto transition-opacity",
+                    loading && "opacity-60"
+                  )}
+                >
+                  {entries.map((entry) => (
+                    <EntryRow
+                      key={entry.id}
+                      entry={entry}
+                      sort={filters.sort}
+                      selected={activeSplitEntry?.id === entry.id}
+                      resolveProject={resolveProject}
+                      onSelect={handleSelectEntry}
+                    />
+                  ))}
+                  {hasMore && failure?.mode === "append" && (
+                    <div className="p-3">
+                      <InlineError detail={failure.message} onRetry={loadMore}>
+                        Couldn't load more memories.
+                      </InlineError>
+                    </div>
+                  )}
+                  {hasMore && failure?.mode !== "append" && (
+                    <div ref={loadMoreSentinelRef} className="flex justify-center p-3">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={appending || loading}
+                        onClick={loadMore}
+                      >
+                        {appending ? "Loading…" : `Load ${Math.min(PAGE_SIZE, total - entries.length)} more`}
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div
+                data-slot="memory-browse-detail"
+                className="flex min-h-0 min-w-0 flex-col @min-[48rem]:max-h-[max(360px,calc(100dvh-16rem))]"
+              >
+                {activeSplitEntry && (
+                  <MemoryEntryDetailPanel
+                    key={activeSplitEntry.id}
+                    entry={activeSplitEntry}
+                    refreshKey={refreshKey}
+                    resolveProject={resolveProject}
+                  />
+                )}
+              </div>
+            </div>
+          ) : (
+            <EntryList
+              entries={entries}
+              sort={filters.sort}
+              loading={loading}
+              narrowed={narrowed}
+              onClearFilters={chips.length === 0 && narrowed ? clearAll : undefined}
+              resolveProject={resolveProject}
+              onSelect={handleSelectEntry}
+            />
+          )}
         </>
       )}
 
-      {hasMore && failure?.mode === "append" && (
-        <InlineError detail={failure.message} onRetry={() => void load(offset + PAGE_SIZE, "append")}>
+      {!isSplit && hasMore && failure?.mode === "append" && (
+        <InlineError detail={failure.message} onRetry={loadMore}>
           Couldn't load more memories.
         </InlineError>
       )}
-      {hasMore && failure?.mode !== "append" && (
-        <div className="flex justify-center">
+      {!isSplit && hasMore && failure?.mode !== "append" && (
+        <div ref={loadMoreSentinelRef} className="flex justify-center">
           <Button
             variant="outline"
             size="sm"
             // Not while the list itself is being read: a page past rows
             // about to be replaced would supersede the read that replaces them.
             disabled={appending || loading}
-            onClick={() => void load(offset + PAGE_SIZE, "append")}
+            onClick={loadMore}
           >
             {appending ? "Loading…" : `Load ${Math.min(PAGE_SIZE, total - entries.length)} more`}
           </Button>
@@ -334,59 +459,18 @@ export function BrowseView({
       )}
 
       <MemoryDetailDialog
-        entry={selected}
-        open={selected !== null}
-        onOpenChange={(open) => !open && setSelected(null)}
+        entry={dialogEntry}
+        open={!isSplit && dialogEntry !== null}
+        onOpenChange={(open) => !open && setDialogEntry(null)}
         resolveProject={resolveProject}
       />
     </div>
   );
 }
 
-/**
- * One filter control. The shared trigger is `w-full`, which in a wrapping row
- * makes every select claim its own line; each gets a width sized to its longest
- * option instead.
- */
-function FilterSelect({
-  label,
-  width,
-  value,
-  options,
-  onChange
-}: {
-  label: string;
-  width: string;
-  value: string;
-  options: ReadonlyArray<{ value: string; label: string }>;
-  onChange: (value: string) => void;
-}) {
-  return (
-    <SimpleSelect
-      aria-label={label}
-      className={cn("h-8 shrink-0 px-2 text-xs", width)}
-      value={value}
-      options={options}
-      onValueChange={onChange}
-    />
-  );
-}
-
-const TYPE_OPTION: Record<(typeof TYPE_FILTERS)[number], string> = {
-  all: "Any type",
-  preference: "Preferences",
-  knowledge: "Knowledge"
-};
-
-const SOURCE_OPTION: Record<(typeof SOURCE_FILTERS)[number], string> = {
-  all: "Any source",
-  user: "Said by you",
-  agent: "Agent",
-  extraction: "Extracted"
-};
-
 function EntryList({
   entries,
+  sort,
   loading,
   narrowed,
   onClearFilters,
@@ -394,6 +478,7 @@ function EntryList({
   onSelect
 }: {
   entries: MemoryEntryDto[];
+  sort: MemoryFilters["sort"];
   loading: boolean;
   narrowed: boolean;
   onClearFilters?: () => void;
@@ -421,47 +506,81 @@ function EntryList({
     );
   }
   return (
-    <div className="divide-y divide-border-soft overflow-hidden rounded-lg border border-border-soft">
+    <div
+      className={cn(
+        "divide-y divide-border-soft overflow-hidden rounded-lg border border-border-soft bg-panel transition-opacity",
+        loading && "opacity-60"
+      )}
+    >
       {entries.map((entry) => (
         <EntryRow
           key={entry.id}
           entry={entry}
+          sort={sort}
           resolveProject={resolveProject}
-          onSelect={() => onSelect(entry)}
+          onSelect={onSelect}
         />
       ))}
     </div>
   );
 }
 
-function EntryRow({
+const EntryRow = memo(function EntryRow({
   entry,
+  sort,
+  selected = false,
   resolveProject,
   onSelect
 }: {
   entry: MemoryEntryDto;
+  sort: MemoryFilters["sort"];
+  selected?: boolean;
   resolveProject: (projectId: string) => string | undefined;
-  onSelect: () => void;
+  onSelect: (entry: MemoryEntryDto) => void;
 }) {
   const reason = entryReason(entry);
+  const displayAt = sort === "recent" ? entry.updatedAt : entry.createdAt;
   return (
     <button
       type="button"
-      onClick={onSelect}
-      className="flex w-full flex-col gap-1 px-3 py-2.5 text-left transition-colors hover:bg-sel"
+      data-memory-id={entry.id}
+      aria-current={selected ? "true" : undefined}
+      onClick={() => onSelect(entry)}
+      className={cn(
+        "relative flex w-full flex-col gap-1 px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60",
+        selected
+          ? "bg-sel before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-full before:bg-primary"
+          : "hover:bg-sel"
+      )}
     >
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <EntryLine entry={entry} resolveProject={resolveProject} />
-        <span className="ml-auto shrink-0 text-2xs text-chrome">
-          {SOURCE_LABEL[entry.source]}
-          {" · "}
-          {formatRelativeTime(entry.createdAt)}
+      <div className="flex min-w-0 items-center gap-1.5 text-2xs text-chrome">
+        <EntryLine entry={entry} resolveProject={resolveProject} compact />
+        <span className="num ml-auto shrink-0 text-faint">
+          {formatRelativeTime(displayAt)}
         </span>
       </div>
-      <div className="line-clamp-2 break-words text-sm leading-relaxed text-foreground/90">
-        <MarkdownView text={entry.content} inline />
+      <div className="line-clamp-2 break-words text-[13px] leading-relaxed text-foreground/90">
+        {plainMemoryPreview(entry.content)}
       </div>
-      {reason && <div className="line-clamp-1 text-2xs italic text-chrome">{reason}</div>}
+      {reason && <div className="line-clamp-1 text-2xs italic text-faint">{reason}</div>}
     </button>
   );
+});
+
+/** Lightweight plain-text preview for 2-line memory list rows so rendering a
+ *  50-row page avoids running full Markdown AST parsing on every row; clicking
+ *  a row still renders rich MarkdownView in the detail panel/dialog. */
+function plainMemoryPreview(markdown: string): string {
+  return markdown
+    .replace(/```[^\n]*\n?([\s\S]*?)```/g, "$1")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/(\*\*|__)(.*?)\1/g, "$2")
+    .replace(/~~(.*?)~~/g, "$1")
+    .replace(/(^|\s)\*([^*\n]+)\*(?=\s|[.,;:!?)]|$)/g, "$1$2")
+    .replace(/(^|\s)_([^_\n]+)_(?=\s|[.,;:!?)]|$)/g, "$1$2")
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+)/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }

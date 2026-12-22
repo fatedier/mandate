@@ -15,7 +15,7 @@ export function PinButton({ paneId, pid }: { paneId: string; pid: number }) {
       aria-pressed={pinned}
       onClick={onToggle}
       className={cn(
-        "hit relative flex size-6 shrink-0 items-center justify-center rounded-sm text-faint transition-opacity hover:bg-background/60 hover:text-foreground pointer-coarse:size-11",
+        "hit relative flex size-6 shrink-0 items-center justify-center rounded-sm text-faint transition-opacity hover:bg-background/60 hover:text-foreground pointer-coarse:size-8",
         pinned ? "text-status-review" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
       )}
     >

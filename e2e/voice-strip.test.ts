@@ -154,7 +154,7 @@ test("a desktop shows running voice as a dock above Settings on every page, expa
     await waitFor(page.getByPlaceholder("Message the manager…"));
     await waitFor(dock);
     const onThread = await place();
-    expect(onThread.text).toContain("Voice on");
+    expect(onThread.text).toContain("Listening");
     expectInSidebarAboveSettings(onThread);
     await look(page, "expanded");
 

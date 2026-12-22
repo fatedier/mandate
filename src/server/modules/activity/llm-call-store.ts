@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
+import type { LlmCallSummaryDto } from "../../../shared/api/activity.js";
 import { newId } from "../../platform/ids.js";
 import { nowIso } from "../../platform/time/time.js";
+import type { CallAnnotationPreload } from "./call-annotations.js";
 import {
   buildLlmCallWhere,
   jsonOrNull,
@@ -68,8 +70,22 @@ export interface LlmCallWriteStore {
  *  at it, walking every call in time order fills a page sooner. */
 export const PROVIDER_INDEX_MAX_CALLS = 5_000;
 
+export interface LlmCallFinishedEvent {
+  id: string;
+  providerId: string;
+  status: ReturnType<typeof normalizeStatus>;
+}
+
 export class LlmCallStore {
+  private readonly activeProviders = new Map<string, string>();
+  private readonly finishListeners = new Set<(event: LlmCallFinishedEvent) => void>();
+
   constructor(private readonly db: Database) {}
+
+  onCallFinished(listener: (event: LlmCallFinishedEvent) => void): () => void {
+    this.finishListeners.add(listener);
+    return () => { this.finishListeners.delete(listener); };
+  }
 
   /** The filter's SQL, its provider read the cheaper way for the provider:
    *  how many calls it has is counted on the provider index, up to
@@ -112,6 +128,7 @@ export class LlmCallStore {
   /** A call row started for a model the call then skipped: removed while it
    *  is still running, so it is not filed under a model never called. */
   discardRunningLlmCall(id: string) {
+    this.activeProviders.delete(id);
     this.db.prepare(`delete from llm_calls where id = ? and status = 'running'`).run(id);
   }
 
@@ -149,6 +166,10 @@ export class LlmCallStore {
         now,
         now
       );
+    const activeProvider = providerId || providerName;
+    if (activeProvider) {
+      this.activeProviders.set(id, activeProvider);
+    }
     return { id, startedAt: now };
   }
 
@@ -206,6 +227,18 @@ export class LlmCallStore {
         now,
         id
       );
+    const providerId = this.activeProviders.get(id);
+    this.activeProviders.delete(id);
+    if (providerId && this.finishListeners.size > 0) {
+      const normalizedStatus = normalizeStatus(input.status);
+      for (const listener of this.finishListeners) {
+        try {
+          listener({ id, providerId, status: normalizedStatus });
+        } catch {
+          // Listeners are best-effort observers and must never break call logging.
+        }
+      }
+    }
   }
 
   /** Lays `patch` over a call's metadata once it has been written: a JSON
@@ -223,6 +256,16 @@ export class LlmCallStore {
   }
 
   listLlmCallSummaries(limit = 20, options: LlmCallFilters = {}) {
+    return this.listLlmCallSummariesWithAnnotationPreload(limit, options).calls;
+  }
+
+  /** Like `listLlmCallSummaries`, also returning pre-extracted cost/metadata
+   *  fields from the same rows so `annotateCalls` skips re-reading `llm_calls`
+   *  and re-parsing `metadata_json`. */
+  listLlmCallSummariesWithAnnotationPreload(limit = 20, options: LlmCallFilters = {}): {
+    calls: LlmCallSummaryDto[];
+    preloaded: Map<string, CallAnnotationPreload>;
+  } {
     const boundedLimit = Math.max(1, Math.min(500, Math.floor(Number(limit) || 20)));
     const filter = this.where(options);
     const rows = this.db
@@ -234,6 +277,7 @@ export class LlmCallStore {
         metadata_json,
         input_tokens, output_tokens,
         reasoning_tokens, cache_read_tokens, cache_write_tokens,
+        cache_write_1h_tokens, cache_write_5m_tokens, service_tier,
         status, error_json, started_at, finished_at, latency_ms, ttft_ms,
         created_at, updated_at,
         provider_id, provider_name, cost_micros, cost_source, cost_api_micros, cost_ref, cost_note
@@ -243,9 +287,34 @@ export class LlmCallStore {
       limit ?
     `
       )
-      .all(...filter.params, boundedLimit) as Array<Omit<LlmCallRow, "usage_json">>;
+      .all(...filter.params, boundedLimit) as Array<
+      Omit<LlmCallRow, "usage_json"> & {
+        cache_write_1h_tokens?: number | null;
+        cache_write_5m_tokens?: number | null;
+      }
+    >;
 
-    return rows.map((row) => llmCallSummaryFromRow(row));
+    const calls: LlmCallSummaryDto[] = [];
+    const preloaded = new Map<string, CallAnnotationPreload>();
+    const nonEmptyText = (v: unknown): string | null => (typeof v === "string" && v.length > 0 ? v : null);
+    for (const row of rows) {
+      const summary = llmCallSummaryFromRow(row);
+      calls.push(summary);
+      const meta = summary.metadata;
+      preloaded.set(row.id, {
+        providerName: row.provider_id ?? row.provider_name,
+        cacheWrite1hTokens: row.cache_write_1h_tokens ?? null,
+        cacheWrite5mTokens: row.cache_write_5m_tokens ?? null,
+        serviceTier: row.service_tier ?? null,
+        costSource: row.cost_source ?? null,
+        costMicros: row.cost_micros ?? null,
+        costRef: row.cost_ref ?? null,
+        threadScope: nonEmptyText(meta?.threadScope),
+        wakeId: nonEmptyText(meta?.wakeId),
+        wakeReason: nonEmptyText(meta?.wakeReason)
+      });
+    }
+    return { calls, preloaded };
   }
 
   /** Every call the filters select, cursor aside: a view's whole set. */

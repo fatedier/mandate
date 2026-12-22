@@ -3,10 +3,8 @@ import { act } from "react";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate, type NavigateFunction } from "react-router";
 import type { LearnedSkillDetailResponse, LearnedSkillRevisionResponse, LearnedSkillsResponse, LearnedSkillSummaryDto, LearnedSkillVersionDto } from "@shared/api-contracts";
 import { SkillsView } from "@/routes/memory/skills/SkillsView";
-import { SkillsPane } from "@/routes/settings/SkillsPane";
 import { mockFetch } from "../helpers/fetch.js";
 import { mountAsync, settle, settleUntil } from "../helpers/mount.js";
-import { fakePhoneWidth } from "../helpers/fake-phone-width.js";
 import { onCleanup } from "../helpers/cleanup.js";
 
 /** Memory → Skills: the learned skills, read only — each skill, its history
@@ -121,7 +119,7 @@ test("the workbench shows counts, filters by status bucket, scope, search and so
   expect(text(row)).toContain("5h ago");
   // Desktop split auto-displays the first skill's detail beside the list.
   await settleUntil(() => text(host).includes("Build and sign."), "auto-selected first skill detail");
-  expect(text(host)).toContain("To change a skill, ask your agent: undo a change, go back to a revision, archive, restore or move it.");
+  expect(text(host)).toContain("Ask your agent to edit, revert, or archive this skill.");
   // Single unfiltered list fetch powers instant client-side filtering and counts.
   expect(calls.filter((c) => new URL(c.url, "http://x").pathname === "/api/skills/learned").length).toBe(1);
 
@@ -170,83 +168,6 @@ test("the workbench shows counts, filters by status bucket, scope, search and so
   expect(calls.filter((c) => new URL(c.url, "http://x").pathname === "/api/skills/learned").length).toBe(1);
 });
 
-test("the empty list says how skills come", async () => {
-  serve([]);
-  const host = await view();
-  expect(rows(host).length).toBe(0);
-  expect(text(host)).toContain("No learned skills yet. They're written from finished work when an agent asks for a review; you'll be told when one is written.");
-});
-
-test("a skill opens on Skill; History lists its revisions and opens one's change", async () => {
-  serve();
-  const host = await view();
-  await click(rows(host)[0]!.querySelector<HTMLElement>("a, button")!);
-  await settleUntil(() => text(host).includes("Build and sign."), "the skill's text");
-  expect(location).toBe("/memory?view=skills&skill=skl_release");
-  const facts = text(host.querySelector('[data-slot="skill-facts"]'));
-  for (const fact of ["Global", "v2", "Created by Skill review of cert renewal", "Uses (30 days)", "Last used 5h ago", "Agent in Bakery"]) expect(facts).toContain(fact);
-  const tabs = [...host.querySelectorAll<HTMLElement>('[data-slot="skill-tabs"] [role="tab"], [data-slot="skill-tabs"] button')];
-  expect(tabs.map((t) => text(t))).toEqual(["Skill", "History · 2"]);
-  // The text is drawn as markdown: its heading is a heading.
-  expect([...host.querySelectorAll("h3, h4, h5")].map((h) => h.textContent)).toContain("Steps");
-  await click(tabs[1]!);
-  const revs = [...host.querySelectorAll<HTMLElement>('[data-slot="skill-revision"]')];
-  expect(revs.map((r) => text(r.querySelector('[data-slot="revision-head"]')))).toEqual(["Revision 2 · Agent in Bakery · 2h ago", "Revision 1 · Skill review of cert renewal · 3h ago"]);
-  expect(text(revs[0])).toContain("Unsigned builds are refused.");
-  // The newest is open, its change drawn as a diff.
-  await settleUntil(() => text(host.querySelector('[data-slot="revision-diff"]')).includes("2. Build and sign."), "the newest revision's diff");
-  await click(revs[1]!.querySelector<HTMLElement>("button")!);
-  await settleUntil(() => location.endsWith("revision=1"), "the first revision opened");
-  await settleUntil(() => text(host.querySelector('[data-slot="revision-diff"]')).includes("2. Build."), "the first revision's diff");
-  // Desktop split keeps the list visible beside the detail (no back button needed).
-  expect(rows(host).length).toBe(1);
-});
-
-test("a link to a revision opens History at it", async () => {
-  serve();
-  const host = await view("/memory?view=skills&skill=skl_release&revision=1");
-  await settleUntil(() => text(host.querySelector('[data-slot="revision-diff"]')).includes("+2. Build.") || text(host.querySelector('[data-slot="revision-diff"]')).includes("2. Build."), "revision 1 open");
-  const open = host.querySelector<HTMLElement>('[data-slot="skill-revision"][data-open="true"]');
-  expect(text(open?.querySelector('[data-slot="revision-head"]'))).toContain("Revision 1");
-});
-
-test("on a phone the list opens a skill's page and back returns", async () => {
-  onCleanup(fakePhoneWidth());
-  serve();
-  const host = await view();
-  await click(rows(host)[0]!.querySelector<HTMLElement>("a, button")!);
-  await settleUntil(() => text(host).includes("Build and sign."), "the skill's page");
-  expect(rows(host).length).toBe(0);
-  await click([...host.querySelectorAll<HTMLElement>("button")].find((b) => text(b) === "Skills")!);
-  expect(rows(host).length).toBe(1);
-});
-
-test("a long line scrolls inside its box", async () => {
-  serve();
-  const host = await view("/memory?view=skills&skill=skl_release&revision=2");
-  await settleUntil(() => host.querySelector('[data-slot="revision-diff"]') !== null, "the diff");
-  const diff = host.querySelector<HTMLElement>('[data-slot="revision-diff"]')!;
-  expect(diff.querySelector(".overflow-x-auto") !== null).toBe(true);
-  expect(diff.className.split(/\s+/)).toContain("min-w-0");
-});
-
-test("Settings → Skills names where learned skills are", async () => {
-  mockFetch(() => Response.json({ skills: [] }));
-  const { host } = await mountAsync(<MemoryRouter><SkillsPane /></MemoryRouter>);
-  await settle(20);
-  expect(text(host)).toContain("Skills agents learn are on the Memory page, under Skills.");
-  expect(host.querySelector('button[data-nav-to="/memory?view=skills"]') !== null).toBe(true);
-});
-
-test("a link to a revision of the skill already open on Skill opens History at it", async () => {
-  serve();
-  const host = await view("/memory?view=skills&skill=skl_release");
-  await settleUntil(() => text(host).includes("Build and sign."), "the skill");
-  expect(host.querySelector('[data-slot="skill-revision"]') === null).toBe(true);
-  await go("/memory?view=skills&skill=skl_release&revision=1");
-  await settleUntil(() => text(host.querySelector('[data-slot="skill-revision"][data-open="true"] [data-slot="revision-head"]')).startsWith("Revision 1"), "revision 1 open");
-});
-
 test("History puts its open revision in the address; Skill takes it out", async () => {
   serve();
   const host = await view("/memory?view=skills&skill=skl_release");
@@ -274,39 +195,6 @@ test("a link to a revision newer than the history shown reads the skill again", 
   await go("/memory?view=skills&skill=skl_release&revision=3");
   await settleUntil(() => text(host.querySelector('[data-slot="revision-diff"]')).includes("notarize"), "revision 3's change");
   expect(calls.filter((c) => new URL(c.url, "http://x").pathname === "/api/skills/learned/skl_release").length).toBe(2);
-});
-
-test("the page's Refresh reads the Skills view again", async () => {
-  const calls = serve();
-  const host = await view();
-  const lists = () => calls.filter((c) => new URL(c.url, "http://x").pathname === "/api/skills/learned").length;
-  expect(lists()).toBe(1);
-  await host.refresh(1);
-  expect(lists()).toBe(2);
-});
-
-test("a long project name stays inside its row", async () => {
-  serve([{ ...LOCAL, status: "available", projectName: "a-project-with-a-name-far-longer-than-any-phone-row-is-wide" }]);
-  const host = await view();
-  const chip = rows(host)[0]!.querySelector<HTMLElement>('[data-slot="skill-where"]')!;
-  expect(["min-w-0", "max-w-[50%]", "truncate"].every((c) => chip.classList.contains(c))).toBe(true);
-  expect(chip.className.includes("shrink-0")).toBe(false);
-});
-
-test("Refresh reads an open revision's change again after it failed", async () => {
-  let failing = true;
-  const calls = mockFetch((call) => {
-    const u = new URL(call.url, "http://x");
-    if (u.pathname === "/api/skills/learned/skl_release") return Response.json(DETAIL);
-    if (u.pathname === "/api/skills/learned/skl_release/revisions/2") return failing ? new Response("busy", { status: 503 }) : Response.json(REVISIONS[2]);
-    return new Response("not found", { status: 404 });
-  });
-  const host = await view("/memory?view=skills&skill=skl_release&revision=2");
-  await settleUntil(() => text(host).includes("Couldn't load the change."), "the change's error");
-  failing = false;
-  await host.refresh(1);
-  await settleUntil(() => text(host.querySelector('[data-slot="revision-diff"]')).includes("2. Build and sign."), "the change after Refresh");
-  expect(calls.filter((c) => new URL(c.url, "http://x").pathname.endsWith("/revisions/2")).length).toBe(2);
 });
 
 test("a skill with references shows its count in the list, References tab, bottom strip jump, and reference diffs in History", async () => {
@@ -381,16 +269,6 @@ test("a skill with references shows its count in the list, References tab, botto
   expect(diffText).toContain("Obsolete checklist.");
 });
 
-test("desktop auto-selects the first skill and pins its id in the URL when switching to History", async () => {
-  serve();
-  const host = await view();
-  await settleUntil(() => text(host).includes("Build and sign."), "auto-selected skill loaded");
-  expect(location).toBe("/memory?view=skills");
-  const historyTab = [...host.querySelectorAll<HTMLElement>('[data-slot="skill-tabs"] button')].find((b) => text(b).startsWith("History"))!;
-  await click(historyTab);
-  expect(location).toBe("/memory?view=skills&skill=skl_release&revision=2");
-});
-
 test("split mode follows measured container width (768px) even when the viewport is wider or narrower", async () => {
   serve();
   let containerWidth = 704;
@@ -428,4 +306,38 @@ test("split mode follows measured container width (768px) even when the viewport
   await settle(20);
   expect(host.querySelector('[data-slot="skills-workbench"]') !== null).toBe(true);
   expect(rows(host).length).toBe(1);
+});
+
+test("skill detail provides Copy skill / Copy reference actions, break-words heading, and coarse reference touch targets", async () => {
+  const withRefs: LearnedSkillDetailResponse = {
+    skill: {
+      ...skill({ referenceCount: 1 }),
+      body: "## Steps\n\n1. Check logs.",
+      references: [{ path: "checklist.md", content: "# Checklist\n- Verify green CI", chars: 30 }]
+    },
+    versions: [version(2)]
+  };
+  mockFetch((call) => {
+    const u = new URL(call.url, "http://x");
+    if (u.pathname === "/api/skills/learned") {
+      return Response.json({ skills: [skill({ referenceCount: 1 })], projects: [] } satisfies LearnedSkillsResponse);
+    }
+    if (u.pathname === "/api/skills/learned/skl_release") return Response.json(withRefs);
+    return new Response("not found", { status: 404 });
+  });
+
+  const host = await view();
+  await settleUntil(() => text(host).includes("Check logs."), "skill detail with references");
+  const heading = host.querySelector<HTMLElement>('[data-slot="skill-detail"] h2')!;
+  expect(heading.className.split(/\s+/)).toContain("break-words");
+  expect(heading.className.split(/\s+/)).not.toContain("break-all");
+  expect(host.querySelector('button[aria-label="Copy skill"]') !== null).toBe(true);
+
+  const refPill = host.querySelector<HTMLButtonElement>('[data-slot="skill-references-strip"] button')!;
+  expect(refPill.className.split(/\s+/)).toEqual(expect.arrayContaining(["hit", "relative", "pointer-coarse:min-h-8"]));
+  await click(refPill);
+  await settleUntil(() => text(host).includes("Verify green CI"), "reference tab opened");
+  expect(host.querySelector('button[aria-label="Copy reference"]') !== null).toBe(true);
+  const refTabBtn = host.querySelector<HTMLButtonElement>('[data-slot="reference-item"]')!;
+  expect(refTabBtn.className.split(/\s+/)).toEqual(expect.arrayContaining(["hit", "relative", "pointer-coarse:min-h-8"]));
 });

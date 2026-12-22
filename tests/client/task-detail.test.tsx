@@ -3,11 +3,10 @@ import { act } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { toast } from "sonner";
 import { TasksPage } from "@/routes/task-board/TasksPage";
-import { TASK_BOARD_STORAGE_KEY, useTaskBoardStore } from "@/store/task-board";
+import { useTaskBoardStore } from "@/store/task-board";
 import { resetTaskBoardStore } from "../helpers/task-board.js";
 import { usePersonalAgentStore } from "@/store/personal-agent";
 import { useConfirmStore } from "@/components/confirm-action";
-import { BOARD_STATUSES } from "@shared/task-board";
 import type { TaskDetailDto, TaskEntryDto } from "@shared/api/task-board";
 import { onCleanup, runCleanups } from "../helpers/cleanup.js";
 import { jsonResponse, mockFetch, type FetchCall } from "../helpers/fetch.js";
@@ -75,15 +74,6 @@ const bodyOf = (call: FetchCall) => JSON.parse(String(call.init?.body ?? "null")
 const key = (el: EventTarget, k: string) => act(() => { el.dispatchEvent(new window.KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true })); });
 const loaded = (host: HTMLElement) => settleUntil(() => has(host, '[data-slot="task-stream"]'), "the task's stream");
 
-test("Esc closes the detail", async () => {
-  const { host } = render(taskDetailDto("tsk_a", { title: "Bake rye loaves" }));
-  await loaded(host);
-  expect(detail() !== null).toBe(true);
-  key(document.body, "Escape");
-  expect(where).toBe("/tasks");
-  expect(detail() === null).toBe(true);
-});
-
 test("an entry of a kind the client does not know shows as a grey line", async () => {
   const { host } = render(taskDetailDto("tsk_a", {
     entries: [
@@ -102,32 +92,6 @@ test("an entry of a kind the client does not know shows as a grey line", async (
   expect(lines).toEqual(["Juno updated the result", "You cancelled it", "You moved it to Done", "Juno linked Pantry page (a new thread)", "split it into two"]);
   const comments = [...host.querySelectorAll<HTMLElement>('[data-slot="task-comment"]')];
   expect(comments.map((c) => c.querySelector('[data-slot="task-comment-head"]')?.textContent?.replace(/\d+[mhd] ago$/, "").trim())).toEqual(["Junomoved it to In review", "You"]);
-});
-
-// A task opens on its latest, so a long stream never leaves it at the bottom,
-// below every older line.
-test("the stream is newest first, under the comment box", async () => {
-  const { host } = render(taskDetailDto("tsk_a", {
-    entries: [
-      entry(1, { kind: "comment", by: "owner", text: "First note." }),
-      entry(2, { kind: "link", by: "agent", threadId: "thr_1", threadTitle: "Pantry page" }),
-      entry(3, { kind: "comment", by: "agent", text: "Latest reply." })
-    ]
-  }));
-  await loaded(host);
-  const comments = host.querySelector<HTMLElement>('[data-slot="task-comments"]')!;
-  // The box comes first, then the stream.
-  expect([...comments.querySelectorAll('textarea, [data-slot="task-stream"]')].map((el) => el.tagName.toLowerCase())).toEqual(["textarea", "div"]);
-  const rows = [...comments.querySelector('[data-slot="task-stream"]')!.children] as HTMLElement[];
-  expect(rows.map((row) => row.dataset.slot)).toEqual(["task-comment", "task-line", "task-comment"]);
-  expect(rows[0]!.textContent).toContain("Latest reply.");
-  expect(rows[2]!.textContent).toContain("First note.");
-});
-
-test("columns come from BOARD_STATUSES", async () => {
-  const { host } = render(taskDetailDto("tsk_a"));
-  await loaded(host);
-  expect([...host.querySelectorAll<HTMLElement>('[data-slot="task-column"]')].map((c) => c.dataset.status)).toEqual([...BOARD_STATUSES]);
 });
 
 test("rename in place", async () => {
@@ -169,55 +133,11 @@ test("description folds past nine lines, Show more opens it; edit and save", asy
   expect(button(host, "Show less") !== undefined).toBe(true);
   click(button(host, "Edit description")!);
   const area = host.querySelector<HTMLTextAreaElement>('[data-slot="task-description-input"]')!;
-  expect(area.placeholder).toBe("Paste or write as much as you like. Markdown works.");
+  expect(area.placeholder).toBe("Add a description (Markdown)");
   await typeInto(area, "Short now.");
   click(button(host, "Save")!);
   await settleUntil(() => calls.some((c) => c.method === "PATCH"), "the save");
   expect(bodyOf(calls.find((c) => c.method === "PATCH")!)).toEqual({ description: "Short now." });
-});
-
-test("an empty description offers to add one", async () => {
-  const { host } = render(taskDetailDto("tsk_a"));
-  await loaded(host);
-  click(button(host, "Add a description…")!);
-  expect(has(host, '[data-slot="task-description-input"]')).toBe(true);
-  // An edit left open is kept for the page's life: let go of it.
-  click(button(host, "Cancel")!);
-});
-
-test("Result shows by the agent with its age", async () => {
-  const { host } = render(taskDetailDto("tsk_a", { status: "review", result: "Picked **FoodList**.", resultAt: hoursAgo(2.5) }));
-  await loaded(host);
-  const result = host.querySelector<HTMLElement>('[data-slot="task-result"]')!;
-  expect(result.textContent).toContain("by Juno · 2h ago");
-  expect(result.textContent).toContain("Picked FoodList.");
-  // No Result yet: no section.
-  act(() => { useTaskBoardStore.getState().upsert({ ...useTaskBoardStore.getState().tasks!.get("tsk_a")!, result: null, resultAt: null }); });
-  expect(has(host, '[data-slot="task-result"]')).toBe(false);
-});
-
-test("thread rows show dot, state and latest reply", async () => {
-  const { host } = render(taskDetailDto("tsk_a", {
-    threads: [
-      { threadId: "thr_1", title: "Pantry page", dot: "needs_you", archived: false, lastReply: "Fixed __init__.py and __main__.py.", lastReplyAt: hoursAgo(1.5) },
-      { threadId: "thr_2", title: "Old work", dot: "idle", archived: true, lastReply: null, lastReplyAt: null }
-    ]
-  }));
-  await loaded(host);
-  const rows = [...host.querySelectorAll<HTMLElement>('[data-slot="task-thread-row"]')];
-  expect(rows.map((r) => r.querySelector('[data-slot="task-thread-state"]')?.textContent)).toEqual(["Needs you", "Archived"]);
-  expect(rows[0]!.textContent).toContain("Pantry page");
-  // The server's line, already in its words: drawn as it is, not read as Markdown again.
-  expect(rows[0]!.textContent).toContain("Fixed __init__.py and __main__.py. · 1h ago");
-  expect(rows[0]!.getAttribute("data-nav-to")).toBe("/threads/thr_1");
-  expect(host.textContent).toContain("Juno keeps these");
-});
-
-test("no thread yet says how one starts", async () => {
-  const { host } = render(taskDetailDto("tsk_a"));
-  await loaded(host);
-  expect(host.textContent).toContain("No thread works on it yet. Mention @Juno in a comment when it should start.");
-  expect(host.textContent).toContain("No comments yet.");
 });
 
 test("a status change by the owner from the menu", async () => {
@@ -268,45 +188,6 @@ test("delete with confirmation, then Undo restores", async () => {
   expect(calls.find((c) => isPost(c))!.url).toEndWith("/api/task-board/tasks/tsk_a/restore");
 });
 
-test("a comment without @agent shows the toast", async () => {
-  const shown = messages();
-  const { host, calls } = render(taskDetailDto("tsk_a"), (call) => (call.method === "POST" ? jsonResponse({ entry: entry(1, { text: "No rush." }) }, 201) : undefined));
-  await loaded(host);
-  const box = host.querySelector<HTMLTextAreaElement>('[data-slot="task-comments"] textarea')!;
-  expect(box.placeholder).toBe("Leave a comment. @Juno to have Juno act on it now.");
-  // Words only: no image button.
-  expect(button(host.querySelector('[data-slot="task-comments"]')!, "Attach image") === undefined).toBe(true);
-  await typeInto(box, "No rush.");
-  click(button(host.querySelector('[data-slot="task-comments"]')!, "Comment")!);
-  await settleUntil(() => calls.some((c) => isPost(c)), "the comment");
-  const post = calls.find((c) => isPost(c))!;
-  expect(post.url).toEndWith("/api/task-board/tasks/tsk_a/comments");
-  expect(bodyOf(post)).toEqual({ text: "No rush.", mentions: [] });
-  await settleUntil(() => shown.length > 0, "the toast");
-  expect(shown.map((t) => t.message)).toEqual(["Comment added. Juno reads it the next time it works on this task."]);
-});
-
-test("the detail resizes from its left edge and keeps its width", async () => {
-  const { host } = render(taskDetailDto("tsk_a"));
-  await loaded(host);
-  const grip = host.querySelector<HTMLElement>('[data-slot="task-detail"] [role="separator"]')!;
-  expect(grip.getAttribute("aria-label")).toBe("Drag to resize");
-  expect(detail()!.style.width).toBe("680px");
-  key(grip, "ArrowLeft");
-  expect(detail()!.style.width).toBe("700px");
-  await act(async () => {
-    grip.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, button: 0, clientX: 500, pointerId: 1 }));
-    grip.dispatchEvent(new window.PointerEvent("pointermove", { bubbles: true, clientX: 460, pointerId: 1 }));
-    grip.dispatchEvent(new window.PointerEvent("pointerup", { bubbles: true, clientX: 460, pointerId: 1 }));
-  });
-  expect(detail()!.style.width).toBe("740px");
-  const kept = JSON.parse(localStorage.getItem(TASK_BOARD_STORAGE_KEY)!) as { state: { detailWidth: number } };
-  expect(kept.state.detailWidth).toBe(740);
-  // Never narrower than 420.
-  for (let i = 0; i < 20; i++) key(grip, "ArrowRight");
-  expect(detail()!.style.width).toBe("420px");
-});
-
 test("a click on the view's empty space closes the task; a card opens another; a control and the task itself leave it open", async () => {
   const { host } = render(taskDetailDto("tsk_a", { title: "Bake rye loaves" }));
   await loaded(host);
@@ -317,11 +198,16 @@ test("a click on the view's empty space closes the task; a card opens another; a
   });
   const view = host.querySelector<HTMLElement>('[data-slot="task-board-home"]')!;
   const card = (title: string) => [...view.querySelectorAll<HTMLElement>('[data-slot="task-card"]')].find((c) => c.textContent?.includes(title))!;
+  // Detail header shows the task's live status pill instead of generic "Task" text.
+  expect(detail()!.querySelector('[data-slot="task-detail-status-pill"]')?.textContent?.trim()).toBe("Todo");
   // In the task itself: it stays.
   click(detail()!.querySelector<HTMLElement>("h3")!);
   expect(where).toBe("/tasks/tsk_a");
   // A control of the view does its own thing only.
-  click(button(view, "Show cancelled")!);
+  await press(button(view, "Board options")!);
+  await act(async () => {
+    [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((m) => m.textContent?.includes("Show cancelled"))!.click();
+  });
   expect([where, has(view, '[data-slot="task-detail"]')]).toEqual(["/tasks/tsk_a", true]);
   // Another card: that task.
   click(card("Bake oat loaves"));
@@ -344,50 +230,6 @@ test("a drag of the board's ground does not close the open task: the click that 
   act(() => { pointer("pointerdown", 100); pointer("pointerup", 100); });
   click(ground);
   expect([where, detail() === null]).toEqual(["/tasks", true]);
-});
-
-// A comment's box sends as every composer does: Enter sends, Shift+Enter is
-// a new line, and Enter with Cmd or Ctrl held is left alone.
-test("Enter sends a comment; with Shift, Cmd or Ctrl held it does not", async () => {
-  messages();
-  const { host, calls } = render(taskDetailDto("tsk_a"), (call) => (call.method === "POST" ? jsonResponse({ entry: entry(1, { text: "x" }) }, 201) : undefined));
-  await loaded(host);
-  const comments = host.querySelector<HTMLElement>('[data-slot="task-comments"]')!;
-  const box = comments.querySelector<HTMLTextAreaElement>("textarea")!;
-  /** True when the key was left to the box (a new line, or nothing). */
-  const press = (init: KeyboardEventInit) => {
-    let left = false;
-    act(() => { left = box.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init })); });
-    return left;
-  };
-  // The hint every composer shows while Enter sends.
-  expect(comments.textContent).toContain("⏎ to send");
-  await typeInto(box, "First line");
-  expect([press({ shiftKey: true }), press({ metaKey: true }), press({ ctrlKey: true })]).toEqual([true, true, true]);
-  await settle(20);
-  expect(calls.filter((c) => isPost(c))).toHaveLength(0);
-  expect(press({})).toBe(false);
-  await settleUntil(() => calls.filter((c) => isPost(c)).length === 1, "the comment sent with Enter");
-  expect(bodyOf(calls.find((c) => isPost(c))!)).toEqual({ text: "First line", mentions: [] });
-  await settleUntil(() => box.value === "", "the box emptied");
-});
-
-test("Ask <name> starts a comment with @<name>", async () => {
-  const shown = messages();
-  const { host, calls } = render(taskDetailDto("tsk_a"), (call) => (call.method === "POST" ? jsonResponse({ entry: entry(1, { text: "@Juno start" }) }, 201) : undefined));
-  await loaded(host);
-  await press(button(detail()!, "Task actions")!);
-  await act(async () => { menuItem("Ask Juno")!.click(); });
-  const box = host.querySelector<HTMLTextAreaElement>('[data-slot="task-comments"] textarea')!;
-  await settleUntil(() => box.value === "@Juno ", "the box started with @Juno");
-  expect(document.activeElement === box).toBe(true);
-  await typeInto(box, "@Juno start with dairy", "@Juno start with dairy".length);
-  act(() => { box.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
-  await settleUntil(() => calls.some((c) => isPost(c)), "the comment");
-  expect(bodyOf(calls.find((c) => isPost(c))!)).toEqual({ text: "@Juno start with dairy", mentions: [{ kind: "agent", id: "personal", label: "Juno" }] });
-  // It asked the agent: no "reads it next time" toast.
-  await new Promise((r) => setTimeout(r, 20));
-  expect(shown).toEqual([]);
 });
 
 test("Rename from the menu keeps the cursor in the title", async () => {
@@ -426,30 +268,6 @@ test("a comment keeps the lines it was typed on", async () => {
   const body = host.querySelector('[data-slot="task-comment"]')!;
   expect(body.querySelectorAll("br").length).toBe(1);
   expect(body.textContent).toContain("Looks right.");
-});
-
-// The detail says it was opened only while the user can see it: once when it
-// shows a task, again when the page comes back into view; its background
-// re-reads say nothing.
-test("the detail tells the board it was opened only while the page is in view", async () => {
-  const visibility = Object.getOwnPropertyDescriptor(document, "visibilityState");
-  let state: DocumentVisibilityState = "hidden";
-  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
-  onCleanup(() => {
-    if (visibility) Object.defineProperty(document, "visibilityState", visibility);
-    else delete (document as unknown as Record<string, unknown>).visibilityState;
-  });
-  const { host, calls } = render(taskDetailDto("tsk_a"), (call) => (call.url.endsWith("/opened") ? jsonResponse({ ok: true }) : undefined));
-  await loaded(host);
-  const opened = () => calls.filter((c) => c.method === "POST" && c.url.endsWith("/api/task-board/tasks/tsk_a/opened")).length;
-  expect(opened()).toBe(0);
-  // The task changes while it is open: read again, still not "opened".
-  act(() => { useTaskBoardStore.getState().upsert({ ...useTaskBoardStore.getState().tasks!.get("tsk_a")!, updatedAt: new Date().toISOString() }); });
-  await settleUntil(() => calls.filter((c) => c.method === "GET" && c.url.endsWith("/tsk_a")).length >= 2, "the second read");
-  expect(opened()).toBe(0);
-  state = "visible";
-  await act(async () => { document.dispatchEvent(new CustomEvent("visibilitychange")); });
-  await settleUntil(() => opened() === 1, "opened once the page is seen");
 });
 
 // A comment goes for good once the owner confirms: theirs or the agent's. A

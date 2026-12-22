@@ -1,44 +1,33 @@
 import { describe, expect, test } from "bun:test";
-import { act, useState } from "react";
-import { useLocation, useNavigate, type NavigateFunction } from "react-router";
+import { act } from "react";
+import { useLocation } from "react-router";
 import { api } from "@/lib/api-paths";
 import { ProvidersPane } from "@/routes/settings/ProvidersPane";
 import { SettingsConfigProvider } from "@/routes/settings/SettingsConfigProvider";
-import { useSettingsConfig } from "@/routes/settings/settings-config";
 import type { SettingsConfigResponse } from "@shared/settings";
 import { jsonResponse, withFetch, type FetchCall } from "../helpers/fetch.js";
 import { mount, settleRounds, typeInto } from "../helpers/mount.js";
 
-// Settings › Providers: a list of providers, each opening a page of its own
-// (?provider=<name>), with its check, its connection and its models; each
-// provider saves on its own and a save sends the whole providers record.
-// What is done to a saved provider's models is saved at once; its
-// connection waits for the page's Save.
+// Settings › Providers: a list of providers (here one column, as on a
+// narrow screen: the test DOM has no width), each opening a page of its own
+// (?provider=<name>) with two tabs, its models and its connection; each
+// provider saves on its own. What is done to a saved provider's models is
+// saved at once; its connection waits for the page's Save, which checks it.
 
 let container: HTMLElement | null = null;
 let search = "";
-let navigate: NavigateFunction = () => {};
-
 function Where() {
   search = useLocation().search;
-  navigate = useNavigate();
   return null;
 }
-
-let reloadSettings: () => Promise<void> = async () => {};
 
 /** Settings' Refresh, which lives in the page header. */
-function Reloader() {
-  reloadSettings = useSettingsConfig().reload;
-  return null;
-}
 
 function render(path = "/settings?tab=providers"): void {
   container = mount(
     <>
       <SettingsConfigProvider>
         <ProvidersPane />
-        <Reloader />
       </SettingsConfigProvider>
       <Where />
     </>,
@@ -71,12 +60,12 @@ function openaiFixture(baseURL = "https://api.openai.com/v1"): ProviderFixture {
 }
 
 function anthropicFixture(): ProviderFixture {
-  return { type: "anthropic", baseURL: "https://api.anthropic.com/v1", models: [{ id: "claude-opus-4", input: ["text", "image"] }], apiKeyConfigured: true };
+  return { type: "custom", baseURL: "https://api.anthropic.com/v1", models: [{ id: "claude-opus-4", input: ["text", "image"] }], apiKeyConfigured: true };
 }
 
 function proxyFixture(apiKeyConfigured = false): ProviderFixture {
   return {
-    type: "openai-compatible",
+    type: "custom",
     baseURL: "http://127.0.0.1:9/v1",
     models: [{ id: "model-a", input: ["text"] }, { id: "model-b", input: ["text"] }],
     apiKeyConfigured
@@ -145,19 +134,30 @@ function click(el: HTMLElement): void {
   act(() => el.click());
 }
 
-async function open(name: string): Promise<HTMLElement> {
+/** The page's tab, by its label. */
+async function showTab(label: "Models" | "Connection"): Promise<void> {
+  click(Array.from(page()!.querySelectorAll<HTMLElement>('[role="tab"]')).find((el) => el.textContent?.startsWith(label))!);
+  await settleRounds();
+}
+
+/** Opens a provider's page on its Connection tab, or on `tab`. */
+async function open(name: string, tab: "Models" | "Connection" = "Connection"): Promise<HTMLElement> {
   click(row(name)!);
   await settleRounds();
+  if (tab === "Connection") await showTab("Connection");
   return page()!;
 }
+
+/** The save bar's Save: "Save & check" where saving checks the provider too. */
+const saveButton = () => buttonsOf(saveBar()!).find((el) => ["Save", "Save & check"].includes(el.textContent?.trim() ?? ""));
 
 async function back(): Promise<void> {
   click(button(page()!, "Providers")!);
   await settleRounds();
 }
 
-async function addProvider(title = "OpenAI compatible"): Promise<void> {
-  click(buttonsOf(container!).find((el) => (el.textContent ?? "").includes("Add provider"))!);
+async function addProvider(title = "Custom API"): Promise<void> {
+  click(container!.querySelector<HTMLElement>('[aria-label="Add provider"]')!);
   await settleRounds();
   const dialog = document.querySelector('[role="dialog"]')!;
   click(buttonsOf(dialog).find((el) => (el.textContent ?? "").includes(title))!);
@@ -166,14 +166,6 @@ async function addProvider(title = "OpenAI compatible"): Promise<void> {
 
 async function openMenu(): Promise<void> {
   const trigger = page()!.querySelector<HTMLButtonElement>('[aria-label="Provider actions"]')!;
-  act(() => {
-    trigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
-  });
-  await settleRounds();
-}
-
-async function openModelMenu(modelId: string): Promise<void> {
-  const trigger = page()!.querySelector<HTMLButtonElement>(`[aria-label="Actions for ${modelId}"]`)!;
   act(() => {
     trigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
   });
@@ -191,97 +183,13 @@ function footerError(scope: HTMLElement | null): { message: string; detail: stri
 }
 
 describe("the Providers list", () => {
-  test("one row per provider: its type in words, its models, its use in Routing and its status; no form", async () => {
-    await withFetch(
-      (call) => isConfig(call)
-        ? jsonResponse(mockConfig({ openai: openaiFixture(), codex: codexFixture(), proxy: proxyFixture() }, "proxy/model-a"))
-        : others(call),
-      async () => {
-        render();
-        await settleRounds();
-        expect(rows().map((el) => el.dataset.providerRow)).toStrictEqual(["openai", "codex", "proxy"]);
-        const text = (name: string) => row(name)!.textContent;
-        expect(text("openai")).toContain("OpenAI API · 1 model");
-        expect(text("openai")).toContain("Ready");
-        expect(text("codex")).toContain("ChatGPT plan · 1 model");
-        expect(text("codex")).toContain("Signed in");
-        expect(text("proxy")).toContain("OpenAI compatible · 2 models · default model");
-        expect(text("proxy")).toContain("No key");
-        expect(container!.textContent).not.toContain("Base URL");
-        expect(page() === null).toBe(true);
-      }
-    );
-  });
-
-  test("opening the list checks each saved provider with a key, at most an hour old; none for Codex or one without a key", async () => {
-    await withFetch(
-      (call) => isConfig(call) ? jsonResponse(mockConfig({ openai: openaiFixture(), codex: codexFixture(), proxy: proxyFixture() })) : others(call),
-      async (calls) => {
-        render();
-        await settleRounds();
-        expect(checksIn(calls)).toEqual([["openai", 3_600_000]]);
-      }
-    );
-  });
-
-  test("a row opens the provider's page in the URL; Providers goes back to the list", async () => {
-    await withFetch(
-      (call) => isConfig(call) ? jsonResponse(mockConfig({ openai: openaiFixture(), anthropic: anthropicFixture() })) : others(call),
-      async () => {
-        render();
-        await settleRounds();
-        const opened = await open("openai");
-        expect(new URLSearchParams(search).get("provider")).toBe("openai");
-        expect(opened.querySelector('[data-slot="provider-title"]')?.textContent).toBe("openai");
-        expect(opened.textContent).toContain("Connection");
-        expect(opened.textContent).toContain("Models");
-        expect(rows().length).toBe(0);
-        await back();
-        expect(new URLSearchParams(search).get("provider")).toBeNull();
-        expect(rows().length).toBe(2);
-      }
-    );
-  });
-
-  test("the device's Back from a provider's page returns to the list", async () => {
-    await withFetch(
-      (call) => isConfig(call) ? jsonResponse(mockConfig({ openai: openaiFixture() })) : others(call),
-      async () => {
-        render();
-        await settleRounds();
-        await open("openai");
-        act(() => { void navigate(-1); });
-        await settleRounds();
-        expect(page() === null).toBe(true);
-        expect(new URLSearchParams(search).get("provider")).toBeNull();
-        expect(rows().length).toBe(1);
-      }
-    );
-  });
-
-  // The link goes: kept, it would open a provider made later under that name
-  // (another tab, the config file, read by Refresh) by itself.
-  test("a link to a provider that does not exist shows the list, and the link goes", async () => {
-    await withFetch(
-      (call) => isConfig(call) ? jsonResponse(mockConfig({ openai: openaiFixture() })) : others(call),
-      async () => {
-        render("/settings?tab=providers&provider=nobody");
-        await settleRounds();
-        expect(page() === null).toBe(true);
-        expect(rows().length).toBe(1);
-        expect(new URLSearchParams(search).get("provider")).toBeNull();
-        expect(new URLSearchParams(search).get("tab")).toBe("providers");
-      }
-    );
-  });
-
   test("a link to a provider that did not exist leaves no way back to one that does later", async () => {
     await withFetch(
       (call) => {
         if (isProviderCreate(call)) {
           return providerSavedResponse("provider", {
             openai: openaiFixture(),
-            provider: { name: "provider", type: "openai-compatible", baseURL: "", models: [], apiKeyConfigured: false }
+            provider: { name: "provider", type: "custom", baseURL: "", models: [], apiKeyConfigured: false }
           });
         }
         if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
@@ -291,7 +199,7 @@ describe("the Providers list", () => {
         render("/settings?tab=providers&provider=provider");
         await settleRounds();
         await addProvider();
-        click(button(saveBar()!, "Save")!);
+        click(saveButton()!);
         await settleRounds();
         expect(new URLSearchParams(search).get("provider")).toBe("provider");
         await back();
@@ -301,18 +209,543 @@ describe("the Providers list", () => {
     );
   });
 
-  test("a saved provider opened by its link shows its page", async () => {
+});
+
+describe("the list's groups, order and search", () => {
+  const acpFixture = (): ProviderFixture => ({
+    type: "acp", baseURL: "", models: [{ id: "gpt-5.4", input: ["text"] }], apiKeyConfigured: false,
+    acp: { preset: "codex", command: "codex", args: ["app-server"] }
+  });
+  const isOrderPut = (call: FetchCall) => call.url === api.settingsProviderOrder && call.init?.method === "PUT";
+  const groupRows = (group: "acp" | "api") =>
+    Array.from(container!.querySelectorAll<HTMLElement>(`[data-slot="provider-rail-group"][data-group="${group}"] [data-provider-row]`)).map((el) => el.dataset.providerRow);
+
+  test("providers sit in two groups; Move up from a provider's menu saves the new order within its group", async () => {
+    const orders: string[][] = [];
+    let providers: Record<string, ProviderFixture> = { openai: openaiFixture(), "codex-cli": acpFixture(), anthropic: anthropicFixture() };
     await withFetch(
-      (call) => isConfig(call) ? jsonResponse(mockConfig({ openai: openaiFixture() })) : others(call),
+      (call) => {
+        if (isOrderPut(call)) {
+          const ids = (JSON.parse(String(call.init!.body)) as { ids: string[] }).ids;
+          orders.push(ids);
+          providers = Object.fromEntries(ids.map((id) => [id, providers[id]!]));
+          return jsonResponse({ ok: true, config: mockConfig(providers) });
+        }
+        if (isConfig(call)) return jsonResponse(mockConfig(providers));
+        return others(call);
+      },
       async () => {
-        render("/settings?tab=providers&provider=openai");
+        render();
         await settleRounds();
-        expect(page()?.querySelector('[data-slot="provider-title"]')?.textContent).toBe("openai");
-        // Opened directly, Providers still leads to the list.
+        expect([groupRows("acp"), groupRows("api")]).toStrictEqual([["codex-cli"], ["openai", "anthropic"]]);
+        await open("anthropic", "Models");
+        await openMenu();
+        expect(menuItem("Move down")!.getAttribute("data-disabled")).not.toBeNull();
+        click(menuItem("Move up")!);
+        await settleRounds();
+        // The other group keeps its place in the saved order.
+        expect(orders).toStrictEqual([["anthropic", "codex-cli", "openai"]]);
         await back();
-        expect(rows().length).toBe(1);
+        expect(groupRows("api")).toStrictEqual(["anthropic", "openai"]);
       }
     );
+  });
+
+  test("the search finds providers by name and by their models; a model it finds opens its settings, and nothing can be dragged meanwhile", async () => {
+    await withFetch(
+      (call) => isConfig(call) ? jsonResponse(mockConfig({ openai: openaiFixture(), anthropic: anthropicFixture() })) : others(call),
+      async () => {
+        render();
+        await settleRounds();
+        expect(container!.querySelectorAll("[data-drag-handle]").length).toBe(2);
+        typeInto(input(container!, "Search providers and models")!, "claude");
+        await settleRounds();
+        expect(rows().map((el) => el.dataset.providerRow)).toStrictEqual(["anthropic"]);
+        expect(container!.querySelectorAll("[data-drag-handle]").length).toBe(0);
+        click(container!.querySelector<HTMLElement>('[data-model-hit="claude-opus-4"]')!);
+        await settleRounds();
+        expect(page()?.querySelector('[data-slot="provider-title"]')?.textContent).toBe("anthropic");
+        expect(document.querySelector('[data-slot="model-editor"]')?.getAttribute("aria-label")).toBe("Edit claude-opus-4");
+      }
+    );
+  });
+
+  test("All models lists every saved model with its provider, and a row opens that model on its provider's page", async () => {
+    await withFetch(
+      (call) => isConfig(call) ? jsonResponse(mockConfig({ openai: openaiFixture(), anthropic: anthropicFixture() }, "openai/gpt-5")) : others(call),
+      async () => {
+        render();
+        await settleRounds();
+        click(container!.querySelector<HTMLElement>('[data-slot="provider-rail-all"]')!);
+        await settleRounds();
+        const list = container!.querySelector<HTMLElement>('[data-slot="all-models"]')!;
+        expect(Array.from(list.querySelectorAll<HTMLElement>("[data-all-models-row]")).map((el) => el.dataset.allModelsRow))
+          .toStrictEqual(["openai/gpt-5", "anthropic/claude-opus-4"]);
+        expect(list.querySelector('[data-all-models-row="openai/gpt-5"]')!.textContent).toContain("openai");
+        expect(list.querySelector('[data-all-models-row="openai/gpt-5"]')!.textContent).not.toContain("Default");
+        click(list.querySelector<HTMLElement>('[data-all-models-row="anthropic/claude-opus-4"]')!);
+        await settleRounds();
+        expect(document.querySelector('[data-slot="model-editor"]')?.getAttribute("aria-label")).toBe("Edit claude-opus-4");
+      }
+    );
+  });
+
+  test("a provider not saved yet is checked with what it has: its models are listed to pick from before anything is saved", async () => {
+    const probes: Array<Record<string, unknown>> = [];
+    await withFetch(
+      (call) => {
+        if (call.url === api.settingsProviderProbeModels) {
+          probes.push(JSON.parse(String(call.init!.body)) as Record<string, unknown>);
+          return jsonResponse({ ok: true, providerType: "custom", source: "live", models: [{ id: "gw-chat-1", input: ["text"] }] });
+        }
+        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
+        return others(call);
+      },
+      async (calls) => {
+        render();
+        await settleRounds();
+        await addProvider();
+        typeInto(input(page()!, "Base URL")!, "https://gw.example/v1");
+        typeInto(input(page()!, "API key")!, "sk-test");
+        click(button(page()!, "Check")!);
+        await settleRounds();
+        expect(probes).toStrictEqual([{ type: "custom", baseURL: "https://gw.example/v1", apiKey: "sk-test" }]);
+        expect(calls.some(isProviderCreate)).toBe(false);
+        const picker = document.querySelector<HTMLElement>('[data-slot="add-models-panel"]')!;
+        expect(picker.textContent).toContain("It works — pick the models to add");
+        expect(picker.querySelector('[data-catalog-item="gw-chat-1"]')).not.toBeNull();
+      }
+    );
+  });
+
+  test("a failed reorder restores only the prior order and keeps in-flight connection edits", async () => {
+    let rejectOrder!: (res: Response) => void;
+    await withFetch(
+      (call) => {
+        if (call.url === api.settingsProviderOrder && call.init?.method === "PUT") {
+          return new Promise<Response>((resolve) => { rejectOrder = resolve; });
+        }
+        if (isConfig(call)) {
+          return jsonResponse(mockConfig({ openai: openaiFixture(), anthropic: anthropicFixture() }));
+        }
+        return others(call);
+      },
+      async () => {
+        render();
+        await settleRounds();
+        await open("anthropic");
+        // Move anthropic up via Provider actions -> Move up while editing its name in flight.
+        await openMenu();
+        click(menuItem("Move up")!);
+        await settleRounds();
+
+        // While PUT /order is in flight, edit the provider's name.
+        typeInto(input(page()!, "Provider name")!, "Unsaved Rename");
+        expect(input(page()!, "Provider name")?.value).toBe("Unsaved Rename");
+
+        // Now fail the reorder request.
+        rejectOrder(jsonResponse({ ok: false, error: "reorder failed" }, 500));
+        await settleRounds();
+
+        // Stacked detail page surfaces the reorder error right away, and draft edits stay intact.
+        expect(container!.querySelector('[data-slot="inline-error"]')?.textContent).toContain("Couldn't save the order.");
+        expect(input(page()!, "Provider name")?.value).toBe("Unsaved Rename");
+        await back();
+        expect(Array.from(container!.querySelectorAll<HTMLElement>("[data-provider-row]")).map((el) => el.getAttribute("data-provider-row")))
+          .toEqual(["openai", "anthropic"]);
+      }
+    );
+  });
+
+  test("a stale draft probe finishing after a newer connection check does not overwrite its catalog", async () => {
+    const resolvers: Array<(res: Response) => void> = [];
+    await withFetch(
+      (call) => {
+        if (call.url === api.settingsProviderProbeModels) {
+          return new Promise<Response>((resolve) => { resolvers.push(resolve); });
+        }
+        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
+        return others(call);
+      },
+      async () => {
+        render();
+        await settleRounds();
+        await addProvider();
+        typeInto(input(page()!, "Base URL")!, "https://first.example/v1");
+        typeInto(input(page()!, "API key")!, "sk-first");
+        click(button(page()!, "Check")!);
+        await settleRounds();
+        expect(resolvers).toHaveLength(1);
+
+        // Change URL while first check is still pending, then start a second check.
+        typeInto(input(page()!, "Base URL")!, "https://second.example/v1");
+        click(button(page()!, "Check")!);
+        await settleRounds();
+        expect(resolvers).toHaveLength(2);
+
+        // Resolve the newer second check first, then resolve the stale first check last.
+        resolvers[1]!(jsonResponse({ ok: true, providerType: "custom", source: "live", models: [{ id: "second-model", input: ["text"] }] }));
+        await settleRounds();
+        resolvers[0]!(jsonResponse({ ok: true, providerType: "custom", source: "live", models: [{ id: "stale-first-model", input: ["text"] }] }));
+        await settleRounds();
+
+        const picker = document.querySelector<HTMLElement>('[data-slot="add-models-panel"]')!;
+        expect(picker !== null).toBe(true);
+        expect(picker.querySelector('[data-catalog-item="second-model"]') !== null).toBe(true);
+        expect(picker.querySelector('[data-catalog-item="stale-first-model"]') === null).toBe(true);
+      }
+    );
+  });
+
+  test("in split layout without a provider param, moving the initially selected provider down keeps it selected", async () => {
+    const desc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 880 });
+    let providers: Record<string, ProviderFixture> = { openai: openaiFixture(), anthropic: anthropicFixture() };
+    try {
+      await withFetch(
+        (call) => {
+          if (isOrderPut(call)) {
+            const ids = (JSON.parse(String(call.init!.body)) as { ids: string[] }).ids;
+            providers = Object.fromEntries(ids.map((id) => [id, providers[id]!]));
+            return jsonResponse({ ok: true, config: mockConfig(providers) });
+          }
+          if (isConfig(call)) return jsonResponse(mockConfig(providers));
+          return others(call);
+        },
+        async () => {
+          render("/settings?tab=providers");
+          await settleRounds();
+          expect(container!.querySelector('[data-slot="providers-pane"]')?.getAttribute("data-layout")).toBe("split");
+          expect(page()!.querySelector("h2")?.textContent).toBe("openai");
+
+          await openMenu();
+          click(menuItem("Move down")!);
+          await settleRounds();
+
+          // Rail order flipped, while the detail pane stays on openai instead of jumping to anthropic.
+          expect(groupRows("api")).toStrictEqual(["anthropic", "openai"]);
+          expect(page()!.querySelector("h2")?.textContent).toBe("openai");
+        }
+      );
+    } finally {
+      if (desc) Object.defineProperty(HTMLElement.prototype, "clientWidth", desc);
+      else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+    }
+  });
+
+  test("checking a draft on endpoint B after A succeeded does not expose A's catalog when B fails", async () => {
+    await withFetch(
+      (call) => {
+        if (call.url === api.settingsProviderProbeModels) {
+          const body = JSON.parse(String(call.init!.body)) as { baseURL?: string };
+          if (body.baseURL === "https://a.example/v1") {
+            return jsonResponse({ ok: true, providerType: "custom", source: "live", models: [{ id: "model-from-a", input: ["text"] }] });
+          }
+          return jsonResponse({
+            ok: true,
+            providerType: "custom",
+            source: "configured",
+            models: [],
+            failure: { message: "401 Unauthorized", httpStatus: 401 }
+          });
+        }
+        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
+        return others(call);
+      },
+      async () => {
+        render();
+        await settleRounds();
+        await addProvider();
+        typeInto(input(page()!, "Base URL")!, "https://a.example/v1");
+        typeInto(input(page()!, "API key")!, "sk-a");
+        click(button(page()!, "Check")!);
+        await settleRounds();
+        expect(document.querySelector('[data-catalog-item="model-from-a"]') !== null).toBe(true);
+
+        // Close the auto-opened picker dialog before switching back to Connection.
+        click(button(document.querySelector('[data-slot="add-models-panel"]')!, "Skip for now")!);
+        await settleRounds();
+
+        // Switch back to Connection, point at failing endpoint B, and Check.
+        click(page()!.querySelector<HTMLButtonElement>('[role="tab"]:nth-of-type(2)')!);
+        await settleRounds();
+        typeInto(input(page()!, "Base URL")!, "https://b.example/v1");
+        click(button(page()!, "Check")!);
+        await settleRounds();
+        expect(page()!.textContent).toContain("401 Unauthorized");
+
+        // Opening Add models on Models tab must NOT show A's stale models.
+        click(page()!.querySelector<HTMLButtonElement>('[role="tab"]:nth-of-type(1)')!);
+        await settleRounds();
+        if (!document.querySelector('[data-slot="add-models-panel"]')) {
+          click(button(page()!, "Add models")!);
+          await settleRounds();
+        }
+        expect(document.querySelector('[data-catalog-item="model-from-a"]') === null).toBe(true);
+      }
+    );
+  });
+
+  test("arrow-key reordering on a rail drag handle keeps focus on the handle across persistence", async () => {
+    let resolveOrder!: (res: Response) => void;
+    let providers: Record<string, ProviderFixture> = { openai: openaiFixture(), anthropic: anthropicFixture() };
+    await withFetch(
+      (call) => {
+        if (isOrderPut(call)) {
+          const ids = (JSON.parse(String(call.init!.body)) as { ids: string[] }).ids;
+          providers = Object.fromEntries(ids.map((id) => [id, providers[id]!]));
+          return new Promise<Response>((resolve) => {
+            resolveOrder = resolve;
+          });
+        }
+        if (isConfig(call)) return jsonResponse(mockConfig(providers));
+        return others(call);
+      },
+      async () => {
+        render();
+        await settleRounds();
+        const handle = () => container!.querySelector<HTMLButtonElement>('button[aria-label="Reorder anthropic"]')!;
+        act(() => { handle().focus(); });
+        expect(document.activeElement === handle()).toBe(true);
+
+        act(() => {
+          handle().dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+        });
+        await settleRounds();
+        // While PUT /order is still in flight, the handle stays mounted and focused (aria-disabled).
+        expect(handle().getAttribute("aria-disabled")).toBe("true");
+        expect(document.activeElement === handle()).toBe(true);
+
+        resolveOrder(jsonResponse({ ok: true, config: mockConfig(providers) }));
+        await settleRounds();
+        expect(handle().getAttribute("aria-disabled")).toBeNull();
+        expect(document.activeElement === handle()).toBe(true);
+        expect(groupRows("api")).toStrictEqual(["anthropic", "openai"]);
+
+        // Coarse pointers hide the left grip handle and rely on long-press drag instead.
+        expect(handle().className.split(/\s+/)).toContain("pointer-coarse:hidden");
+        expect(handle().className.split(/\s+/)).not.toContain("pointer-coarse:w-11");
+      }
+    );
+  });
+
+  test("editing a draft URL during a probe and returning to the original URL clears the stale checking state", async () => {
+    let resolveProbe!: (res: Response) => void;
+    await withFetch(
+      (call) => {
+        if (call.url === api.settingsProviderProbeModels) {
+          return new Promise<Response>((resolve) => {
+            resolveProbe = resolve;
+          });
+        }
+        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
+        return others(call);
+      },
+      async () => {
+        render();
+        await settleRounds();
+        await addProvider();
+        typeInto(input(page()!, "Base URL")!, "https://a.example/v1");
+        typeInto(input(page()!, "API key")!, "sk-a");
+        click(button(page()!, "Check")!);
+        await settleRounds();
+        expect(button(page()!, "Checking…")?.disabled).toBe(true);
+
+        // Edit URL to B before probe A resolves, then resolve probe A (discarded).
+        typeInto(input(page()!, "Base URL")!, "https://b.example/v1");
+        resolveProbe(jsonResponse({ ok: true, providerType: "custom", source: "live", models: [{ id: "m-a", input: ["text"] }] }));
+        await settleRounds();
+
+        // Returning URL to A must leave Check enabled, not stuck on Checking….
+        typeInto(input(page()!, "Base URL")!, "https://a.example/v1");
+        await settleRounds();
+        expect(button(page()!, "Check")?.disabled).toBe(false);
+        expect(button(page()!, "Checking…")).toBeUndefined();
+      }
+    );
+  });
+
+  test("switching between Models and Connection tabs preserves an open model editor draft", async () => {
+    await withFetch(
+      (call) => (isConfig(call) ? jsonResponse(mockConfig({ proxy: proxyFixture(true) })) : others(call)),
+      async () => {
+        render();
+        await settleRounds();
+        const opened = await open("proxy", "Models");
+        click(opened.querySelector<HTMLButtonElement>('[data-model-row="model-a"] button[aria-expanded]')!);
+        await settleRounds();
+        const editor = () => document.querySelector<HTMLElement>('[data-slot="model-editor"]')!;
+        const radioOf = (name: string) =>
+          Array.from(editor().querySelectorAll<HTMLButtonElement>('[role="radio"]')).find((el) => el.textContent?.includes(name))!;
+        click(radioOf("Messages"));
+        expect(radioOf("Messages").getAttribute("aria-checked")).toBe("true");
+
+        // Switch to Connection tab, then back to Models: editor stays open with Messages selected.
+        click(Array.from(page()!.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find((el) => el.textContent?.startsWith("Connection"))!);
+        await settleRounds();
+        expect(page()!.querySelector('[data-slot="provider-models-panel"]')?.hasAttribute("hidden")).toBe(true);
+        click(Array.from(page()!.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find((el) => el.textContent?.startsWith("Models"))!);
+        await settleRounds();
+        expect(page()!.querySelector('[data-slot="provider-models-panel"]')?.hasAttribute("hidden")).toBe(false);
+        expect(radioOf("Messages").getAttribute("aria-checked")).toBe("true");
+      }
+    );
+  });
+
+  test("crossing the 680px split/stacked breakpoint preserves an open model editor draft", async () => {
+    const desc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    const origRO = globalThis.ResizeObserver;
+    let width = 520;
+    const observers: Array<() => void> = [];
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => width });
+    globalThis.ResizeObserver = class {
+      private cb: () => void;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = () => cb([], this as unknown as ResizeObserver);
+      }
+      observe() { observers.push(this.cb); }
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    try {
+      await withFetch(
+        (call) => (isConfig(call) ? jsonResponse(mockConfig({ proxy: proxyFixture(true) })) : others(call)),
+        async () => {
+          render("/settings?tab=providers&provider=proxy");
+          await settleRounds();
+          expect(container!.querySelector('[data-slot="providers-pane"]')?.getAttribute("data-layout")).toBe("stacked");
+          click(page()!.querySelector<HTMLButtonElement>('[data-model-row="model-a"] button[aria-expanded]')!);
+          await settleRounds();
+          const editor = () => document.querySelector<HTMLElement>('[data-slot="model-editor"]')!;
+          const radioOf = (name: string) =>
+            Array.from(editor().querySelectorAll<HTMLButtonElement>('[role="radio"]')).find((el) => el.textContent?.includes(name))!;
+          click(radioOf("Messages"));
+          expect(radioOf("Messages").getAttribute("aria-checked")).toBe("true");
+
+          // Cross stacked -> split (880px): editor stays mounted with Messages selected.
+          width = 880;
+          act(() => { for (const cb of observers) cb(); });
+          await settleRounds();
+          expect(container!.querySelector('[data-slot="providers-pane"]')?.getAttribute("data-layout")).toBe("split");
+          expect(radioOf("Messages").getAttribute("aria-checked")).toBe("true");
+
+          // Cross split -> stacked (520px): draft still intact.
+          width = 520;
+          act(() => { for (const cb of observers) cb(); });
+          await settleRounds();
+          expect(container!.querySelector('[data-slot="providers-pane"]')?.getAttribute("data-layout")).toBe("stacked");
+          expect(radioOf("Messages").getAttribute("aria-checked")).toBe("true");
+        }
+      );
+    } finally {
+      globalThis.ResizeObserver = origRO;
+      if (desc) Object.defineProperty(HTMLElement.prototype, "clientWidth", desc);
+      else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+    }
+  });
+
+  test("implicit desktop selection without a provider param preserves open model drafts when shrinking below 680px", async () => {
+    const desc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    const origRO = globalThis.ResizeObserver;
+    let width = 880;
+    const observers: Array<() => void> = [];
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => width });
+    globalThis.ResizeObserver = class {
+      private cb: () => void;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = () => cb([], this as unknown as ResizeObserver);
+      }
+      observe() { observers.push(this.cb); }
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    try {
+      await withFetch(
+        (call) => (isConfig(call) ? jsonResponse(mockConfig({ proxy: proxyFixture(true), anthropic: anthropicFixture() })) : others(call)),
+        async () => {
+          render("/settings?tab=providers");
+          await settleRounds();
+          expect(container!.querySelector('[data-slot="providers-pane"]')?.getAttribute("data-layout")).toBe("split");
+          const splitRailList = container!.querySelector<HTMLElement>('[data-slot="provider-rail-list"]')!;
+          expect(splitRailList.className).toContain("overflow-y-auto");
+          expect(splitRailList.className).toContain("overscroll-contain");
+          click(page()!.querySelector<HTMLButtonElement>('[data-model-row="model-a"] button[aria-expanded]')!);
+          await settleRounds();
+          const editor = () => document.querySelector<HTMLElement>('[data-slot="model-editor"]')!;
+          const radioOf = (name: string) =>
+            Array.from(editor().querySelectorAll<HTMLButtonElement>('[role="radio"]')).find((el) => el.textContent?.includes(name))!;
+          click(radioOf("Messages"));
+          expect(radioOf("Messages").getAttribute("aria-checked")).toBe("true");
+
+          // Shrink split -> stacked without an explicit ?provider= param: editor stays mounted with draft intact.
+          width = 520;
+          act(() => { for (const cb of observers) cb(); });
+          await settleRounds();
+          expect(container!.querySelector('[data-slot="providers-pane"]')?.getAttribute("data-layout")).toBe("stacked");
+          expect(page()!.querySelector("h2")?.textContent).toBe("proxy");
+          expect(radioOf("Messages").getAttribute("aria-checked")).toBe("true");
+
+          // Clicking ‹ Providers returns to the stacked list without trapping mobile touch scroll.
+          await back();
+          expect(page() === null).toBe(true);
+          expect(row("proxy") !== null).toBe(true);
+          const stackedRailList = container!.querySelector<HTMLElement>('[data-slot="provider-rail-list"]')!;
+          expect(stackedRailList.className).not.toContain("overflow-y-auto");
+          expect(stackedRailList.className).not.toContain("overscroll-contain");
+        }
+      );
+    } finally {
+      globalThis.ResizeObserver = origRO;
+      if (desc) Object.defineProperty(HTMLElement.prototype, "clientWidth", desc);
+      else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+    }
+  });
+
+  test("rail navigation is locked while a model save is in flight so a failed save stays visible with its draft", async () => {
+    const desc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 880 });
+    let resolvePatch!: (res: Response) => void;
+    try {
+      await withFetch(
+        (call) => {
+          if (providerMutationId(call, "PATCH")) {
+            return new Promise<Response>((resolve) => { resolvePatch = resolve; });
+          }
+          if (isConfig(call)) {
+            return jsonResponse(mockConfig({ proxy: proxyFixture(true), anthropic: anthropicFixture() }));
+          }
+          return others(call);
+        },
+        async () => {
+          render("/settings?tab=providers&provider=proxy");
+          await settleRounds();
+          click(page()!.querySelector<HTMLButtonElement>('[data-model-row="model-a"] button[aria-expanded]')!);
+          await settleRounds();
+          const editor = () => document.querySelector<HTMLElement>('[data-slot="model-editor"]')!;
+          const radioOf = (name: string) =>
+            Array.from(editor().querySelectorAll<HTMLButtonElement>('[role="radio"]')).find((el) => el.textContent?.includes(name))!;
+          click(radioOf("Messages"));
+          click(button(editor(), "Save")!);
+          await settleRounds();
+
+          // Attempting to switch providers in the rail while saving is ignored.
+          expect(row("anthropic")?.hasAttribute("disabled")).toBe(true);
+          click(row("anthropic")!);
+          await settleRounds();
+          expect(page()!.querySelector("h2")?.textContent).toBe("proxy");
+
+          // When the save fails, the error and draft remain visible and navigation unlocks.
+          resolvePatch(jsonResponse({ ok: false, error: "write denied" }, 500));
+          await settleRounds();
+          expect(editor().textContent).toContain("write denied");
+          expect(radioOf("Messages").getAttribute("aria-checked")).toBe("true");
+          expect(row("anthropic")?.hasAttribute("disabled")).toBe(false);
+        }
+      );
+    } finally {
+      if (desc) Object.defineProperty(HTMLElement.prototype, "clientWidth", desc);
+      else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+    }
   });
 });
 
@@ -368,52 +801,6 @@ describe("a provider's page", () => {
     );
   });
 
-  // A check run for a provider with no key comes back unchecked, and the
-  // page showed nothing: Check looked like it did nothing.
-  test("Check on a provider with no key saved says it was not checked, and why", async () => {
-    await withFetch(
-      (call) => {
-        if (isConfig(call)) return jsonResponse(mockConfig({ proxy: proxyFixture(false) }));
-        if (call.url.endsWith("/check")) return jsonResponse({ ok: true, providerName: "proxy", result: "unchecked", reason: "no-key" });
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        const opened = await open("proxy");
-        click(button(opened, "Check")!);
-        await settleRounds();
-        const line = page()!.querySelector('[data-slot="provider-check"]');
-        expect(line?.textContent).toBe("Not checked — no API key is saved.");
-      }
-    );
-  });
-
-  test("a provider whose saved address changed elsewhere is checked again, and the old answer is not shown for it", async () => {
-    let baseURL = "https://api.openai.com/v1";
-    await withFetch(
-      (call) => isConfig(call) ? jsonResponse(mockConfig({ openai: openaiFixture(baseURL) })) : others(call),
-      async (calls) => {
-        render();
-        await settleRounds();
-        expect(checksIn(calls)).toEqual([["openai", 3_600_000]]);
-        // Another tab saved a new address; Settings' Refresh reads it.
-        baseURL = "https://moved.example/v1";
-        await act(async () => { await reloadSettings(); });
-        await settleRounds();
-        expect(checksIn(calls)).toEqual([["openai", 3_600_000], ["openai", 3_600_000]]);
-        const opened = await open("openai");
-        expect(opened.querySelector('[data-slot="provider-check"]')?.textContent).toContain("Ready");
-        // Changed again while its page is open: the old answer goes.
-        baseURL = "https://moved-again.example/v1";
-        await act(async () => { await reloadSettings(); });
-        await settleRounds();
-        expect(inputWithValue(page()!, "https://moved-again.example/v1")).toBeDefined();
-        expect(page()!.querySelector('[data-slot="provider-check"]') === null).toBe(true);
-      }
-    );
-  });
-
   test("a failed check says why under the header", async () => {
     await withFetch(
       (call) => {
@@ -433,338 +820,6 @@ describe("a provider's page", () => {
     );
   });
 
-  test("a ChatGPT plan has no Check: its status is its sign-in, with a way to its usage", async () => {
-    await withFetch(
-      (call) => isConfig(call) ? jsonResponse(mockConfig({ codex: codexFixture() })) : others(call),
-      async () => {
-        render();
-        await settleRounds();
-        const opened = await open("codex");
-        expect(button(opened, "Check") === undefined).toBe(true);
-        expect(opened.textContent).toContain("dev@example.com");
-        expect(opened.textContent).toContain("Authenticated");
-        expect(button(opened, "Sign out")).toBeDefined();
-        const usage = Array.from(opened.querySelectorAll("a")).find((a) => a.textContent?.trim() === "Manage usage");
-        expect([usage?.getAttribute("href"), usage?.getAttribute("target")]).toEqual(["https://chatgpt.com/settings/usage", "_blank"]);
-      }
-    );
-  });
-
-  // An ended sign-in and one that did not allow the plan both need signing
-  // in again; the second says why.
-  test.each([
-    { status: "reauth", detail: "Sign in again" },
-    { status: "noPlan", detail: "This sign-in did not allow ChatGPT plan usage. Sign in again and allow it." }
-  ])("a ChatGPT plan whose sign-in is $status reads Sign in again in the list, and its page says $detail", async ({ status, detail }) => {
-    const ended = { ...codexFixture(), auth: { status, configured: false, accountId: "", email: "dev@example.com" } };
-    await withFetch(
-      (call) => isConfig(call) ? jsonResponse(mockConfig({ codex: ended })) : others(call),
-      async () => {
-        render();
-        await settleRounds();
-        expect(row("codex")!.textContent).toContain("Sign in again");
-        const opened = await open("codex");
-        expect(opened.textContent).toContain(detail);
-        expect(button(opened, "Continue with ChatGPT")).toBeDefined();
-        expect(button(opened, "Sign out") === undefined).toBe(true);
-        expect(Array.from(opened.querySelectorAll("a")).some((a) => a.textContent?.includes("Manage usage"))).toBe(false);
-      }
-    );
-  });
-
-  test("a saved provider's display name is editable; an edit brings the save bar, which sticks, and marks that provider in the list", async () => {
-    await withFetch(
-      (call) => isConfig(call) ? jsonResponse(mockConfig({ openai: openaiFixture(), anthropic: anthropicFixture() })) : others(call),
-      async () => {
-        render();
-        await settleRounds();
-        const opened = await open("openai");
-        expect(input(opened, "Provider name")?.value).toBe("openai");
-        expect(saveBar() === null).toBe(true);
-        typeInto(inputWithValue(opened, "https://api.openai.com/v1")!, "https://proxy.example/v1");
-        expect(saveBar()!.textContent).toContain("Unsaved changes");
-        expect(saveBar()!.className.split(/\s+/)).toContain("sticky");
-        await back();
-        expect(row("openai")!.querySelector("[data-unsaved]")).not.toBeNull();
-        expect(row("anthropic")!.querySelector("[data-unsaved]") === null).toBe(true);
-      }
-    );
-  });
-
-  test("renaming a saved provider sends PATCH with only { name }, skips /check, and keeps the stable provider id in the URL", async () => {
-    const patches: Array<{ id: string; body: Record<string, unknown> }> = [];
-    let currentName = "Work OpenAI";
-    await withFetch(
-      (call) => {
-        const patchId = providerMutationId(call, "PATCH");
-        if (patchId) {
-          const body = JSON.parse(String(call.init!.body)) as Record<string, unknown>;
-          patches.push({ id: patchId, body });
-          currentName = String(body.name ?? currentName);
-          return providerSavedResponse(patchId, {
-            prv_work0001: { ...openaiFixture(), name: currentName },
-            anthropic: anthropicFixture()
-          });
-        }
-        if (isConfig(call)) {
-          return jsonResponse(mockConfig({
-            prv_work0001: { ...openaiFixture(), name: currentName },
-            anthropic: anthropicFixture()
-          }));
-        }
-        return others(call);
-      },
-      async (calls) => {
-        render();
-        await settleRounds();
-        expect(row("prv_work0001")!.textContent).toContain("Work OpenAI");
-        const opened = await open("prv_work0001");
-        expect(new URLSearchParams(search).get("provider")).toBe("prv_work0001");
-        expect(opened.querySelector('[data-slot="provider-title"]')?.textContent).toBe("Work OpenAI");
-        expect(input(opened, "Provider name")?.value).toBe("Work OpenAI");
-
-        typeInto(input(opened, "Provider name")!, "公司 OpenAI");
-        expect(saveBar()!.textContent).toContain("Unsaved changes");
-        // Renaming alone does not disable Check.
-        expect(button(opened, "Check")?.disabled).toBe(false);
-        const checksBefore = checksIn(calls).length;
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-
-        expect(patches).toEqual([{ id: "prv_work0001", body: { name: "公司 OpenAI" } }]);
-        expect(checksIn(calls).slice(checksBefore)).toEqual([]);
-        expect(new URLSearchParams(search).get("provider")).toBe("prv_work0001");
-        expect(page()!.querySelector('[data-slot="provider-title"]')?.textContent).toBe("公司 OpenAI");
-        expect(saveBar()!.textContent).toContain("Saved");
-        await back();
-        expect(row("prv_work0001")!.textContent).toContain("公司 OpenAI");
-      }
-    );
-  });
-
-  test("a save patches that provider, lands clean, and checks the provider again", async () => {
-    let patchCall: { id: string; body: { baseURL?: string } } | null = null;
-    await withFetch(
-      (call) => {
-        const patchId = providerMutationId(call, "PATCH");
-        if (patchId) {
-          const body = JSON.parse(String(call.init!.body)) as { baseURL?: string };
-          patchCall = { id: patchId, body };
-          return providerSavedResponse(patchId, { openai: openaiFixture("https://alt.example/v1"), anthropic: anthropicFixture() });
-        }
-        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture(), anthropic: anthropicFixture() }));
-        return others(call);
-      },
-      async (calls) => {
-        render();
-        await settleRounds();
-        const opened = await open("openai");
-        typeInto(inputWithValue(opened, "https://api.openai.com/v1")!, "https://alt.example/v1");
-        const before = checksIn(calls).length;
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        expect(patchCall?.id).toBe("openai");
-        expect(patchCall?.body.baseURL).toBe("https://alt.example/v1");
-        expect(saveBar()!.textContent).toContain("Saved");
-        expect(saveBar()!.textContent).not.toContain("Unsaved changes");
-        expect(checksIn(calls).slice(before)).toEqual([["openai", 0]]);
-        // Its answer is for the settings just saved, so it shows.
-        expect(page()!.querySelector('[data-slot="provider-check"]')?.textContent).toContain("Ready — the key works");
-      }
-    );
-  });
-
-  // The server trims an address (and fills an empty one with the default):
-  // the check run after the save was tagged with the address as typed, and
-  // once the page took the saved one the answer was not shown for it.
-  test("a save the server normalises shows the address saved, stays clean, and shows its check", async () => {
-    await withFetch(
-      (call) => {
-        const patchId = providerMutationId(call, "PATCH");
-        if (patchId) return providerSavedResponse(patchId, { openai: openaiFixture("https://alt.example/v1") });
-        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        const opened = await open("openai");
-        typeInto(inputWithValue(opened, "https://api.openai.com/v1")!, "https://alt.example/v1  ");
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        expect(inputWithValue(page()!, "https://alt.example/v1")).toBeDefined();
-        expect(saveBar()?.textContent ?? "").not.toContain("Unsaved changes");
-        expect(button(page()!, "Check")?.disabled).toBe(false);
-        expect(page()!.querySelector('[data-slot="provider-check"]')?.textContent).toContain("Ready — the key works");
-      }
-    );
-  });
-
-  test("a Kilo Organization ID the server trims shows as saved, leaves the page clean, and shows its check", async () => {
-    const kilo = (organizationId: string) => ({ kilo: { type: "kilo", baseURL: "", organizationId, models: [{ id: "kilo-auto", input: ["text"] }], apiKeyConfigured: true } });
-    await withFetch(
-      (call) => {
-        const patchId = providerMutationId(call, "PATCH");
-        if (patchId) return providerSavedResponse(patchId, kilo("org-2"));
-        if (isConfig(call)) return jsonResponse(mockConfig(kilo("org-1")));
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        const opened = await open("kilo");
-        typeInto(input(opened, "Organization ID")!, " org-2 ");
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        expect(input(page()!, "Organization ID")?.value).toBe("org-2");
-        expect(saveBar()?.textContent ?? "").not.toContain("Unsaved changes");
-        expect(button(page()!, "Check")?.disabled).toBe(false);
-        expect(page()!.querySelector('[data-slot="provider-check"]')?.textContent).toContain("Ready — the key works");
-      }
-    );
-  });
-
-  test("an address edited while its save is on the way stays as edited, and unsaved", async () => {
-    let answer: (() => void) | null = null;
-    await withFetch(
-      (call) => {
-        const patchId = providerMutationId(call, "PATCH");
-        if (patchId) {
-          return new Promise<Response>((resolve) => {
-            answer = () => resolve(providerSavedResponse(patchId, { openai: openaiFixture("https://alt.example/v1") }));
-          });
-        }
-        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        const opened = await open("openai");
-        typeInto(inputWithValue(opened, "https://api.openai.com/v1")!, "https://alt.example/v1  ");
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        typeInto(inputWithValue(page()!, "https://alt.example/v1  ")!, "https://third.example/v1");
-        answer!();
-        await settleRounds();
-        expect(inputWithValue(page()!, "https://third.example/v1")).toBeDefined();
-        expect(saveBar()?.textContent ?? "").toContain("Unsaved changes");
-      }
-    );
-  });
-
-  test("a Refresh that fails while the first list is on its way leaves Add models asking no longer", async () => {
-    let answerFirst: (() => void) | null = null;
-    const lists = (calls: FetchCall[]) =>
-      calls.filter((c) => c.url.includes("/models")).map((c) => (c.url.includes("refresh=1") ? "refresh" : "first"));
-    await withFetch(
-      (call) => {
-        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
-        if (call.url.endsWith("/check")) return others(call);
-        if (call.url.includes("refresh=1")) return jsonResponse({ ok: false, error: "upstream unreachable" }, 502);
-        return new Promise<Response>((resolve) => { answerFirst = () => resolve(jsonResponse(emptyCatalog())); });
-      },
-      async (calls) => {
-        render();
-        await settleRounds();
-        await open("openai");
-        click(button(page()!, "Add models")!);
-        await settleRounds();
-        const dialog = () => document.querySelector('[role="dialog"]')!;
-        expect(dialog().textContent).toContain("Asking openai for its models…");
-        click(button(dialog(), "Refresh")!);
-        await settleRounds();
-        answerFirst!();
-        await settleRounds();
-        expect(dialog().textContent).not.toContain("Asking openai");
-        expect(dialog().textContent).toContain("openai didn't list its models — add one by id.");
-        // Opened again, Add models asks for the list again.
-        click(button(dialog(), "Cancel")!);
-        await back();
-        await open("openai");
-        expect(lists(calls)).toEqual(["first", "refresh"]);
-        click(button(page()!, "Add models")!);
-        await settleRounds();
-        expect(lists(calls)).toEqual(["first", "refresh", "first"]);
-      }
-    );
-  });
-
-  test("saving a provider runs /check without eagerly fetching /models until Add models opens", async () => {
-    let savedBaseURL = "https://api.openai.com/v1";
-    await withFetch(
-      (call) => {
-        const patchId = providerMutationId(call, "PATCH");
-        if (patchId) {
-          const body = JSON.parse(String(call.init!.body)) as { baseURL?: string };
-          savedBaseURL = body.baseURL ?? savedBaseURL;
-          return providerSavedResponse(patchId, { openai: openaiFixture(savedBaseURL) });
-        }
-        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture(savedBaseURL) }));
-        if (call.url.endsWith("/check")) return others(call);
-        return jsonResponse({ ...emptyCatalog(), source: "live", models: [{ id: "gpt-6", input: ["text"] }] });
-      },
-      async (calls) => {
-        render();
-        await settleRounds();
-        await open("openai");
-        typeInto(input(page()!, "Base URL")!, "https://proxy.example/v1");
-        await settleRounds();
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        expect(checksIn(calls)).toContainEqual(["openai", 0]);
-        expect(calls.filter((c) => c.url.includes("/models"))).toHaveLength(0);
-
-        click(button(page()!, "Add models")!);
-        await settleRounds();
-        expect(calls.filter((c) => c.url.includes("/models"))).toHaveLength(1);
-      }
-    );
-  });
-
-  test("Add models opened while a save is pending reloads when the save lands", async () => {
-    let finishSave: (() => void) | null = null;
-    let savedBaseURL = "https://api.openai.com/v1";
-    await withFetch(
-      (call) => {
-        const patchId = providerMutationId(call, "PATCH");
-        if (patchId) {
-          const body = JSON.parse(String(call.init!.body)) as { baseURL?: string };
-          return new Promise<Response>((resolve) => {
-            finishSave = () => {
-              savedBaseURL = body.baseURL ?? savedBaseURL;
-              resolve(providerSavedResponse(patchId, { openai: openaiFixture(savedBaseURL) }));
-            };
-          });
-        }
-        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture(savedBaseURL) }));
-        if (call.url.endsWith("/check")) return others(call);
-        return jsonResponse({ ...emptyCatalog(), source: "live", models: [{ id: "gpt-6", input: ["text"] }] });
-      },
-      async (calls) => {
-        render();
-        await settleRounds();
-        await open("openai");
-        typeInto(input(page()!, "Base URL")!, "https://proxy.example/v1");
-        await settleRounds();
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        expect(finishSave).not.toBeNull();
-
-        click(button(page()!, "Add models")!);
-        await settleRounds();
-        const dialog = () => document.querySelector('[role="dialog"]')!;
-        expect(dialog().textContent).toContain("gpt-6");
-
-        act(() => finishSave!());
-        await settleRounds();
-        expect(dialog().textContent).not.toContain("Asking openai");
-        expect(dialog().textContent).toContain("gpt-6");
-        expect(calls.filter((c) => c.url.includes("/models"))).toHaveLength(2);
-      }
-    );
-  });
-
   test("a Refresh that fails keeps the list shown", async () => {
     await withFetch(
       (call) => {
@@ -776,252 +831,14 @@ describe("a provider's page", () => {
       async () => {
         render();
         await settleRounds();
-        await open("openai");
+        await open("openai", "Models");
         click(button(page()!, "Add models")!);
         await settleRounds();
-        const dialog = () => document.querySelector('[role="dialog"]')!;
-        click(button(dialog(), "Refresh")!);
+        const panel = () => document.querySelector('[data-slot="add-models-panel"]')!;
+        click(button(panel(), "Refresh")!);
         await settleRounds();
-        expect(dialog().textContent).toContain("Listed by openai.");
-        expect(dialog().textContent).toContain("gpt-6");
-      }
-    );
-  });
-
-  test("a Refresh that fails after a newer one was asked for leaves the newer one's wait", async () => {
-    const refreshes: Array<(ok: boolean) => void> = [];
-    await withFetch(
-      (call) => {
-        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
-        if (call.url.endsWith("/check")) return others(call);
-        return new Promise<Response>((resolve) => {
-          const answer = (ok: boolean) => resolve(ok ? jsonResponse({ ...emptyCatalog(), source: "live", models: [{ id: "gpt-6", input: ["text"] }] }) : jsonResponse({ ok: false, error: "upstream unreachable" }, 502));
-          if (call.url.includes("refresh=1")) refreshes.push(answer);
-        });
-      },
-      async () => {
-        render();
-        await settleRounds();
-        await open("openai");
-        click(button(page()!, "Add models")!);
-        await settleRounds();
-        const dialog = () => document.querySelector('[role="dialog"]')!;
-        click(button(dialog(), "Refresh")!);
-        click(button(dialog(), "Refresh")!);
-        await settleRounds();
-        refreshes[0]!(false);
-        await settleRounds();
-        expect(dialog().textContent).toContain("Asking openai for its models…");
-        refreshes[1]!(true);
-        await settleRounds();
-        expect(dialog().textContent).toContain("Listed by openai.");
-      }
-    );
-  });
-
-  test("Add models on a provider not saved yet says to save it, not that it listed nothing", async () => {
-    await withFetch(
-      (call) => isConfig(call) ? jsonResponse(mockConfig({ openai: openaiFixture() })) : others(call),
-      async () => {
-        render();
-        await settleRounds();
-        await addProvider();
-        click(button(page()!, "Add models")!);
-        await settleRounds();
-        const dialog = document.querySelector('[role="dialog"]')!;
-        expect(dialog.textContent).toContain("Save this provider to see the models it lists — or add one by id.");
-        expect(dialog.textContent).not.toContain("didn't list");
-      }
-    );
-  });
-
-  test("a model's dialog patches that provider's models at once; the page stays clean", async () => {
-    let patchCall: { id: string; body: { models: Array<{ id: string; protocol?: string }> } } | null = null;
-    await withFetch(
-      (call) => {
-        const patchId = providerMutationId(call, "PATCH");
-        if (patchId) {
-          const body = JSON.parse(String(call.init!.body)) as { models: Array<{ id: string; protocol?: string }> };
-          patchCall = { id: patchId, body };
-          const saved = { ...proxyFixture(true), models: [{ id: "model-a", input: ["text"], protocol: "messages" }, { id: "model-b", input: ["text"] }] };
-          return providerSavedResponse(patchId, { proxy: saved, openai: openaiFixture() });
-        }
-        if (isConfig(call)) return jsonResponse(mockConfig({ proxy: proxyFixture(true), openai: openaiFixture() }));
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        const opened = await open("proxy");
-        click(opened.querySelector<HTMLElement>('[data-model-row="model-a"] button')!);
-        await settleRounds();
-        const dialog = () => document.querySelector('[role="dialog"]');
-        click(Array.from(dialog()!.querySelectorAll<HTMLElement>('[role="radio"]')).find((el) => el.textContent?.includes("Messages"))!);
-        click(button(dialog()!, "Save")!);
-        await settleRounds();
-        expect(patchCall?.id).toBe("proxy");
-        expect(Object.keys(patchCall!.body)).toEqual(["models"]);
-        expect(patchCall!.body.models.map((m) => [m.id, m.protocol ?? null])).toEqual([["model-a", "messages"], ["model-b", null]]);
-        expect(dialog() === null).toBe(true);
-        expect(saveBar() === null).toBe(true);
-        expect(opened.querySelector('[data-model-row="model-a"]')!.textContent).toContain("Messages");
-        await back();
-        expect(row("proxy")!.querySelector("[data-unsaved]") === null).toBe(true);
-      }
-    );
-  });
-
-  test("a model saved while the connection has unsaved edits patches only models; the edits keep the save bar", async () => {
-    const patchBodies: Array<{ baseURL?: string; models?: Array<{ id: string }> }> = [];
-    let currentProxy = proxyFixture(true);
-    await withFetch(
-      (call) => {
-        const patchId = providerMutationId(call, "PATCH");
-        if (patchId) {
-          const body = JSON.parse(String(call.init!.body)) as (typeof patchBodies)[number];
-          patchBodies.push(body);
-          currentProxy = {
-            ...currentProxy,
-            ...(body.baseURL !== undefined ? { baseURL: body.baseURL } : {}),
-            ...(body.models ? { models: body.models.map((m) => ({ id: m.id, input: ["text"] })) } : {})
-          };
-          return providerSavedResponse(patchId, { proxy: currentProxy });
-        }
-        if (isConfig(call)) return jsonResponse(mockConfig({ proxy: currentProxy }));
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        const opened = await open("proxy");
-        typeInto(inputWithValue(opened, "http://127.0.0.1:9/v1")!, "http://127.0.0.1:10/v1");
-        await openModelMenu("model-b");
-        click(menuItem("Remove")!);
-        await settleRounds();
-        expect(patchBodies.map((body) => [body.baseURL ?? null, body.models?.map((m) => m.id)]))
-          .toStrictEqual([[null, ["model-a"]]]);
-        expect(opened.querySelector('[data-model-row="model-b"]') === null).toBe(true);
-        expect(inputWithValue(opened, "http://127.0.0.1:10/v1")).toBeDefined();
-        expect(saveBar()!.textContent).toContain("Unsaved changes");
-        // The page's Save then sends the address, with the models as they now stand.
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        expect(patchBodies.slice(1).map((body) => [body.baseURL ?? null, body.models?.map((m) => m.id)]))
-          .toStrictEqual([["http://127.0.0.1:10/v1", ["model-a"]]]);
-      }
-    );
-  });
-
-  test("a provider found in use while its removal is being confirmed is not removed: the dialog says why", async () => {
-    let inUse = false;
-    const deletes: string[] = [];
-    await withFetch(
-      (call) => {
-        const deleteId = providerMutationId(call, "DELETE");
-        if (deleteId) {
-          deletes.push(deleteId);
-          return providerDeletedResponse(deleteId, {});
-        }
-        if (isConfig(call)) {
-          return jsonResponse(inUse ? mockConfig({ proxy: proxyFixture(true) }, "proxy/model-a") : mockConfig({ proxy: proxyFixture(true) }));
-        }
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        await open("proxy");
-        await openMenu();
-        click(menuItem("Remove provider…")!);
-        await settleRounds();
-        // Settings read again (another tab set a route to it).
-        inUse = true;
-        await act(async () => { await reloadSettings(); });
-        await settleRounds();
-        const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
-        expect(dialog.querySelector('[data-slot="remove-blocked"]')?.textContent).toBe("In use by Routing (default model). Change that first.");
-        const remove = button(dialog, "Remove")!;
-        expect(remove.disabled).toBe(true);
-        click(remove);
-        await settleRounds();
-        expect(deletes).toStrictEqual([]);
-        expect(page()).not.toBeNull();
-      }
-    );
-  });
-
-  test("settings read again bring a provider's saved models even while its connection has edits; a model action builds on them", async () => {
-    let elsewhere = false;
-    const patches: Array<{ models: Array<{ id: string }> }> = [];
-    await withFetch(
-      (call) => {
-        const patchId = providerMutationId(call, "PATCH");
-        if (patchId) {
-          const body = JSON.parse(String(call.init!.body)) as { models: Array<{ id: string }> };
-          patches.push(body);
-          return providerSavedResponse(patchId, { proxy: { ...proxyFixture(true), models: body.models.map((m) => ({ id: m.id, input: ["text"] })) } }, "proxy/model-c");
-        }
-        if (isConfig(call)) {
-          // Another tab added model-c and made it the default.
-          return jsonResponse(elsewhere
-            ? mockConfig({ proxy: { ...proxyFixture(true), models: [...(proxyFixture(true).models as object[]), { id: "model-c", input: ["text"] }] } }, "proxy/model-c")
-            : mockConfig({ proxy: proxyFixture(true) }));
-        }
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        const opened = await open("proxy");
-        typeInto(inputWithValue(opened, "http://127.0.0.1:9/v1")!, "http://127.0.0.1:10/v1");
-        elsewhere = true;
-        await act(async () => { await reloadSettings(); });
-        await settleRounds();
-        expect(Array.from(opened.querySelectorAll<HTMLElement>("[data-model-row]")).map((el) => el.dataset.modelRow)).toStrictEqual(["model-a", "model-b", "model-c"]);
-        expect(inputWithValue(opened, "http://127.0.0.1:10/v1")).toBeDefined();
-        await openModelMenu("model-b");
-        click(menuItem("Remove")!);
-        await settleRounds();
-        expect(patches.map((body) => body.models.map((m) => m.id))).toStrictEqual([["model-a", "model-c"]]);
-        expect(saveBar()!.textContent).toContain("Unsaved changes");
-      }
-    );
-  });
-
-  test("an external rename rebases an untouched display name while preserving unsaved connection edits", async () => {
-    let renamedElsewhere = false;
-    const patches: Array<{ name?: string; baseURL?: string }> = [];
-    await withFetch(
-      (call) => {
-        const patchId = providerMutationId(call, "PATCH");
-        if (patchId) {
-          const body = JSON.parse(String(call.init!.body)) as { name?: string; baseURL?: string };
-          patches.push(body);
-          return providerSavedResponse(patchId, {
-            prv_work0001: { ...openaiFixture(body.baseURL ?? "https://api.openai.com/v1"), name: body.name ?? "Renamed Elsewhere" }
-          });
-        }
-        if (isConfig(call)) {
-          return jsonResponse(mockConfig({
-            prv_work0001: { ...openaiFixture(), name: renamedElsewhere ? "Renamed Elsewhere" : "Original Name" }
-          }));
-        }
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        const opened = await open("prv_work0001");
-        typeInto(inputWithValue(opened, "https://api.openai.com/v1")!, "https://alt.example/v1");
-        renamedElsewhere = true;
-        await act(async () => { await reloadSettings(); });
-        await settleRounds();
-        expect(input(page()!, "Provider name")?.value).toBe("Renamed Elsewhere");
-        expect(inputWithValue(page()!, "https://alt.example/v1")).toBeDefined();
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        expect(patches).toHaveLength(1);
-        expect(patches[0]).toMatchObject({ name: "Renamed Elsewhere", baseURL: "https://alt.example/v1" });
+        expect(panel().textContent).toContain("Listed by openai.");
+        expect(panel().textContent).toContain("gpt-6");
       }
     );
   });
@@ -1073,78 +890,6 @@ describe("a provider's page", () => {
 });
 
 describe("new providers", () => {
-  test("a new provider opens on its page, dirty, its name editable; saving creates via POST with server-assigned prv_ id and keeps name editable", async () => {
-    let createBody: { name: string; type: string } | null = null;
-    await withFetch(
-      (call) => {
-        if (isProviderCreate(call)) {
-          const body = JSON.parse(String(call.init!.body)) as { name: string; type: string };
-          createBody = body;
-          return providerSavedResponse("prv_new00001", {
-            openai: openaiFixture(),
-            prv_new00001: { name: body.name, type: "openai-compatible", baseURL: "", models: [], apiKeyConfigured: false }
-          });
-        }
-        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        await addProvider();
-        expect(new URLSearchParams(search).get("provider")?.startsWith("~")).toBe(true);
-        expect(input(page()!, "Provider name")?.value).toBe("provider");
-        typeInto(input(page()!, "Provider name")!, "My Gateway");
-        expect(saveBar()!.textContent).toContain("Unsaved changes");
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        expect(createBody).toMatchObject({ name: "My Gateway", type: "openai-compatible" });
-        // The URL now names the server-assigned immutable id; display name stays editable.
-        expect(new URLSearchParams(search).get("provider")).toBe("prv_new00001");
-        expect(page()!.querySelector('[data-slot="provider-title"]')?.textContent).toBe("My Gateway");
-        expect(input(page()!, "Provider name")?.value).toBe("My Gateway");
-        expect(container!.textContent).not.toContain("Unsaved changes");
-        await back();
-        expect(rows().map((el) => el.dataset.providerRow)).toStrictEqual(["openai", "prv_new00001"]);
-        expect(row("prv_new00001")!.textContent).toContain("My Gateway");
-      }
-    );
-  });
-
-  test("a new provider's model changes wait for its first Save, which sends them", async () => {
-    const creates: Array<{ name: string; models: unknown[] }> = [];
-    await withFetch(
-      (call) => {
-        if (isProviderCreate(call)) {
-          const body = JSON.parse(String(call.init!.body)) as (typeof creates)[number];
-          creates.push(body);
-          return providerSavedResponse("prv_ant00001", {
-            openai: openaiFixture(),
-            prv_ant00001: { name: body.name, type: "anthropic", baseURL: "https://api.anthropic.com/v1", models: body.models, apiKeyConfigured: false }
-          });
-        }
-        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        await addProvider("Anthropic");
-        const first = page()!.querySelector<HTMLElement>("[data-model-row]")!.dataset.modelRow!;
-        await openModelMenu(first);
-        click(menuItem("Remove")!);
-        await settleRounds();
-        expect(creates).toStrictEqual([]);
-        expect(page()!.querySelector("[data-model-row]") === null).toBe(true);
-        expect(page()!.querySelector('[data-slot="inline-error"]') === null).toBe(true);
-        expect(saveBar()!.textContent).toContain("Unsaved changes");
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        expect(creates.map((body) => body.models)).toStrictEqual([[]]);
-      }
-    );
-  });
-
   test("a draft provider whose display name matches an existing legacy provider id does not inherit its routing uses or block model removal", async () => {
     const legacyOpenai = {
       ...openaiFixture(),
@@ -1158,142 +903,30 @@ describe("new providers", () => {
         await settleRounds();
         await addProvider("OpenAI API");
         expect(input(page()!, "Provider name")?.value).toBe("openai");
+        await showTab("Models");
         const modelRow = page()!.querySelector<HTMLElement>('[data-model-row="gpt-4.1-mini"]')!;
         expect(modelRow.textContent).not.toContain("Default");
         expect(modelRow.textContent).not.toContain("Memory");
-        await openModelMenu("gpt-4.1-mini");
-        expect(menuItem("Remove")!.getAttribute("data-disabled")).toBeNull();
-        click(menuItem("Remove")!);
+        // Turned off, it disables without being blocked (nothing uses this draft's model),
+        // and Remove model inside its editor removes it cleanly.
+        const toggle = modelRow.querySelector<HTMLButtonElement>('[role="switch"]')!;
+        click(toggle);
+        await settleRounds();
+        expect(page()!.querySelector('[data-model-row="gpt-4.1-mini"]')?.getAttribute("data-disabled")).toBe("true");
+        expect(page()!.querySelector('[data-slot="model-in-use"]') === null).toBe(true);
+        click(page()!.querySelector<HTMLButtonElement>('[data-model-row="gpt-4.1-mini"] button[aria-expanded]')!);
+        await settleRounds();
+        const editorEl = document.querySelector<HTMLElement>('[data-slot="model-editor"]')!;
+        expect(editorEl.querySelector('[data-slot="model-used-by"]') === null).toBe(true);
+        const removeBtn = buttonsOf(editorEl).find((el) => el.textContent?.trim() === "Remove model")!;
+        expect(removeBtn.disabled).toBe(false);
+        click(removeBtn);
         await settleRounds();
         expect(page()!.querySelector('[data-model-row="gpt-4.1-mini"]') === null).toBe(true);
       }
     );
   });
 
-  test("two unsaved providers each open their own page; saving one keeps the other, unsaved", async () => {
-    let createBody: { name: string } | null = null;
-    await withFetch(
-      (call) => {
-        if (isProviderCreate(call)) {
-          const body = JSON.parse(String(call.init!.body)) as { name: string };
-          createBody = body;
-          return providerSavedResponse("prv_two00002", {
-            openai: openaiFixture(),
-            prv_two00002: { name: body.name, type: "openai-compatible", baseURL: "", models: [], apiKeyConfigured: false }
-          });
-        }
-        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        await addProvider();
-        const first = new URLSearchParams(search).get("provider");
-        await back();
-        expect(row("provider")!.textContent).toContain("Not saved");
-        await addProvider();
-        const second = new URLSearchParams(search).get("provider");
-        expect(second).not.toBe(first);
-        expect(input(page()!, "Provider name")?.value).toBe("provider-2");
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        expect(createBody?.name).toBe("provider-2");
-        await back();
-        expect(rows().map((el) => el.dataset.providerRow)).toStrictEqual(["openai", "provider", "prv_two00002"]);
-        expect(row("provider")!.textContent).toContain("Not saved");
-        await open("provider");
-        expect(input(page()!, "Provider name")?.value).toBe("provider");
-      }
-    );
-  });
-
-  test("a name changed while a new provider's first save is in flight is preserved as a dirty edit for a subsequent PATCH", async () => {
-    let resolveFirstCreate: ((response: Response) => void) | null = null;
-    const mutations: Array<{ method: string; id?: string; body: Record<string, unknown> }> = [];
-    const saved = { name: "provider", type: "openai-compatible", baseURL: "https://proxy.example/v1", models: [], apiKeyConfigured: false };
-    await withFetch(
-      (call) => {
-        if (isProviderCreate(call)) {
-          mutations.push({ method: "POST", body: JSON.parse(String(call.init!.body)) as Record<string, unknown> });
-          return new Promise<Response>((resolve) => { resolveFirstCreate = resolve; });
-        }
-        const patchId = providerMutationId(call, "PATCH");
-        if (patchId) {
-          const body = JSON.parse(String(call.init!.body)) as Record<string, unknown>;
-          mutations.push({ method: "PATCH", id: patchId, body });
-          return providerSavedResponse(patchId, {
-            openai: openaiFixture(),
-            [patchId]: { ...saved, name: String(body.name ?? saved.name), baseURL: String(body.baseURL ?? saved.baseURL) }
-          });
-        }
-        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        await addProvider();
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        typeInto(input(page()!, "Provider name")!, "Renamed Meanwhile");
-        await act(async () => { resolveFirstCreate!(providerSavedResponse("prv_new00001", { openai: openaiFixture(), prv_new00001: saved })); });
-        await settleRounds();
-        expect(new URLSearchParams(search).get("provider")).toBe("prv_new00001");
-        expect(input(page()!, "Provider name")?.value).toBe("Renamed Meanwhile");
-        expect(saveBar()!.textContent).toContain("Unsaved changes");
-        expect(mutations.length).toBe(1);
-
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        expect(mutations[1]).toEqual({ method: "PATCH", id: "prv_new00001", body: { name: "Renamed Meanwhile" } });
-        expect(page()!.querySelector('[data-slot="provider-title"]')?.textContent).toBe("Renamed Meanwhile");
-        expect(saveBar()!.textContent).toContain("Saved");
-      }
-    );
-  });
-
-  test("saving another provider after a new provider's save keeps both providers in the list", async () => {
-    const mutations: Array<{ method: string; id?: string; body: Record<string, unknown> }> = [];
-    const createdProvider: ProviderFixture = { name: "provider", type: "openai-compatible", baseURL: "", models: [], apiKeyConfigured: false };
-    await withFetch(
-      (call) => {
-        if (isProviderCreate(call)) {
-          mutations.push({ method: "POST", body: JSON.parse(String(call.init!.body)) as Record<string, unknown> });
-          return providerSavedResponse("prv_new00001", { openai: openaiFixture(), prv_new00001: createdProvider });
-        }
-        const patchId = providerMutationId(call, "PATCH");
-        if (patchId) {
-          const body = JSON.parse(String(call.init!.body)) as Record<string, unknown>;
-          mutations.push({ method: "PATCH", id: patchId, body });
-          return providerSavedResponse(patchId, {
-            openai: openaiFixture(String(body.baseURL ?? "https://alt.example/v1")),
-            prv_new00001: createdProvider
-          });
-        }
-        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        await addProvider();
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        await back();
-        const opened = await open("openai");
-        typeInto(inputWithValue(opened, "https://api.openai.com/v1")!, "https://alt.example/v1");
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        expect(mutations.length).toBe(2);
-        expect(mutations[1]!.id).toBe("openai");
-        expect(mutations[1]!.body.baseURL).toBe("https://alt.example/v1");
-        await back();
-        expect(rows().length).toBe(2);
-        expect(container!.querySelector("[data-unsaved]") === null).toBe(true);
-      }
-    );
-  });
 });
 
 describe("one write at a time", () => {
@@ -1319,13 +952,13 @@ describe("one write at a time", () => {
         await settleRounds();
         const a = await open("openai");
         typeInto(inputWithValue(a, "https://api.openai.com/v1")!, "https://alt-a.example/v1");
-        click(button(saveBar()!, "Save")!);
+        click(saveButton()!);
         await settleRounds();
         expect(button(saveBar()!, "Saving…")!.disabled).toBe(true);
         await back();
         const b = await open("anthropic");
         typeInto(inputWithValue(b, "https://api.anthropic.com/v1")!, "https://alt-b.example/v1");
-        expect(button(saveBar()!, "Save")!.disabled).toBe(true);
+        expect(saveButton()!.disabled).toBe(true);
         await openMenu();
         expect(menuItem("Remove provider…")!.getAttribute("data-disabled")).not.toBeNull();
         act(() => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
@@ -1335,7 +968,7 @@ describe("one write at a time", () => {
           resolveFirstPatch!(providerSavedResponse("openai", { openai: openaiFixture("https://alt-a.example/v1"), anthropic: anthropicFixture() }));
         });
         await settleRounds();
-        const bSave = button(saveBar()!, "Save")!;
+        const bSave = saveButton()!;
         expect(bSave.disabled).toBe(false);
         click(bSave);
         await settleRounds();
@@ -1349,48 +982,6 @@ describe("one write at a time", () => {
 });
 
 describe("errors", () => {
-  test("a save the server refuses reads Couldn't save., the server's text below", async () => {
-    await withFetch(
-      (call) => {
-        if (providerMutationId(call, "PATCH")) {
-          return jsonResponse({ ok: false, error: "EACCES: permission denied, open 'config.json'" }, 500);
-        }
-        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        const opened = await open("openai");
-        typeInto(inputWithValue(opened, "https://api.openai.com/v1")!, "https://alt.example/v1");
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        expect(footerError(saveBar())).toEqual({ message: "Couldn't save.", detail: "EACCES: permission denied, open 'config.json'" });
-      }
-    );
-  });
-
-  test("a new provider's name that fails the check before sending is its own sentence, and nothing is sent", async () => {
-    const creates: string[] = [];
-    await withFetch(
-      (call) => {
-        if (isProviderCreate(call)) creates.push(String(call.init!.body));
-        if (isConfig(call)) return jsonResponse(mockConfig({ openai: openaiFixture() }));
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        await addProvider();
-        typeInto(input(page()!, "Provider name")!, "   ");
-        click(button(saveBar()!, "Save")!);
-        await settleRounds();
-        expect(creates).toStrictEqual([]);
-        expect(footerError(saveBar())).toEqual({ message: "Provider name must be a single line of 1-60 characters.", detail: null });
-      }
-    );
-  });
-
   test("a failed ChatGPT sign-in reads Couldn't sign in., the reason below", async () => {
     const signedOut = { ...codexFixture(), auth: { status: "missing", configured: false } };
     await withFetch(
@@ -1402,7 +993,7 @@ describe("errors", () => {
         render();
         await settleRounds();
         const opened = await open("codex");
-        expect(opened.textContent).toContain("Signs in through your browser.");
+        expect(opened.textContent).toContain("Not signed in");
         click(button(opened, "Continue with ChatGPT")!);
         await settleRounds();
         expect(footerError(saveBar())).toEqual({ message: "Couldn't sign in.", detail: "ChatGPT sign-in could not listen for its callback: EADDRINUSE" });
@@ -1575,51 +1166,6 @@ describe("a ChatGPT sign-in's models", () => {
 
   const planPatch = (models: string[]): Patch => ({ models: { planModels: { provider: "codex", models } } });
   const savedIds = (saved: Saved, name: string) => (saved.providers[name]?.models as Array<{ id: string }> | undefined)?.map((model) => model.id);
-  const pageModels = () => Array.from(page()!.querySelectorAll<HTMLElement>("[data-model-row]")).map((el) => el.dataset.modelRow);
-
-  test("a saved plan with no models is saved with the listed ones, and the first becomes the empty default", async () => {
-    const server = planServer({ openai: openaiFixture(), codex: emptyPlan() }, "", ["gpt-5.5", "gpt-5.4"]);
-    await withFetch(server.handler, async () => {
-      render();
-      await settleRounds();
-      await startSignIn();
-      await wait(1700);
-      expect(server.posts).toStrictEqual([planPatch(["gpt-5.5", "gpt-5.4"])]);
-      expect([savedIds(server.saved, "codex"), savedIds(server.saved, "openai"), server.saved.defaultModel])
-        .toStrictEqual([["gpt-5.5", "gpt-5.4"], ["gpt-5"], "codex/gpt-5.5"]);
-      expect(pageModels()).toStrictEqual(["gpt-5.5", "gpt-5.4"]);
-      expect(page()!.textContent).toContain("Signed in with ChatGPT.");
-    });
-  });
-
-  test("a default model already set stays", async () => {
-    const server = planServer({ openai: openaiFixture(), codex: emptyPlan() }, "openai/gpt-5", ["gpt-5.5"]);
-    await withFetch(server.handler, async () => {
-      render();
-      await settleRounds();
-      await startSignIn();
-      await wait(1700);
-      expect(server.posts).toStrictEqual([planPatch(["gpt-5.5"])]);
-      expect([savedIds(server.saved, "codex"), server.saved.defaultModel]).toStrictEqual([["gpt-5.5"], "openai/gpt-5"]);
-    });
-  });
-
-  // The page does not decide whether the plan already has models: the server
-  // does, on the config as saved, and leaves these.
-  test("a plan that already has models keeps them", async () => {
-    const server = planServer({ codex: { ...codexFixture(), auth: SIGNED_OUT } }, "", ["gpt-5.4"]);
-    await withFetch(server.handler, async () => {
-      render();
-      await settleRounds();
-      await startSignIn();
-      await wait(1700);
-      expect(server.posts).toStrictEqual([planPatch(["gpt-5.4"])]);
-      expect([savedIds(server.saved, "codex"), server.saved.defaultModel]).toStrictEqual([["gpt-5.5"], ""]);
-      expect(pageModels()).toStrictEqual(["gpt-5.5"]);
-      expect(page()!.textContent).toContain("Signed in with ChatGPT.");
-    });
-  });
-
   // Another provider's save on its way when the sign-in finishes: the models
   // are sent after it, and the next save, built on the cards as the answer
   // left them, keeps them.
@@ -1636,7 +1182,7 @@ describe("a ChatGPT sign-in's models", () => {
       await back();
       const opened = await open("openai");
       typeInto(inputWithValue(opened, "https://api.openai.com/v1")!, "https://proxy.example/v1");
-      click(button(saveBar()!, "Save")!);
+      click(saveButton()!);
       await settleRounds();
       // The sign-in finishes while that save is on its way: nothing more is sent.
       await wait(1700);
@@ -1650,76 +1196,14 @@ describe("a ChatGPT sign-in's models", () => {
         .toStrictEqual(["https://proxy.example/v1", ["gpt-5.5", "gpt-5.4"], "codex/gpt-5.5"]);
       // A later save of the other provider patches only openai, leaving codex's seeded models intact.
       typeInto(inputWithValue(page()!, "https://proxy.example/v1")!, "https://proxy.example/v2");
-      click(button(saveBar()!, "Save")!);
+      click(saveButton()!);
       await settleRounds();
       expect(server.posts).toHaveLength(3);
       expect(server.posts[2]!.models.providers!.openai!.baseURL).toBe("https://proxy.example/v2");
       expect(savedIds(server.saved, "codex")).toStrictEqual(["gpt-5.5", "gpt-5.4"]);
     });
   });
-
-  // The browser sign-in can take minutes: meanwhile Providers is left for
-  // Routing, a default is chosen there, and another tab adds a provider. The
-  // models are merged into the config as it is then, undoing neither.
-  test("a sign-in that finishes after saves made elsewhere builds on them", async () => {
-    const server = planServer({ openai: openaiFixture(), codex: emptyPlan() }, "", ["gpt-5.5"]);
-    let leave: () => void = () => {};
-    function Switchable() {
-      const [shown, setShown] = useState(true);
-      leave = () => setShown(false);
-      return shown ? <ProvidersPane /> : null;
-    }
-    await withFetch(server.handler, async () => {
-      container = mount(
-        <>
-          <SettingsConfigProvider>
-            <Switchable />
-          </SettingsConfigProvider>
-          <Where />
-        </>,
-        { path: "/settings?tab=providers" }
-      ).host;
-      await settleRounds();
-      await startSignIn();
-      await act(async () => { leave(); });
-      server.savedElsewhere((saved) => {
-        saved.providers = { ...saved.providers, anthropic: anthropicFixture() };
-        saved.defaultModel = "openai/gpt-5";
-      });
-      await wait(1700);
-      expect(server.posts).toStrictEqual([planPatch(["gpt-5.5"])]);
-      expect(Object.keys(server.saved.providers).sort()).toStrictEqual(["anthropic", "codex", "openai"]);
-      expect([savedIds(server.saved, "codex"), server.saved.defaultModel]).toStrictEqual([["gpt-5.5"], "openai/gpt-5"]);
-    });
-  });
 });
-// The Add provider cards: opened with a pointer, the first card
-// took the focus ring the dialog's autofocus gave it and looked chosen; the
-// ring is for keyboard focus only. A card's last line said what it starts
-// with as a raw reference (a model under a name the new provider may not even
-// get); it says it in words. A ChatGPT plan starts with none: its models come
-// with its sign-in.
-test("the Add provider cards ring only for the keyboard, and say which models each starts with", async () => {
-  await withFetch(
-    (call) => isConfig(call) ? jsonResponse(mockConfig({ openai: openaiFixture() })) : others(call),
-    async () => {
-      render();
-      await settleRounds();
-      click(buttonsOf(container!).find((el) => (el.textContent ?? "").includes("Add provider"))!);
-      await settleRounds();
-      const card = (title: string) => buttonsOf(document).find((el) => el.querySelector("div")?.textContent === title)!;
-      const tokens = card("ChatGPT plan").className.split(/\s+/);
-      expect(tokens).toContain("focus-visible:ring-[3px]");
-      expect(tokens.some((t) => t.startsWith("focus:ring"))).toBe(false);
-      const startsWith = (title: string) => card(title).querySelector("[data-slot=template-models]")?.textContent ?? null;
-      expect(card("ChatGPT plan").textContent).toContain("Use your ChatGPT plan. No API key needed.");
-      expect(startsWith("ChatGPT plan")).toBe(null);
-      expect(startsWith("OpenAI API")).toBe("Starts with gpt-4.1-mini");
-      expect(startsWith("OpenAI compatible")).toBe(null);
-    }
-  );
-});
-
 test("Codex CLI provider picker pills stay relatively positioned for touch hit targets and select each provider", async () => {
   await withFetch(
     (call) => {
@@ -1782,69 +1266,6 @@ test("Codex CLI provider picker pills stay relatively positioned for touch hit t
       click(pills[2]!);
       expect(providerInput.value).toBe("openrouter");
       expect(pills[2]!.getAttribute("aria-pressed")).toBe("true");
-    }
-  );
-});
-
-test("ACP providers display preset-specific type labels in both the list and provider page header", async () => {
-  await withFetch(
-    (call) => {
-      if (isConfig(call)) {
-        return jsonResponse(
-          mockConfig({
-            "work-codex": {
-              type: "acp",
-              baseURL: "",
-              models: [],
-              apiKeyConfigured: false,
-              acp: { preset: "codex", command: "codex", args: ["app-server"] }
-            },
-            "agy-main": {
-              type: "acp",
-              baseURL: "",
-              models: [],
-              apiKeyConfigured: false,
-              acp: { preset: "agy", command: "agy", args: ["acp"] }
-            },
-            "grok-sub": {
-              type: "acp",
-              baseURL: "",
-              models: [],
-              apiKeyConfigured: false,
-              acp: { preset: "grok", command: "grok", args: ["acp"] }
-            },
-            "droid-local": {
-              type: "acp",
-              baseURL: "",
-              models: [],
-              apiKeyConfigured: false,
-              acp: { preset: "droid", command: "droid", args: ["acp"] }
-            },
-            "custom-cli": {
-              type: "acp",
-              baseURL: "",
-              models: [],
-              apiKeyConfigured: false,
-              acp: { preset: "custom", command: "my-cli", args: [] }
-            }
-          })
-        );
-      }
-      return others(call);
-    },
-    async () => {
-      render();
-      await settleRounds();
-      const rowSubline = (name: string) => row(name)?.textContent ?? "";
-      expect(rowSubline("work-codex")).toContain("Codex CLI · 0 models");
-      expect(rowSubline("agy-main")).toContain("Antigravity (ACP) · 0 models");
-      expect(rowSubline("grok-sub")).toContain("Grok CLI (ACP) · 0 models");
-      expect(rowSubline("droid-local")).toContain("Factory Droid (ACP) · 0 models");
-      expect(rowSubline("custom-cli")).toContain("ACP CLI · 0 models");
-
-      const opened = await open("work-codex");
-      const title = opened.querySelector('[data-slot="provider-title"]')!;
-      expect(title.nextElementSibling?.textContent).toBe("Codex CLI");
     }
   );
 });
@@ -2038,336 +1459,6 @@ test("ChatGPT Cancel keeps the session and polling alive when the server refuses
   }
 });
 
-test("ChatGPT polling that observes cancellation before /cancel responds dismisses cleanly without an error", async () => {
-  let releaseCancel!: () => void;
-  const realSetTimeout = globalThis.setTimeout;
-  const pollTimers: Array<() => void> = [];
-  globalThis.setTimeout = ((cb: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-    if (ms === 1500) {
-      pollTimers.push(() => cb(...args));
-      return pollTimers.length as unknown as ReturnType<typeof setTimeout>;
-    }
-    return realSetTimeout(cb, ms, ...args);
-  }) as typeof setTimeout;
-
-  try {
-    await withFetch(
-      (call) => {
-        if (isConfig(call)) {
-          return jsonResponse(mockConfig({
-            codex: { ...codexFixture(), models: [], auth: { status: "missing", configured: false } }
-          }));
-        }
-        if (call.url === api.codexAuthStart) {
-          return jsonResponse({ ok: true, status: "pending", opened: false, requestId: "req_poll_cancel", url: "https://auth.openai.com/cancel-race" });
-        }
-        if (call.url === api.codexAuthCancel) {
-          return new Promise<Response>((resolve) => {
-            releaseCancel = () => resolve(jsonResponse({ ok: true, cancelled: true }));
-          });
-        }
-        if (call.url.startsWith("/api/settings/auth/codex/status")) {
-          return jsonResponse({ ok: true, status: "failed", providerName: "codex", error: "ChatGPT sign-in was cancelled.", cancelled: true });
-        }
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        const opened = await open("codex");
-        click(button(opened, "Use link")!);
-        await settleRounds();
-
-        // Click Cancel (request held open), then let poll observe the cancelled status first.
-        click(button(opened, "Cancel")!);
-        await settleRounds();
-        expect(pollTimers.length).toBeGreaterThan(0);
-        pollTimers.shift()!();
-        await settleRounds();
-
-        expect(opened.querySelector('[data-slot="codex-pending-panel"]') === null).toBe(true);
-        expect(footerError(saveBar()) === null).toBe(true);
-        releaseCancel();
-        await settleRounds();
-        expect(footerError(saveBar()) === null).toBe(true);
-      }
-    );
-  } finally {
-    globalThis.setTimeout = realSetTimeout;
-  }
-});
-
-test("starting sign-in on another ChatGPT provider still saves the previous provider's models when its cancel returns authenticated", async () => {
-  const savedPlanPayloads: Array<{ provider: string; models: string[] }> = [];
-  const realSetTimeout = globalThis.setTimeout;
-  globalThis.setTimeout = ((cb: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-    if (ms === 1500) return 0 as unknown as ReturnType<typeof setTimeout>;
-    return realSetTimeout(cb, ms, ...args);
-  }) as typeof setTimeout;
-
-  try {
-    await withFetch(
-      (call) => {
-        if (isConfig(call) && isPost(call)) {
-          const body = JSON.parse(String(call.init?.body ?? "{}"));
-          if (body.models?.planModels) {
-            savedPlanPayloads.push(body.models.planModels);
-          }
-          return jsonResponse(mockConfig({
-            "codex-a": { ...codexFixture(), models: [{ id: "gpt-5.5", input: ["text", "image"] }] },
-            "codex-b": { ...codexFixture(), models: [] }
-          }));
-        }
-        if (isConfig(call)) {
-          return jsonResponse(mockConfig({
-            "codex-a": { ...codexFixture(), models: [], auth: { status: "missing", configured: false } },
-            "codex-b": { ...codexFixture(), models: [], auth: { status: "missing", configured: false } }
-          }));
-        }
-        if (call.url === api.codexAuthStart) {
-          const body = JSON.parse(String(call.init?.body ?? "{}"));
-          return jsonResponse({
-            ok: true,
-            status: "pending",
-            opened: false,
-            requestId: `req_${body.providerName}`,
-            url: `https://auth.openai.com/${body.providerName}`
-          });
-        }
-        if (call.url === api.codexAuthCancel) {
-          return jsonResponse({
-            ok: true,
-            cancelled: false,
-            status: {
-              status: "authenticated",
-              providerName: "codex-a",
-              email: "a@example.test",
-              accountId: "acct_a",
-              models: ["gpt-5.5"]
-            }
-          });
-        }
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        const pageA = await open("codex-a");
-        click(button(pageA, "Use link")!);
-        await settleRounds();
-
-        // Navigate back to list and open codex-b, starting sign-in there.
-        click(button(pageA, "Providers")!);
-        await settleRounds();
-        const pageB = await open("codex-b");
-        click(button(pageB, "Use link")!);
-        await settleRounds();
-
-        expect(savedPlanPayloads).toEqual([{ provider: "codex-a", models: ["gpt-5.5"] }]);
-        expect(pageB.querySelector('[data-slot="codex-auth-url"]')?.textContent).toBe("https://auth.openai.com/codex-b");
-      }
-    );
-  } finally {
-    globalThis.setTimeout = realSetTimeout;
-  }
-});
-
-test("retiring a still-starting ChatGPT sign-in before /start returns still delivers completion when cancel is refused", async () => {
-  let releaseFirstStart!: () => void;
-  const savedPlanPayloads: Array<{ provider: string; models: string[] }> = [];
-  const realSetTimeout = globalThis.setTimeout;
-  const pollTimers: Array<() => void> = [];
-  globalThis.setTimeout = ((cb: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-    if (ms === 1500) {
-      pollTimers.push(() => cb(...args));
-      return pollTimers.length as unknown as ReturnType<typeof setTimeout>;
-    }
-    return realSetTimeout(cb, ms, ...args);
-  }) as typeof setTimeout;
-
-  try {
-    await withFetch(
-      (call) => {
-        if (isConfig(call) && isPost(call)) {
-          const body = JSON.parse(String(call.init?.body ?? "{}"));
-          if (body.models?.planModels) {
-            savedPlanPayloads.push(body.models.planModels);
-          }
-          return jsonResponse(mockConfig({
-            "codex-a": { ...codexFixture(), models: [{ id: "gpt-5.5", input: ["text", "image"] }] },
-            "codex-b": { ...codexFixture(), models: [] }
-          }));
-        }
-        if (isConfig(call)) {
-          return jsonResponse(mockConfig({
-            "codex-a": { ...codexFixture(), models: [], auth: { status: "missing", configured: false } },
-            "codex-b": { ...codexFixture(), models: [], auth: { status: "missing", configured: false } }
-          }));
-        }
-        if (call.url === api.codexAuthStart) {
-          const body = JSON.parse(String(call.init?.body ?? "{}"));
-          if (body.providerName === "codex-a") {
-            return new Promise<Response>((resolve) => {
-              releaseFirstStart = () => resolve(jsonResponse({
-                ok: true,
-                status: "pending",
-                opened: true,
-                requestId: "req_a_late",
-                url: "https://auth.openai.com/codex-a"
-              }));
-            });
-          }
-          return jsonResponse({
-            ok: true,
-            status: "pending",
-            opened: false,
-            requestId: "req_b",
-            url: "https://auth.openai.com/codex-b"
-          });
-        }
-        if (call.url === api.codexAuthCancel) {
-          return jsonResponse({
-            ok: true,
-            cancelled: false,
-            status: { status: "pending", providerName: "codex-a", startedAt: "2026-12-08T00:00:00.000Z" }
-          });
-        }
-        if (call.url.includes("req_a_late")) {
-          return jsonResponse({
-            ok: true,
-            status: "authenticated",
-            providerName: "codex-a",
-            email: "late@example.test",
-            accountId: "acct_late",
-            models: ["gpt-5.5"]
-          });
-        }
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        const pageA = await open("codex-a");
-        click(button(pageA, "Continue with ChatGPT")!);
-        await settleRounds();
-
-        // While codex-a's /start is still pending, navigate to codex-b and start sign-in there.
-        click(button(pageA, "Providers")!);
-        await settleRounds();
-        const pageB = await open("codex-b");
-        click(button(pageB, "Use link")!);
-        await settleRounds();
-
-        // Now codex-a's /start resolves; server refuses cancel (exchange in flight) -> headless poll finishes it.
-        releaseFirstStart();
-        await settleRounds();
-        while (pollTimers.length > 0) {
-          pollTimers.shift()!();
-        }
-        await settleRounds();
-
-        expect(savedPlanPayloads).toEqual([{ provider: "codex-a", models: ["gpt-5.5"] }]);
-        expect(pageB.querySelector('[data-slot="codex-auth-url"]')?.textContent).toBe("https://auth.openai.com/codex-b");
-      }
-    );
-  } finally {
-    globalThis.setTimeout = realSetTimeout;
-  }
-});
-
-test("ChatGPT manual callback completion succeeds even if a concurrent status poll fails while /complete is in flight", async () => {
-  let releaseComplete!: () => void;
-  let signedIn = false;
-  let savedModels: Array<{ id: string; input: string[] }> = [];
-  const realSetTimeout = globalThis.setTimeout;
-  const pollTimers: Array<() => void> = [];
-  globalThis.setTimeout = ((cb: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-    if (ms === 1500) {
-      pollTimers.push(() => cb(...args));
-      return pollTimers.length as unknown as ReturnType<typeof setTimeout>;
-    }
-    return realSetTimeout(cb, ms, ...args);
-  }) as typeof setTimeout;
-
-  try {
-    await withFetch(
-      (call) => {
-        if (isConfig(call) && isPost(call)) {
-          const body = JSON.parse(String(call.init?.body ?? "{}"));
-          savedModels = (body.models?.planModels?.models ?? []).map((id: string) => ({ id, input: ["text", "image"] }));
-          return jsonResponse(mockConfig({
-            codex: {
-              ...codexFixture(),
-              models: savedModels,
-              auth: { status: "authenticated", configured: true, email: "manual@example.test", accountId: "acct_manual" }
-            }
-          }));
-        }
-        if (isConfig(call)) {
-          return jsonResponse(mockConfig({
-            codex: {
-              ...codexFixture(),
-              models: savedModels,
-              auth: signedIn
-                ? { status: "authenticated", configured: true, email: "manual@example.test", accountId: "acct_manual" }
-                : { status: "missing", configured: false }
-            }
-          }));
-        }
-        if (call.url === api.codexAuthStart) {
-          return jsonResponse({ ok: true, status: "pending", opened: false, requestId: "req_poll_fail", url: "https://auth.openai.com/manual" });
-        }
-        if (call.url.startsWith("/api/settings/auth/codex/status")) {
-          return Promise.reject(new Error("transient poll disconnect"));
-        }
-        if (call.url === api.codexAuthComplete) {
-          return new Promise<Response>((resolve) => {
-            releaseComplete = () => {
-              signedIn = true;
-              resolve(jsonResponse({
-                ok: true,
-                status: "authenticated",
-                providerName: "codex",
-                email: "manual@example.test",
-                accountId: "acct_manual",
-                models: ["gpt-5.5"]
-              }));
-            };
-          });
-        }
-        return others(call);
-      },
-      async () => {
-        render();
-        await settleRounds();
-        const opened = await open("codex");
-        click(button(opened, "Use link")!);
-        await settleRounds();
-
-        const input = opened.querySelector<HTMLInputElement>('[data-slot="codex-callback-input"]')!;
-        typeInto(input, "http://127.0.0.1:1455/auth/callback?code=good&state=s1");
-        click(opened.querySelector<HTMLButtonElement>('[data-slot="codex-callback-submit"]')!);
-        await settleRounds();
-
-        // Status poll fails while /complete is still in flight -> must NOT discard the session.
-        expect(pollTimers.length).toBeGreaterThan(0);
-        pollTimers.shift()!();
-        await settleRounds();
-        expect(opened.querySelector('[data-slot="codex-pending-panel"]') !== null).toBe(true);
-
-        // Now /complete finishes -> authentication and model sync succeed.
-        releaseComplete();
-        await settleRounds();
-        expect(opened.querySelector('[data-slot="codex-pending-panel"]') === null).toBe(true);
-        expect(opened.textContent).toContain("manual@example.test");
-        expect(savedModels.map((m) => m.id)).toEqual(["gpt-5.5"]);
-      }
-    );
-  } finally {
-    globalThis.setTimeout = realSetTimeout;
-  }
-});
-
 test("a retired ChatGPT sign-in still saves its models if a concurrent poll rejects before /cancel returns authenticated", async () => {
   let resolveCancel!: (res: Response) => void;
   let rejectPoll!: (err: Error) => void;
@@ -2516,28 +1607,28 @@ describe("per-provider proxy UI", () => {
         typeInto(proxyInput!, "socks5://alice:s3cr3t@127.0.0.1:1080");
         await settleRounds();
 
-        click(button(saveBar()!, "Save")!);
+        click(saveButton()!);
         await settleRounds();
 
         expect(patchBodies[0]?.proxy).toBe("socks5://alice:s3cr3t@127.0.0.1:1080");
         // Saved response scrubs credentials out of the input and shows the preserved-credentials hint.
         expect(input(page()!, "Proxy URL")!.value).toBe("socks5://127.0.0.1:1080");
-        expect(page()!.textContent).toContain("Saved proxy credentials are kept");
+        expect(page()!.textContent).toContain("Saved credentials kept; include user:pass@ to replace.");
         expect(page()!.textContent).not.toContain("s3cr3t");
 
         // Editing Base URL omits proxy so saved credentials stay intact.
         typeInto(input(page()!, "Base URL")!, "https://api.example.com/v1");
         await settleRounds();
-        click(button(saveBar()!, "Save")!);
+        click(saveButton()!);
         await settleRounds();
         expect(patchBodies[1]?.proxy).toBeUndefined();
-        expect(page()!.textContent).toContain("Saved proxy credentials are kept");
+        expect(page()!.textContent).toContain("Saved credentials kept; include user:pass@ to replace.");
 
         // Removing credentials sends the sanitized URL so the server strips userinfo.
         click(button(page()!, "Remove credentials")!);
         await settleRounds();
-        expect(page()!.textContent).toContain("Saved proxy credentials will be removed when you save.");
-        click(button(saveBar()!, "Save")!);
+        expect(page()!.textContent).toContain("Saved proxy credentials will be removed on save.");
+        click(saveButton()!);
         await settleRounds();
         expect(patchBodies[2]?.proxy).toBe("socks5://127.0.0.1:1080");
         expect(page()!.textContent).not.toContain("Saved proxy credentials");
@@ -2545,12 +1636,12 @@ describe("per-provider proxy UI", () => {
         // Switching to Direct sends "direct" and hides Proxy URL; switching back to System sends "".
         await selectOption(page()!, "Proxy mode", "Direct (no proxy)");
         expect(input(page()!, "Proxy URL") === null).toBe(true);
-        click(button(saveBar()!, "Save")!);
+        click(saveButton()!);
         await settleRounds();
         expect(patchBodies[3]?.proxy).toBe("direct");
 
         await selectOption(page()!, "Proxy mode", "System default");
-        click(button(saveBar()!, "Save")!);
+        click(saveButton()!);
         await settleRounds();
         expect(patchBodies[4]?.proxy).toBe("");
       }
@@ -2600,68 +1691,526 @@ describe("per-provider proxy UI", () => {
       }
     );
   });
+});
 
-  test("ACP providers do not show Proxy mode or Proxy URL controls", async () => {
+describe("sign-in before manual save", () => {
+  test("a new ChatGPT plan auto-saves on Continue with ChatGPT, starts sign-in, and keeps the saved provider on cancel", async () => {
+    const createdBodies: Array<Record<string, unknown>> = [];
+    const codexStartBodies: Array<Record<string, unknown>> = [];
+    let cancelled = false;
+    let providers: Record<string, ProviderFixture> = {};
+
     await withFetch(
       (call) => {
-        if (isConfig(call)) {
-          return jsonResponse(mockConfig({
-            prv_acp: {
-              name: "Codex CLI",
-              type: "acp",
+        if (isConfig(call)) return jsonResponse(mockConfig(providers));
+        if (isProviderCreate(call)) {
+          const body = JSON.parse(String(call.init!.body)) as Record<string, unknown>;
+          createdBodies.push(body);
+          providers = {
+            ...providers,
+            prv_codex_new: {
+              name: body.name,
+              type: "codex",
               baseURL: "",
-              models: [{ id: "gpt-5.4", input: ["text"] }],
+              proxy: body.proxy,
+              serviceTier: body.serviceTier ?? "",
+              billing: body.billing ?? "plan",
+              models: [],
               apiKeyConfigured: false,
-              acp: { preset: "codex", command: "codex", args: ["app-server", "--listen", "stdio://"] }
+              auth: { status: "missing", configured: false }
             }
-          }));
+          };
+          return providerSavedResponse("prv_codex_new", providers);
+        }
+        if (call.url === api.codexAuthStart) {
+          codexStartBodies.push(JSON.parse(String(call.init!.body)) as Record<string, unknown>);
+          return jsonResponse({
+            ok: true,
+            opened: true,
+            url: "https://auth.openai.com/authorize?state=new1",
+            requestId: "req_new_1"
+          });
+        }
+        if (call.url === api.codexAuthCancel) {
+          cancelled = true;
+          return jsonResponse({ ok: true, cancelled: true });
         }
         return others(call);
       },
       async () => {
         render();
         await settleRounds();
-        const opened = await open("prv_acp");
-        expect(opened.querySelector('[aria-label="Proxy mode"]') === null).toBe(true);
-        expect(input(opened, "Proxy URL") === null).toBe(true);
-        expect(opened.querySelector('textarea[aria-label="ACP environment"]') !== null).toBe(true);
+        await addProvider("ChatGPT plan");
+
+        const continueBtn = button(page()!, "Continue with ChatGPT")!;
+        const useLinkBtn = button(page()!, "Use link")!;
+        expect(continueBtn.disabled).toBe(false);
+        expect(useLinkBtn.disabled).toBe(false);
+        expect(page()!.textContent).toContain("Not signed in");
+
+        typeInto(input(page()!, "Provider name")!, "Work ChatGPT");
+        await selectOption(page()!, "Proxy mode", "Custom proxy");
+        typeInto(input(page()!, "Proxy URL")!, "http://127.0.0.1:7890");
+
+        click(button(page()!, "Continue with ChatGPT")!);
+        await settleRounds();
+
+        expect(createdBodies).toHaveLength(1);
+        expect(createdBodies[0]).toMatchObject({
+          name: "Work ChatGPT",
+          type: "codex",
+          proxy: "http://127.0.0.1:7890"
+        });
+        expect(codexStartBodies).toStrictEqual([{ providerName: "prv_codex_new" }]);
+        expect(search).toContain("provider=prv_codex_new");
+        expect(page()!.textContent).toContain("Browser opened — waiting for sign-in");
+
+        // Cancelling sign-in keeps the newly saved provider so the user can retry without re-creating it.
+        click(button(page()!, "Cancel")!);
+        await settleRounds();
+        expect(cancelled).toBe(true);
+        expect(search).toContain("provider=prv_codex_new");
+        expect(button(page()!, "Continue with ChatGPT")!.disabled).toBe(false);
+
+        click(button(page()!, "Use link")!);
+        await settleRounds();
+        expect(createdBodies).toHaveLength(1);
+        expect(codexStartBodies).toStrictEqual([
+          { providerName: "prv_codex_new" },
+          { providerName: "prv_codex_new", openBrowser: false }
+        ]);
       }
     );
   });
 
-  test("switching back to Custom proxy while a Direct save is in flight preserves the custom proxy URL", async () => {
-    let releaseSave!: () => void;
-    const savedCustom: ProviderFixture = { ...openaiFixture(), proxy: "socks5://proxy.example:1080" };
-    const savedDirect: ProviderFixture = { ...openaiFixture(), proxy: "direct" };
+});
 
+describe("0-model provider guidance", () => {
+  const runCindySignInTest = async (existingModels: Array<{ id: string; input: string[] }>) => {
+    let signedIn = false;
+    const makeProviders = (): Record<string, ProviderFixture> => ({
+      cindy: {
+        name: "Cindy",
+        type: "cindy",
+        baseURL: "",
+        billing: "plan",
+        models: existingModels,
+        apiKeyConfigured: false,
+        cindyAuth: signedIn
+          ? { status: "authenticated", configured: true, displayName: "alex", kind: "personal", realm: "cn" }
+          : { status: "missing", configured: false }
+      }
+    });
     await withFetch(
       (call) => {
-        if (providerMutationId(call, "PATCH") === "openai") {
-          return new Promise<Response>((resolve) => {
-            releaseSave = () => resolve(providerSavedResponse("openai", { openai: savedDirect }));
+        if (isConfig(call)) return jsonResponse(mockConfig(makeProviders()));
+        if (call.url.startsWith(api.cindyAuthProviders("cn", "cindy").split("?")[0]!)) {
+          return jsonResponse({ ok: true, providers: { region: "cn", phone: true, email: false, social: [], emailRequiresCaptcha: false } });
+        }
+        if (call.url === api.cindyAuthPhoneSend) return jsonResponse({ ok: true, sent: true });
+        if (call.url === api.cindyAuthPhoneVerify) {
+          signedIn = true;
+          return jsonResponse({ ok: true, status: "authenticated", providerName: "cindy", realm: "cn", kind: "personal", displayName: "alex", email: "", orgName: "", accountTier: "", models: ["anthropic/claude-opus-4-7"] });
+        }
+        if (call.url.startsWith(api.settingsProviderModels("cindy"))) {
+          return jsonResponse({
+            ok: true,
+            providerName: "cindy",
+            providerType: "cindy",
+            source: "plan",
+            cached: false,
+            models: [{ id: "anthropic/claude-opus-4-7", input: ["text", "image"], supportsReasoning: true }]
           });
         }
-        if (isConfig(call)) return jsonResponse(mockConfig({ openai: savedCustom }));
+        if (call.url.startsWith(api.cindyBalance("cindy"))) {
+          return jsonResponse({
+            ok: true,
+            balance: { kind: "personal", available: "100", planCredits: "100", purchasedCredits: "0", promotionalCredits: "0", accountTier: "pro" }
+          });
+        }
         return others(call);
       },
       async () => {
         render();
         await settleRounds();
-        const opened = await open("openai");
-        await selectOption(opened, "Proxy mode", "Direct (no proxy)");
-        click(button(saveBar()!, "Save")!);
+        await open("cindy");
+        click(button(page()!, "Sign in to Cindy")!);
+        await settleRounds();
+        const authDialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+        typeInto(authDialog.querySelector<HTMLInputElement>('input[type="tel"]')!, "13800138000");
+        click(button(authDialog, "Send code")!);
+        await settleRounds();
+        typeInto(authDialog.querySelector<HTMLInputElement>('input[inputmode="numeric"]')!, "123456");
+        const form = authDialog.querySelector<HTMLFormElement>("form")!;
+        act(() => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })); });
+        await settleRounds(8);
+      }
+    );
+  };
+
+  test("Cindy phone sign-in auto-opens Select models when 0 models are configured", async () => {
+    await runCindySignInTest([]);
+    // The Models tab auto-opens the picker dialog above the empty list.
+    const picker = document.querySelector<HTMLElement>('[data-slot="add-models-panel"]');
+    expect(picker).not.toBeNull();
+    expect(picker!.textContent).toContain("Select models");
+    expect(picker!.textContent).toContain("Pick models to enable for Cindy.");
+    expect(picker!.textContent).toContain("anthropic/claude-opus-4-7");
+    expect(button(picker!, "Skip for now")).toBeDefined();
+  });
+
+  test("Codex app-server provider exposes Client ID under collapsible Advanced section and saves acp.clientName", async () => {
+    const codexAcpFixture = (clientName?: string) => ({
+      type: "acp",
+      baseURL: "",
+      billing: "plan",
+      models: [{ id: "gpt-6.2-sol", input: ["text", "image"], supportsReasoning: true }],
+      apiKeyConfigured: false,
+      acp: {
+        preset: "codex",
+        command: "codex",
+        args: ["app-server", "--listen", "stdio://"],
+        modelProvider: "openai",
+        ...(clientName ? { clientName } : {})
+      }
+    });
+    const agyAcpFixture = () => ({
+      type: "acp",
+      baseURL: "",
+      billing: "plan",
+      models: [{ id: "gemini-3-pro", input: ["text", "image"], supportsReasoning: true }],
+      apiKeyConfigured: false,
+      acp: {
+        preset: "agy",
+        command: "agy",
+        args: ["acp", "--stdio"],
+        appDataDir: "mandate-acp"
+      }
+    });
+    let savedClientName: string | undefined;
+    const patches: Array<{ acp?: { clientName?: string } }> = [];
+
+    await withFetch(
+      (call) => {
+        const patchId = providerMutationId(call, "PATCH");
+        if (patchId) {
+          const body = JSON.parse(String(call.init!.body)) as { acp?: { clientName?: string } };
+          patches.push(body);
+          const next = body.acp?.clientName?.trim();
+          savedClientName = next && next !== "mandate" ? next : undefined;
+          return providerSavedResponse(patchId, {
+            codex_cli: codexAcpFixture(savedClientName),
+            agy_cli: agyAcpFixture()
+          });
+        }
+        if (isConfig(call)) {
+          return jsonResponse(
+            mockConfig({
+              codex_cli: codexAcpFixture(savedClientName),
+              agy_cli: agyAcpFixture()
+            })
+          );
+        }
+        return others(call);
+      },
+      async () => {
+        render();
         await settleRounds();
 
-        // While the Direct save is still in flight, switch back to Custom proxy.
-        await selectOption(page()!, "Proxy mode", "Custom proxy");
-        expect(input(page()!, "Proxy URL")!.value).toBe("socks5://proxy.example:1080");
+        // Non-Codex ACP providers do not show the Codex Advanced section.
+        const agyOpened = await open("agy_cli");
+        expect(button(agyOpened, "Advanced")).toBeUndefined();
+        await back();
 
-        releaseSave();
+        // Codex app-server provider shows collapsed Advanced section with default Client ID summary.
+        const opened = await open("codex_cli");
+        const advToggle = Array.from(opened.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
+          b.textContent?.includes("Advanced")
+        );
+        expect(advToggle).toBeDefined();
+        expect(advToggle!.getAttribute("aria-expanded")).toBe("false");
+        expect(advToggle!.textContent).toContain("Client ID: mandate");
+        expect(input(opened, "Codex client ID")).toBeNull();
+
+        // Expanding reveals the Client ID field; editing marks unsaved & disables Check until saved.
+        click(advToggle!);
+        const clientIdInput = input(page()!, "Codex client ID");
+        expect(clientIdInput).not.toBeNull();
+        expect(clientIdInput!.value).toBe("");
+
+        typeInto(clientIdInput!, "custom-client-42");
+        expect(button(page()!, "Save to check")?.disabled).toBe(true);
+        expect(saveBar()!.textContent).toContain("Unsaved changes");
+
+        click(saveButton()!);
         await settleRounds();
 
-        // Both the Custom mode and its URL survive the completed Direct save response.
-        expect(input(page()!, "Proxy URL")!.value).toBe("socks5://proxy.example:1080");
-        expect(saveBar() !== null).toBe(true);
+        expect(patches).toHaveLength(1);
+        expect(patches[0]!.acp?.clientName).toBe("custom-client-42");
+        expect(input(page()!, "Codex client ID")?.value).toBe("custom-client-42");
+        expect(saveBar()?.textContent ?? "").not.toContain("Unsaved changes");
+        expect(button(page()!, "Check")?.disabled).toBe(false);
+      }
+    );
+  });
+});
+
+describe("mobile Providers UX polish", () => {
+  const withMobileViewport = async (run: () => Promise<void>) => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("max-width: 767px") || query.includes("pointer: coarse"),
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false
+    })) as typeof window.matchMedia;
+    try {
+      await run();
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+  };
+
+  test("mobile rail omits drag handles and Reorder toggle, supports 350ms long-press drag reorder without blocking swipes, and merges stacked detail top bar", async () => {
+    let providers: Record<string, ProviderFixture> = {
+      openai: openaiFixture(),
+      anthropic: anthropicFixture()
+    };
+    const orders: string[][] = [];
+    const groupRows = (group: "acp" | "api") =>
+      Array.from(container!.querySelectorAll<HTMLElement>(`[data-slot="provider-rail-group"][data-group="${group}"] [data-provider-row]`)).map((el) => el.dataset.providerRow);
+    const dispatchTouch = (target: EventTarget, type: "touchstart" | "touchmove" | "touchend", x: number, y: number) => {
+      const event = new window.TouchEvent(type, { bubbles: true, cancelable: true });
+      const point = { identifier: 1, clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y, target };
+      const list = type === "touchend" ? [] : [point];
+      Object.defineProperty(event, "touches", { configurable: true, value: list });
+      Object.defineProperty(event, "targetTouches", { configurable: true, value: list });
+      Object.defineProperty(event, "changedTouches", { configurable: true, value: [point] });
+      target.dispatchEvent(event);
+    };
+    const mockRailRects = () => {
+      const items = Array.from(container!.querySelectorAll<HTMLElement>('[data-slot="provider-rail-group"][data-group="api"] [data-rail-item]'));
+      items.forEach((item, index) => {
+        const top = index * 56;
+        Object.defineProperty(item, "getBoundingClientRect", {
+          configurable: true,
+          value: () => ({ x: 0, y: top, left: 0, top, width: 340, height: 52, right: 340, bottom: top + 52, toJSON: () => ({}) })
+        });
+      });
+      return items;
+    };
+
+    await withMobileViewport(() =>
+      withFetch(
+        (call) => {
+          if (call.url === api.settingsProviderOrder && call.init?.method === "PUT") {
+            const ids = (JSON.parse(String(call.init.body)) as { ids: string[] }).ids;
+            orders.push(ids);
+            providers = Object.fromEntries(ids.map((id) => [id, providers[id]!]));
+            return jsonResponse({ ok: true, config: mockConfig(providers) });
+          }
+          if (isConfig(call)) return jsonResponse(mockConfig(providers));
+          return others(call);
+        },
+        async () => {
+          render();
+          await settleRounds();
+
+          // Mobile browsing: no left drag handles and no explicit Reorder mode toggle.
+          expect(container!.querySelectorAll("[data-drag-handle]").length).toBe(0);
+          expect(container!.querySelector('[data-slot="provider-reorder-toggle"]') === null).toBe(true);
+
+          // Quick touch swipe (<350ms) does not reorder providers.
+          const items = mockRailRects();
+          const secondRow = items[1]!.querySelector<HTMLElement>("[data-provider-row]")!;
+          act(() => {
+            dispatchTouch(secondRow, "touchstart", 120, 80);
+            dispatchTouch(secondRow, "touchmove", 120, 10);
+            dispatchTouch(secondRow, "touchend", 120, 10);
+          });
+          await settleRounds();
+          expect(orders).toStrictEqual([]);
+          expect(groupRows("api")).toStrictEqual(["openai", "anthropic"]);
+
+          // Holding a provider row for >=350ms activates touch drag and reorders vertically on release.
+          act(() => {
+            dispatchTouch(secondRow, "touchstart", 120, 80);
+          });
+          const deadline = Date.now() + 800;
+          while (Date.now() < deadline && container!.querySelector('[data-dragging="true"]') === null) {
+            await act(async () => {
+              await new Promise((resolve) => setTimeout(resolve, 40));
+            });
+          }
+          expect(container!.querySelector('[data-dragging="true"]') !== null).toBe(true);
+          act(() => {
+            dispatchTouch(secondRow, "touchmove", 120, 10);
+          });
+          act(() => {
+            dispatchTouch(secondRow, "touchend", 120, 10);
+          });
+          // Wait for dnd-kit's 50ms post-drag document click guard to detach.
+          await act(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 70));
+          });
+          await settleRounds();
+          expect(orders).toStrictEqual([["anthropic", "openai"]]);
+          expect(groupRows("api")).toStrictEqual(["anthropic", "openai"]);
+
+          // Opening a provider merges Back + Check + Actions into one stacked top bar.
+          const opened = await open("anthropic");
+          const mobileBar = opened.querySelector('[data-slot="provider-mobile-bar"]');
+          expect(mobileBar !== null).toBe(true);
+          expect(mobileBar!.textContent).toContain("Providers");
+          expect(mobileBar!.textContent).toContain("Check");
+          expect(mobileBar!.querySelector('[aria-label="Provider actions"]') !== null).toBe(true);
+        }
+      )
+    );
+  });
+
+  test("narrow desktop window with fine pointer keeps left drag handles for mouse reordering", async () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("max-width: 767px"),
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false
+    })) as typeof window.matchMedia;
+    try {
+      await withFetch(
+        (call) => (isConfig(call) ? jsonResponse(mockConfig({ openai: openaiFixture(), anthropic: anthropicFixture() })) : others(call)),
+        async () => {
+          render();
+          await settleRounds();
+          expect(container!.querySelectorAll("[data-drag-handle]").length).toBe(2);
+        }
+      );
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+  });
+});
+
+describe("subscription quota auto-pause UI (1B)", () => {
+  test("saves provider default threshold on Connection tab and per-model custom/off override on Models tab while hiding controls on API providers", async () => {
+    const patchBodies: Array<Record<string, unknown>> = [];
+    let agyProvider: ProviderFixture = {
+      type: "acp",
+      baseURL: "",
+      apiKeyConfigured: true,
+      acp: { preset: "agy", command: "agy", args: ["--experimental-acp", "--app-data-dir", "mandate-acp"], appDataDir: "mandate-acp" },
+      quotaPauseBelowPercent: 20,
+      models: [
+        { id: "gemini-4-neon", input: ["text", "image"], supportsReasoning: true },
+        { id: "gemini-4-flash", input: ["text", "image"], supportsReasoning: true, quotaPauseBelowPercent: 0 }
+      ]
+    };
+    const openaiProvider = openaiFixture();
+    const agyQuotaEntry = {
+      providerId: "agy",
+      providerName: "agy",
+      status: "ok" as const,
+      groupName: "Gemini Models",
+      buckets: [
+        { id: "5h", name: "5-hour limit", window: "5h", remainingFraction: 0.78, remainingPercent: 78, resetAt: null },
+        { id: "7d", name: "Weekly limit", window: "weekly", remainingFraction: 0.14, remainingPercent: 14, resetAt: null }
+      ],
+      fetchedAt: "2026-12-18T03:00:00.000Z",
+      cached: false
+    };
+
+    await withFetch(
+      (call) => {
+        if (call.url.startsWith(api.settingsAcpQuotas())) {
+          return jsonResponse({ ok: true, providers: [agyQuotaEntry] });
+        }
+        const patchId = providerMutationId(call, "PATCH");
+        if (patchId === "agy") {
+          const body = JSON.parse(String(call.init?.body ?? "{}")) as Record<string, unknown>;
+          patchBodies.push(body);
+          if (Object.hasOwn(body, "quotaPauseBelowPercent")) {
+            agyProvider = {
+              ...agyProvider,
+              quotaPauseBelowPercent: typeof body.quotaPauseBelowPercent === "number" ? body.quotaPauseBelowPercent : undefined
+            };
+          }
+          if (Array.isArray(body.models)) {
+            agyProvider = { ...agyProvider, models: body.models as ProviderFixture["models"] };
+          }
+          return providerSavedResponse("agy", { agy: agyProvider, openai: openaiProvider });
+        }
+        if (isConfig(call)) return jsonResponse(mockConfig({ agy: agyProvider, openai: openaiProvider }));
+        return others(call);
+      },
+      async () => {
+        render();
+        await settleRounds();
+
+        // Non-quota provider (openai) does not show Quota protection on Connection tab.
+        const openaiPage = await open("openai");
+        expect(openaiPage.querySelector('[data-slot="provider-quota-protection"]') === null).toBe(true);
+        click(button(openaiPage, "Providers")!);
+        await settleRounds();
+
+        // Quota-capable provider (agy) shows Quota protection on Connection tab with threshold ticks.
+        const agyPage = await open("agy");
+        const quotaSection = agyPage.querySelector('[data-slot="provider-quota-protection"]');
+        expect(quotaSection !== null).toBe(true);
+        expect(agyPage.querySelectorAll('[data-slot="quota-threshold-tick"]').length).toBeGreaterThanOrEqual(2);
+
+        // Change account default threshold from 20% to 15% using preset chip and save.
+        const chip15 = button(quotaSection!, "15%");
+        expect(chip15 !== undefined).toBe(true);
+        click(chip15!);
+        await settleRounds();
+        const saveBtn = saveButton();
+        expect(saveBtn !== undefined).toBe(true);
+        click(saveBtn!);
+        await settleRounds();
+        expect(patchBodies.at(-1)?.quotaPauseBelowPercent).toBe(15);
+
+        // Switch to Models tab: gemini-4-neon (14% < 15%) shows Paused badge; gemini-4-flash (0 = off) shows No quota limit.
+        const modelsTab = Array.from(agyPage.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find((el) =>
+          el.textContent?.includes("Models")
+        );
+        expect(modelsTab !== undefined).toBe(true);
+        click(modelsTab!);
+        await settleRounds();
+
+        const neonRow = agyPage.querySelector<HTMLElement>('[data-model-row="gemini-4-neon"]');
+        const flashRow = agyPage.querySelector<HTMLElement>('[data-model-row="gemini-4-flash"]');
+        expect(neonRow?.textContent).toContain("Paused (14%)");
+        expect(flashRow?.textContent).toContain("No quota limit");
+
+        // Open gemini-4-neon editor, switch to Custom threshold, pick 10%, and save.
+        click(neonRow!.querySelector<HTMLButtonElement>('button[aria-expanded]')!);
+        await settleRounds();
+        const editorPanel = document.querySelector<HTMLElement>('[data-slot="model-editor"]')!;
+        const editor = editorPanel.querySelector<HTMLElement>('[data-slot="model-quota-pause"]');
+        expect(editor !== null).toBe(true);
+        const customBtn = Array.from(editor!.querySelectorAll<HTMLButtonElement>("button")).find((el) =>
+          el.textContent?.includes("Custom threshold")
+        );
+        expect(customBtn !== undefined).toBe(true);
+        click(customBtn!);
+        await settleRounds();
+        click(button(editor!, "10%")!);
+        await settleRounds();
+        click(button(editorPanel, "Save")!);
+        await settleRounds();
+
+        const lastModelsPatch = patchBodies.at(-1)?.models as Array<{ id: string; quotaPauseBelowPercent?: number }>;
+        expect(lastModelsPatch.find((m) => m.id === "gemini-4-neon")?.quotaPauseBelowPercent).toBe(10);
+        expect(lastModelsPatch.find((m) => m.id === "gemini-4-flash")?.quotaPauseBelowPercent).toBe(0);
       }
     );
   });

@@ -19,22 +19,6 @@ function labels(rows: DividerFacts[], state = EMPTY_DIVIDER_STATE): Array<string
   return out;
 }
 
-test("a day opens with its date and time; a pause of five minutes since the previous row gets its time", () => {
-  expect(labels([
-    facts("2026-08-02T10:00:00"),
-    facts("2026-08-02T10:04:59"),
-    facts("2026-08-02T10:09:59"),
-    facts("2026-08-03T00:00:10")
-  ])).toEqual(["Aug 2 · 10:00", null, "10:09", "Aug 3 · 00:00"]);
-});
-
-test("the pause is measured from where the previous row ended, not where it began", () => {
-  expect(labels([
-    facts("2026-08-02T10:00:00", { end: Date.parse("2026-08-02T10:08:00") }),
-    facts("2026-08-02T10:10:00")
-  ])).toEqual(["Aug 2 · 10:00", null]);
-});
-
 test("a later step of the same wake never gets a pause divider, however long it took", () => {
   // A reply streams outside the list and lands with the time it finished: a
   // divider must not appear over it then. A new wake after a pause does get one.

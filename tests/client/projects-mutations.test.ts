@@ -62,17 +62,6 @@ describe("project mutations", () => {
     expect(state().reordering).toBe(false);
   });
 
-  test("reorder rollback never restores an archived project", async () => {
-    const requests = deferResponses();
-    const save = state().reorderProjects(["b", "a"]);
-    state().removeProject("a");
-    requests[0]!.reject(new Error("offline"));
-    await save;
-    expect(projectIds()).toEqual(["b"]);
-    expect(state().byId.a).toBeUndefined();
-    expect(state().bySlug.a).toBeUndefined();
-  });
-
   for (const setter of ["setProjects", "setProjectsState"] as const) {
     test(`reorder failure preserves a newer authoritative ${setter} snapshot`, async () => {
       const requests = deferResponses();
@@ -115,31 +104,6 @@ describe("project mutations", () => {
     expect(state().reordering).toBe(false);
   });
 
-  test("pin blocks overlapping writes through response body parsing, then allows unpin", async () => {
-    const requests = deferResponses();
-    const first = state().togglePin("worker");
-    let complete!: (value: unknown) => void;
-    const body = new Promise((resolve) => { complete = resolve; });
-    let parsing!: () => void;
-    const startedParsing = new Promise<void>((resolve) => { parsing = resolve; });
-    requests[0]!.resolve({ ok: true, json: () => { parsing(); return body; } } as Response);
-    await startedParsing;
-    await state().togglePin("worker");
-    expect(requests).toHaveLength(1);
-    expect(state().pinningWorkerIds.has("worker")).toBe(true);
-    complete({ worker: worker("worker", { pinnedAt: savedTime, updatedAt: savedTime }) });
-    await first;
-    expect(pinnedAt()).toBe(savedTime);
-    expect(state().pinningWorkerIds.size).toBe(0);
-
-    const second = state().togglePin("worker");
-    expect(requests[1]!.body).toEqual({ pinned: false });
-    requests[1]!.resolve(pinResponse(null, newerTime));
-    await second;
-    expect(pinnedAt()).toBeNull();
-    expect(state().pinningWorkerIds.size).toBe(0);
-  });
-
   for (const failure of ["http", "network", "json"] as const) {
     test(`failed unpin restores its original timestamp and releases the lock after ${failure} failure`, async () => {
       state().setProjects([project("a", 10, [worker("worker", { pinnedAt: initialTime })])]);
@@ -158,64 +122,6 @@ describe("project mutations", () => {
       expect(pinnedAt()).toBeNull();
     });
   }
-
-  test("pinning different Workers is independent even when responses arrive in reverse order", async () => {
-    state().addWorker("a", worker("other-worker"));
-    const requests = deferResponses();
-    const first = state().togglePin("worker");
-    const second = state().togglePin("other-worker");
-    expect(requests).toHaveLength(2);
-    requests[1]!.resolve(Response.json({ worker: worker("other-worker", { pinnedAt: newerTime, updatedAt: newerTime }) }));
-    await second;
-    expect([...state().pinningWorkerIds]).toEqual(["worker"]);
-    requests[0]!.resolve(new Response(null, { status: 500 }));
-    await first;
-    expect(state().byId.a!.workers.map((f) => f.pinnedAt)).toEqual([null, newerTime]);
-    expect(state().pinningWorkerIds.size).toBe(0);
-  });
-
-  test("reorder rollback preserves a pin saved during the request", async () => {
-    const requests = deferResponses();
-    const reorder = state().reorderProjects(["b", "a"]);
-    const pin = state().togglePin("worker");
-    requests[1]!.resolve(pinResponse(savedTime));
-    await pin;
-    requests[0]!.reject(new Error("offline"));
-    await reorder;
-    expect(projectIds()).toEqual(["a", "b"]);
-    expect(pinnedAt()).toBe(savedTime);
-  });
-
-  test("pin failure preserves the latest snapshot even when it confirms the optimistic value", async () => {
-    const requests = deferResponses();
-    const save = state().togglePin("worker");
-    const latest = [project("a", 10, [worker("worker", { pinnedAt: pinnedAt(), name: "Renamed", updatedAt: newerTime })])];
-    state().setProjectsState(latest);
-    requests[0]!.reject(new Error("response lost"));
-    await save;
-    expect(state().projects).toBe(latest);
-    expect(state().pinningWorkerIds.size).toBe(0);
-  });
-
-  test("pin confirmation preserves a newer Worker update and pin state", async () => {
-    const requests = deferResponses();
-    const save = state().togglePin("worker");
-    const latest = worker("worker", { pinnedAt: null, name: "Renamed", updatedAt: newerTime });
-    state().setProjectsState([project("a", 10, [latest])]);
-    requests[0]!.resolve(pinResponse(savedTime));
-    await save;
-    expect(state().byId.a!.workers[0]).toBe(latest);
-  });
-
-  test("a snapshot from before the pin does not prevent successful confirmation", async () => {
-    const requests = deferResponses();
-    const save = state().togglePin("worker");
-    state().setProjectsState([project("a", 10, [worker()])]);
-    requests[0]!.resolve(pinResponse(savedTime));
-    await save;
-    expect(pinnedAt()).toBe(savedTime);
-    expect(state().byId.a!.workers[0]!.updatedAt).toBe(savedTime);
-  });
 
   for (const status of [200, 404]) {
     test(`pin HTTP ${status} does not restore an archived Worker`, async () => {

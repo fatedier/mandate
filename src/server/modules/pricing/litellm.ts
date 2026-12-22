@@ -1,4 +1,5 @@
 import { isRecord } from "../../../shared/guards.js";
+import { SETTINGS_NUMBER_LIMITS } from "../../../shared/settings.js";
 import { usdPerMillion, type ModelRates, type RateSet, type RateTier, type ServiceTierRates } from "./rates.js";
 
 /** LiteLLM's price table (MIT, BerriAI). */
@@ -8,6 +9,8 @@ export interface LitellmEntry {
   /** LiteLLM's provider id (`openai`, `anthropic`, `gemini`, …). */
   provider: string;
   rates: ModelRates;
+  /** Maximum input/context window in tokens (`max_input_tokens`), when listed. */
+  contextWindow?: number;
 }
 
 /** The part of LiteLLM's table Mandate prices with: chat models, core rates. */
@@ -20,7 +23,7 @@ export interface LitellmPrices {
 
 /** Raised when the trim keeps more of an entry, so a saved copy cut by an
  *  older one is downloaded again in full rather than kept by a 304. */
-export const LITELLM_FORMAT = 2;
+export const LITELLM_FORMAT = 3;
 
 const FIELDS: Record<string, keyof RateSet> = {
   input_cost_per_token: "input",
@@ -38,6 +41,13 @@ const MODES = new Set(["chat", "responses"]);
 
 function rate(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? usdPerMillion(value) : undefined;
+}
+
+function contextWindowOf(value: unknown): number | undefined {
+  const limits = SETTINGS_NUMBER_LIMITS.models.contextWindowTokens;
+  return typeof value === "number" && Number.isInteger(value) && value >= limits.min && value <= limits.max
+    ? value
+    : undefined;
 }
 
 function setOf(group: Map<number, Partial<RateSet>>, above: number): Partial<RateSet> {
@@ -95,7 +105,14 @@ export function trimLitellm(json: unknown, date: string): LitellmPrices {
   for (const [key, raw] of Object.entries(json)) {
     if (key === "sample_spec" || !isRecord(raw) || typeof raw.litellm_provider !== "string" || !MODES.has(String(raw.mode))) continue;
     const rates = entryRates(raw);
-    if (rates) entries[key] = { provider: raw.litellm_provider, rates };
+    if (rates) {
+      const contextWindow = contextWindowOf(raw.max_input_tokens);
+      entries[key] = {
+        provider: raw.litellm_provider,
+        rates,
+        ...(contextWindow !== undefined ? { contextWindow } : {})
+      };
+    }
   }
   return { date, format: LITELLM_FORMAT, entries };
 }
@@ -126,6 +143,29 @@ const VENDOR_PROVIDER: Record<string, string> = { google: "gemini" };
  *  as a key, then the part after a `vendor/` prefix, then that part under the
  *  vendor's LiteLLM provider. */
 export function litellmSuggestion(prices: LitellmPrices, model: string): (LitellmEntry & { key: string }) | null {
+  for (const key of suggestionKeys(model)) {
+    const entry = own(prices, key);
+    if (entry && !isFreeEntry(entry)) return { ...entry, key };
+  }
+  return null;
+}
+
+/** Context window suggestion by name, including $0 models (a free model still
+ *  has a real context window). */
+export function litellmContextWindowSuggestion(
+  prices: LitellmPrices,
+  model: string
+): (LitellmEntry & { key: string; contextWindow: number }) | null {
+  for (const key of suggestionKeys(model)) {
+    const entry = own(prices, key);
+    if (entry && entry.contextWindow !== undefined) {
+      return { ...entry, key, contextWindow: entry.contextWindow };
+    }
+  }
+  return null;
+}
+
+function suggestionKeys(model: string): string[] {
   const keys = [model];
   const slash = model.indexOf("/");
   if (slash > 0) {
@@ -134,11 +174,7 @@ export function litellmSuggestion(prices: LitellmPrices, model: string): (Litell
     const provider = Object.hasOwn(VENDOR_PROVIDER, vendor) ? VENDOR_PROVIDER[vendor]! : vendor;
     keys.push(rest, `${provider}/${rest}`);
   }
-  for (const key of keys) {
-    const entry = own(prices, key);
-    if (entry && !isFreeEntry(entry)) return { ...entry, key };
-  }
-  return null;
+  return keys;
 }
 
 const PROVIDER_NAMES: Record<string, string> = { openai: "OpenAI", anthropic: "Anthropic", gemini: "Google", "vertex_ai-language-models": "Google Vertex AI" };

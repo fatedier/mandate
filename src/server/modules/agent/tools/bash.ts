@@ -17,8 +17,10 @@ import { fixedForegroundParams, backgroundParams, params } from "./bash-schema.j
 
 type BashArgs = z.infer<typeof backgroundParams>;
 
-/** How long a command may run when its call names no timeout. */
+/** How long a command may run when its call names no timeout (non-background scopes). */
 const BASH_DEFAULT_TIMEOUT_MS = 60_000;
+/** Default foreground timeout before auto-backgrounding for Manager and Worker. */
+const BASH_BACKGROUND_DEFAULT_TIMEOUT_MS = 30_000;
 
 /** A command that only waits is killed at its timeout, never moved. */
 const WAITS_ONLY = /^\s*sleep\b/;
@@ -30,6 +32,8 @@ type BashResult =
   | { taskId: string; status: "running"; outputPath: string | null; movedAfterMs: number; outputSoFar: string; message: string }
   | { status: "stopped"; movedAfterMs: number; outputSoFar: string; message: string };
 
+export type BashToolScope = "worker" | "manager" | "personal" | "subagent" | "side_chat" | "dream";
+
 interface BashToolDeps {
   runner?: ShellCommandRunner;
   /** Background commands. Without them (a subagent, the dream): no
@@ -39,7 +43,20 @@ interface BashToolDeps {
    *  moves to the background, set here rather than by the call (the personal agent:
    *  while its command runs in the foreground, the user cannot reach it). */
   foregroundMs?: number;
+  /** Which agent scope receives this tool; tailors default cwd and panes guidance. */
+  scope?: BashToolScope;
+  /** Override whether `rg` is available on PATH (defaults to a one-time `Bun.which("rg")` check). */
+  hasRipgrep?: boolean;
 }
+
+let detectedRipgrep: boolean | undefined;
+function isRipgrepAvailable(): boolean {
+  if (detectedRipgrep === undefined) detectedRipgrep = Boolean(Bun.which("rg"));
+  return detectedRipgrep;
+}
+
+const RIPGREP_HINT =
+  " Prefer `rg` over recursive `grep` when searching directories (faster, skips binaries and FIFOs).";
 
 /** What the bash tool keeps of each stream while a command runs: its first and
  *  last 512KB. A command printing
@@ -47,37 +64,32 @@ interface BashToolDeps {
  *  results still go to a file the agent can read (tool-output-spool.ts). */
 const BASH_OUTPUT_MAX_BYTES = 1024 * 1024;
 
-const DESCRIPTION =
-  "Run any shell command in the user's login shell environment (same PATH " +
-  "and env as their terminal). Returns a text transcript with stdout, " +
-  "stderr, and exit code. This is the default way to run project commands; " +
-  "use panes only for interactive CLIs and long-running processes. " +
-  "cwd defaults to the project working directory. " +
-  "timeout is in milliseconds: default 60000 (60 s), max 600000. " +
-  "In a worker, do not use bash to manage Mandate pane " +
-  "lifecycle via raw tmux; use `panes` (`spawn`, `send_keys`, " +
-  "`read`, `kill`) instead.";
+function cwdHintFor(scope: BashToolScope): string {
+  if (scope === "worker") return "cwd defaults to the project working directory.";
+  if (scope === "subagent") return "cwd defaults to your parent's working directory.";
+  return "cwd defaults to your working directory.";
+}
 
-/** The words of a shell whose commands can run in the background; `moves`
- *  says when a foreground command moves there. */
-const backgroundDescription = (moves: string) =>
-  "Run any shell command in the user's login shell environment (same PATH and env as their terminal). " +
-  "Returns a text transcript with stdout, stderr, and exit code. " +
-  "This is the default way to run project commands, long ones included; use panes only for interactive programs " +
-  "and for processes the user should watch or that keep running (dev servers, watchers). " +
-  `cwd defaults to the project working directory. ${moves} ` +
-  "In a worker, do not use bash to manage Mandate pane lifecycle via raw tmux; use `panes` (`spawn`, `send_keys`, `read`, `kill`) instead.";
-
-const BACKGROUND_DESCRIPTION = backgroundDescription(
-  "timeout is in milliseconds: default 60000 (60 s), max 600000. " +
-  "A command still running at its timeout is not killed: it moves to the background, as with run_in_background " +
-  "(one that starts with `sleep` is killed)."
-);
-
-const fixedForegroundDescription = (ms: number) => backgroundDescription(
-  `A command still running after ${Math.round(ms / 1000)} s is not killed: it moves to the background, as with run_in_background ` +
-  "(one that starts with `sleep` is killed)."
-);
+function buildBashDescription(scope: BashToolScope, foregroundMs: number | null, hasCommands: boolean): string {
+  const lead =
+    "Run any shell command in the user's login shell environment (same PATH and env as their terminal). " +
+    "Returns a text transcript with stdout, stderr, and exit code. ";
+  const usage = scope === "worker"
+    ? (hasCommands
+        ? "This is the default way to run project commands, long ones included; use panes only for interactive programs and for processes the user should watch or that keep running (dev servers, watchers). "
+        : "This is the default way to run project commands; use panes only for interactive CLIs and long-running processes. ")
+    : "";
+  const cwdHint = `${cwdHintFor(scope)} `;
+  const timing = foregroundMs !== null
+    ? `Commands still running after ${Math.round(foregroundMs / 1000)} s move to the background (30 min cap; \`sleep\` is killed). Use \`run_in_background: true\` for longer runs (no timeout).`
+    : hasCommands
+      ? "Commands still running at `timeout` (default 30 s) move to the background (30 min cap; `sleep` is killed); use `run_in_background: true` for no timeout."
+      : "`timeout` is in ms (default 60000, max 600000).";
+  const workerPaneRule = scope === "worker"
+    ? " Do not use bash to manage Mandate pane lifecycle via raw tmux; use `panes` (`spawn`, `send_keys`, `read`, `kill`) instead."
+    : "";
+  return `${lead}${usage}${cwdHint}${timing}${workerPaneRule}`;
+}
 
 /** Where a command's output file goes: the project's resources for a
  *  project's agent, else the global ones (as the tool-output spool decides). */
@@ -89,9 +101,12 @@ export function createBashTool(deps: BashToolDeps = {}): ToolDefinition<BashArgs
   const runner = deps.runner ?? nodeShellCommandRunner;
   const commands = deps.commands ?? null;
   const foregroundMs = commands ? deps.foregroundMs ?? null : null;
+  const scope: BashToolScope = deps.scope ?? "worker";
+  const hasRipgrep = deps.hasRipgrep ?? isRipgrepAvailable();
+  const baseDescription = buildBashDescription(scope, foregroundMs, Boolean(commands));
   return {
     name: "bash",
-    description: foregroundMs !== null ? fixedForegroundDescription(foregroundMs) : commands ? BACKGROUND_DESCRIPTION : DESCRIPTION,
+    description: hasRipgrep ? `${baseDescription}${RIPGREP_HINT}` : baseDescription,
     parameters: foregroundMs !== null ? fixedForegroundParams : commands ? backgroundParams : params,
     handler: async ({ command, description, cwd, timeout, run_in_background }, ctx) => {
       const requestedCwd =
@@ -121,7 +136,7 @@ export function createBashTool(deps: BashToolDeps = {}): ToolDefinition<BashArgs
         const task = await commands.start({ parentThreadId: ctx.threadId, command, title, cwd: effectiveCwd, owner: ownerOf(ctx) });
         return { taskId: task.id, status: "running", outputPath: task.outputPath, message: commandStartedMessage(task.id, task.outputPath ?? "") };
       }
-      const timeoutMs = foregroundMs ?? timeout ?? BASH_DEFAULT_TIMEOUT_MS;
+      const timeoutMs = foregroundMs ?? timeout ?? (commands ? BASH_BACKGROUND_DEFAULT_TIMEOUT_MS : BASH_DEFAULT_TIMEOUT_MS);
       // Moved at its timeout: the service takes it over (refused, it kills it).
       let moving: { task: Promise<BackgroundTaskDto>; soFar: Buffer } | null = null;
       const receive = commands && !WAITS_ONLY.test(command)

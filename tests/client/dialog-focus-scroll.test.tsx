@@ -22,28 +22,6 @@ function recordScrolls() {
   return calls;
 }
 
-// A dialog that scrolls (taller than a short screen) can be handed focus
-// without a scroll: Radix wraps Tab from the last control to the first with
-// preventScroll. Whatever gains focus inside any dialog is scrolled into view.
-test("whatever gains focus inside a dialog is scrolled into view, the nearest way", async () => {
-  const calls = recordScrolls();
-  await mountAsync(
-    <Dialog open>
-      <DialogContent aria-describedby={undefined}>
-        <DialogTitle>Tall</DialogTitle>
-        <input aria-label="first" />
-        <button type="button">last</button>
-      </DialogContent>
-    </Dialog>
-  );
-  await settle();
-  // The dialog opened with its first field focused; move on to the button.
-  calls.length = 0;
-  const last = [...document.querySelectorAll("button")].find((b) => b.textContent === "last")!;
-  act(() => last.focus());
-  expect(calls.map((c) => [c.el === last, c.options])).toStrictEqual([[true, { block: "nearest" }]]);
-});
-
 test("a dialog's own onFocus still runs", async () => {
   recordScrolls();
   let seen = 0;

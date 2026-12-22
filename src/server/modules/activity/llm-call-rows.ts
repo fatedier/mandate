@@ -333,15 +333,37 @@ export function buildLlmCallWhere(options: LlmCallFilters, plan: LlmCallReadPlan
 
   const q = normalizeFilterValue(options.q);
   if (q) {
-    const prefix = `${q}%`;
-    clauses.push("(id = ? or id like ?)");
-    params.push(q, prefix);
+    // Lexicographical range on the UTF-8 BINARY primary key instead of `id like ?`,
+    // which cannot use the PK index under SQLite's default case-insensitive LIKE
+    // and treats `%`/`_` as wildcards.
+    const upper = nextUnicodePrefix(q);
+    if (upper !== null) {
+      clauses.push("(id >= ? and id < ?)");
+      params.push(q, upper);
+    } else {
+      clauses.push("id >= ?");
+      params.push(q);
+    }
   }
 
   return {
     where: clauses.length > 0 ? `where ${clauses.join(" and ")}` : "",
     params
   };
+}
+
+/** Smallest UTF-8 string strictly greater than every string starting with `prefix`. */
+function nextUnicodePrefix(prefix: string): string | null {
+  const codePoints = Array.from(prefix, (ch) => ch.codePointAt(0)!);
+  for (let i = codePoints.length - 1; i >= 0; i -= 1) {
+    const cp = codePoints[i]!;
+    if (cp < 0x10ffff) {
+      // Skip the UTF-16 surrogate gap (0xD800..0xDFFF) so every code point is a valid UTF-8 scalar.
+      const nextCp = cp === 0xd7ff ? 0xe000 : cp + 1;
+      return String.fromCodePoint(...codePoints.slice(0, i), nextCp);
+    }
+  }
+  return null;
 }
 
 export function normalizeShortText(value: unknown, fallback = "") {

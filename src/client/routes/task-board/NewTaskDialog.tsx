@@ -43,7 +43,7 @@ export function NewTaskDialog({ agentName, onDone }: { agentName: string; onDone
           className="h-9 w-full rounded-md border border-border-soft bg-background px-3 text-sm outline-none focus:border-ring"
         />
         <textarea
-          placeholder="Description (optional). Paste as much as you like; Markdown works."
+          placeholder="Description (optional, Markdown)"
           value={description}
           onChange={(event) => setDescription(event.target.value)}
           rows={6}
@@ -53,7 +53,7 @@ export function NewTaskDialog({ agentName, onDone }: { agentName: string; onDone
           <span className="text-xs font-medium text-muted-foreground">Due</span>
           <DueChoices value={due} onChange={setDue} now={now} />
         </div>
-        <p className="text-xs text-muted-foreground">Nobody is told. When it should start, mention @{agentName} in a comment.</p>
+        <p className="text-xs text-muted-foreground">Mention @{agentName} in a comment when ready to start.</p>
         <DialogFooter>
           <Button type="button" variant="ghost" disabled={saving} onClick={() => onDone(null)}>Cancel</Button>
           <Button type="button" disabled={!title.trim() || saving} onClick={() => void submit()}>Create task</Button>

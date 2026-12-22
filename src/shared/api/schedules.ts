@@ -38,6 +38,9 @@ export interface ScheduleDto {
   running: boolean;
   /** What it watches: its brief's first line, at most 120 characters. */
   briefLine: string;
+  /** Up to 6 most recent check outcomes in chronological order (oldest first),
+   *  for the On duty card's recent rhythm sparkline. */
+  recentOutcomes?: ScheduleRunOutcome[];
 }
 
 /** Why the owner's pause, resume or run now was refused. */
@@ -65,6 +68,39 @@ export interface ScheduleRunDto {
 
 export interface ScheduleRunsResponse {
   runs: ScheduleRunDto[];
+}
+
+/** Past check outcomes shown in the On duty wake history timeline (quiet runs
+ *  and first-run tests are excluded so the timeline stays high-signal). */
+export type DutyWakeOutcome = "woke" | "manual_woke" | "failed";
+
+/** One past check that either woke its duty agent or failed. */
+export interface DutyWakeEventDto {
+  id: number;
+  scheduleId: string;
+  scheduleName: string;
+  threadId: string;
+  threadTitle: string;
+  startedAt: string;
+  finishedAt: string;
+  outcome: DutyWakeOutcome;
+  durationMs: number;
+  line: string;
+  missed: number;
+  /** Outcome of the duty thread's report for this wake (`sent` / `told_by_wait`
+   *  = reported; `no_report` = quiet turn; `owner_note` = owner round); null
+   *  for failed checks or wakes without a recorded report yet. */
+  reportOutcome: DutyReportOutcome | null;
+}
+
+export interface DutyWakesResponse {
+  events: DutyWakeEventDto[];
+  /** True when `events` includes every woken/failed check in the rolling last
+   *  24 hours; false when more than `limit` events occurred within 24 hours. */
+  complete24h: boolean;
+  /** Oldest `startedAt` timestamp covered by `events` when `complete24h` is
+   *  false; null when the full 24h window is covered. */
+  coveredSince: string | null;
 }
 
 /** What a manager thread's DTO carries when it owns schedules. */

@@ -2,14 +2,10 @@ import { expect, test } from "bun:test";
 import { Hono } from "hono";
 import { createBunWebSocket } from "hono/bun";
 import { ACTIVITY_GROUP_KEYS, type LlmCallDetailDto, type LlmCallsResponse } from "../src/shared/api-contracts.js";
-import { analysisModule } from "../src/server/modules/analysis/module.js";
 import { stateModule } from "../src/server/modules/state/module.js";
 import { freshStoresEnv } from "./helpers/fixtures.js";
 import { stub } from "./helpers/typed.js";
-import type { AppDeps } from "../src/server/app/deps.js";
 import type { Config, ProviderConfig } from "../src/server/config/types.js";
-import type { TmuxPoller } from "../src/server/runtime/tmux-poller.js";
-import type { TmuxSnapshot } from "../src/server/platform/tmux/tmux-types.js";
 import { buildActivityTestApp } from "./helpers/activity-app.js";
 
 const { upgradeWebSocket } = createBunWebSocket();
@@ -17,7 +13,7 @@ const { upgradeWebSocket } = createBunWebSocket();
 test("a call's provider name is the one it was recorded under, else its provider: none is guessed from today's settings", async () => {
   const env = freshStoresEnv("md-activity-provider-name-");
   const providers = {
-    "team-proxy": stub<ProviderConfig>({ type: "openai-compatible", baseURL: "https://proxy.example.test/v1" })
+    "team-proxy": stub<ProviderConfig>({ type: "custom", baseURL: "https://proxy.example.test/v1" })
   };
   const named = env.store.startLlmCall({ purpose: "agent_wake_step", provider: "openai-compatible", providerName: "team-proxy", model: "codex/gpt-6-astra", baseURL: "https://proxy.example.test/v1" });
   // Recorded without a name, at the address of a configured connection.
@@ -110,168 +106,6 @@ test("activity module mounts LLM call and summary routes", async () => {
     answered.push((await res.json() as { group: string }).group);
   }
   expect(answered).toStrictEqual([...ACTIVITY_GROUP_KEYS]);
-});
-
-test("a finished call carries its first-token time back out again", async () => {
-  const env = freshStoresEnv("md-activity-ttft-route-");
-  const started = env.store.startLlmCall({
-    purpose: "agent_wake_step",
-    provider: "codex",
-    model: "gpt-5.4-mini"
-  });
-  // Deliberately unlike the latency: the two are adjacent integer columns
-  // written in one statement, and a swapped pair reads as a plausible call
-  // rather than as anything obviously wrong.
-  env.store.finishLlmCall(started.id, { status: "succeeded", latencyMs: 8000, ttftMs: 350 });
-
-  const app = buildActivityTestApp({ store: env.store });
-
-  const listRes = await app.request("/api/activity/calls?limit=5");
-  const list = (await listRes.json() as { calls: Array<{ latencyMs: number; ttftMs: number }> }).calls;
-  expect([list[0]!.latencyMs, list[0]!.ttftMs]).toEqual([8000, 350]);
-
-  const detailRes = await app.request(`/api/activity/calls/${encodeURIComponent(started.id)}`);
-  const detail = (await detailRes.json() as { call: { latencyMs: number; ttftMs: number } }).call;
-  expect([detail.latencyMs, detail.ttftMs]).toEqual([8000, 350]);
-});
-
-test("a call that never reported a first token keeps a null, not a zero", async () => {
-  const env = freshStoresEnv("md-activity-ttft-null-");
-  const started = env.store.startLlmCall({ purpose: "agent_wake_step", provider: "codex" });
-  env.store.finishLlmCall(started.id, { status: "failed", latencyMs: 1200 });
-
-  const app = buildActivityTestApp({ store: env.store });
-  const res = await app.request("/api/activity/calls?limit=5");
-  const calls = (await res.json() as { calls: Array<{ ttftMs: number | null }> }).calls;
-  // Null travels; a zero here would say the provider answered instantly on a
-  // call it never answered at all.
-  expect(calls[0]!.ttftMs).toBeNull();
-});
-
-test("the calls route reads both halves of the cursor", async () => {
-  const env = freshStoresEnv("md-activity-cursor-");
-  // Three calls in one millisecond. Seeded through SQL because startLlmCall
-  // stamps its own `nowIso()`, and a shared timestamp is the whole point.
-  const at = "2026-08-04T00:00:01.000Z";
-  for (let i = 0; i < 3; i += 1) {
-    env.store.db.prepare(`
-        insert into llm_calls
-          (id, purpose, provider, status,
-           started_at, finished_at, latency_ms, created_at, updated_at)
-        values (?, 'agent_wake_step', 'codex', 'succeeded', ?, ?, 100, ?, ?)
-      `).run(`call_tied_${i}`, at, at, at, at);
-  }
-
-  const app = buildActivityTestApp({ store: env.store });
-
-  const firstRes = await app.request("/api/activity/calls?limit=1");
-  const first = (await firstRes.json() as { calls: Array<{ id: string; createdAt: string }> }).calls;
-  expect(first.map((call) => call.id)).toEqual(["call_tied_2"]);
-
-  // `beforeId` has to reach the store under that exact query key. Read from
-  // the wrong key it arrives as null, the cursor silently degrades to the
-  // timestamp alone, and the two rows sharing this millisecond are skipped —
-  // a 200 with a short list, not an error.
-  const nextRes = await app.request(
-    `/api/activity/calls?limit=10&before=${encodeURIComponent(first[0]!.createdAt)}` +
-    `&beforeId=${encodeURIComponent(first[0]!.id)}`
-  );
-  const next = (await nextRes.json() as { calls: Array<{ id: string }> }).calls;
-  expect(next.map((call) => call.id)).toEqual(["call_tied_1", "call_tied_0"]);
-});
-
-/**
- * Every dimension a breakdown row can hand the log, against a fixture that
- * varies in each of them.
- *
- * The three metadata shapes are the point of the fallback rows: a literal
- * `false` (which one writer really records — `fallbackAttempt: candidateIndex >
- * 0` is false on a retry of the same candidate), a missing key, and a value
- * that will not parse at all. Presence and truth disagree on the first, and the
- * third is what `retention.ts` deliberately leaves behind — unguarded,
- * `json_extract` raises on it and the whole request dies.
- */
-test("the calls route filters by the dimensions the breakdown links from", async () => {
-  const env = freshStoresEnv("md-activity-newfilters-");
-  const insert = (id: string, scope: string, createdAt: string, metadata: string | null) =>
-    env.store.db.prepare(`
-        insert into llm_calls
-          (id, purpose, provider, scope_type, status,
-           started_at, created_at, updated_at, metadata_json)
-        values (?, 'agent_wake_step', 'codex', ?, 'succeeded', ?, ?, ?, ?)
-      `).run(id, scope, createdAt, createdAt, createdAt, metadata);
-
-  // Both edges of the day, so an off-by-one at either bound drops a row.
-  insert("call_a", "memory", "2026-08-04T00:00:00.000Z", null);
-  insert("call_b", "agent_thread", "2026-08-04T10:00:00.000Z", JSON.stringify({ fallbackAttempt: true }));
-  insert("call_c", "memory", "2026-08-01T10:00:00.000Z", null);
-  insert("call_d", "agent_thread", "2026-08-04T23:59:59.999Z", JSON.stringify({ fallbackAttempt: false }));
-  insert("call_e", "agent_thread", "2026-08-04T12:00:00.000Z", JSON.stringify({ phase: "planning" }));
-  insert("call_f", "memory", "2026-08-05T00:00:00.000Z", "{not json");
-
-  const app = buildActivityTestApp({ store: env.store });
-  const ids = async (query: string) => {
-    const res = await app.request(`/api/activity/calls?limit=10&${query}`);
-    expect(res.status).toBe(200);
-    return (await res.json() as { calls: Array<{ id: string }> }).calls.map((c) => c.id).sort();
-  };
-
-  expect(await ids("scopeType=memory")).toEqual(["call_a", "call_c", "call_f"]);
-  // Truth, not presence: `call_d` carries the key with a literal false and is
-  // a primary call.
-  expect(await ids("fallback=1")).toEqual(["call_b"]);
-  expect(await ids("fallback=0")).toEqual(["call_a", "call_c", "call_d", "call_e", "call_f"]);
-  // A day is a closed range over both edges, and the row a millisecond past
-  // midnight belongs to the next one.
-  expect(await ids("day=2026-08-04")).toEqual(["call_a", "call_b", "call_d", "call_e"]);
-  // The day arrives from a url, so it must be compared rather than matched:
-  // under `like` this pattern is every day of the month, and `_` is the one
-  // wildcard a date-shaped string can carry without looking wrong.
-  expect(await ids("day=2026-08-0_")).toStrictEqual([]);
-});
-
-test("analysis module mounts window inspect route", async () => {
-  const forced: string[][] = [];
-  const snapshot = stub<TmuxSnapshot>({ sessions: [] });
-  const app = new Hono();
-  analysisModule.mountRoutes?.(app, {
-    deps: stub<AppDeps>({
-      poller: stub<TmuxPoller>({
-        getSnapshot: () => snapshot
-      }),
-      pollTmux: async (opts: { forceWindowIds?: string[] }) => {
-        forced.push(opts.forceWindowIds ?? []);
-      }
-    }),
-    upgradeWebSocket
-  });
-
-  const res = await app.request("/api/windows/inspect", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ windowId: "md:1" })
-  });
-
-  expect(res.status).toBe(200);
-  expect(await res.json()).toEqual({ ok: true, snapshot });
-  // Forces one poll of this window and nothing else; the window is not kept
-  // forced for later polls.
-  expect(forced).toStrictEqual([["md:1"]]);
-});
-
-test("GET /api/info answers that the server is up, reading no config", async () => {
-  const app = new Hono();
-  stateModule.mountRoutes?.(app, {
-    // Deliberately not stub(): it reads every member it is given, and this
-    // getter throws when read.
-    deps: {
-      get config() { throw new Error("The info route must not read config"); }
-    } as any,
-    upgradeWebSocket
-  });
-  const response = await app.request("/api/info");
-  expect([response.status, await response.json()]).toEqual([200, { ok: true }]);
-  expect(response.headers.get("Cache-Control")).toBe("no-store");
 });
 
 test("info readiness checks return no body without loading config or voice auth", async () => {

@@ -1,7 +1,12 @@
+import type { AcpPresetCliAvailability } from "../../../shared/api-contracts.js";
 import type { MandateModule } from "../module.js";
-import { commandFailureMessage } from "../../platform/process/command-runner.js";
-import { tmuxCommand, type TmuxClient } from "../../platform/tmux/tmux.js";
+import { probeTmux as probeTmuxStatus, type TmuxClient } from "../../platform/tmux/tmux.js";
 import { mountSetupRoutes } from "./setup-routes.js";
+
+export async function probeTmux(client: TmuxClient): Promise<{ ok: boolean; error?: string | null }> {
+  const result = await probeTmuxStatus(client);
+  return result.ok ? { ok: true } : { ok: false, error: result.error };
+}
 
 export const setupModule: MandateModule = {
   id: "setup",
@@ -10,15 +15,17 @@ export const setupModule: MandateModule = {
       config: deps.config,
       configFileExists: deps.configFileExists,
       projects: deps.projects,
-      probeTmux: () => probeTmux(deps.tmuxClient)
+      probeTmux: () => probeTmux(deps.tmuxClient),
+      probeAcpClis
     })
 };
 
-export async function probeTmux(client: TmuxClient): Promise<{ ok: boolean; error?: string | null }> {
-  const result = await tmuxCommand(client, ["-V"], { timeout: 1500 });
-  if (result.status === 0) return { ok: true };
+export function probeAcpClis(): AcpPresetCliAvailability {
+  const has = (cmd: string) => Boolean(Bun.which(cmd));
   return {
-    ok: false,
-    error: commandFailureMessage(result, `tmux -V failed (status ${result.status ?? "unknown"})`)
+    codex: has("codex"),
+    agy: has("agy"),
+    grok: has("grok"),
+    droid: has("droid")
   };
 }

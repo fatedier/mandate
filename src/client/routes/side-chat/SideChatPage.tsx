@@ -8,9 +8,11 @@ import { SplitRow } from "@/components/SplitRow";
 import { confirmAction } from "@/components/confirm-action";
 import { ChatPaneHeader, PaneHeaderActions, PaneHeaderTitle } from "@/shell/pane-header-slots";
 import { usePaneHeaderHosted } from "@/shell/pane-header-context";
-import { PaneZoomButton } from "@/components/PaneZoomButton";
+import { PaneCloseButton, PaneZoomButton } from "@/components/PaneZoomButton";
 import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { useReconnecting } from "@/hooks/useReconnecting";
+import { ConnectionIndicator } from "@/shell/ConnectionIndicator";
 import { personalAgentLabel } from "@/lib/personal-agent-label";
 import { formatCalendarDate } from "@/lib/format";
 import { usePersonalAgentStore } from "@/store/personal-agent";
@@ -121,6 +123,7 @@ function SideChatBody({ chat }: { chat: SideChatDto }) {
   // empty half of the window said nothing); the first one opens it, as one
   // opened from the chat does, and Canvases in the header shuts it till it
   // is pressed again or the next one is opened.
+  const reconnecting = useReconnecting();
   const hasCanvases = ids.length > 0;
   const [had, setHad] = useState(hasCanvases);
   if (had !== hasCanvases) {
@@ -140,7 +143,7 @@ function SideChatBody({ chat }: { chat: SideChatDto }) {
   const oneAtATime = isMobile || narrow;
 
   const empty = (
-    <div data-slot="side-chat-empty" className="flex flex-col items-center gap-1.5 px-3 py-10 text-center text-sm text-muted-foreground">
+    <div data-slot="side-chat-empty" className="my-auto flex flex-col items-center gap-1.5 px-3 py-8 text-center text-sm text-muted-foreground">
       <p className="text-base font-semibold text-foreground">What do you want to work out?</p>
       <p>This side chat knows {name}'s conversation up to now. Send it to {name} when it is done, or discard it.</p>
     </div>
@@ -172,19 +175,16 @@ function SideChatBody({ chat }: { chat: SideChatDto }) {
             Send to {name}
           </Button>
         )}
-        {!oneAtATime && hasCanvases && (
+        {!oneAtATime && hasCanvases && hidden && (
           <Button
             variant="ghost"
             size="sm"
             data-slot="canvases-toggle"
-            aria-pressed={!hidden}
-            aria-label={hidden ? "Show panel" : "Hide panel"}
-            title={hidden ? "Show panel" : "Hide panel"}
-            onClick={() => {
-              setHidden(!hidden);
-              if (!hidden) setMaximized(false);
-            }}
-            className={cn("h-7 gap-1.5 px-2 text-xs", hidden ? "text-chrome" : "bg-sel text-foreground")}
+            aria-pressed={false}
+            aria-label="Show panel"
+            title="Show panel"
+            onClick={() => setHidden(false)}
+            className="h-7 gap-1.5 px-2 text-xs text-chrome"
           >
             <PanelRight className="h-3.5 w-3.5" />
             Canvases
@@ -205,10 +205,9 @@ function SideChatBody({ chat }: { chat: SideChatDto }) {
         onRatio={setRatio}
         slots={{ chat: "side-chat-chat", side: "side-chat-canvases" }}
         labels={{ side: "Canvases", resize: "Resize canvases", valueSuffix: "canvases" }}
-        // With both sides in the row the header is the chat's, over its
-        // column; the canvases' tabs take the band over the panel. A panel
-        // with the row to itself hides the chat: the window's band comes back.
-        chat={<div className="flex min-h-0 w-full flex-1 flex-col">{!oneAtATime && !(hasCanvases && !hidden && maximized) && <ChatPaneHeader />}<ChatConversation scope={scope} emptyState={empty} newSince={readPoint} /></div>}
+        // Keep ChatPaneHeader mounted on wide desktop even while maximized so
+        // the global 52px PaneHeader never re-mounts above the canvas strip.
+        chat={<div className="flex min-h-0 w-full flex-1 flex-col">{!oneAtATime && <ChatPaneHeader hideConnection={hasCanvases && !hidden && maximized} />}<ChatConversation scope={scope} emptyState={empty} newSince={readPoint} /></div>}
         side={(
           <SideChatCanvases
             ids={ids}
@@ -216,7 +215,15 @@ function SideChatBody({ chat }: { chat: SideChatDto }) {
             active={active}
             onActive={setActive}
             onClose={closeCanvas}
-            tools={oneAtATime ? null : <PaneZoomButton kind="canvases" zoomed={maximized} onClick={() => setMaximized(!maximized)} />}
+            tools={oneAtATime ? null : (
+              <>
+                {maximized && reconnecting && (
+                  <span className="flex shrink-0 items-center pr-1"><ConnectionIndicator /></span>
+                )}
+                <PaneZoomButton kind="canvases" zoomed={maximized} onClick={() => setMaximized(!maximized)} />
+                <PaneCloseButton onClick={() => { setHidden(true); setMaximized(false); }} />
+              </>
+            )}
           />
         )}
       />

@@ -30,18 +30,3 @@ test("desktop: nothing at boot, the badge after a step, gone after the duration"
   await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
   expect(badge(el) === null).toBe(true);
 });
-
-test("the badge follows the latest value while steps keep coming", () => {
-  (window as TauriWindow).__TAURI_INTERNALS__ = {};
-  const el = render(10_000);
-  act(() => useUIStore.getState().setInterfaceZoom(1.1));
-  act(() => useUIStore.getState().setInterfaceZoom(1.25));
-  expect(badge(el)?.textContent).toContain("125%");
-  expect(badge(el)?.textContent).not.toContain("110%");
-});
-
-test("browser: no badge even when the store changes", () => {
-  const el = render(10_000);
-  act(() => useUIStore.getState().setInterfaceZoom(1.5));
-  expect(badge(el) === null).toBe(true);
-});

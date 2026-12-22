@@ -35,21 +35,9 @@ const DESCRIPTION =
   "PDFs and other binary files are rejected.";
 const BINARY_REFUSAL = "file appears to be a binary file, read supports text files and PNG, JPEG, WebP or GIF images";
 
-const readFilesByThread = new Map<string, Set<string>>();
+import { hasThreadReadFile, markFileRead } from "./file-read-tracker.js";
 
-export function markFileRead(threadId: string, filePath: string): void {
-  const key = path.resolve(filePath);
-  let files = readFilesByThread.get(threadId);
-  if (!files) {
-    files = new Set();
-    readFilesByThread.set(threadId, files);
-  }
-  files.add(key);
-}
-
-export function hasThreadReadFile(threadId: string, filePath: string): boolean {
-  return readFilesByThread.get(threadId)?.has(path.resolve(filePath)) ?? false;
-}
+export { hasThreadReadFile, markFileRead };
 
 /** The one read: every agent's, the dream's and a skill review's. It returns
  *  an image itself; `images` holds the reader's checks of its own models. */
@@ -66,7 +54,10 @@ export function buildReadFileTool(
       const abs = resolveScopedAbsolutePath(p, ctx.scope, "read");
       const image = await readImageTarget(abs, ctx, images);
       if (image) return image;
-      const contents = readTextTarget(abs, fileSystem);
+      const contents =
+        fileSystem === nodeTextFileSystem
+          ? await readNodeTextTargetAsync(abs)
+          : readTextTarget(abs, fileSystem);
       if (contents === null) return "File does not exist.";
       markFileRead(ctx.threadId, abs);
       if (contents.length === 0) {
@@ -112,9 +103,44 @@ function readNodeTextTarget(filePath: string): string | null {
   if (stat.isDirectory()) throw new Error("path is a directory");
 
   const header = readFileHead(filePath, SNIFF_BYTES);
-  if (isPdf(header)) throw new Error("file appears to be a PDF, read supports text files only");
+  if (isPdf(header)) throw new Error("file appears to be a PDF; read supports text files and supported images only");
   if (isLikelyBinary(filePath, header)) throw new Error(BINARY_REFUSAL);
   return fs.readFileSync(filePath, "utf8");
+}
+
+async function readNodeTextTargetAsync(filePath: string): Promise<string | null> {
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw new Error(`failed to stat file: ${(err as Error).message}`);
+  }
+  if (stat.isDirectory()) throw new Error("path is a directory");
+
+  // Small regular files fit in a single async read without a separate head-sniff open/read/close.
+  if (stat.isFile() && stat.size <= SNIFF_BYTES) {
+    const raw = await fs.promises.readFile(filePath);
+    if (isPdf(raw)) throw new Error("file appears to be a PDF; read supports text files and supported images only");
+    if (isLikelyBinary(filePath, raw)) throw new Error(BINARY_REFUSAL);
+    return raw.toString("utf8");
+  }
+
+  const header = await readFileHeadAsync(filePath, SNIFF_BYTES);
+  if (isPdf(header)) throw new Error("file appears to be a PDF; read supports text files and supported images only");
+  if (isLikelyBinary(filePath, header)) throw new Error(BINARY_REFUSAL);
+  return fs.promises.readFile(filePath, "utf8");
+}
+
+async function readFileHeadAsync(filePath: string, bytes: number): Promise<Buffer> {
+  const fh = await fs.promises.open(filePath, "r");
+  try {
+    const buffer = Buffer.alloc(bytes);
+    const { bytesRead } = await fh.read(buffer, 0, bytes, 0);
+    return buffer.subarray(0, bytesRead);
+  } finally {
+    await fh.close();
+  }
 }
 
 export function readFileHead(filePath: string, bytes: number): Buffer {
@@ -214,11 +240,11 @@ function buildPartialHeader(input: {
  */
 export function formatReadLines(
   contents: string,
-  offset: number | undefined,
-  limit: number | undefined,
+  offset: number | null | undefined,
+  limit: number | null | undefined,
   maxBytes?: number
 ): string {
-  const named = offset !== undefined || limit !== undefined;
+  const named = offset != null || limit != null;
   const start = Math.max((offset ?? 1) - 1, 0);
   const lineLimit = limit ?? DEFAULT_MAX_LINES;
   const lines = contents.split("\n");

@@ -615,7 +615,10 @@ async function removeDetachedTree(detachedPath: string): Promise<void> {
     await fs.promises.rm(detachedPath, { recursive: true, force: true });
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code !== "EACCES" && code !== "EPERM") throw err;
+    // A read-only tree (0555 dirs, e.g. Go module caches or frozen snapshots)
+    // fails with EACCES/EPERM under Node, but Bun's recursive rm reports
+    // ENOTEMPTY once a read-only subdirectory sits beside files it could not unlink.
+    if (code !== "EACCES" && code !== "EPERM" && code !== "ENOTEMPTY") throw err;
     await makeSubtreeWritable(detachedPath);
     await fs.promises.rm(detachedPath, { recursive: true, force: true });
   }

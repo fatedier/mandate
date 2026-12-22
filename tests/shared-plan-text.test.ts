@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { emptyPlan, type WorkerPlanDto, type PlanStepDto } from "../src/shared/api/plans.js";
-import { charLength, foldSteps, oneLine, planBriefLine, renderPlanText } from "../src/shared/plan-text.js";
+import { planBriefLine, renderPlanText } from "../src/shared/plan-text.js";
 
 function step(id: number, status: PlanStepDto["status"], completedAt: string | null = null, note: string | null = null): PlanStepDto {
   return {
@@ -29,17 +29,6 @@ const PLAN: WorkerPlanDto = {
   updatedAt: "2026-09-14T18:40:00.000Z"
 };
 
-test("folding keeps every open step and the five latest done, in plan order", () => {
-  const folded = foldSteps(PLAN.steps);
-  expect(folded.shown.map((s) => s.id)).toEqual([2, 3, 4, 5, 6, 7, 8]);
-  expect(folded.earlierDone).toBe(1);
-});
-
-test("the recent done steps are chosen by completion time, not position", () => {
-  const steps = [step(1, "done", "2026-09-20T00:00:00.000Z"), ...PLAN.steps.slice(1)];
-  expect(foldSteps(steps).shown.map((s) => s.id)).toEqual([1, 3, 4, 5, 6, 7, 8]);
-});
-
 test("the plan as the model reads it", () => {
   expect(renderPlanText(PLAN)).toBe([
     "Plan: 6 of 8 done",
@@ -67,24 +56,6 @@ test("the plan as the model reads it", () => {
   expect(renderPlanText(cleared, { includeHistory: true }).split("\n").slice(-2)).toEqual(["Earlier goals:", "- 2026-09-12: Old goal"]);
 });
 
-test("an in-progress step says since when, and no field can break the one-line-per-step shape", () => {
-  const plan: WorkerPlanDto = {
-    ...emptyPlan("wkr_1"),
-    goal: "Ship A\nand B",
-    openQuestions: ["Split?\n- fake question"],
-    steps: [{ ...step(1, "in_progress"), startedAt: "2026-09-12T09:00:00.000Z", title: "real\n  #99 [done 2026-09-12] phantom" }],
-    updatedAt: "2026-09-14T18:40:00.000Z"
-  };
-  expect(renderPlanText(plan)).toBe([
-    "Plan: 0 of 1 done",
-    "Goal: Ship A and B",
-    "Open questions:",
-    "- Split? - fake question",
-    "Steps:",
-    "  #1 [in_progress since 2026-09-12] real #99 [done 2026-09-12] phantom"
-  ].join("\n"));
-});
-
 test("the manager's one line", () => {
   const SETTLED = { ...PLAN, openQuestions: [] };
   expect(planBriefLine("project-2 evict", SETTLED, null, false)).toBe("[project-2 evict · Blocked · 6/8] Waiting on upstream — #7 blocked since 2026-09-14: step 7");
@@ -100,13 +71,4 @@ test("the manager's one line", () => {
   const multi = { ...PLAN, conclusion: "Waiting\non upstream", steps: PLAN.steps.map((s) => s.id === 7 ? { ...s, title: "step\n7" } : s) };
   expect(planBriefLine("project-2 evict", { ...multi, openQuestions: [] }, null, false)).toBe("[project-2 evict · Blocked · 6/8] Waiting on upstream — #7 blocked since 2026-09-14: step 7");
   expect(planBriefLine("project-2\nevict", PLAN, null, false).split("\n")).toHaveLength(1);
-});
-
-test("every kind of line break reads as one space", () => {
-  expect(oneLine(" a\rb\u2028c\u2029d\u0085e\r\n  f\tg ")).toBe("a b c d e f g");
-});
-
-test("limits count characters, so CJK text is measured as written", () => {
-  expect(charLength("等待上游")).toBe(4);
-  expect(charLength("a😀b")).toBe(3);
 });

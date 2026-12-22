@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isRecord } from "../../../shared/guards.js";
+import { SETTINGS_NUMBER_LIMITS } from "../../../shared/settings.js";
 import type { HttpClient } from "../../platform/http/http-client.js";
 import { logError } from "../../platform/logger.js";
 import { createPriceCatalog, type PriceCatalog } from "./catalog.js";
 import { LITELLM_FORMAT, LITELLM_PRICES_URL, trimLitellm, type LitellmPrices } from "./litellm.js";
-import { MODELS_DEV_URL, trimModelsDev, type ModelsDevPrices } from "./models-dev.js";
-import { OPENROUTER_MODELS_URL, trimOpenRouter, type OpenRouterPrices } from "./openrouter.js";
+import { MODELS_DEV_FORMAT, MODELS_DEV_URL, trimModelsDev, type ModelsDevPrices } from "./models-dev.js";
+import { OPENROUTER_FORMAT, OPENROUTER_MODELS_URL, trimOpenRouter, type OpenRouterPrices } from "./openrouter.js";
 
 const REQUEST_TIMEOUT_MS = 30_000;
 /** After a download of missing data failed, the next try waits this long. */
@@ -41,9 +42,14 @@ function hasCoreRates(rates: unknown): boolean {
       (isRecord(rates[service]) && isRateSet((rates[service] as Record<string, unknown>).base, false) && isTiers((rates[service] as Record<string, unknown>).tiers)));
 }
 
+function isContextWindow(value: unknown): boolean {
+  const limits = SETTINGS_NUMBER_LIMITS.models.contextWindowTokens;
+  return value === undefined || (typeof value === "number" && Number.isInteger(value) && value >= limits.min && value <= limits.max);
+}
+
 function isLitellmPrices(value: unknown): value is LitellmPrices {
   return isRecord(value) && typeof value.date === "string" && isRecord(value.entries) &&
-    Object.values(value.entries).every((e) => isRecord(e) && typeof e.provider === "string" && hasCoreRates(e.rates));
+    Object.values(value.entries).every((e) => isRecord(e) && typeof e.provider === "string" && hasCoreRates(e.rates) && isContextWindow(e.contextWindow));
 }
 
 function isModelsDevPrices(value: unknown): value is ModelsDevPrices {
@@ -51,12 +57,12 @@ function isModelsDevPrices(value: unknown): value is ModelsDevPrices {
     value.plans.every((p) => isRecord(p) && typeof p.id === "string" && typeof p.api === "string") &&
     Array.isArray(value.providers) && value.providers.every((p) =>
       isRecord(p) && typeof p.id === "string" && typeof p.name === "string" && typeof p.api === "string" && Array.isArray(p.models) &&
-      p.models.every((m) => isRecord(m) && typeof m.id === "string" && hasCoreRates(m.rates)));
+      p.models.every((m) => isRecord(m) && typeof m.id === "string" && hasCoreRates(m.rates) && isContextWindow(m.contextWindow)));
 }
 
 function isOpenRouterPrices(value: unknown): value is OpenRouterPrices {
   return isRecord(value) && typeof value.date === "string" && isRecord(value.entries) &&
-    Object.values(value.entries).every((e) => isRecord(e) && hasCoreRates(e.rates));
+    Object.values(value.entries).every((e) => isRecord(e) && hasCoreRates(e.rates) && isContextWindow(e.contextWindow));
 }
 
 const litellmCount = (data: LitellmPrices | null) => (data ? Object.keys(data.entries).length : 0);
@@ -104,13 +110,17 @@ export class PriceData {
     const modelsDev = this.readSaved("models-dev");
     if (modelsDev && isModelsDevPrices(modelsDev.data)) {
       this.modelsDev = modelsDev.data;
-      this.savedInUse.add("models-dev");
+      if (modelsDev.data.format === MODELS_DEV_FORMAT) this.savedInUse.add("models-dev");
     }
     const openrouter = this.readSaved("openrouter");
     if (openrouter && isOpenRouterPrices(openrouter.data)) {
       // No prototype, as a fresh trim has: an id such as `__proto__` is a model.
-      this.openrouter = { date: openrouter.data.date, entries: Object.assign(Object.create(null) as OpenRouterPrices["entries"], openrouter.data.entries) };
-      this.savedInUse.add("openrouter");
+      this.openrouter = {
+        date: openrouter.data.date,
+        ...(openrouter.data.format !== undefined ? { format: openrouter.data.format } : {}),
+        entries: Object.assign(Object.create(null) as OpenRouterPrices["entries"], openrouter.data.entries)
+      };
+      if (openrouter.data.format === OPENROUTER_FORMAT) this.savedInUse.add("openrouter");
     }
     this.rebuild();
   }
@@ -126,7 +136,11 @@ export class PriceData {
   }
 
   private complete(): boolean {
-    return this.litellm?.format === LITELLM_FORMAT && this.modelsDev !== null && this.openrouter !== null;
+    return (
+      this.litellm?.format === LITELLM_FORMAT &&
+      this.modelsDev?.format === MODELS_DEV_FORMAT &&
+      this.openrouter?.format === OPENROUTER_FORMAT
+    );
   }
 
   /** Resolves when the download in flight ends, or after `timeoutMs`; at

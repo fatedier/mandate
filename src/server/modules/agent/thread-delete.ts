@@ -52,7 +52,7 @@ const STILL_STOPPING = "Its work is still stopping. Try again in a moment.";
 const PER_THREAD = [
   "agent_mailbox", "agent_alarms", "agent_monitors", "agent_monitor_runs", "agent_pane_monitors", "agent_wakes", "manager_stop_checks",
   "agent_reply_tabs", "tool_review_streaks", "personal_thread_tabs", "personal_direct_chats", "agent_message_deletions", "agent_message_seq_floors",
-  "agent_acp_sessions", "agent_idle_compaction_clocks", "thread_labels", "task_board_threads", "skill_review_marks",
+  "agent_question_state", "agent_acp_sessions", "agent_thread_fallback_state", "agent_idle_compaction_clocks", "agent_runtime_section_baselines", "agent_queued_user_messages", "agent_unwoken_user_messages", "thread_labels", "task_board_threads", "skill_review_marks",
   "agent_schedules", "agent_schedule_runs", "agent_duty_threads", "agent_duty_reports", "agent_duty_sidebar"
 ] as const;
 
@@ -245,6 +245,7 @@ export class ThreadDeletion {
       return canvas ? [canvas] : [];
     });
     this.deps.db.transaction(() => this.deleteRows(held)).immediate();
+    this.deps.agentStore.forgetThreads?.(held.threads);
     // Their tool output (spooled results, background commands' output) goes
     // with them, one that cannot go left for the retention pass; and their
     // notes and externalized image blobs.

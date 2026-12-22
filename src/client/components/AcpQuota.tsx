@@ -1,90 +1,213 @@
 import { useEffect } from "react";
 import { RefreshCw } from "lucide-react";
-import type { AcpProviderQuotaEntry, AcpQuotaBucketDto } from "@shared/api-contracts";
+import {
+  CINDY_DAILY_SOFT_LIMIT_FACTOR,
+  type AcpProviderQuotaEntry,
+  type AcpQuotaBucketDto,
+  type CindyBalanceDto
+} from "@shared/api-contracts";
 import { ResponsivePopover } from "@/components/ResponsivePopover";
 import { Section } from "@/components/Section";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useNow } from "@/hooks/useNow";
 import { cn } from "@/lib/utils";
 import { useAcpQuotaStore } from "@/store/acp-quotas";
+import {
+  entryTone,
+  formatCredits,
+  formatCurrency,
+  formatEntrySummary,
+  formatFetchedAgo,
+  formatResetDate,
+  formatResetTime,
+  fullWindowLabel,
+  isPositiveAmount,
+  quotaHeadingLabel,
+  quotaToneForPercent,
+  type QuotaTone
+} from "./acp-quota-format";
 
-type QuotaTone = "ok" | "warn" | "danger";
-
-function quotaToneForPercent(percent: number): QuotaTone {
-  if (percent <= 5) return "danger";
-  if (percent <= 20) return "warn";
-  return "ok";
-}
-
-function worstTone(buckets: readonly AcpQuotaBucketDto[]): QuotaTone {
-  if (buckets.length === 0) return "ok";
-  let min = 100;
-  for (const b of buckets) {
-    if (b.remainingPercent < min) min = b.remainingPercent;
+/** Shared Cindy personal balance / org quota (monthly + daily soft limit) view
+ *  used by Settings, Chat quota popovers, and Activity Overview. */
+export function CindyQuotaBody({
+  balance,
+  columns = 2,
+  thresholdPercent
+}: {
+  balance: CindyBalanceDto;
+  columns?: 1 | 2;
+  thresholdPercent?: number | null;
+}) {
+  if (balance.kind === "unavailable") {
+    return <p className="text-xs text-muted-foreground">{balance.reason || "Balance unavailable."}</p>;
   }
-  return quotaToneForPercent(min);
-}
-
-function shortWindowLabel(window: string): string {
-  const w = window.trim().toLowerCase();
-  if (w === "5h" || w.includes("5")) return "5h";
-  if (w === "weekly" || w === "7d" || w.includes("week")) return "7d";
-  return window.trim() || "limit";
-}
-
-function fullWindowLabel(bucket: AcpQuotaBucketDto): string {
-  const w = bucket.window.trim().toLowerCase();
-  if (w === "5h" || w.includes("5")) return "5-hour limit";
-  if (w === "weekly" || w === "7d" || w.includes("week")) return "Weekly limit";
-  return bucket.name;
-}
-
-function formatQuotaSummary(buckets: readonly AcpQuotaBucketDto[], compact = false): string {
-  if (buckets.length === 0) return "";
-  if (compact) {
-    const min = Math.min(...buckets.map((b) => b.remainingPercent));
-    return `${min}%`;
+  if (balance.kind === "personal") {
+    return (
+      <div className="flex flex-col gap-1.5 text-xs">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <span className="text-muted-foreground">Available credits</span>
+          <span data-slot="cindy-balance-available" className="text-sm font-semibold tabular-nums text-foreground">
+            {formatCredits(balance.available)}
+          </span>
+        </div>
+        <div className="flex flex-wrap gap-x-3 gap-y-1 text-2xs tabular-nums text-muted-foreground">
+          <span>Plan: {formatCredits(balance.planCredits)}</span>
+          {isPositiveAmount(balance.purchasedCredits) ? (
+            <span>Purchased: {formatCredits(balance.purchasedCredits)}</span>
+          ) : null}
+          {isPositiveAmount(balance.promotionalCredits) ? (
+            <span>Promo: {formatCredits(balance.promotionalCredits)}</span>
+          ) : null}
+          {balance.accountTier ? <span className="capitalize">Tier: {balance.accountTier}</span> : null}
+        </div>
+      </div>
+    );
   }
-  return buckets.map((b) => `${shortWindowLabel(b.window)} ${b.remainingPercent}%`).join(" · ");
+
+  const resetLabel = formatResetDate(balance.budgetResetAt);
+  if (balance.unlimited || balance.maxBudget === null || balance.maxBudget <= 0) {
+    return (
+      <div className="flex flex-col gap-1.5 text-xs">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <span className="text-muted-foreground">Budget</span>
+          <span data-slot="cindy-quota-summary" className="font-semibold tabular-nums text-foreground">
+            Unlimited · Spent {formatCurrency(balance.spend, balance.currency)}
+          </span>
+        </div>
+        <div className="flex flex-wrap gap-x-3 gap-y-1 text-2xs tabular-nums text-faint">
+          {balance.todaySpend !== null ? (
+            <span>Today: {formatCurrency(balance.todaySpend, balance.currency)}</span>
+          ) : null}
+          {resetLabel ? <span>Resets {resetLabel}</span> : null}
+        </div>
+      </div>
+    );
+  }
+
+  const maxBudget = balance.maxBudget;
+  const moRemaining = Math.max(0, maxBudget - balance.spend);
+  const moRemPct = Math.round(Math.min(100, Math.max(0, (moRemaining * 100) / maxBudget)));
+  const moTone = quotaToneForPercent(moRemPct);
+
+  const hasDaily = balance.dailyLimitEnabled && balance.todaySpend !== null;
+  const dailyLimit = hasDaily ? (maxBudget / 30) * CINDY_DAILY_SOFT_LIMIT_FACTOR : 0;
+  const dailySpend = hasDaily ? balance.todaySpend! : 0;
+  const dailyRemaining = hasDaily ? Math.max(0, dailyLimit - dailySpend) : 0;
+  const dailyRemPct = hasDaily ? Math.round(Math.min(100, Math.max(0, (dailyRemaining * 100) / dailyLimit))) : 100;
+  const dailyOver = hasDaily && dailySpend > dailyLimit;
+  const dailyTone = quotaToneForPercent(dailyRemPct);
+
+  return (
+    <div className="flex flex-col gap-2.5 text-xs">
+      <div className={cn("grid gap-3", hasDaily && columns === 2 ? "sm:grid-cols-2" : "grid-cols-1")}>
+        {hasDaily ? (
+          <div data-slot="cindy-daily-quota" className="flex flex-col gap-1">
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                <span>Today</span>
+                <span className="rounded bg-sel px-1 py-px text-[10px] font-normal text-faint">soft limit</span>
+              </span>
+              <span
+                className={cn(
+                  "font-semibold tabular-nums",
+                  dailyTone === "danger"
+                    ? "text-destructive"
+                    : dailyTone === "warn"
+                      ? "text-meter-warn-fg"
+                      : "text-foreground"
+                )}
+              >
+                {dailyOver ? "Soft limit reached" : `${dailyRemPct}% left`}
+              </span>
+            </div>
+            <div className="relative h-1.5 rounded-full bg-sel">
+              <div
+                className={cn(
+                  "h-full rounded-full transition-[width] duration-200",
+                  dailyTone === "danger" ? "bg-destructive" : dailyTone === "warn" ? "bg-meter-warn" : "bg-live"
+                )}
+                style={{ width: `${dailyRemPct}%` }}
+              />
+              {typeof thresholdPercent === "number" ? (
+                <div
+                  data-slot="quota-threshold-tick"
+                  aria-hidden
+                  title={`Auto-pause below ${thresholdPercent}%`}
+                  className="pointer-events-none absolute -top-0.5 -bottom-0.5 w-0.5 rounded-full bg-foreground/85 ring-1 ring-panel"
+                  style={{ left: `${thresholdPercent}%` }}
+                />
+              ) : null}
+            </div>
+            <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-2xs tabular-nums text-faint">
+              <span>
+                {formatCurrency(dailySpend, balance.currency)} / {formatCurrency(dailyLimit, balance.currency)} used
+              </span>
+              {dailyOver ? (
+                <span>+{formatCurrency(dailySpend - dailyLimit, balance.currency)} over</span>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        <div data-slot="cindy-monthly-quota" className="flex flex-col gap-1">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="font-medium text-foreground">Monthly budget</span>
+            <span
+              className={cn(
+                "font-semibold tabular-nums",
+                moTone === "danger"
+                  ? "text-destructive"
+                  : moTone === "warn"
+                    ? "text-meter-warn-fg"
+                    : "text-foreground"
+              )}
+            >
+              {moRemPct}% left
+            </span>
+          </div>
+          <div className="relative h-1.5 rounded-full bg-sel">
+            <div
+              className={cn(
+                "h-full rounded-full transition-[width] duration-200",
+                moTone === "danger" ? "bg-destructive" : moTone === "warn" ? "bg-meter-warn" : "bg-live"
+              )}
+              style={{ width: `${moRemPct}%` }}
+            />
+            {typeof thresholdPercent === "number" ? (
+              <div
+                data-slot="quota-threshold-tick"
+                aria-hidden
+                title={`Auto-pause below ${thresholdPercent}%`}
+                className="pointer-events-none absolute -top-0.5 -bottom-0.5 w-0.5 rounded-full bg-foreground/85 ring-1 ring-panel"
+                style={{ left: `${thresholdPercent}%` }}
+              />
+            ) : null}
+          </div>
+          <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-2xs tabular-nums text-faint">
+            <span data-slot="cindy-quota-summary">
+              {formatCurrency(balance.spend, balance.currency)} / {formatCurrency(maxBudget, balance.currency)} used
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap gap-x-3 gap-y-1 text-2xs tabular-nums text-faint">
+        {resetLabel ? <span>Resets {resetLabel}</span> : null}
+        {hasDaily ? <span>Daily soft limit = 15% of monthly budget</span> : null}
+      </div>
+    </div>
+  );
 }
 
-function formatResetTime(iso: string | null, nowMs = Date.now()): string | null {
-  if (!iso) return null;
-  const targetMs = Date.parse(iso);
-  if (!Number.isFinite(targetMs) || targetMs <= 0) return null;
-  const diffMs = targetMs - nowMs;
-  const date = new Date(targetMs);
-  const timePart = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
-  const datePart = date.toLocaleDateString([], { month: "short", day: "numeric" });
-  if (diffMs <= 0) {
-    return `Refreshes soon (${timePart})`;
-  }
-  const totalMin = Math.max(1, Math.round(diffMs / 60_000));
-  const days = Math.floor(totalMin / (60 * 24));
-  const hours = Math.floor((totalMin % (60 * 24)) / 60);
-  const mins = totalMin % 60;
-  if (days > 0) {
-    return `Resets in ${days}d ${hours}h (${datePart}, ${timePart})`;
-  }
-  if (hours > 0) {
-    return `Resets in ${hours}h ${mins}m (${timePart})`;
-  }
-  return `Resets in ${mins}m (${timePart})`;
-}
-
-function formatFetchedAgo(iso: string, nowMs = Date.now()): string {
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return "";
-  const sec = Math.max(0, Math.floor((nowMs - ms) / 1000));
-  if (sec < 15) return "Updated just now";
-  if (sec < 60) return `Updated ${sec}s ago`;
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `Updated ${min}m ago`;
-  const hrs = Math.floor(min / 60);
-  return `Updated ${hrs}h ago`;
-}
-
-function QuotaBucketBar({ bucket, nowMs }: { bucket: AcpQuotaBucketDto; nowMs: number }) {
+function QuotaBucketBar({
+  bucket,
+  nowMs,
+  thresholdPercent
+}: {
+  bucket: AcpQuotaBucketDto;
+  nowMs: number;
+  thresholdPercent?: number | null;
+}) {
   const tone = quotaToneForPercent(bucket.remainingPercent);
   const resetLine = formatResetTime(bucket.resetAt, nowMs);
   const clampedPct = Math.min(100, Math.max(0, bucket.remainingPercent));
@@ -106,7 +229,7 @@ function QuotaBucketBar({ bucket, nowMs }: { bucket: AcpQuotaBucketDto; nowMs: n
           {clampedPct}% remaining
         </span>
       </div>
-      <div className="h-1.5 overflow-hidden rounded-full bg-sel">
+      <div className="relative h-1.5 rounded-full bg-sel">
         <div
           className={cn(
             "h-full rounded-full transition-[width] duration-200",
@@ -114,39 +237,45 @@ function QuotaBucketBar({ bucket, nowMs }: { bucket: AcpQuotaBucketDto; nowMs: n
           )}
           style={{ width: `${clampedPct}%` }}
         />
+        {typeof thresholdPercent === "number" ? (
+          <div
+            data-slot="quota-threshold-tick"
+            aria-hidden
+            title={`Auto-pause below ${thresholdPercent}%`}
+            className="pointer-events-none absolute -top-0.5 -bottom-0.5 w-0.5 rounded-full bg-foreground/85 ring-1 ring-panel"
+            style={{ left: `${thresholdPercent}%` }}
+          />
+        ) : null}
       </div>
       {resetLine ? <span className="text-2xs tabular-nums text-faint">{resetLine}</span> : null}
     </div>
   );
 }
 
-function quotaHeadingLabel(entry: AcpProviderQuotaEntry | undefined): string {
-  if (entry?.status === "ok" && entry.groupName.trim()) {
-    return `${entry.groupName.trim()} quota`;
-  }
-  return "Subscription quota";
-}
-
 /** Shared body for quota popovers, sheets, Settings cards, and Activity strips. */
 export function AcpQuotaDetails({
   providerName,
+  displayName,
   entry,
   loading,
   refreshing,
   onRefresh,
-  columns = 1
+  columns = 1,
+  thresholdPercent
 }: {
   providerName: string;
+  displayName?: string;
   entry: AcpProviderQuotaEntry | undefined;
   loading: boolean;
   refreshing: boolean;
   onRefresh: () => void;
   columns?: 1 | 2;
+  thresholdPercent?: number | null;
 }) {
   const nowMs = useNow();
   const busy = refreshing || (loading && !entry);
   const fetchedAgo = entry?.status === "ok" ? formatFetchedAgo(entry.fetchedAt, nowMs) : "";
-  const shownProvider = entry?.providerName || providerName;
+  const shownProvider = entry?.providerName || displayName || providerName;
 
   return (
     <div data-slot="acp-quota-details" className="flex flex-col gap-2.5">
@@ -180,11 +309,15 @@ export function AcpQuotaDetails({
         </div>
       ) : entry?.status === "ok" ? (
         <>
-          <div className={cn("grid gap-3", columns === 2 ? "sm:grid-cols-2" : "grid-cols-1")}>
-            {entry.buckets.map((bucket) => (
-              <QuotaBucketBar key={bucket.id} bucket={bucket} nowMs={nowMs} />
-            ))}
-          </div>
+          {entry.balance ? (
+            <CindyQuotaBody balance={entry.balance} columns={columns} thresholdPercent={thresholdPercent} />
+          ) : (
+            <div className={cn("grid gap-3", columns === 2 ? "sm:grid-cols-2" : "grid-cols-1")}>
+              {entry.buckets.map((bucket) => (
+                <QuotaBucketBar key={bucket.id} bucket={bucket} nowMs={nowMs} thresholdPercent={thresholdPercent} />
+              ))}
+            </div>
+          )}
           {fetchedAgo ? (
             <div className="flex items-center justify-end border-t border-border-soft pt-1.5 text-2xs text-faint">
               <span className="shrink-0 tabular-nums">{fetchedAgo}</span>
@@ -201,40 +334,45 @@ export function AcpQuotaDetails({
 /** Plain text label matching AcpQuotaToolbarPill, rendered inside offscreen width mirrors. */
 export function AcpQuotaPillText({ providerName, compact }: { providerName: string; compact: boolean }) {
   const entry = useAcpQuotaStore((s) => s.byProvider[providerName]);
+  const loaded = useAcpQuotaStore((s) => s.loaded);
+  const loading = useAcpQuotaStore((s) => s.loading);
+  if ((!entry && loaded && !loading) || entry?.status === "unfetched") return null;
   const text =
     entry?.status === "ok"
-      ? formatQuotaSummary(entry.buckets, compact)
+      ? formatEntrySummary(entry, compact)
       : entry?.status === "error"
         ? (compact ? "!" : "Quota")
         : (compact ? "…" : "Quota…");
   return <>{text}</>;
 }
 
-/** Inline pill rendered beside ThreadModelControl when the active provider is an ACP quota provider. */
-export function AcpQuotaToolbarPill({ providerName, compact }: { providerName: string; compact?: boolean }) {
+/** Inline pill rendered beside ThreadModelControl when the active provider has subscription quota or balance. */
+export function AcpQuotaToolbarPill({ providerName, displayName, compact }: { providerName: string; displayName?: string; compact?: boolean }) {
   const isMobile = useIsMobile();
   const useCompact = compact ?? isMobile;
   const entry = useAcpQuotaStore((s) => s.byProvider[providerName]);
+  const loaded = useAcpQuotaStore((s) => s.loaded);
   const loading = useAcpQuotaStore((s) => s.loading);
   const refreshing = useAcpQuotaStore((s) => Boolean(s.refreshing[providerName]));
   const refreshProvider = useAcpQuotaStore((s) => s.refreshProvider);
 
-  const tone: QuotaTone = entry?.status === "ok" ? worstTone(entry.buckets) : "ok";
+  if ((!entry && loaded && !loading) || entry?.status === "unfetched") return null;
+
+  const tone: QuotaTone = entry?.status === "ok" ? entryTone(entry) : "ok";
   const isError = entry?.status === "error";
   const text =
     entry?.status === "ok"
-      ? formatQuotaSummary(entry.buckets, useCompact)
+      ? formatEntrySummary(entry, useCompact)
       : isError
         ? (useCompact ? "!" : "Quota")
         : (useCompact ? "…" : "Quota…");
+  if (entry?.status === "ok" && !text) return null;
 
   const pillClasses = cn(
     "hit relative inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border px-2 text-2xs tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
     isError || (entry?.status === "ok" && tone === "danger")
       ? "border-destructive/40 bg-destructive/10 text-destructive hover:bg-destructive/15"
-      : entry?.status === "ok" && tone === "warn"
-        ? "border-meter-warn/40 bg-meter-warn/10 text-meter-warn-fg hover:bg-meter-warn/15"
-        : "border-border-soft bg-panel text-muted-foreground hover:border-border hover:bg-sel hover:text-foreground"
+      : "border-border-soft bg-panel text-muted-foreground hover:border-border hover:bg-sel hover:text-foreground"
   );
 
   const dotClass = isError
@@ -248,6 +386,7 @@ export function AcpQuotaToolbarPill({ providerName, compact }: { providerName: s
       : "bg-faint/60";
 
   const heading = quotaHeadingLabel(entry);
+  const shownProvider = entry?.providerName || displayName || providerName;
 
   return (
     <ResponsivePopover
@@ -257,8 +396,8 @@ export function AcpQuotaToolbarPill({ providerName, compact }: { providerName: s
           {...props}
           type="button"
           data-slot="acp-quota-pill"
-          aria-label={`${heading} for ${providerName}: ${entry?.status === "ok" ? formatQuotaSummary(entry.buckets, false) : isError ? "unavailable" : "loading"}`}
-          title={`${heading} (${providerName})`}
+          aria-label={`${heading} for ${shownProvider}: ${entry?.status === "ok" ? formatEntrySummary(entry, false) : isError ? "unavailable" : "loading"}`}
+          title={`${heading} (${shownProvider})`}
           className={pillClasses}
         >
           <span className={cn("size-1.5 shrink-0 rounded-full", dotClass)} aria-hidden />
@@ -273,6 +412,7 @@ export function AcpQuotaToolbarPill({ providerName, compact }: { providerName: s
     >
       <AcpQuotaDetails
         providerName={providerName}
+        displayName={displayName}
         entry={entry}
         loading={loading}
         refreshing={refreshing}
@@ -286,8 +426,10 @@ export function AcpQuotaToolbarPill({ providerName, compact }: { providerName: s
 /** Compact percentage text for provider rails/chips inside the model picker. */
 export function AcpQuotaRailText({ providerName }: { providerName: string }) {
   const entry = useAcpQuotaStore((s) => s.byProvider[providerName]);
-  if (!entry || entry.status !== "ok" || entry.buckets.length === 0) return null;
-  const tone = worstTone(entry.buckets);
+  if (!entry || entry.status !== "ok") return null;
+  const label = formatEntrySummary(entry, true);
+  if (!label) return null;
+  const tone = entryTone(entry);
   return (
     <span
       className={cn(
@@ -295,24 +437,26 @@ export function AcpQuotaRailText({ providerName }: { providerName: string }) {
         tone === "danger" ? "text-destructive" : tone === "warn" ? "text-meter-warn-fg" : "text-live"
       )}
     >
-      {formatQuotaSummary(entry.buckets, true)}
+      {label}
     </span>
   );
 }
 
-/** Inline quota badge shown on the `agy` group label inside the model picker menu/sheet. */
+/** Inline quota badge shown on the provider group label inside the model picker menu/sheet. */
 export function AcpQuotaMenuBadge({ providerName }: { providerName: string }) {
   const entry = useAcpQuotaStore((s) => s.byProvider[providerName]);
+  const loaded = useAcpQuotaStore((s) => s.loaded);
   const loading = useAcpQuotaStore((s) => s.loading);
 
-  if (!entry && !loading) return null;
-  const tone: QuotaTone = entry?.status === "ok" ? worstTone(entry.buckets) : "ok";
+  if ((!entry && (!loading || loaded)) || entry?.status === "unfetched") return null;
+  const tone: QuotaTone = entry?.status === "ok" ? entryTone(entry) : "ok";
   const label =
     entry?.status === "ok"
-      ? formatQuotaSummary(entry.buckets, false)
+      ? formatEntrySummary(entry, false)
       : entry?.status === "error"
         ? "Unavailable"
         : "Checking…";
+  if (entry?.status === "ok" && !label) return null;
 
   return (
     <span
@@ -331,27 +475,37 @@ export function AcpQuotaMenuBadge({ providerName }: { providerName: string }) {
   );
 }
 
-/** Quota card for Settings -> Providers (`agy` provider detail page). */
-export function AcpQuotaProviderCard({ providerName }: { providerName: string }) {
+/** Quota card for Settings -> Providers (`agy` / `grok` / `codex` / `cindy` provider detail page). */
+export function AcpQuotaProviderCard({
+  providerName,
+  displayName,
+  thresholdPercent
+}: {
+  providerName: string;
+  displayName?: string;
+  thresholdPercent?: number | null;
+}) {
   const entry = useAcpQuotaStore((s) => s.byProvider[providerName]);
   const loading = useAcpQuotaStore((s) => s.loading);
   const refreshing = useAcpQuotaStore((s) => Boolean(s.refreshing[providerName]));
-  const ensureLoaded = useAcpQuotaStore((s) => s.ensureLoaded);
+  const refreshStale = useAcpQuotaStore((s) => s.refreshStale);
   const refreshProvider = useAcpQuotaStore((s) => s.refreshProvider);
 
   useEffect(() => {
-    void ensureLoaded();
-  }, [ensureLoaded, providerName]);
+    void refreshStale();
+  }, [refreshStale, providerName]);
 
   return (
     <div data-slot="acp-quota-provider-card" className="rounded-lg border border-border-soft bg-panel px-3.5 py-3">
       <AcpQuotaDetails
         providerName={providerName}
+        displayName={displayName}
         entry={entry}
         loading={loading}
         refreshing={refreshing}
         onRefresh={() => void refreshProvider(providerName)}
         columns={2}
+        thresholdPercent={thresholdPercent}
       />
     </div>
   );
@@ -363,12 +517,12 @@ export function ActivityAcpQuotaStrip({ providerFilter = null }: { providerFilte
   const byProvider = useAcpQuotaStore((s) => s.byProvider);
   const loading = useAcpQuotaStore((s) => s.loading);
   const refreshing = useAcpQuotaStore((s) => s.refreshing);
-  const ensureLoaded = useAcpQuotaStore((s) => s.ensureLoaded);
+  const refreshStale = useAcpQuotaStore((s) => s.refreshStale);
   const refreshProvider = useAcpQuotaStore((s) => s.refreshProvider);
 
   useEffect(() => {
-    void ensureLoaded();
-  }, [ensureLoaded]);
+    void refreshStale();
+  }, [refreshStale]);
 
   const visibleProviders = providerFilter !== null
     ? providerNames.filter((name) => name === providerFilter)

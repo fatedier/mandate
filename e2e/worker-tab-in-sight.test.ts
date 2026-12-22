@@ -19,8 +19,9 @@ import { waitFor } from "./helpers/wait.js";
 const browser = browserForFile();
 const THREAD = `/threads/${THREAD_ID}`;
 const LONG = ["Fix Issue 72: the cache leaks when pages switch too quickly", "Research PR 61: clipboard paste timeouts and the retry policy"] as const;
-/** The least a worker's name keeps of its tab, and the edge fade's width. */
-const NAME_FLOOR = 102;
+/** The least a worker's name keeps of its tab (basis-[7.5rem] desktop, basis-[9.5rem] phone), and the edge fade's width. */
+const NAME_FLOOR = 62;
+const PHONE_NAME_FLOOR = 80;
 const FADE = 24;
 
 function start(names: readonly [string, string] = LONG) {
@@ -52,9 +53,11 @@ const rowOf = (page: Page) => page.evaluate(() => {
       cut: name.scrollWidth > name.clientWidth, title: name.getAttribute("title")
     };
   }
+  const pinned = row.querySelector<HTMLElement>("[data-pinned-tab]");
+  const pinnedWidth = pinned ? Math.round(pinned.getBoundingClientRect().width) : 0;
   return {
     scrolls: row.scrollWidth > row.clientWidth + 1, more: row.getAttribute("data-more"),
-    bar: getComputedStyle(row).scrollbarWidth, tabs, page: [window.scrollX, window.scrollY]
+    bar: getComputedStyle(row).scrollbarWidth, pinnedWidth, tabs, page: [window.scrollX, window.scrollY]
   };
 });
 
@@ -116,7 +119,7 @@ test("a worker with a short name keeps its own width, and the other the whole of
     expect([first!.cut, second!.cut]).toEqual([false, false]);
     expect(second!.nameWidth).toBeLessThan(20);
     expect(second!.width).toBeLessThan(70);
-    expect(first!.nameWidth).toBeLessThan(NAME_FLOOR);
+    expect(first!.nameWidth).toBeLessThan(100);
     expect(first!.width).toBe(first!.nameWidth + (second!.width - second!.nameWidth));
     expect(errors).toEqual([]);
   } finally {
@@ -153,7 +156,7 @@ test("in a panel too narrow for its tabs the names keep their floor and the row 
     await waitFor(panel.locator('[data-worker-tab="zoom-worker"][aria-selected="true"]'));
     await settle(page);
     const back = await rowOf(page);
-    expect(back.tabs["zoom-worker"]!.left).toBe(FADE);
+    expect(back.tabs["zoom-worker"]!.left).toBe(Math.max(FADE, back.pinnedWidth + 8));
     expect(back.tabs["zoom-worker"]!.right).toBeGreaterThanOrEqual(FADE);
     expect(back.more).toBe("both");
 
@@ -176,7 +179,7 @@ test("in a panel too narrow for its tabs the names keep their floor and the row 
   }
 }, 40_000);
 
-test("on a phone, one worker's tab fits the sheet's row; a second makes it scroll, each Close still 44px and in reach", async () => {
+test("on a phone, one worker's tab fits the sheet's row; a second makes it scroll, each Close still 36px and in reach", async () => {
   const fixture = start();
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   const page = await context.newPage();
@@ -198,10 +201,10 @@ test("on a phone, one worker's tab fits the sheet's row; a second makes it scrol
     const only = one.tabs["zoom-worker"]!;
     expect([one.scrolls, one.more, one.bar]).toEqual([false, null, "none"]);
     expect(only.cut).toBe(true);
-    expect(only.nameWidth).toBeGreaterThan(NAME_FLOOR);
+    expect(only.nameWidth).toBeGreaterThan(PHONE_NAME_FLOOR);
     expect(only.left).toBeGreaterThanOrEqual(0);
     expect(only.right).toBeGreaterThanOrEqual(8);
-    expect([only.closeRight >= 0, only.closeWidth]).toEqual([true, 44]);
+    expect([only.closeRight >= 0, only.closeWidth]).toEqual([true, 36]);
     expect(one.page).toEqual([0, 0]);
 
     // A second: both names at their floor, the row scrolled to the open tab.
@@ -213,8 +216,8 @@ test("on a phone, one worker's tab fits the sheet's row; a second makes it scrol
     const open = two.tabs["other-worker"]!;
     expect([two.scrolls, two.more]).toEqual([true, "left"]);
     for (const tab of Object.values(two.tabs)) {
-      expect(Math.abs(tab.nameWidth - NAME_FLOOR)).toBeLessThanOrEqual(1);
-      expect(tab.closeWidth).toBe(44);
+      expect(Math.abs(tab.nameWidth - PHONE_NAME_FLOOR)).toBeLessThanOrEqual(2);
+      expect(tab.closeWidth).toBe(36);
     }
     expect(open.left).toBeGreaterThanOrEqual(FADE);
     expect(open.right).toBeGreaterThanOrEqual(8);

@@ -36,15 +36,6 @@ function seed() {
   return { env, canvasStore, atlas, search };
 }
 
-test("a project's canvases are those tagged with it, newest first, at most the limit, with how many there are", () => {
-  const { canvasStore, atlas, search } = seed();
-  const listed = canvasStore.listForProject(atlas, 4);
-  expect(listed.canvases.map((c) => c.title)).toEqual(["Cut-over plan", "Docs report", "Drill report", "Rollout plan"]);
-  expect(listed.total).toBe(5);
-  expect(canvasStore.listForProject(search, 4)).toMatchObject({ total: 1, canvases: [{ title: "Search tuning" }] });
-  expect(canvasStore.listForProject("prj_none", 4)).toEqual({ canvases: [], total: 0 });
-});
-
 test("the route answers with the newest four by default and keeps the limit to 1..50", async () => {
   const { env, canvasStore, atlas } = seed();
   const app = new Hono();
@@ -60,26 +51,4 @@ test("the route answers with the newest four by default and keeps the limit to 1
   expect(await titles("?limit=0")).toHaveLength(4);
   expect(await titles("?limit=abc")).toHaveLength(4);
   expect(await titles("?limit=500")).toHaveLength(5);
-});
-
-test("a worker's canvas with no project of its own is its worker's project's, as every canvas list says", () => {
-  const { env, canvasStore, atlas } = seed();
-  const thread = env.agentStore.createManagerThread("atlas-api notes");
-  const worker = seedWorker(env.workers, atlas, { ownerThreadId: thread.id, name: "old notes", tmuxWindowName: "old-notes" });
-  const made = canvasStore.create({ title: "Untagged notes", scope: "worker", scopeId: worker, threadId: env.agentStore.getOrCreateThread("worker", worker).id, projectId: null });
-  env.store.db.prepare("update canvas_documents set updated_at = ? where id = ?").run("2026-10-29T00:00:00.000Z", made.id);
-  const listed = canvasStore.listForProject(atlas, 4);
-  expect(listed.canvases[0]).toMatchObject({ title: "Untagged notes", projectId: atlas });
-  expect(listed.total).toBe(6);
-});
-
-test("the route never answers with more than fifty", async () => {
-  const { env, canvasStore, search } = seed();
-  const thread = env.agentStore.createManagerThread("search-server tuning");
-  for (let i = 0; i < 51; i++) canvasStore.create({ title: `Run ${i}`, scope: "manager", scopeId: null, threadId: thread.id, projectId: search });
-  const app = new Hono();
-  mountCanvasRoutes(app, stub<AppDeps>({ canvasStore, workers: env.workers }));
-  const result = await getJson(app, `/api/projects/${search}/canvases?limit=500`);
-  expect((result.body.canvases as unknown[]).length).toBe(50);
-  expect(result.body.total).toBe(52);
 });

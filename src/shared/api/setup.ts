@@ -1,3 +1,7 @@
+import type { AcpPreset } from "../settings.js";
+
+export type AcpPresetCliAvailability = Partial<Record<Exclude<AcpPreset, "custom">, boolean>>;
+
 export interface SetupStatusResponse {
   ok: true;
   firstRun: boolean;
@@ -21,4 +25,6 @@ export interface SetupStatusResponse {
   agent: {
     preferencesReady: boolean;
   };
+  /** Pre-detected local ACP CLI binaries on PATH (preset -> installed). */
+  acpClis?: AcpPresetCliAvailability;
 }

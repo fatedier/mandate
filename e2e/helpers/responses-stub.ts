@@ -106,7 +106,7 @@ const stubURL = (port: number | undefined) => `http://127.0.0.1:${port}/v1`;
 export function seedStubProvider(dataDir: string, port: number | undefined, edit?: (config: Record<string, any>) => void): void {
   const file = path.join(dataDir, "config.json");
   const config = (flatFromFile(JSON.parse(fs.readFileSync(file, "utf8"))) as unknown as Record<string, any>);
-  config.models.providers.openai.type = "openai-compatible";
+  config.models.providers.openai.type = "custom";
   config.models.providers.openai.baseURL = stubURL(port);
   edit?.(config);
   fs.writeFileSync(file, JSON.stringify(fileFromFlat(config), null, 2));

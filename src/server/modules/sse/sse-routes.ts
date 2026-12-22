@@ -8,11 +8,12 @@ import type { ThreadStatusSnapshotDto } from "../../../shared/api/thread-status.
 import type { PersonalAgentDto } from "../../../shared/api/personal-agent.js";
 import type { TaskDto } from "../../../shared/api/task-board.js";
 import type { StickyNotesDto } from "../../../shared/api/sticky-notes.js";
+import type { BookmarkDto } from "../../../shared/api/bookmarks.js";
 import type { SideChatDto } from "../../../shared/api/side-chat.js";
 import { endedMessageStream, type AgentSseEmitter } from "./sse-events.js";
 import { toAgentClientMessage } from "../agent/agent-message-dto.js";
 import { MessageStreamEncoder } from "./message-stream-encoder.js";
-import { SnapshotStreamEncoder } from "./snapshot-stream-encoder.js";
+import { prepareWorkspaceSnapshot, SnapshotStreamEncoder, type PreparedSnapshot } from "./snapshot-stream-encoder.js";
 
 interface SseDeps {
   sse: AgentSseEmitter;
@@ -39,6 +40,7 @@ interface SseDeps {
   getSideChats?: () => SideChatDto[];
   getTaskBoard?: () => TaskDto[];
   getStickyNotes?: () => StickyNotesDto;
+  getBookmarks?: () => BookmarkDto[];
   heartbeatMs: number;
 }
 
@@ -57,6 +59,26 @@ interface SseDeps {
 export function mountSseRoutes(app: Hono, deps: SseDeps): void {
   const heartbeatMs = Number.isFinite(deps.heartbeatMs) && deps.heartbeatMs > 0
     ? deps.heartbeatMs : DEFAULT_SSE_HEARTBEAT_MS;
+  // Share wire JSON serialization across all connected SSE clients receiving
+  // the same bus event object; entries are GC'd as soon as fanout finishes.
+  const serializedEventCache = new WeakMap<object, string>();
+  const preparedSnapshotCache = new WeakMap<object, PreparedSnapshot | null>();
+  const prepareBusSnapshot = (e: { data: unknown }): PreparedSnapshot | null => {
+    if (preparedSnapshotCache.has(e)) return preparedSnapshotCache.get(e) ?? null;
+    const prepared = prepareWorkspaceSnapshot(e.data);
+    preparedSnapshotCache.set(e, prepared);
+    return prepared;
+  };
+  const serializeBusEvent = (e: { event: string; data: unknown }): string => {
+    const cached = serializedEventCache.get(e);
+    if (cached !== undefined) return cached;
+    const payload = e.event === SSE_EVENTS.agentMessageAppended
+      ? { ...(e.data as { message: Parameters<typeof toAgentClientMessage>[0] }), message: toAgentClientMessage((e.data as { message: Parameters<typeof toAgentClientMessage>[0] }).message) }
+      : e.data;
+    const json = JSON.stringify(payload);
+    serializedEventCache.set(e, json);
+    return json;
+  };
   app.get(API_ROUTES.events, (c) => {
     // SSE can be quiet longer than Bun's idle timeout between heartbeats.
     extendRequestTimeout(c, 0);
@@ -97,8 +119,8 @@ export function mountSseRoutes(app: Hono, deps: SseDeps): void {
       // (or whole, when that is smaller); a reply's text as a patch on the
       // text the connection already has.
       const snapshots = new SnapshotStreamEncoder();
-      const writeSnapshot = (snapshot: unknown) => {
-        const encoded = snapshots.encode(snapshot);
+      const writeSnapshot = (snapshot: unknown, prepared?: PreparedSnapshot | null) => {
+        const encoded = snapshots.encode(snapshot, prepared);
         writeJson(encoded.event, encoded.data);
       };
       // Queue initial state and attach the live sink without yielding between
@@ -125,6 +147,10 @@ export function mountSseRoutes(app: Hono, deps: SseDeps): void {
         const notes = deps.getStickyNotes?.();
         if (notes) write(SSE_EVENTS.stickyNotes, notes);
       } catch { /* the notes fill in on the next update */ }
+      try {
+        const bookmarks = deps.getBookmarks?.();
+        if (bookmarks) write(SSE_EVENTS.bookmarks, { bookmarks });
+      } catch { /* bookmarks fill in on the next update */ }
       // Plans first: a worker the projects list draws already has its plan.
       try {
         const plans = deps.getWorkerPlans?.();
@@ -150,7 +176,7 @@ export function mountSseRoutes(app: Hono, deps: SseDeps): void {
       // every other consumer; the underlying stream backpressures internally.
       const unsubscribe = deps.sse.addSink((e) => {
         if (e.event === SSE_EVENTS.snapshot) {
-          writeSnapshot(e.data);
+          writeSnapshot(e.data, prepareBusSnapshot(e));
           return;
         }
         if (e.event === SSE_EVENTS.agentMessageDelta) {
@@ -160,10 +186,7 @@ export function mountSseRoutes(app: Hono, deps: SseDeps): void {
         }
         const ended = endedMessageStream(e);
         if (ended) encoder.finish(ended.threadId, ended.wakeId);
-        const data = e.event === SSE_EVENTS.agentMessageAppended
-          ? { ...e.data, message: toAgentClientMessage(e.data.message) }
-          : e.data;
-        write(e.event, data);
+        writeJson(e.event, serializeBusEvent(e));
       });
 
       const interval = setInterval(heartbeat, heartbeatMs);

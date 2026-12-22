@@ -15,7 +15,10 @@ import {
   maybeSpoolToolResult
 } from "../agent/tool-output-spool.js";
 import { fitImageForModel } from "../agent/model-images.js";
-import { REPEAT_NUDGE_TEXT, repeatStopText, type RepeatFailureTracker } from "../agent/repeat-failures.js";
+import { extractPureErrorObject, repeatNudgeText, repeatStopText, type RepeatFailureTracker } from "../agent/repeat-failures.js";
+import type { PersonalLookupNudgeTracker } from "../agent/personal-lookup-nudge.js";
+import type { AgentScope } from "../../../shared/api/agents.js";
+import { sanitizeToolJsonSchema } from "../agent/tool-set.js";
 import { errorText } from "../../../shared/error-text.js";
 
 /** Prefix added by ACP servers (e.g. agy: `mcp_<serverName>_<toolName>`). */
@@ -49,9 +52,12 @@ export type SessionToolResult = {
 
 export interface AcpMcpTurnBinding {
   wakeId: string;
+  threadScope?: AgentScope | null;
   signal?: AbortSignal;
   toolReview?: ToolCallReview;
   repeatFailures?: RepeatFailureTracker;
+  /** Optional personal-chat exploratory tool-call nudge tracker scoped to this wake. */
+  lookupNudge?: PersonalLookupNudgeTracker;
   onRepeatStop?: (reason: string) => void;
   onToolStart?: () => void;
   onToolEnd?: () => void;
@@ -184,11 +190,7 @@ export class MandateMcpServer {
   listSessionTools(token: string): SessionToolDefinition[] {
     const entry = this.sessions.get(token);
     if (!entry || entry.unregistered) return [];
-    return entry.getDefinitions().map((def) => ({
-      name: def.name,
-      description: def.description,
-      inputSchema: zodToolInputSchema(def.parameters)
-    }));
+    return toSessionToolDefinitions(entry.getDefinitions());
   }
 
   /** Invokes a Mandate tool directly on behalf of a registered session token,
@@ -286,26 +288,36 @@ export class MandateMcpServer {
             : {})
         });
 
-        // Apply Mandate's shared repeated-tool-failure tracker (nudge at 3, stop at 5).
-        let errorMessage = dispatched.error ?? "Tool execution failed.";
+        // Apply Mandate's shared repeated-tool-failure tracker (nudge at 3, stop at 5),
+        // covering both thrown errors and single-key `{ error: string }` refusals.
+        const softError = !dispatched.isError ? extractPureErrorObject(dispatched.result) : null;
+        const failed = Boolean(dispatched.isError || softError);
+        const rawFailureText = dispatched.isError
+          ? (dispatched.error ?? "Tool execution failed.")
+          : (softError?.error ?? "Tool execution failed.");
+        let errorMessage = rawFailureText;
+        let effectiveResult: unknown = dispatched.result;
         if (turn.repeatFailures) {
           turn.repeatFailures.beginStep(entry.threadId);
           const verdict = turn.repeatFailures.record(entry.threadId, {
             toolName: call.toolName,
             args: call.args,
-            isError: Boolean(dispatched.isError),
-            ...(dispatched.isError ? { error: dispatched.error } : {})
+            isError: failed,
+            ...(failed ? { error: rawFailureText } : {})
           });
-          if (dispatched.isError) {
+          if (failed) {
             const note = verdict.stop
               ? repeatStopText(verdict.count)
               : verdict.nudge
-                ? REPEAT_NUDGE_TEXT
+                ? repeatNudgeText(turn.threadScope)
                 : null;
-            if (note) errorMessage = `${note}\n\n${errorMessage}`;
+            if (note) {
+              if (dispatched.isError) errorMessage = `${note}\n\n${errorMessage}`;
+              else if (softError) effectiveResult = { error: `${note}\n\n${softError.error}` };
+            }
             if (verdict.stop) {
               turn.onRepeatStop?.(
-                `${call.toolName} failed ${verdict.count} times in a row: ${dispatched.error ?? "Tool execution failed."}`
+                `${call.toolName} failed ${verdict.count} times in a row: ${rawFailureText}`
               );
             }
           }
@@ -333,7 +345,7 @@ export class MandateMcpServer {
         } else {
           const spooledResult = entry.spoolResults
             ? maybeSpoolToolResult({
-                result: dispatched.result,
+                result: effectiveResult,
                 toolName: call.toolName,
                 toolCallId: call.toolCallId,
                 threadId: entry.threadId,
@@ -342,12 +354,13 @@ export class MandateMcpServer {
                 maxBytes: entry.inlineResultMaxBytes,
                 previewMaxBytes: MCP_PREVIEW_MAX_BYTES
               })
-            : dispatched.result;
+            : effectiveResult;
           outcome = { result: spooledResult };
         }
         turn.onToolExecuted?.({ call, outcome });
 
-        return await formatMcpToolResult(outcome);
+        const lookupNote = turn.lookupNudge?.record(call) ?? null;
+        return await formatMcpToolResult(outcome, lookupNote);
       } finally {
         turn.onToolEnd?.();
       }
@@ -437,26 +450,6 @@ export class MandateMcpServer {
   }
 }
 
-function sanitizeMcpJsonSchema(node: unknown): void {
-  if (!node || typeof node !== "object") return;
-  if (Array.isArray(node)) {
-    for (const item of node) sanitizeMcpJsonSchema(item);
-    return;
-  }
-  const obj = node as Record<string, unknown>;
-  if (Array.isArray(obj.enum)) {
-    const filtered = obj.enum.filter((v) => v !== "");
-    if (filtered.length > 0) {
-      obj.enum = filtered;
-    } else {
-      delete obj.enum;
-    }
-  }
-  for (const value of Object.values(obj)) {
-    sanitizeMcpJsonSchema(value);
-  }
-}
-
 function zodToolInputSchema(schema: z.ZodType<unknown>): {
   type: "object";
   properties?: Record<string, object>;
@@ -466,7 +459,7 @@ function zodToolInputSchema(schema: z.ZodType<unknown>): {
   try {
     const raw = z.toJSONSchema(schema, { unrepresentable: "any" }) as Record<string, unknown>;
     delete raw.$schema;
-    sanitizeMcpJsonSchema(raw);
+    sanitizeToolJsonSchema(raw);
     if (raw.type === "object") {
       return raw as { type: "object"; properties?: Record<string, object>; required?: string[] };
     }
@@ -476,22 +469,39 @@ function zodToolInputSchema(schema: z.ZodType<unknown>): {
   }
 }
 
+/** Converts Mandate tool definitions into JSON-Schema descriptors used by
+ *  in-process dynamic-tool transports (e.g. Codex app-server). */
+export function toSessionToolDefinitions(
+  defs: readonly RegisteredToolDefinition[]
+): SessionToolDefinition[] {
+  return defs.map((def) => ({
+    name: def.name,
+    description: def.description,
+    inputSchema: zodToolInputSchema(def.parameters)
+  }));
+}
+
 async function formatMcpToolResult(
-  outcome: { isError: true; error: string | undefined } | { result: unknown }
+  outcome: { isError: true; error: string | undefined } | { result: unknown },
+  extraNote?: string | null
 ) {
   if ("isError" in outcome) {
+    const base = outcome.error ?? "Tool execution failed.";
     return {
       isError: true,
-      content: [{ type: "text" as const, text: outcome.error ?? "Tool execution failed." }]
+      content: [{ type: "text" as const, text: extraNote ? `${base}\n\n${extraNote}` : base }]
     };
   }
   const result = outcome.result;
   if (isImageToolResult(result)) {
     const fitted = (await fitImageForModel(result.image)) ?? result.image;
+    const messageText = result.message
+      ? extraNote ? `${result.message}\n\n${extraNote}` : result.message
+      : extraNote ?? null;
     return {
       isError: false,
       content: [
-        ...(result.message ? [{ type: "text" as const, text: result.message }] : []),
+        ...(messageText ? [{ type: "text" as const, text: messageText }] : []),
         { type: "image" as const, data: fitted.data, mimeType: fitted.mediaType }
       ]
     };
@@ -508,7 +518,7 @@ async function formatMcpToolResult(
   }
   return {
     isError: false,
-    content: [{ type: "text" as const, text }]
+    content: [{ type: "text" as const, text: extraNote ? `${text}\n\n${extraNote}` : text }]
   };
 }
 

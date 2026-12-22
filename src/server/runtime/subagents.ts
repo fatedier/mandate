@@ -5,6 +5,7 @@ import type { WorkersStore } from "../modules/workers/workers-store.js";
 import type { AgentSseEmitter } from "../modules/sse/sse-events.js";
 import type { PostWakeInfo } from "../modules/agent/wake-loop.js";
 import { subagentAskedBy } from "../modules/agent/subagent-threads.js";
+import { cutKeepingWhole } from "../modules/agent/tool-output-spool.js";
 import { newId } from "../platform/ids.js";
 import { logError } from "../platform/logger.js";
 import {
@@ -142,9 +143,29 @@ export function createSubagentService(deps: SubagentServiceDeps): SubagentServic
    *  refused is done again (reconcile). Inside another write, part of it. */
   const atomically = <T>(write: () => T): T => (deps.db.inTransaction ? write() : deps.db.transaction(write).immediate());
 
+  /** Cuts a long subagent reply for the parent model's context while saving
+   *  the complete untruncated text into the parent thread's tool-output dir. */
+  const spoolReplyForModel = (parentThreadId: string, text: string): string => {
+    const trimmed = text.trim();
+    if (trimmed.length <= SUBAGENT_LIMITS.inlineReplyMaxChars) return text;
+    const parent = deps.agentStore.getThreadById(parentThreadId);
+    const projectId =
+      parent?.scope === "worker" && parent.scopeId
+        ? deps.workersStore.getById(parent.scopeId)?.projectId
+        : undefined;
+    return cutKeepingWhole(trimmed, SUBAGENT_LIMITS.inlineReplyMaxChars, {
+      threadId: parentThreadId,
+      owner: projectId ? { kind: "project", projectId } : { kind: "global" }
+    });
+  };
+
   /** Into the parent's mail, with its reply as recorded (its wake comes
    *  after: wakeParent). An archived parent is told nothing. Whether it was written. */
-  const enqueueResult = (task: BackgroundTaskDto, outcome: SubagentOutcome, reply: string | null): boolean => {
+  const enqueueResult = (
+    task: BackgroundTaskDto,
+    outcome: SubagentOutcome,
+    replies: { modelReply: string | null; cardReply: string | null }
+  ): boolean => {
     if (!isOpen(task.parentThreadId)) return false;
     const durationMs = runDuration(task);
     deps.agentStore.enqueueMailboxMessage({
@@ -155,9 +176,9 @@ export function createSubagentService(deps: SubagentServiceDeps): SubagentServic
       content: {
         type: "text",
         // What the model reads, worded in full: the wake-message adapter adds nothing.
-        text: formatSubagentResultText({ title: task.title, outcome, durationMs, reply, error: task.error }),
+        text: formatSubagentResultText({ title: task.title, outcome, durationMs, reply: replies.modelReply, error: task.error }),
         // What the result card draws; it never reads the text.
-        metadata: subagentResultMetadata({ taskId: task.id, outcome, title: task.title, durationMs, reply, error: task.error })
+        metadata: subagentResultMetadata({ taskId: task.id, outcome, title: task.title, durationMs, reply: replies.cardReply, error: task.error })
       }
     });
     return true;
@@ -189,6 +210,18 @@ export function createSubagentService(deps: SubagentServiceDeps): SubagentServic
     // Its own agent stopped it and knows; an archive leaves nobody to tell.
     const tell = ending.status !== "stopped" || ending.stoppedBy === "user";
     const reply = text ? limitText(text, SUBAGENT_LIMITS.replyMaxChars) : null;
+    // Spool outside the SQLite write transaction for general subagent mail;
+    // page subagents already cap their note summary in page-notes.ts.
+    const liveTask = tell && task.type !== "page" ? deps.tasks.get(task.id) : null;
+    const shouldSpool = Boolean(
+      text &&
+      tell &&
+      liveTask &&
+      liveTask.type !== "page" &&
+      (liveTask.status === "running" || liveTask.status === "queued") &&
+      isOpen(task.parentThreadId)
+    );
+    const modelReply = shouldSpool ? spoolReplyForModel(task.parentThreadId, text!) : reply;
     const written = atomically(() => {
       const ended = deps.tasks.finish(task.id, {
         status: ending.status,
@@ -205,7 +238,7 @@ export function createSubagentService(deps: SubagentServiceDeps): SubagentServic
         const wakes = deps.page?.ended(ended, { reply, failed: pageFailure(ending), tell: tell && isOpen(ended.parentThreadId), ran: ended.startedAt !== null, asked }) ?? false;
         return { ended, told: wakes };
       }
-      return { ended, told: tell && enqueueResult(ended, ending.status, reply) };
+      return { ended, told: tell && enqueueResult(ended, ending.status, { modelReply, cardReply: reply }) };
     });
     if (!written) return null;
     changed(written.ended);

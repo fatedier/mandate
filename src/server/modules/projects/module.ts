@@ -28,6 +28,7 @@ export const projectsModule: MandateModule = {
     tmuxClient: ctx.tmuxClient,
     gitClient: ctx.gitClient,
     sessionDataDir: ctx.sessionDataDir,
-    publishLifecycle: ctx.publishLifecycle
+    publishLifecycle: ctx.publishLifecycle,
+    readOnly: true
   })
 };

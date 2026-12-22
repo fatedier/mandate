@@ -113,6 +113,10 @@ export class CallFactsCollector {
       }
       if (typeof raw.response.service_tier === "string") this.noted.serviceTier = raw.response.service_tier;
     }
+    // Google / Gemini: gateways such as OpenCode may report cost in usageMetadata.
+    if (isRecord(raw.usageMetadata)) {
+      this.noteCostUsage(raw.usageMetadata);
+    }
     if (typeof raw.service_tier === "string") this.noted.serviceTier = raw.service_tier;
   }
 

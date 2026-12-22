@@ -13,10 +13,11 @@ import { trackRequests } from "./settle.js";
 import { fileFromFlat, flatFromFile } from "../../src/server/config/file-layout.js";
 import { waitFor } from "./wait.js";
 
-// On a touch screen every control is at least 44 by 44 CSS px to touch (WCAG
-// 2.5.5) and no two controls' touch areas overlap (WCAG counts an overlap in
-// neither). Controls keep their look: an invisible area (the `hit` utility)
-// reaches past a small one, and list rows, which sit edge to edge, grow.
+// On a touch screen every compact control is at least 36 by 36 CSS px to touch
+// (well above WCAG 2.5.8 AA's 24px minimum; list rows and menu items stay
+// 40-44px visually) and no two controls' touch areas overlap. Controls keep
+// their look: an invisible area (the `hit` utility) reaches past a small one,
+// and list rows, which sit edge to edge, grow.
 // A touch area is what the browser hits: the control's box and its ::after,
 // cut by every ancestor that clips. Exempt by decision: the chat's tool-run
 // lines (full width, 28px), the navigation's rows (36px) and a row's own ⋯,
@@ -150,7 +151,7 @@ interface Problems { count: number; small: string[]; overlaps: string[]; shadowe
 
 /** Every control on the page as a finger meets it: its touch area (box plus
  *  ::before and ::after, cut by its own overflow and every ancestor that
- *  clips). Reports those under 44 by 44, any two whose areas overlap, and any
+ *  clips). Reports those under 36 by 36, any two whose areas overlap, and any
  *  a parent control's area covers (tapping it would hit the parent).
  *  Controls covered by something else at their centre (scrolled under a fixed
  *  bar) are not reachable, and not counted. */
@@ -258,19 +259,19 @@ async function touchProblems(page: Page): Promise<Problems> {
       // as its row (a 44px one would reach into the next row's).
       const exempt = inSentence
         || el.closest('[data-slot="tool-run-line"], [data-slot="tool-run-head"], [data-slot="design-world"]') !== null
-        || ((el.tagName === "A" || el.matches('button[data-nav-to], [data-slot="nav-row-menu"]')) && el.closest('[data-slot="app-nav"]') !== null);
+        || ((el.tagName === "A" || el.matches('button[data-nav-to], [data-slot="nav-row-menu"], [data-slot="nav-more-toggle"], [data-slot="nav-more-pin"], [data-slot="nav-customize-trigger"]')) && el.closest('[data-slot="app-nav"]') !== null);
       targets.push({ el, name: name(el), t, b, l, r, sized: !exempt });
     }
-    const small = targets.filter((x) => x.sized && (x.r - x.l < 43.5 || x.b - x.t < 43.5))
+    const small = targets.filter((x) => x.sized && (x.r - x.l < 35.5 || x.b - x.t < 35.5))
       .map((x) => `${x.name} ${Math.round(x.r - x.l)}x${Math.round(x.b - x.t)}`);
     // A control holding another (a tab and its close, a chip and its ×) keeps
-    // 44 by 44 of its own beside the inner one's area.
+    // 36 by 36 of its own beside the inner one's area.
     for (const p of targets) {
       for (const q of targets) {
         if (p === q || !p.el.contains(q.el) || !p.sized) continue;
         const w = p.r - p.l, h = p.b - p.t;
-        const own = (h >= 43.5 && (q.l - p.l >= 43.5 || p.r - q.r >= 43.5)) || (w >= 43.5 && (q.t - p.t >= 43.5 || p.b - q.b >= 43.5));
-        if (!own) small.push(`${p.name} has under 44px beside ${q.name}`);
+        const own = (h >= 35.5 && (q.l - p.l >= 35.5 || p.r - q.r >= 35.5)) || (w >= 35.5 && (q.t - p.t >= 35.5 || p.b - q.b >= 35.5));
+        if (!own) small.push(`${p.name} has under 36px beside ${q.name}`);
       }
     }
     const overlaps: string[] = [];

@@ -65,11 +65,11 @@ beforeAll(async () => {
       const file = path.join(dataDir, "config.json");
       const config = (flatFromFile(JSON.parse(fs.readFileSync(file, "utf8"))) as Record<string, any>);
       config.models.providers.openai = {
-        type: "openai-compatible", apiKey: "not-a-real-key", baseURL: `http://127.0.0.1:${stub.port}/primary/v1`,
+        type: "custom", apiKey: "not-a-real-key", baseURL: `http://127.0.0.1:${stub.port}/primary/v1`,
         models: [{ id: "gpt-5.5", input: ["text"], supportsReasoning: true }, { id: "gpt-5.5-mini", input: ["text"], supportsReasoning: true }]
       };
       config.models.providers.backup = {
-        type: "openai-compatible", apiKey: "not-a-real-key", baseURL: `http://127.0.0.1:${stub.port}/backup/v1`,
+        type: "custom", apiKey: "not-a-real-key", baseURL: `http://127.0.0.1:${stub.port}/backup/v1`,
         models: [{ id: "gpt-5.5", input: ["text"], supportsReasoning: true }]
       };
       config.agent = {
@@ -189,13 +189,13 @@ test("on a phone the name opens a sheet of provider tabs and choices; a pick is 
   try {
     await waitFor(modelName(page));
     const button = page.locator('[data-slot="thread-model"]');
-    // Its touch area reaches 22px above and below its middle (hit), without
+    // Its touch area reaches 18px above and below its middle (36px hit), without
     // making the composer taller.
     const reach = await button.evaluate((el) => {
       const box = el.getBoundingClientRect();
       const x = box.left + box.width / 2;
       const y = box.top + box.height / 2;
-      return [box.height, ...[y - 21, y + 21].map((at) => el.contains(document.elementFromPoint(x, at)))];
+      return [box.height, ...[y - 17, y + 17].map((at) => el.contains(document.elementFromPoint(x, at)))];
     });
     expect(reach).toEqual([28, true, true]);
     await button.tap();

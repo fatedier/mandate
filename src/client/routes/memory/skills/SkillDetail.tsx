@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft } from "lucide-react";
 import type { LearnedSkillDto, LearnedSkillVersionDto } from "@shared/api-contracts";
 import { Button } from "@/components/ui/button";
+import { CopyButton } from "@/components/CopyButton";
 import { MarkdownView } from "@/components/MarkdownView";
 import { PillTabs } from "@/components/PillTabs";
 import { InlineError, LoadingLine } from "@/components/ViewState";
@@ -132,7 +133,7 @@ function Loaded({ skill, versions, tab, setTab, revision, refPath, onRevision, o
     >
       <div className={cn("flex min-w-0 shrink-0 flex-col gap-2.5 border-b border-border-soft", embedded ? "px-5 pt-4 pb-3" : "px-3.5 pt-3.5 pb-3")}>
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h2 className="min-w-0 break-all font-mono text-sm font-semibold text-foreground">{skill.name}</h2>
+          <h2 className="min-w-0 break-words font-mono text-sm font-semibold text-foreground">{skill.name}</h2>
           <span
             className={cn(
               "rounded-sm bg-sel px-1.5 py-0.5 text-2xs",
@@ -147,8 +148,22 @@ function Loaded({ skill, versions, tab, setTab, revision, refPath, onRevision, o
             </span>
           )}
           {skill.status === "available" && skill.uses30 === 0 && (
-            <span className="rounded-sm border border-dashed border-border px-1.5 py-0.5 text-2xs text-faint">
-              0 uses (30d)
+            <span
+              data-slot="skill-idle-badge"
+              title={
+                skill.idleLifecycle?.state === "dormant_paused"
+                  ? "This scope has been dormant, so automatic archival is paused until active work resumes."
+                  : skill.idleLifecycle?.state === "tidy_review"
+                    ? "Idle 30+ days across active work: Skill tidy reviews before 60-day automatic archival."
+                    : undefined
+              }
+              className="rounded-sm border border-dashed border-border px-1.5 py-0.5 text-2xs text-faint"
+            >
+              {skill.idleLifecycle?.state === "dormant_paused"
+                ? "0 uses (30d) · Auto-archive paused"
+                : skill.idleLifecycle?.state === "tidy_review"
+                  ? "0 uses (30d) · Tidy review"
+                  : "0 uses (30d)"}
             </span>
           )}
         </div>
@@ -159,10 +174,28 @@ function Loaded({ skill, versions, tab, setTab, revision, refPath, onRevision, o
         >
           <div className="flex min-w-0 flex-col">
             <span className="text-2xs text-chrome">Uses (30 days)</span>
-            <span className="num text-xs font-medium text-foreground">{skill.uses30}</span>
+            <span className="num text-xs font-medium text-foreground">
+              {skill.uses30}
+              {skill.uses90 > skill.uses30 ? (
+                <span className="ml-1 font-normal text-2xs text-faint">({skill.uses90} in 90d)</span>
+              ) : null}
+            </span>
             <span className="truncate text-2xs text-faint">
               {skill.lastUsedAt ? `Last used ${formatRelativeTime(skill.lastUsedAt)}` : "Never used"}
             </span>
+            {skill.status === "available" && skill.idleLifecycle?.state === "dormant_paused" ? (
+              <span data-slot="skill-idle-lifecycle" className="truncate text-2xs text-faint">
+                Auto-archive paused ({skill.scope === "project" ? "project" : "scope"} dormant)
+              </span>
+            ) : skill.status === "available" && skill.idleLifecycle?.state === "tidy_review" ? (
+              <span data-slot="skill-idle-lifecycle" className="truncate text-2xs text-faint">
+                {skill.idleLifecycle.daysUntilArchive === null
+                  ? "Tidy review · waiting for active days to auto-archive"
+                  : skill.idleLifecycle.daysUntilArchive > 0
+                    ? `Auto-archives in ${skill.idleLifecycle.daysUntilArchive}d if active`
+                    : "Eligible for 60d auto-archive"}
+              </span>
+            ) : null}
           </div>
           <div className="flex min-w-0 flex-col">
             <span className="text-2xs text-chrome">Scope</span>
@@ -197,18 +230,22 @@ function Loaded({ skill, versions, tab, setTab, revision, refPath, onRevision, o
       <div className={cn("min-w-0 flex-1", embedded ? "px-5 py-4" : "px-3.5 py-3.5")}>
         {tab === "skill" ? (
           <div className="min-w-0">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="font-mono text-2xs text-chrome">SKILL.md</span>
+              <CopyButton text={skill.body} label="Copy skill" className="-my-1" />
+            </div>
             <MarkdownView text={skill.body} />
             {skill.references.length > 0 && (
               <div data-slot="skill-references-strip" className="mt-4 flex flex-col gap-2 border-t border-border-soft pt-3">
                 <div className="text-2xs font-medium text-chrome">On-demand references</div>
-                <div className="flex min-w-0 flex-wrap gap-1.5">
+                <div className="flex min-w-0 flex-wrap gap-1.5 pointer-coarse:gap-y-3">
                   {skill.references.map((ref) => (
                     <button
                       key={ref.path}
                       type="button"
                       title={`references/${ref.path}`}
                       onClick={() => onRef(ref.path)}
-                      className="inline-flex max-w-full min-w-0 items-baseline gap-1.5 rounded-sm border border-border bg-sel/50 px-2 py-1 font-mono text-2xs text-foreground hover:bg-sel focus-visible:-outline-offset-2"
+                      className="hit relative inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-sm border border-border bg-sel/50 px-2 py-1 font-mono text-2xs text-foreground hover:bg-sel focus-visible:-outline-offset-2 pointer-coarse:min-h-8"
                     >
                       <span className="min-w-0 truncate">references/{ref.path}</span>
                       <span className="shrink-0 font-sans text-chrome">{ref.chars.toLocaleString("en-US")} chars</span>
@@ -220,7 +257,7 @@ function Loaded({ skill, versions, tab, setTab, revision, refPath, onRevision, o
           </div>
         ) : tab === "references" && activeRef ? (
           <div data-slot="skill-references-view" className="flex min-w-0 flex-col gap-3">
-            <div className="flex min-w-0 flex-wrap gap-1.5">
+            <div className="flex min-w-0 flex-wrap gap-1.5 pointer-coarse:gap-y-3">
               {skill.references.map((ref) => {
                 const selected = ref.path === activeRef.path;
                 return (
@@ -232,7 +269,7 @@ function Loaded({ skill, versions, tab, setTab, revision, refPath, onRevision, o
                     aria-current={selected ? "true" : undefined}
                     onClick={() => onRef(ref.path)}
                     className={cn(
-                      "inline-flex max-w-full min-w-0 items-baseline gap-1.5 rounded-sm border px-2 py-1 font-mono text-2xs focus-visible:-outline-offset-2",
+                      "hit relative inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-sm border px-2 py-1 font-mono text-2xs focus-visible:-outline-offset-2 pointer-coarse:min-h-8",
                       selected
                         ? "border-foreground/30 bg-sel font-medium text-foreground"
                         : "border-border text-muted-foreground hover:bg-sel/60 hover:text-foreground"
@@ -245,9 +282,12 @@ function Loaded({ skill, versions, tab, setTab, revision, refPath, onRevision, o
               })}
             </div>
             <div className="min-w-0 rounded-md border border-border">
-              <div className="flex min-w-0 items-baseline justify-between gap-2 border-b border-border bg-sel/40 px-3 py-1.5">
+              <div className="flex min-w-0 items-center justify-between gap-2 border-b border-border bg-sel/40 px-3 py-1.5">
                 <span className="min-w-0 truncate font-mono text-xs font-medium text-foreground">references/{activeRef.path}</span>
-                <span className="shrink-0 text-2xs text-chrome">{activeRef.chars.toLocaleString("en-US")} chars</span>
+                <span className="flex shrink-0 items-center gap-2">
+                  <span className="text-2xs text-chrome">{activeRef.chars.toLocaleString("en-US")} chars</span>
+                  <CopyButton key={activeRef.path} text={activeRef.content} label="Copy reference" className="-my-1 -mr-1" />
+                </span>
               </div>
               <div className="min-w-0 px-3 py-2.5">
                 <MarkdownView text={activeRef.content} />
@@ -260,7 +300,7 @@ function Loaded({ skill, versions, tab, setTab, revision, refPath, onRevision, o
       </div>
 
       <div className="mt-auto shrink-0 border-t border-border-soft bg-panel/60 px-4 py-2 text-2xs text-chrome">
-        To change a skill, ask your agent: undo a change, go back to a revision, archive, restore or move it.
+        Ask your agent to edit, revert, or archive this skill.
       </div>
     </div>
   );

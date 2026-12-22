@@ -1,4 +1,5 @@
 import { Button } from "@/components/ui/button";
+import { SearchSelect } from "@/components/ui/search-select";
 import { MarkdownView } from "@/components/MarkdownView";
 import { cn } from "@/lib/utils";
 import type { WebSearchCheckResult } from "@shared/api/settings";
@@ -49,12 +50,11 @@ export function WebSearchPane() {
     <div className="flex flex-col gap-4">
       <SettingsSection
         title="Web search"
-        description="Lets every agent search the web with the backend you choose."
         headerSlot={<StatusChip tone={status.tone} label={status.label} />}
         rows
         footer={unit.footer}
       >
-        <SettingRow anchor="web-search-use" label="Search with" description={kind?.description ?? "Agents have no web search."}>
+        <SettingRow anchor="web-search-use" label="Search with" description={kind?.description}>
           <SelectField
             ariaLabel="Search with"
             value={kind ? kind.id : "off"}
@@ -125,6 +125,18 @@ function FieldControl({ field, value, secret, onValue, onSecret }: {
     case "url":
       return <TextField ariaLabel={field.label} value={value} mono placeholder={field.placeholder} onChange={onValue} />;
     case "model":
+      return (
+        <SearchSelect
+          aria-label={field.label}
+          value={value}
+          placeholder={field.label}
+          options={field.options ?? []}
+          searchPlaceholder="Search models…"
+          className="w-full"
+          contentClassName="w-[min(26rem,calc(100vw-2rem))]"
+          onValueChange={onValue}
+        />
+      );
     case "provider":
     case "choice":
       return (

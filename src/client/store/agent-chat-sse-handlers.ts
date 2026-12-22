@@ -1,4 +1,4 @@
-import { appendMessageToThread, monitorsRevisionBefore, scopeKey, withWakeReason } from "./agent-chat-utils";
+import { appendMessageToThread, applyQueuedSnapshot, isoAfter, monitorsRevisionBefore, nextContextUsageSeq, nextQueueSeq, scopeKey, withWakeReason } from "./agent-chat-utils";
 import { findScopeKeyByThreadId, updateThreadByKey } from "./agent-chat-store-helpers";
 import type {
   AgentChatGet,
@@ -7,7 +7,7 @@ import type {
   AgentMessage,
   ThreadState
 } from "./agent-chat-types";
-import type { AgentMessagePatchDto, AgentMessageStreamDto, AgentMonitorsRevision, AgentPendingMonitorDto } from "@shared/api-contracts";
+import type { AgentMessagePatchDto, AgentMessageStreamDto, AgentMonitorsRevision, AgentPendingMonitorDto, AgentQueuedMessageDto } from "@shared/api-contracts";
 import type { AgentScope, AgentWakeReason } from "@shared/api-contracts";
 import type { DutyReportOutcome } from "@shared/api/schedules";
 
@@ -129,7 +129,13 @@ export function createSseHandlers(set: AgentChatSet, get: AgentChatGet) {
       updateThreadByKey(set, key, (t) => ({
         ...t,
         wakeReasonsById: withWakeReason(t.wakeReasonsById, wakeId, reason),
-        wakePhase: { wakeId, phase: "thinking", startedAt }
+        wakePhase: { wakeId, phase: "thinking", startedAt },
+        // A new wake can only acquire the thread lock after any prior manual/idle
+        // compaction finished; a gate compaction starts after its own wake.
+        compressionPhase:
+          t.compressionPhase && isoAfter(startedAt, t.compressionPhase.startedAt)
+            ? null
+            : t.compressionPhase
       }));
     },
 
@@ -144,13 +150,16 @@ export function createSseHandlers(set: AgentChatSet, get: AgentChatGet) {
     onContextUsageUpdated: (threadId: string, _wakeId: string, contextUsage: AgentContextUsage) => {
       const key = findScopeKeyByThreadId(get(), threadId);
       if (!key) return;
+      const usageSeq = nextContextUsageSeq();
       updateThreadByKey(set, key, (t) => ({
         ...t,
-        contextUsage
+        contextUsage,
+        contextUsageSeq: usageSeq
       }));
     },
 
     onWakeFinished: (threadId: string, wakeId: string, contextUsage?: AgentContextUsage | null) => {
+      const usageSeq = contextUsage != null ? nextContextUsageSeq() : null;
       set((state) => {
         const dropStream = state.messageStreams.get(threadId)?.wakeId === wakeId;
         const key = findScopeKeyByThreadId(state, threadId);
@@ -164,7 +173,9 @@ export function createSseHandlers(set: AgentChatSet, get: AgentChatGet) {
               // Its start stays: it is how a page read taken before this wake began
               // is known to be older (see adoptActiveWake).
               wakePhase: { wakeId, phase: "idle", ...(current.wakePhase.wakeId === wakeId && current.wakePhase.startedAt ? { startedAt: current.wakePhase.startedAt } : {}) },
-              contextUsage: contextUsage ?? current.contextUsage
+              compressionPhase: current.wakePhase.wakeId === wakeId ? null : current.compressionPhase,
+              contextUsage: contextUsage ?? current.contextUsage,
+              ...(usageSeq !== null ? { contextUsageSeq: usageSeq } : {})
             });
           }
         }
@@ -194,13 +205,15 @@ export function createSseHandlers(set: AgentChatSet, get: AgentChatGet) {
       compressionId: string,
       contextUsage?: AgentContextUsage | null
     ) => {
+      const usageSeq = contextUsage != null ? nextContextUsageSeq() : null;
       const clear = (t: ThreadState): ThreadState => ({
         ...t,
         compressionPhase:
           !t.compressionPhase || t.compressionPhase.compressionId === compressionId
             ? null
             : t.compressionPhase,
-        contextUsage: contextUsage ?? t.contextUsage
+        contextUsage: contextUsage ?? t.contextUsage,
+        ...(usageSeq !== null ? { contextUsageSeq: usageSeq } : {})
       });
       const key = findScopeKeyByThreadId(get(), threadId);
       if (!key) return;
@@ -209,6 +222,16 @@ export function createSseHandlers(set: AgentChatSet, get: AgentChatGet) {
 
     onCompressionFailed: (threadId: string, compressionId: string) => {
       get().onCompressionFinished(threadId, compressionId);
+    },
+
+    onQueuedMessagesChanged: (threadId: string, queuedMessages: AgentQueuedMessageDto[]) => {
+      const key = findScopeKeyByThreadId(get(), threadId);
+      if (!key) return;
+      const snapshotSeq = nextQueueSeq();
+      updateThreadByKey(set, key, (t) => ({
+        ...t,
+        ...applyQueuedSnapshot(t, t.messages, queuedMessages, snapshotSeq)
+      }));
     }
   };
 }

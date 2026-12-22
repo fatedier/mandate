@@ -6,6 +6,7 @@ import { MarkdownLink, MarkdownView } from "@/components/MarkdownView";
 import { Button } from "@/components/ui/button";
 import { useEnterToSend } from "@/hooks/useEnterToSend";
 import { useAutoFitTextarea } from "@/routes/window/chat/composer-hooks";
+import { useUIStore } from "@/store/ui";
 import type { QuestionOption } from "@shared/questions";
 
 /** The tint every question wears, wherever it is asked: something here wants
@@ -29,7 +30,7 @@ const MANAGER_QUESTION_FRAME = "border border-amber/40 bg-amber/8";
  *  head, cut to fit, its links links. With `onSend` it takes a reply typed in
  *  place, sent to whoever asked without leaving the page. A card is never
  *  inside a link: a Projects row sets it beside the row's own. */
-export function QuestionCallout({ question, heading, options = [], onPick, busy = false, error, actions, onSend, placeholder, draft, onDraftChange, tone = "user", expandable = false }: {
+export function QuestionCallout({ question, heading, options = [], onPick, busy = false, error, actions, onSend, placeholder, draft, onDraftChange, tone = "user", expandable = false, chatProse = false }: {
   question: string;
   /** Whose to answer: the user's (yellow), or a worker's manager's (amber). */
   tone?: "user" | "manager";
@@ -37,6 +38,9 @@ export function QuestionCallout({ question, heading, options = [], onPick, busy 
    *  few lines offers Show all at the head's end, which lets the block grow
    *  upward and the question stand whole; Show less puts it back. */
   expandable?: boolean;
+  /** Scale question prose, options, and reply field with `Chat font size`
+   *  (true in conversation docks; false on compact project/worker cards). */
+  chatProse?: boolean;
   /** Who waits, as the head's line; the question then stands in full under it. */
   heading?: string;
   options?: readonly QuestionOption[];
@@ -55,10 +59,12 @@ export function QuestionCallout({ question, heading, options = [], onPick, busy 
   draft?: string;
   onDraftChange?: (text: string) => void;
 }) {
+  const full = heading !== undefined;
   const [open, setOpen] = useState(false);
-  // On one line (a worker's card) the question is its words, its links kept.
+  // On one line (a worker's card) the question is its words, its links kept;
+  // full mode renders `<MarkdownView>` directly so `runs` is not needed.
   const words = useMemo(() => markdownToText(question), [question]);
-  const runs = useMemo(() => markdownToRuns(question), [question]);
+  const runs = useMemo(() => (full ? [] : markdownToRuns(question)), [full, question]);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState(false);
@@ -70,10 +76,9 @@ export function QuestionCallout({ question, heading, options = [], onPick, busy 
   }, [question]);
 
   const stop = (e: MouseEvent) => { e.preventDefault(); e.stopPropagation(); };
-
-  const full = heading !== undefined;
   // Expandable: whether the question is cut by its few lines (measured while
   // it is, as a browser lays it out), shown whole, and read to its end.
+  const chatFontSize = useUIStore((s) => s.chatFontSize);
   const textRef = useRef<HTMLDivElement | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [cut, setCut] = useState(false);
@@ -91,7 +96,7 @@ export function QuestionCallout({ question, heading, options = [], onPick, busy 
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [question, expanded, expandable]);
+  }, [question, expanded, expandable, chatProse, chatFontSize]);
   // In full it is a region to a screen reader: named by its head, described by the question.
   const headingId = useId();
   const questionId = useId();
@@ -133,7 +138,12 @@ export function QuestionCallout({ question, heading, options = [], onPick, busy 
   };
   // It grows with the answer, to six lines, then scrolls.
   const fieldRef = useRef<HTMLTextAreaElement>(null);
-  useAutoFitTextarea(fieldRef, value, { maxLines: 6, minHeight: 0, shown: open || inline });
+  useAutoFitTextarea(fieldRef, value, {
+    maxLines: 6,
+    minHeight: 0,
+    shown: open || inline,
+    resizeKey: chatProse ? chatFontSize : undefined
+  });
 
   const failed = error ?? replyError;
   return (
@@ -239,7 +249,7 @@ export function QuestionCallout({ question, heading, options = [], onPick, busy 
               cut && !expanded && !atEnd && "[mask-image:linear-gradient(to_bottom,black_calc(100%-1.75rem),transparent)]"
             )}
           >
-            <MarkdownView text={question} />
+            <MarkdownView text={question} chatProse={chatProse} />
           </div>
           {options.length > 0 && (
             <div role="group" aria-label="Suggested answers" className="mt-2 flex flex-col gap-1">
@@ -255,11 +265,11 @@ export function QuestionCallout({ question, heading, options = [], onPick, busy 
                 >
                   <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
                     {/* A button: its words alone, no link inside it. */}
-                    <span data-slot="question-option-label" className="min-w-0 text-sm font-medium text-foreground [overflow-wrap:anywhere]">{markdownToText(option.label)}</span>
+                    <span data-slot="question-option-label" data-chat-prose={chatProse ? "text" : undefined} className="min-w-0 text-sm font-medium text-foreground [overflow-wrap:anywhere]">{markdownToText(option.label)}</span>
                     {index === 0 && <span className="shrink-0 text-2xs text-faint">Recommended</span>}
                   </span>
                   {option.description && (
-                    <span data-slot="question-option-description" className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{markdownToText(option.description)}</span>
+                    <span data-slot="question-option-description" data-chat-prose={chatProse ? "quote" : undefined} className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{markdownToText(option.description)}</span>
                   )}
                 </button>
               ))}
@@ -274,6 +284,7 @@ export function QuestionCallout({ question, heading, options = [], onPick, busy 
             rows={1}
             autoFocus={!inline}
             data-slot={inline ? "question-input" : undefined}
+            data-chat-prose={chatProse ? "text" : undefined}
             aria-label={inline ? placeholder : undefined}
             value={value}
             onChange={(e) => { setValue(e.target.value); setReplyError(null); }}
@@ -289,7 +300,7 @@ export function QuestionCallout({ question, heading, options = [], onPick, busy 
               // In full it sits among the answers, as tall as they are on a touch
               // screen; a line of text is as tall as the Send beside it.
               inline
-                ? "min-h-9 min-w-0 flex-1 resize-none overflow-y-hidden rounded-md border border-border-soft bg-background/50 px-2.5 py-[7px] text-sm leading-5 pointer-coarse:min-h-11 pointer-coarse:py-[11px]"
+                ? cn("min-h-9 min-w-0 flex-1 resize-none overflow-y-hidden rounded-md border border-border-soft bg-background/50 px-2.5 py-[7px] text-sm", chatProse ? "leading-[1.5]" : "leading-5")
                 : "min-h-8 min-w-0 flex-1 resize-none overflow-y-hidden rounded-md border border-input bg-background px-2.5 py-[5px] text-sm leading-5",
               "placeholder:text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-60",
               inline && "read-only:opacity-60"
@@ -302,7 +313,7 @@ export function QuestionCallout({ question, heading, options = [], onPick, busy 
             onClick={(e) => { stop(e); void submit(); }}
             disabled={!inline && (sending || value.trim().length === 0)}
             aria-disabled={(inline && (sending || busy || value.trim().length === 0)) || undefined}
-            className={cn("shrink-0 text-xs font-semibold", inline && "h-9 aria-disabled:pointer-events-none aria-disabled:opacity-50 pointer-coarse:h-11")}
+            className={cn("shrink-0 text-xs font-semibold", inline && "h-9 aria-disabled:pointer-events-none aria-disabled:opacity-50")}
           >
             {sending ? "Sending…" : "Send"}
           </Button>

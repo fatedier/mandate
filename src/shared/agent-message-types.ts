@@ -52,7 +52,13 @@ export type AgentMessageSource =
   | "side-chat-boundary"
   /** How the user answered a secret request (shared/secrets.ts): the model
    *  reads it; the page shows it on the request's line, not as a row. */
-  | "secret";
+  | "secret"
+  /** Automatic fallback switched (or returned) the thread's execution model
+   *  across ACP / API boundaries: drawn as an inline boundary, not sent to LLMs. */
+  | "model-switch"
+  /** An external ACP CLI compacted its own session context internally:
+   *  drawn as an inline boundary, not sent to LLMs. */
+  | "acp-compaction";
 
 /** Sources the model reads and nobody else does: the runtime context it is
  *  routed with, the plan reminder, and the note after a cut-off reply. They
@@ -247,6 +253,17 @@ interface SummaryContent {
    *  count the transcript's boundary shows. */
   compactedCount: number;
   retained: Array<{ id: string; truncatedText?: string }>;
+  /** Highest `seq` of a completed assistant reply (`endsItsTurn`) or prior
+   *  summary in the pre-compaction active window (0 if none existed). Used by
+   *  ACP replay when compaction runs during an active wake before reply so
+   *  every unanswered message after that boundary stays pending while earlier
+   *  retained messages remain historical. */
+  lastCompletedTurnSeq?: number;
+  /** Active wake ID that triggered this compaction (`beforeModelCallHook` or
+   *  `compactBeforeFullReplay`), absent for idle and manual compactions. Lets
+   *  ACP replay recognize an in-wake compaction even on triggerless wakes
+   *  (e.g. recovery wakes that drained queued user input in `preStepHook`). */
+  wakeId?: string;
   /** The context's size in tokens when this compaction was triggered, as its
    *  gate measured it: the provider's own count of the last prompt plus an
    *  estimate of what was added since, the figure compared with the

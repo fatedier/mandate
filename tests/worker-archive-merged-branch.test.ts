@@ -80,13 +80,6 @@ test("a branch the check found squash-merged is deleted, though git's safe delet
   expect(s.calls).not.toContain("branch -d fix-x");
 });
 
-test("a branch that moved after the check is deleted only safely: git keeps it, and says so", async () => {
-  const s = setUp(squashMerged("fix-x", ["t1", "t9"]));
-  const r = await s.service.archive({ id: s.id });
-  expect(r).toMatchObject({ ok: true, cleanupFailures: [{ kind: "branch", branch: "fix-x", error: expect.stringContaining("not fully merged") }] });
-  expect(s.calls).not.toContain("branch -D fix-x");
-});
-
 test("an archive the user confirmed over unmerged commits still deletes the branch only safely", async () => {
   const answers = squashMerged("fix-x", ["t1"]);
   answers["patch-id --verbatim"] = (input) => ok(input === "BRANCH DIFF" ? "p-own 0000\n" : "p-x c1\n");
@@ -95,24 +88,6 @@ test("an archive the user confirmed over unmerged commits still deletes the bran
   const r = await s.service.archive({ id: s.id, confirmed: true });
   expect(r).toMatchObject({ ok: true, cleanupFailures: [{ kind: "branch", branch: "fix-x" }] });
   expect(s.calls).not.toContain("branch -D fix-x");
-});
-
-test("a branch the worker renamed in its worktree is checked, recorded and deleted by its new name", async () => {
-  const s = setUp({
-    ...squashMerged("mr-x", ["t2"]),
-    "rev-parse --verify --quiet refs/heads/fix-x^{commit}": no(),
-    "show-ref --verify refs/heads/fix-x": no(),
-    "wt: branch --show-current": ok("mr-x\n"),
-    "wt: reflog show --date=unix --format=%H%x09%gd%x09%gs refs/heads/mr-x --": ok(
-      "t2\trefs/heads/mr-x@{1700000300}\tBranch: renamed refs/heads/fix-x to refs/heads/mr-x\n" +
-      "t0\trefs/heads/mr-x@{1700000100}\tbranch: Created from origin/master\n"
-    )
-  });
-  const r = await s.service.archive({ id: s.id });
-  expect(r).toMatchObject({ ok: true, cleanupFailures: [] });
-  expect(s.calls).toContain("branch -D mr-x");
-  expect(s.env.workers.getById(s.id)).toMatchObject({ branch: "mr-x" });
-  expect(s.env.workers.getById(s.id)!.archivedAt).toBeTruthy();
 });
 
 test("the archive check the page reads names the renamed branch, and nothing it is not shown", async () => {

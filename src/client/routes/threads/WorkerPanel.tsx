@@ -31,7 +31,9 @@ import { useReplyTabs, useReplyTabsStore } from "@/store/reply-tabs";
 import { usePanelFileTabs } from "@/routes/files/panel-file-tabs";
 import { PanelFileViews } from "@/routes/files/PanelFileViews";
 import { PILL_DOT_CLASS, stateTone, type PillTone } from "@/lib/worker-status";
-import { PaneZoomButton } from "@/components/PaneZoomButton";
+import { PaneCloseButton, PaneZoomButton } from "@/components/PaneZoomButton";
+import { useReconnecting } from "@/hooks/useReconnecting";
+import { ConnectionIndicator } from "@/shell/ConnectionIndicator";
 import { BottomSheetClose } from "@/components/ui/bottom-sheet";
 import { LoadingLine, StateAction, StateLink, StateMessage } from "@/components/ViewState";
 import { errorText } from "@shared/error-text";
@@ -184,6 +186,7 @@ export function WorkerPanel({ threadId, workers, variant = "side", onWantFull, a
     closeTab(id);
   };
 
+  const reconnecting = useReconnecting();
   const tools = sheet ? (
     // The sheet's way out: opened from Home it fills the screen, and the
     // drag handle and an 8px strip were all there was. 44px, as the
@@ -195,10 +198,21 @@ export function WorkerPanel({ threadId, workers, variant = "side", onWantFull, a
       <X className="size-5" />
     </BottomSheetClose>
   ) : !narrow && (
-    <PaneZoomButton
-      zoomed={maximized === "panel"}
-      onClick={() => store().setMaximized(maximized === "panel" ? null : "panel")}
-    />
+    <>
+      {maximized === "panel" && reconnecting && (
+        <span className="flex shrink-0 items-center pr-1"><ConnectionIndicator /></span>
+      )}
+      <PaneZoomButton
+        zoomed={maximized === "panel"}
+        onClick={() => store().setMaximized(maximized === "panel" ? null : "panel")}
+      />
+      <PaneCloseButton
+        onClick={() => {
+          store().setOpen(threadId, false);
+          store().setMaximized(null);
+        }}
+      />
+    </>
   );
 
   return (
@@ -226,10 +240,16 @@ export function WorkerPanel({ threadId, workers, variant = "side", onWantFull, a
         }}
         tools={tools}
         reopen={closed.menu}
+        onCloseMany={(ids) => {
+          for (const id of ids) {
+            closed.remember(id);
+            rowTabs.find((tab) => tab.id === id)?.onClose?.();
+          }
+        }}
         sticky={sheet}
         ariaLabel="Worker tabs"
         onReorder={reorder}
-        moveMenu
+        contextMenu
       />
       {/* The side panel scrolls here. In a phone's sheet the sheet's own body
           scrolls — it holds the scroll until the sheet is pulled to full and
@@ -242,7 +262,7 @@ export function WorkerPanel({ threadId, workers, variant = "side", onWantFull, a
           {active === "tasks" ? (
             <ThreadTasksOverview tasks={threadTasks} onOpen={openTask} />
           ) : taskTabs.activeTask ? (
-            <TaskTabView key={taskTabs.activeTask} taskId={taskTabs.activeTask} onClose={() => closeTab(taskTabId(taskTabs.activeTask!))} inThread />
+            <TaskTabView key={taskTabs.activeTask} taskId={taskTabs.activeTask} onClose={() => closeRemembered(taskTabId(taskTabs.activeTask!))} inThread />
           ) : active === "workers" ? (
             <WorkersOverview threadId={threadId} workers={workers} onOpen={open} onOpenArchived={openArchived} onOpenCanvas={openCanvas} threadArchived={archivedWorkers !== undefined} />
           ) : active.startsWith(ARCHIVED) ? (
@@ -271,7 +291,7 @@ export function WorkerPanel({ threadId, workers, variant = "side", onWantFull, a
             // has heard yet: a tab left open from before reads as theirs do.
             <ArchivedSince key={active} threadId={threadId} workerId={active} onCloseTab={() => closeTab(active)} />
           ) : (
-            <ActiveWorker threadId={threadId} workerId={active} workers={workers} projects={projects} onCloseTab={() => closeRemembered(active)} />
+            <ActiveWorker threadId={threadId} workerId={active} workers={workers} projects={projects} onCloseTab={() => closeRemembered(active)} onArchived={() => closeTab(active)} />
           )}
         </div>
       )}
@@ -299,13 +319,15 @@ function TabDot({ tone }: { tone: PillTone }) {
   );
 }
 
-function ActiveWorker({ threadId, workerId, workers, projects, onCloseTab }: {
+function ActiveWorker({ threadId, workerId, workers, projects, onCloseTab, onArchived }: {
   threadId: string;
   workerId: string;
   workers: ThreadWorker[];
   projects: Project[];
   /** Closes this worker's tab, as the row's ✕ does. */
   onCloseTab: () => void;
+  /** Archiving closes the tab without pushing the archived worker into Recently closed. */
+  onArchived: () => void;
 }) {
   const tab = useWorkerPanelStore((s) => s.get(threadId).workerTab[workerId]);
   const found = findWorker(projects, workerId);
@@ -346,7 +368,7 @@ function ActiveWorker({ threadId, workerId, workers, projects, onCloseTab }: {
           pinned={!!found.worker.pinnedAt}
           onTogglePin={() => void useProjectsStore.getState().togglePin(found.worker.id)}
           onClose={onCloseTab}
-          onArchived={onCloseTab}
+          onArchived={onArchived}
         />
       }
     />

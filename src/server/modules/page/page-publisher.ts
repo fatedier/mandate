@@ -6,7 +6,7 @@ import type { AgentSseEmitter } from "../sse/sse-events.js";
 import { SSE_EVENTS } from "../../../shared/api-contracts.js";
 import { logError } from "../../platform/logger.js";
 import type { PageStore } from "./page-store.js";
-import { PAGE_SITE_DIR, readSite, restoreSite, siteDigest, siteFileDigest, type SiteRead } from "./page-site.js";
+import { PAGE_SITE_DIR, readSite, readSiteChecked, restoreSite, siteDigest, siteFileDigest, type SiteRead, type SiteStatCache } from "./page-site.js";
 import {
   ownEditRefusedNote,
   ownSourcesRefusedNote,
@@ -64,7 +64,18 @@ export const pageFileDigest = (text: string): string => sha256(text);
  * them as they were changes nothing and says nothing. A scheduled update's
  * page subagent tells the personal agent only what went wrong.
  */
+interface FileStatCache {
+  key: string;
+  digest: string;
+  stable: boolean;
+}
+
+const FILE_STAT_RACY_MS = 1000;
+
 export class PagePublisher {
+  private siteStatCache: SiteStatCache | null = null;
+  private readonly fileStatCache = new Map<string, FileStatCache>();
+
   constructor(private readonly deps: PagePublisherDeps) {}
 
   /** The personal agent's turn ended. Its notes come only when something went wrong.
@@ -141,8 +152,12 @@ export class PagePublisher {
   /** site/ when it differs from what was last published or refused; null
    *  when there is no page in it or it is the same. */
   private changedSite(): SiteRead | null {
-    const read = readSite(this.siteDir());
-    return read && read.digest !== this.deps.store.fileDigest(SITE_KEY) ? read : null;
+    const known = this.deps.store.fileDigest(SITE_KEY);
+    const checked = readSiteChecked(this.siteDir(), known, this.siteStatCache);
+    this.siteStatCache = checked.cache;
+    if (checked.unchanged) return null;
+    const read = checked.read;
+    return read && read.digest !== known ? read : null;
   }
 
   private siteDir(): string {
@@ -152,26 +167,37 @@ export class PagePublisher {
   /** A file's content digest; MISSING only when nothing is there, so a file
    *  that cannot be read (a directory in its place) taken away later is
    *  still a change. */
-  private fileDigest(name: string): string {
+  private fileDigest(name: string, knownDigest: string | null = null): string {
     const file = path.join(this.deps.pageDir, name);
-    let stat: fs.Stats;
+    let stat: fs.BigIntStats;
     try {
-      stat = fs.statSync(file);
+      stat = fs.statSync(file, { bigint: true });
     } catch {
+      this.fileStatCache.delete(name);
       return MISSING;
     }
+    const key = `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    const cached = this.fileStatCache.get(name);
+    if (cached && cached.stable && knownDigest !== null && cached.digest === knownDigest && cached.key === key) {
+      return cached.digest;
+    }
     try {
-      return sha256(fs.readFileSync(file, "utf8"));
+      const digest = sha256(fs.readFileSync(file, "utf8"));
+      const newestNs = stat.mtimeNs > stat.ctimeNs ? stat.mtimeNs : stat.ctimeNs;
+      const stable = Number(newestNs / 1_000_000n) <= Date.now() - FILE_STAT_RACY_MS;
+      this.fileStatCache.set(name, { key, digest, stable });
+      return digest;
     } catch {
-      return `unreadable:${stat.mtimeMs}`;
+      this.fileStatCache.delete(name);
+      return `unreadable:${Number(stat.mtimeNs) / 1_000_000}`;
     }
   }
 
   /** A file applied when it changed (a removed file is a change); null
    *  when it was not read. */
   private applyChanged(name: string, apply: () => AppliedSources): SourcesOutcome | null {
-    const digest = this.fileDigest(name);
     const known = this.deps.store.fileDigest(name);
+    const digest = this.fileDigest(name, known);
     if (digest === known || (known === null && digest === MISSING)) return null;
     const applied = apply();
     if (applied.names === null && applied.error === null) return null;
@@ -196,6 +222,8 @@ export class PagePublisher {
    *  page that failed leaves nothing. What cannot be put back is recorded as
    *  it is, so a later turn that never touches it publishes none of it. */
   private putBack(): void {
+    this.siteStatCache = null;
+    this.fileStatCache.clear();
     const { store, pageDir } = this.deps;
     try {
       const latest = store.state().latest;

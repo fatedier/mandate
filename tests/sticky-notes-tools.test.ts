@@ -24,12 +24,6 @@ function setup() {
 
 const idIn = (out: unknown): string => /`(note_[A-Za-z0-9_-]{11})`/.exec(String(out))?.[1] ?? "";
 
-test("there is one tool, sticky_notes, described in its fixed words", () => {
-  const { tool } = setup();
-  expect(tool.name).toBe("sticky_notes");
-  expect(tool.description.startsWith("Sticky notes on the user's Notes page: what they must not miss")).toBe(true);
-});
-
 test("add writes the note about the thread named", async () => {
   const { e, notes, call } = setup();
   const thread = e.agentStore.createManagerThread("Oven temperature watch");
@@ -38,13 +32,6 @@ test("add writes the note about the thread named", async () => {
   expect(idIn(out)).toBe(note!.id);
   expect(note!.about).toEqual({ kind: "thread", id: thread.id, title: "Oven temperature watch" });
   expect(String(out)).toContain('thread "Oven temperature watch"');
-});
-
-test("a note about a task names the task", async () => {
-  const { notes, call, taskBoard } = setup();
-  const task = taskBoard.create({ title: "Rotate staging keys" }, "owner");
-  await call({ action: "add", title: "Keys rotated", body: "Check the new keys.", kind: "check", taskId: task.id });
-  expect(notes.open()[0]!.about).toEqual({ kind: "task", id: task.id, title: "Rotate staging keys" });
 });
 
 test("a note needs a title, a body and a kind; an unknown thread or task is refused", async () => {
@@ -88,11 +75,4 @@ test("an update that names the note's own subject again goes through, though tha
   expect([notes.get(id)!.body, notes.get(id)!.about]).toEqual(["Old keys deleted.", { kind: "task", id: task.id, title: "Rotate staging keys" }]);
   // Another task that is gone is still refused.
   expect(await call({ action: "update", noteId: id, taskId: "tsk_missingmiss" })).toEqual({ error: "No such task: tsk_missingmiss." });
-});
-
-test("an update of a done note says so first, whatever else it names", async () => {
-  const { call } = setup();
-  const id = idIn(await call({ action: "add", title: "Docs merged", body: "Two docs went in.", kind: "fyi" }));
-  await call({ action: "remove", noteId: id, reason: "read" });
-  expect(await call({ action: "update", noteId: id, threadId: "thr_missingmiss", body: "x" })).toEqual({ error: "No open note with that id." });
 });

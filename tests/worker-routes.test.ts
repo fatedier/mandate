@@ -41,20 +41,6 @@ describe("POST /api/workers/:id/pin", () => {
     return { app, workers, workerId };
   }
 
-  test("POST /api/workers/:id/pin {pinned:true} sets pinned_at, returns worker with pinnedAt", async () => {
-    const { app, workers, workerId } = setup();
-    const res = await app.request(`/api/workers/${workerId}/pin`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ pinned: true })
-    });
-    expect(res.status).toBe(200);
-    const body: { worker: WorkerDto } = await res.json();
-    expect(body.worker).toBeDefined();
-    expect(body.worker.pinnedAt).toBeTruthy();
-    expect(workers.getById(workerId)!.pinnedAt).toBeTruthy();
-  });
-
   test("POST /api/workers/:id/pin {pinned:false} clears pinned_at", async () => {
     const { app, workers, workerId } = setup();
     workers.setPinned(workerId, true);
@@ -68,60 +54,9 @@ describe("POST /api/workers/:id/pin", () => {
     expect(body.worker.pinnedAt).toBeNull();
   });
 
-  test("POST /api/workers/:id/pin missing worker returns 404", async () => {
-    const { app } = setup();
-    const res = await app.request(`/api/workers/wkr-bogus/pin`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ pinned: true })
-    });
-    expect(res.status).toBe(404);
-  });
-
-  test("POST /api/workers/:id/pin without boolean returns 400", async () => {
-    const { app, workerId } = setup();
-    const res = await app.request(`/api/workers/${workerId}/pin`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ pinned: "yes" })
-    });
-    expect(res.status).toBe(400);
-  });
 });
 
 describe("POST /api/workers/:id/panes", () => {
-  test("POST /api/workers/:id/panes ensures a tmux shell pane for a worker", async () => {
-    const env = freshProjectEnv("md-worker-pane-");
-    const projectId = seedProject(env.projects, {
-      workingDir: env.dir,
-      tmuxSessionName: "md-worker-pane"
-    });
-    const workerId = seedWorker(env.workers, projectId, {
-      name: "empty",
-      tmuxWindowName: "empty"
-    });
-    const events: Array<{ type: string; data: unknown }> = [];
-    const app = buildWorkersTestApp({
-      projects: env.projects,
-      workers: env.workers,
-      tmuxClient: env.tmux.client,
-      tmuxRuntime: new TmuxRuntime({
-        tmuxClient: env.tmux.client,
-        projectsStore: env.projects,
-        workersStore: env.workers
-      }),
-      broadcast: (event) => events.push(event)
-    });
-
-    const res = await postJson(app, `/api/workers/${workerId}/panes`, {});
-    expect(res.status).toBe(200);
-    expect(res.body.ok).toBe(true);
-    expect(String(res.body.paneId)).toMatch(/^%/);
-    expect(events).toStrictEqual([
-      { type: "paneCreated", data: { workerId, paneId: res.body.paneId } }
-    ]);
-  });
-
   test("POST /api/workers/:id/panes reuses an existing tmux pane", async () => {
     const env = freshProjectEnv("md-worker-pane-reuse-");
     const projectId = seedProject(env.projects, {

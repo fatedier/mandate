@@ -7,14 +7,14 @@ import { cn } from "@/lib/utils";
 // on hover or when active. Selection is a --sel fill, never the primary — the
 // primary is reserved for the send button and focus rings.
 export const collapsedLinkClass =
-  "relative flex size-9 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:text-foreground hover:bg-sel [&.active]:text-foreground [&.active]:bg-sel";
+  "relative flex size-9 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:text-foreground hover:bg-nav-hover [&.active]:text-foreground [&.active]:bg-sel";
 
 /** An expanded row. New thread is one too (NewThreadRow.tsx): same shape,
  *  type and colour as the rows under it. 36px on a touch screen, like the
  *  thread rows, not the 44px of touch rows elsewhere: the navigation is a long
  *  list on a small screen. */
 export const expandedLinkClass =
-  "relative flex h-[30px] w-full pointer-coarse:h-9 items-center gap-2.5 rounded-sm px-2 text-xs font-[450] text-muted-foreground transition-colors hover:text-foreground hover:bg-sel [&.active]:text-foreground [&.active]:bg-sel";
+  "relative flex h-[30px] w-full pointer-coarse:h-9 items-center gap-2.5 rounded-sm px-2 text-xs font-[450] text-muted-foreground transition-colors hover:text-foreground hover:bg-nav-hover [&.active]:text-foreground [&.active]:bg-sel [&.active]:font-medium";
 
 type NavItemRowProps = Omit<ComponentPropsWithRef<typeof NavButton>, "to"> & {
   item: NavItem;

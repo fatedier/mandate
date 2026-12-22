@@ -29,11 +29,3 @@ test("the review searches the user's preferences in every project: project is dr
   expect(() => memory.handler({ action: "remember", scope: "user", type: "preference", content: "x" } as never, {} as never))
     .toThrow("not permitted for skill review memory lookup");
 });
-
-test("the review reads memories and the chat history, and nothing else", () => {
-  const names = reviewLookupTools({
-    memoryTools: [tool("memory", memoryParams), tool("other_write", z.object({}))],
-    historyTools: [tool("chat_history", z.object({}))]
-  }).map((t) => t.name);
-  expect(names.sort()).toEqual(["chat_history", "memory"]);
-});

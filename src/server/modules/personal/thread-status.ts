@@ -11,10 +11,10 @@ import { attentionInputs, type WaitingOnUserDeps } from "./waiting-on-user.js";
 /** What the snapshot reads: the stores, the open manager threads, what the
  *  runtime knows of each thread (busy, what it waits on), and the questions
  *  the personal agent asked the user. */
-export interface ThreadStatusDeps extends Omit<ThreadSignalDeps, "workersStore" | "planStore">, Omit<WaitingOnUserDeps, "workersStore" | "agentStore" | "isBusy" | "waitKind" | "planStore"> {
+export interface ThreadStatusDeps extends Omit<ThreadSignalDeps, "workersStore" | "planStore" | "workStore">, Omit<WaitingOnUserDeps, "workersStore" | "agentStore" | "isBusy" | "waitKind" | "planStore"> {
   workersStore: Pick<WorkersStore, "listAllActive" | "listActiveOwnedBy">;
   planStore: Pick<PlanStore, "stateOf" | "statesOfActive">;
-  managerThreads: Pick<ManagerThreadService, "list">;
+  managerThreads: Pick<ManagerThreadService, "list"> & Partial<Pick<ManagerThreadService, "listForStatus">>;
   agentQuestions: () => readonly string[];
   /** The review's mark on the personal agent's thread, with the thread's id, if any. */
   agentHeldBack?: () => { threadId: string; held: HeldBackSignal } | null;
@@ -41,8 +41,10 @@ export function threadContextWord(thread: Pick<AttentionThread, "failure">, stat
 /** Every open manager thread's state and what waits on the user, worked out
  *  once from one set of facts, for every surface that shows them. */
 export function threadStatusSnapshot(deps: ThreadStatusDeps): ThreadStatusSnapshotDto {
-  const dtos = deps.managerThreads.list();
-  const inputs = attentionInputs(deps, dtos);
+  const threadsInput = deps.managerThreads.listForStatus
+    ? deps.managerThreads.listForStatus()
+    : deps.managerThreads.list();
+  const inputs = attentionInputs(deps, threadsInput);
   const threads = [...threadStates(inputs)].map(([threadId, state]) => ({ threadId, state }));
   return { threads, waiting: attentionEntries(inputs.threads, inputs.workers, deps.agentQuestions(), deps.agentHeldBack?.() ?? null) };
 }

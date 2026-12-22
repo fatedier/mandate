@@ -1,29 +1,26 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Info, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ArrowUpRight, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
 import type { StorageCleanupResponse, StorageStatusResponse } from "@shared/api-contracts";
+import { NavButton } from "@/components/NavButton";
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { InlineError } from "@/components/ViewState";
 import { api } from "@/lib/api-paths";
 import { isDesktopRuntime, isTauriRuntime } from "@/lib/runtime";
 import { ZOOM_STEPS, formatZoom } from "@/lib/desktop-zoom";
+import { CHAT_FONT_SIZES, formatChatFontSize } from "@/lib/chat-font-size";
 import { SimpleSelect } from "@/components/ui/select";
 import { useUIStore, type Theme } from "@/store/ui";
 import {
   buildAgentsPatch,
-  buildLoggingPatch,
-  buildSchedulesPatch,
-  buildStoragePatch,
+  buildBackgroundTasksPatch,
   buildWebAccessPatch,
-  chatLimitError,
   compressionThresholdError,
-  DEFAULT_CHAT_LIMIT_GB,
   deriveAgentsUnit,
-  deriveLoggingUnit,
-  deriveSchedulesUnit,
-  deriveStorageUnit,
+  deriveBackgroundTasksUnit,
   deriveWebAccessUnit,
-  idleFieldErrors,
+  idleMinTokensError,
+  idleMinTokensFieldError,
   tokenDigits
 } from "./general-form";
 import { readJson } from "./settings-api";
@@ -32,22 +29,25 @@ import { TextField } from "./settings-fields";
 import { SettingRow, SettingSubGroup } from "./SettingRow";
 import { Switch } from "@/components/ui/switch";
 import { SettingsSection } from "./SettingsSection";
-import { DEFAULT_COMPRESSION_THRESHOLD_TOKENS, LOG_LEVEL_VALUES, TOOL_REVIEW_UNAVAILABLE, type LogLevel } from "@shared/settings";
+import {
+  DEFAULT_COMPRESSION_THRESHOLD_TOKENS,
+  DEFAULT_IDLE_COMPACTION_MIN_TOKENS,
+  TOOL_REVIEW_UNAVAILABLE
+} from "@shared/settings";
 import { toolReviewAvailable } from "./routing-form";
 import { errorText } from "@shared/error-text";
 import { DEFAULT_PERSONAL_AGENT_NAME, displayPersonalAgentName } from "@shared/personal-agent-name";
 
-/** General settings pane: Personal agent, Appearance, Agents, Schedules, Web Access (desktop), Storage, Logging. */
+/** General settings pane: Personal agent, Appearance, Agents, Background tasks, Web Access (desktop), Storage. */
 export function GeneralPane() {
   return (
     <div className="flex flex-col gap-4">
       <PersonalAgentBlock />
       <AppearanceBlock />
       <AgentsBlock />
-      <SchedulesBlock />
+      <BackgroundTasksBlock />
       {isDesktopRuntime() && <WebAccessBlock />}
       <StorageBlock />
-      <LoggingBlock />
     </div>
   );
 }
@@ -64,11 +64,11 @@ function PersonalAgentBlock() {
   if (!form) return null;
   const shown = displayPersonalAgentName(form.name.trim());
   return (
-    <SettingsSection title="Personal agent" description="The agent above your threads." rows footer={unit.footer}>
+    <SettingsSection title="Personal agent" rows footer={unit.footer}>
       <SettingRow
         anchor="personal-agent-name"
         label="Name"
-        description={`Shown in the sidebar, on its page, and on messages it sends for you ("via ${shown}").`}
+        description={`Shown in the sidebar and outgoing messages ("via ${shown}").`}
       >
         <TextField
           ariaLabel="Personal agent's name"
@@ -82,12 +82,15 @@ function PersonalAgentBlock() {
 }
 
 const ZOOM_OPTIONS = ZOOM_STEPS.map((step) => ({ value: String(step), label: formatZoom(step) }));
+const CHAT_FONT_SIZE_OPTIONS = CHAT_FONT_SIZES.map((size) => ({ value: String(size), label: formatChatFontSize(size) }));
 
-/** Theme (and, in the desktop shell, zoom) live in local UI state, not server
- *  config — no save unit, no footer. */
+/** Theme, chat font size (and, in the desktop shell, zoom) live in local UI
+ *  state, not server config — no save unit, no footer. */
 function AppearanceBlock() {
   const theme = useUIStore((s) => s.theme);
   const setTheme = useUIStore((s) => s.setTheme);
+  const chatFontSize = useUIStore((s) => s.chatFontSize);
+  const setChatFontSize = useUIStore((s) => s.setChatFontSize);
   const zoom = useUIStore((s) => s.interfaceZoom);
   const setZoom = useUIStore((s) => s.setInterfaceZoom);
   return (
@@ -95,7 +98,7 @@ function AppearanceBlock() {
       <SettingRow
         anchor="theme"
         label="Theme"
-        description="System follows the OS appearance. Applies to this app only — it is not part of your saved configuration."
+        description="Saved on this device only."
         fit="auto"
       >
         <ToggleGroup
@@ -119,11 +122,23 @@ function AppearanceBlock() {
           </ToggleGroupItem>
         </ToggleGroup>
       </SettingRow>
+      <SettingRow
+        anchor="chat-font-size"
+        label="Chat font size"
+        description="Only affects conversation text. Saved on this device."
+      >
+        <SimpleSelect
+          aria-label="Chat font size"
+          value={String(chatFontSize)}
+          options={CHAT_FONT_SIZE_OPTIONS}
+          onValueChange={(next) => setChatFontSize(Number(next))}
+        />
+      </SettingRow>
       {isTauriRuntime() && (
         <SettingRow
           anchor="interface-zoom"
           label="Interface zoom"
-          description="⌘+ and ⌘− step it, ⌘0 resets. Remembered on this Mac."
+          description="⌘+ / ⌘− to zoom, ⌘0 to reset."
         >
           <SimpleSelect
             aria-label="Interface zoom"
@@ -143,7 +158,7 @@ function AgentsBlock() {
   const form = unit.form;
   if (!form) return null;
   const thresholdError = compressionThresholdError(form.compressionThresholdTokens);
-  const { lead: leadError, minTokens: minTokensError } = idleFieldErrors(form);
+  const minTokensError = idleMinTokensFieldError(form);
   // It holds calls back only on a second look: with no model for one it
   // cannot be on, and says where to set one.
   const reviewAvailable = config ? toolReviewAvailable(config) : false;
@@ -152,13 +167,12 @@ function AgentsBlock() {
     <SettingsSection
       title="Agents"
       rows
-      footer={{ ...unit.footer, disabled: !unit.footer.dirty || Boolean(thresholdError || leadError || minTokensError) }}
+      footer={{ ...unit.footer, disabled: !unit.footer.dirty || Boolean(thresholdError || minTokensError) }}
     >
       <SettingRow
         anchor="agent-preferences"
         label="Delegation preferences"
-        description="Who should handle planning, implementation, review, and other delegated work."
-        hint="Preferences, not hard rules. Agents follow them when practical."
+        description="Soft guidance for delegating planning, coding, and review."
         stacked
       >
         <textarea
@@ -177,7 +191,7 @@ function AgentsBlock() {
       <SettingRow
         anchor="context-compression"
         label={<label htmlFor="compression-threshold">Context compression threshold</label>}
-        description="Summarize older conversation history when context reaches this size. Shared by Manager and Workers."
+        description="Summarize history at this size or 90% of the model window, whichever is smaller."
       >
         <TokenCountField
           id="compression-threshold"
@@ -193,7 +207,7 @@ function AgentsBlock() {
       <SettingRow
         anchor="idle-compaction"
         label={<label htmlFor="idle-compaction-switch">Compact idle threads</label>}
-        description="Before a long conversation's prompt cache expires, summarize it, so the next message doesn't pay to write the whole history again."
+        description="Summarize long idle threads before prompt cache expires."
         fit="auto"
       >
         <Switch
@@ -205,33 +219,30 @@ function AgentsBlock() {
         />
       </SettingRow>
       {form.idleCompactionEnabled ? (
-        <SettingSubGroup label="Idle compaction">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <TextField
-              label="Minutes before the cache expires"
-              ariaLabel="Minutes before the cache expires"
-              value={form.idleCompactionLeadMinutes}
-              suffix="min"
-              disabled={unit.footer.saving}
-              hint={<FieldHint error={leadError}>Each model's cache lifetime is set in Providers: Claude an hour, GPT 30 minutes by default.</FieldHint>}
-              onChange={(idleCompactionLeadMinutes) => unit.setForm((prev) => ({ ...prev, idleCompactionLeadMinutes }))}
-            />
-            <TextField
-              label="Smallest context to compact"
-              ariaLabel="Smallest context to compact"
-              value={form.idleCompactionMinTokens}
-              suffix="tokens"
-              disabled={unit.footer.saving}
-              hint={<FieldHint error={minTokensError}>Shorter threads are left as they are.</FieldHint>}
-              onChange={(idleCompactionMinTokens) => unit.setForm((prev) => ({ ...prev, idleCompactionMinTokens }))}
-            />
-          </div>
-        </SettingSubGroup>
+        <SettingRow
+          anchor="idle-compaction-min-tokens"
+          label={<label htmlFor="idle-compaction-min-tokens">Smallest context to compact</label>}
+          description="Only compact idle threads at or above this size."
+          className="border-l-2 border-l-primary/40 bg-background/45 pl-5"
+        >
+          <TokenCountField
+            id="idle-compaction-min-tokens"
+            name="idle-min-tokens"
+            ariaLabel="Smallest context to compact"
+            resetAriaLabel="Reset smallest context to compact to default"
+            value={form.idleCompactionMinTokens}
+            defaultValue={DEFAULT_IDLE_COMPACTION_MIN_TOKENS}
+            check={idleMinTokensError}
+            showError={unit.footer.dirty}
+            disabled={unit.footer.saving}
+            onChange={(idleCompactionMinTokens) => unit.setForm((prev) => ({ ...prev, idleCompactionMinTokens }))}
+          />
+        </SettingRow>
       ) : null}
       <SettingRow
         anchor="tool-call-review"
         label={<label htmlFor="tool-call-review-switch">Review tool calls</label>}
-        description="Before an agent runs a command, types into a terminal or writes outside its work, another model checks it and holds back what needs your word. Off unless you turn it on."
+        description="Have another model screen commands, terminal input, and external writes before running."
         hint={reviewAvailable ? undefined : TOOL_REVIEW_UNAVAILABLE}
         fit="auto"
       >
@@ -258,7 +269,7 @@ function AgentsBlock() {
               disabled={unit.footer.saving}
               onChange={(event) => unit.setForm((prev) => ({ ...prev, toolReviewRules: event.target.value }))}
             />
-            <span className="text-xs leading-relaxed text-chrome">In your own words: what agents may do without asking, and what always needs your word. Agents read this too, and the review counts it as yours.</span>
+            <span className="text-xs leading-relaxed text-chrome">What agents may do automatically vs. ask first. Shared with agents and the reviewer.</span>
           </label>
         </SettingSubGroup>
       ) : null}
@@ -277,22 +288,14 @@ function WebAccessBlock() {
   return (
     <SettingsSection
       title="Web Access"
-      description="The address the desktop backend listens on."
       restartPill
       rows
       footer={unit.footer}
     >
-      <div className="px-4 py-3">
-        <AmberNote>
-          Keep <code className="font-mono">127.0.0.1</code> for local-only use. Use{" "}
-          <code className="font-mono">0.0.0.0</code> or a LAN IP only behind a trusted network or
-          authenticated proxy.
-        </AmberNote>
-      </div>
       <SettingRow
         anchor="web-host"
         label="Listen address"
-        description="Local-only by default. Use 0.0.0.0 for all network interfaces."
+        description="127.0.0.1 for local only. Use 0.0.0.0 only on a trusted network or behind an authenticated proxy."
       >
         <TextField
           ariaLabel="Listen address"
@@ -330,8 +333,6 @@ function WebAccessBlock() {
  * behind it.
  */
 function StorageBlock() {
-  const unit = useSaveUnit({ derive: deriveStorageUnit, buildPatch: buildStoragePatch });
-  const { config } = useSettingsConfig();
   const [bytes, setBytes] = useState<number | null>(null);
   const [cleaning, setCleaning] = useState(false);
   // What failed (the size read or a cleanup), and the server's text.
@@ -383,90 +384,20 @@ function StorageBlock() {
     ? `${formatMegabytes(bytes)} stored.`
     : error ? "Size unavailable." : "Calculating size…";
 
-  const limitError = unit.form ? chatLimitError(unit.form.chatLimitGb) : "";
-  const headChars = config?.retention.chatToolResultHeadChars ?? 2000;
   return (
-    <SettingsSection
-      title="Storage"
-      rows
-      footer={unit.form ? { ...unit.footer, disabled: !unit.footer.dirty || Boolean(limitError) } : undefined}
-    >
+    <SettingsSection title="Storage" rows>
       <SettingRow
         anchor="storage-cleanup"
         label="Database"
-        description={`${sizeText} Cleaning up shortens long tool outputs in old conversations and pauses agents for about 20 seconds.`}
+        description={`${sizeText} Trims old tool outputs and pauses agents for ~20s.`}
         hint={error ? <InlineError detail={error.detail}>{error.message}</InlineError> : undefined}
         fit="auto"
       >
-        <Button variant="outline" size="sm" disabled={cleaning} onClick={() => void cleanup()}>
+        <Button variant="outline" size="xs" disabled={cleaning} onClick={() => void cleanup()}>
           {cleaning ? "Cleaning up…" : "Clean up now"}
         </Button>
       </SettingRow>
-      {unit.form ? (
-        <SettingRow
-          anchor="chat-history-limit"
-          label={<label htmlFor="chat-history-limit">Chat history limit</label>}
-          description={`Past this size, long tool outputs in the oldest conversations are shortened first; their first ${headChars.toLocaleString("en-US")} characters stay. Default ${DEFAULT_CHAT_LIMIT_GB} GB.`}
-        >
-          <SizeField
-            id="chat-history-limit"
-            value={unit.form.chatLimitGb}
-            defaultValue={DEFAULT_CHAT_LIMIT_GB}
-            error={unit.footer.dirty ? limitError : ""}
-            disabled={unit.footer.saving}
-            onChange={(chatLimitGb) => unit.setForm((prev) => ({ ...prev, chatLimitGb }))}
-          />
-        </SettingRow>
-      ) : null}
     </SettingsSection>
-  );
-}
-
-/** A size in GB, with Reset to the default below it and why it is refused. */
-function SizeField({ id, value, defaultValue, error, disabled, onChange }: {
-  id: string;
-  value: string;
-  defaultValue: string;
-  error: string;
-  disabled: boolean;
-  onChange: (value: string) => void;
-}) {
-  return (
-    <div>
-      <div
-        className="flex h-9 items-center overflow-hidden rounded-md border border-border bg-background focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/20 data-[invalid=true]:border-destructive"
-        data-invalid={Boolean(error) || undefined}
-      >
-        <input
-          id={id}
-          className="h-full min-w-0 flex-1 bg-transparent px-3 text-[13px] tabular-nums outline-none disabled:cursor-not-allowed disabled:opacity-50"
-          aria-describedby={`${id}-error`}
-          aria-invalid={Boolean(error)}
-          inputMode="decimal"
-          autoComplete="off"
-          spellCheck={false}
-          value={value}
-          disabled={disabled}
-          onChange={(event) => onChange(event.target.value)}
-        />
-        <span className="border-l border-border px-2.5 text-xs text-chrome">GB</span>
-      </div>
-      <div className="mt-1.5 flex items-center justify-end text-xs pointer-coarse:mt-4">
-        <button
-          type="button"
-          className="hit relative inline-flex items-center gap-1 text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
-          aria-label="Reset chat history limit to default"
-          disabled={disabled || Number(value) === Number(defaultValue)}
-          onClick={() => onChange(defaultValue)}
-        >
-          <RotateCcw className="h-3 w-3" />
-          <span>Reset</span>
-        </button>
-      </div>
-      <p id={`${id}-error`} className="mt-1.5 text-xs text-destructive empty:hidden" role="status">
-        {error}
-      </p>
-    </div>
   );
 }
 
@@ -474,95 +405,67 @@ function formatMegabytes(bytes: number): string {
   return `${Math.round(bytes / (1024 * 1024))} MB`;
 }
 
-const LOG_LEVEL_OPTIONS: ReadonlyArray<{ value: LogLevel; label: string }> = [
-  { value: "silent", label: "Silent" },
-  { value: "error", label: "Error" },
-  { value: "warn", label: "Warn" },
-  { value: "info", label: "Info (default)" },
-  { value: "debug", label: "Debug" }
-];
-
-function SchedulesBlock() {
-  const unit = useSaveUnit({ derive: deriveSchedulesUnit, buildPatch: buildSchedulesPatch });
+function BackgroundTasksBlock() {
+  const unit = useSaveUnit({ derive: deriveBackgroundTasksUnit, buildPatch: buildBackgroundTasksPatch });
   const form = unit.form;
   if (!form) return null;
   return (
-    <SettingsSection title="Schedules" rows footer={unit.footer}>
+    <SettingsSection title="Background tasks" rows footer={unit.footer}>
       <SettingRow
         anchor="schedules-enabled"
         label="Run scheduled checks"
-        description="Run duty thread checks on their cron schedules. Turn off to pause all schedules at once."
+        description="Run duty checks on schedule. Turn off to pause all."
         fit="auto"
       >
         <Switch
           aria-label="Run scheduled checks"
-          checked={form.enabled}
+          checked={form.schedulesEnabled}
           disabled={unit.footer.saving}
-          onCheckedChange={(enabled) => unit.setForm((prev) => ({ ...prev, enabled }))}
-        />
-      </SettingRow>
-    </SettingsSection>
-  );
-}
-
-function LoggingBlock() {
-  const unit = useSaveUnit({ derive: deriveLoggingUnit, buildPatch: buildLoggingPatch });
-  const form = unit.form;
-  if (!form) return null;
-  return (
-    <SettingsSection title="Logging" rows footer={unit.footer}>
-      <SettingRow
-        anchor="logging-level"
-        label="Log level"
-        description="Server log verbosity. Takes effect immediately unless overridden by --log-level."
-      >
-        <SimpleSelect
-          aria-label="Log level"
-          value={form.level}
-          options={LOG_LEVEL_OPTIONS.filter((opt) => (LOG_LEVEL_VALUES as readonly string[]).includes(opt.value))}
-          disabled={unit.footer.saving}
-          onValueChange={(next) => unit.setForm((prev) => ({ ...prev, level: next as LogLevel }))}
+          onCheckedChange={(schedulesEnabled) => unit.setForm((prev) => ({ ...prev, schedulesEnabled }))}
         />
       </SettingRow>
       <SettingRow
-        anchor="logging-stream-trace"
-        label="LLM stream trace"
-        description="Record provider stream diagnostics when troubleshooting failed or stalled turns."
+        anchor="dream-enabled"
+        label="Dream maintenance"
+        description="Merges and prunes memories after 1h idle, at most every 6h per scope."
         fit="auto"
       >
-        <Switch
-          aria-label="LLM stream trace"
-          checked={form.streamTrace}
-          disabled={unit.footer.saving}
-          onCheckedChange={(streamTrace) => unit.setForm((prev) => ({ ...prev, streamTrace }))}
-        />
+        <div className="flex items-center gap-2.5 pointer-coarse:gap-3">
+          <Button variant="outline" size="xs" asChild>
+            <NavButton to="/memory?view=activity">
+              <span>View history</span>
+              <ArrowUpRight className="ml-0.5 size-3.5" />
+            </NavButton>
+          </Button>
+          <Switch
+            aria-label="Enable dream maintenance"
+            checked={form.dreamEnabled}
+            disabled={unit.footer.saving}
+            onCheckedChange={(dreamEnabled) => unit.setForm((prev) => ({ ...prev, dreamEnabled }))}
+          />
+        </div>
       </SettingRow>
     </SettingsSection>
   );
 }
 
-function AmberNote({ children }: { children: ReactNode }) {
-  return (
-    <div className="flex gap-2 rounded-md border border-amber/30 bg-amber/10 px-3 py-2 text-xs leading-relaxed text-amber">
-      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-      <p>{children}</p>
-    </div>
-  );
-}
-
-/** A token count: "170,000" in the body font, like the default beside it, and
- *  plain digits while it is edited. Leaving the field writes what was typed
- *  back as plain digits, so "250,000" and "250000" are the same edit. A count
- *  the field refuses stays exactly as typed. */
-/** A field's hint, or in its place why the value is refused. */
-function FieldHint({ error, children }: { error: string; children: ReactNode }) {
-  return error ? <span className="text-destructive" role="status">{error}</span> : <>{children}</>;
-}
-
-function TokenCountField({ id, name, value, defaultValue, check, showError, disabled, onChange }: {
+function TokenCountField({
+  id,
+  name,
+  ariaLabel,
+  resetAriaLabel,
+  value,
+  defaultValue,
+  check,
+  showError,
+  disabled,
+  onChange
+}: {
   id: string;
   /** Names the hint and error ids and the Reset button. */
-  name: "threshold";
+  name: "threshold" | "idle-min-tokens";
+  ariaLabel?: string;
+  resetAriaLabel?: string;
   value: string;
   defaultValue: number;
   /** The field's rule: why `raw` is refused, or "" — the same one Save uses. */
@@ -605,6 +508,7 @@ function TokenCountField({ id, name, value, defaultValue, check, showError, disa
         <input
           ref={input}
           id={id}
+          aria-label={ariaLabel}
           className="h-full min-w-0 flex-1 bg-transparent px-3 text-[13px] tabular-nums outline-none disabled:cursor-not-allowed disabled:opacity-50"
           aria-describedby={`${name}-hint ${name}-error`}
           aria-invalid={Boolean(error)}
@@ -636,7 +540,7 @@ function TokenCountField({ id, name, value, defaultValue, check, showError, disa
         <button
           type="button"
           className="hit relative inline-flex items-center gap-1 text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
-          aria-label={`Reset ${name} to default`}
+          aria-label={resetAriaLabel ?? `Reset ${name} to default`}
           disabled={disabled || count === defaultValue}
           onClick={() => onChange(String(defaultValue))}
         >

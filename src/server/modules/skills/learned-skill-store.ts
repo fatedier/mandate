@@ -1,5 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { newId } from "../../platform/ids.js";
+import {
+  lastSkillActivityAt,
+  UNUSED_ARCHIVE_MIN_ACTIVE_DAYS,
+  UNUSED_TIDY_DAYS,
+  UNUSED_TIDY_MIN_ACTIVE_DAYS,
+  type SkillActiveDaysSince
+} from "./skill-activity.js";
 
 export type LearnedSkillWhere = { scope: "user" } | { scope: "project"; projectId: string };
 export type LearnedSkillStatus = "available" | "archived";
@@ -297,22 +304,36 @@ export class LearnedSkillStore {
   }
 
   /**
-   * The 60-day rule, with no model: every available skill whose latest
+   * The 60-day fallback rule, with no model: every available skill whose latest
    * activity — its last use, or its last change by anyone — is older than
    * UNUSED_ARCHIVE_DAYS is archived by the rule, each as its own action (a
-   * restore brings one back). Returns the skills archived.
+   * restore brings one back). When `activeDaysSince` is supplied, skills whose
+   * scope (such as a paused project) has fewer than UNUSED_ARCHIVE_MIN_ACTIVE_DAYS
+   * active days since their last activity stay untouched. Returns the skills archived.
    */
-  archiveUnused(): LearnedSkill[] {
+  archiveUnused(opts: { activeDaysSince?: SkillActiveDaysSince } = {}): LearnedSkill[] {
     return this.db.transaction((): LearnedSkill[] => {
       const now = this.now();
       const cutoff = new Date(now.getTime() - UNUSED_ARCHIVE_DAYS * 86_400_000).toISOString();
       const idle = this.db.prepare(
-        `select id, revision from learned_skills
+        `select id, revision, scope, project_id, last_used_at, updated_at from learned_skills
          where status = 'available' and max(coalesce(last_used_at, ''), updated_at) < ?
          order by name`
-      ).all(cutoff) as Array<{ id: string; revision: number }>;
+      ).all(cutoff) as Array<{
+        id: string;
+        revision: number;
+        scope: "user" | "project";
+        project_id: string | null;
+        last_used_at: string | null;
+        updated_at: string;
+      }>;
       const at = now.toISOString();
       return idle.flatMap((row) => {
+        if (opts.activeDaysSince) {
+          const lastAt = lastSkillActivityAt({ lastUsedAt: row.last_used_at, updatedAt: row.updated_at });
+          const activeDays = opts.activeDaysSince(whereOf(row.scope, row.project_id), lastAt);
+          if (activeDays < UNUSED_ARCHIVE_MIN_ACTIVE_DAYS) return [];
+        }
         const done = this.changeNow(row.id, row.revision, {
           status: "archived", archivedReason: UNUSED_ARCHIVE_REASON, change: "archive", by: "rule", reason: UNUSED_ARCHIVE_REASON
         }, at);
@@ -574,8 +595,10 @@ export class LearnedSkillStore {
   }
 
   /** Whether the tidy is due now (TIDY_INTERVAL_MS, TIDY_RETRY_MS): never
-   *  while one runs, nor with no learned skill at all. */
-  tidyDue(): boolean {
+   *  while one runs, nor with no learned skill at all. Also triggers when an
+   *  available skill newly enters the 30-day active idle-review pool since the
+   *  last tidy that made no changes. */
+  tidyDue(opts: { activeDaysSince?: SkillActiveDaysSince } = {}): boolean {
     if (this.db.prepare("select 1 from learned_skills limit 1").get() === null) return false;
     const latest = (where: string) => this.db.prepare(`select * from skill_tidy_runs ${where} order by started_at desc, rowid desc limit 1`).get() as TidyRow | null;
     const last = latest("");
@@ -584,9 +607,38 @@ export class LearnedSkillStore {
     const ok = latest("where status = 'succeeded'");
     const more = (run: TidyRow | null) => run !== null && run.changes > 0;
     const wait = last.status === "failed" || more(last) ? TIDY_RETRY_MS : TIDY_INTERVAL_MS;
-    if (this.now().getTime() - Date.parse(last.started_at) < wait) return false;
+    const nowMs = this.now().getTime();
+    if (nowMs - Date.parse(last.started_at) < wait) return false;
     if (!ok || more(ok)) return true;
-    return this.db.prepare("select 1 from learned_skill_versions where at > ? and by_actor <> ? limit 1").get(ok.started_at, storedActor("tidy")) !== null;
+    if (this.db.prepare("select 1 from learned_skill_versions where at > ? and by_actor <> ? limit 1").get(ok.started_at, storedActor("tidy")) !== null) {
+      return true;
+    }
+    // Check if any available skill newly entered the 30-day active idle-review pool since `ok`.
+    const nowCutoff = new Date(nowMs - UNUSED_TIDY_DAYS * 86_400_000).toISOString();
+    const okMs = Date.parse(ok.started_at);
+    const okCutoff = new Date(okMs - UNUSED_TIDY_DAYS * 86_400_000).toISOString();
+    const idleRows = this.db.prepare(
+      `select scope, project_id, last_used_at, updated_at from learned_skills
+       where status = 'available' and max(coalesce(last_used_at, ''), updated_at) <= ?`
+    ).all(nowCutoff) as Array<{
+      scope: "user" | "project";
+      project_id: string | null;
+      last_used_at: string | null;
+      updated_at: string;
+    }>;
+    for (const row of idleRows) {
+      const lastAt = lastSkillActivityAt({ lastUsedAt: row.last_used_at, updatedAt: row.updated_at });
+      if (!opts.activeDaysSince) {
+        if (lastAt > okCutoff) return true;
+        continue;
+      }
+      const where = whereOf(row.scope, row.project_id);
+      if (opts.activeDaysSince(where, lastAt) < UNUSED_TIDY_MIN_ACTIVE_DAYS) continue;
+      const wasOldEnoughAtOk = lastAt <= okCutoff;
+      const wasActiveEnoughAtOk = wasOldEnoughAtOk && opts.activeDaysSince(where, lastAt, ok.started_at) >= UNUSED_TIDY_MIN_ACTIVE_DAYS;
+      if (!wasActiveEnoughAtOk) return true;
+    }
+    return false;
   }
 
   /** The newest tidies, newest first, each with the revisions it wrote. */

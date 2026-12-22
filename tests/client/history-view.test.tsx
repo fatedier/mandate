@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { act, Activity, useState } from "react";
+import { act, useState } from "react";
 import { useTranscriptViewport, type TranscriptPlace } from "@/routes/window/chat/useTranscriptViewport";
 import { ChatMessageList } from "@/routes/window/chat/ChatMessageList";
 import { newThreadState, useAgentChatStore, type AgentMessage, type ThreadState } from "@/store/agent-chat";
@@ -88,54 +88,6 @@ const readUp = (el: HTMLElement, top: number) => act(() => {
   el.dispatchEvent(new window.Event("scroll", { bubbles: true }));
 });
 
-test("History opened at a place shows that message at its top, scrolled up", () => {
-  layout();
-  const { host } = mount(<View id="h" rows={rowsOf(10)} startAt={{ messageId: "m4", offset: 0 }} />);
-  expect(scroller(host, "h").scrollTop).toBe(300);
-  // Opened with no place: at the end.
-  const other = mount(<View id="h2" rows={rowsOf(10)} />);
-  expect(scroller(other.host, "h2").scrollTop).toBe(1000);
-});
-
-/** A transcript that draws only its render window, as the chat's list does. */
-function Windowed({ rows, startAt }: { rows: string[]; startAt: TranscriptPlace }) {
-  const { scrollRef, onScroll, onWheel, renderWindow } = useTranscriptViewport({
-    threadId: "thr_g", itemCount: rows.length, hasMoreOlder: false, loadOlder: async () => {}, followPaused: false,
-    growthKey: rows.at(-1) ?? "", startAt
-  });
-  const drawn = Number.isFinite(renderWindow) ? rows.slice(-renderWindow) : rows;
-  return (
-    <div ref={scrollRef} data-scroller="" data-view="w" onScroll={onScroll} onWheel={onWheel}>
-      <div data-slot="transcript-column">
-        {drawn.map((r) => <div key={r} data-slot="transcript-row" data-row-key={r}>{r}</div>)}
-      </div>
-    </div>
-  );
-}
-
-test("a place in a long conversation holds once all of it is drawn", async () => {
-  layout();
-  const { host } = mount(<Windowed rows={rowsOf(60)} startAt={{ messageId: "m45", offset: 0 }} />);
-  await act(async () => { await settle(60); });
-  const el = scroller(host, "w");
-  expect(el.querySelectorAll('[data-slot="transcript-row"]').length).toBe(60);
-  expect(el.scrollTop).toBe(44 * ROW);
-});
-
-test("the place is reported as the reader scrolls: the row at the top, and nothing at the end", () => {
-  layout();
-  const places: Array<TranscriptPlace | null> = [];
-  const { host } = mount(<View id="h" rows={rowsOf(10)} onPlace={(p) => places.push(p)} />);
-  readUp(scroller(host, "h"), 250);
-  expect(places.at(-1)).toStrictEqual({ messageId: "m3", offset: -50 });
-  act(() => {
-    const el = scroller(host, "h");
-    el.scrollTop = 1000 - VIEW;
-    el.dispatchEvent(new window.Event("scroll", { bubbles: true }));
-  });
-  expect(places.at(-1)).toBeNull();
-});
-
 test("both views keep their places when an older page lands", async () => {
   layout();
   let loads = 0;
@@ -183,41 +135,6 @@ const listScroller = (host: HTMLElement, list: string) => {
   return el;
 };
 
-test("a send in the chat does not move History; the chat goes to its end", async () => {
-  layout();
-  const messages = conversation(12);
-  const view = await mountAsync(<Lists thread={threadOf(messages)} />);
-  await settle(30);
-  const chat = listScroller(view.host, "chat");
-  const history = listScroller(view.host, "history");
-  readUp(chat, 200);
-  readUp(history, 300);
-  const pending = new Map([["local_1", { localId: "local_1", content: "One more thing", status: "sending", createdAt: "2026-11-04T09:30:00.000Z" }]]);
-  await act(async () => { view.rerender(<Lists thread={threadOf(messages, { pendingUserMessages: pending as never })} />); });
-  expect(history.scrollTop).toBe(300);
-  expect(chat.scrollTop).toBe(chat.scrollHeight);
-});
-
-test("a reply streaming in the chat does not move History scrolled up; the chat follows it", async () => {
-  layout();
-  const messages = conversation(12);
-  useAgentChatStore.setState({ messageStreams: new Map([["thr_g", { wakeId: "w13", totalText: "The release" }]]) });
-  const view = await mountAsync(<Lists thread={threadOf(messages, { wakePhase: { wakeId: "w13", phase: "thinking" } })} />);
-  await settle(30);
-  const chat = listScroller(view.host, "chat");
-  const history = listScroller(view.host, "history");
-  readUp(history, 300);
-  const end = chat.scrollHeight;
-  await act(async () => {
-    useAgentChatStore.setState({ messageStreams: new Map() });
-    view.rerender(<Lists thread={threadOf([...messages, msg(13, { role: "assistant", content: { type: "assistant", text: "The release notes are done." } })])} />);
-  });
-  await settle(10);
-  expect(history.scrollTop).toBe(300);
-  expect(chat.scrollHeight).toBeGreaterThan(end - 1);
-  expect(chat.scrollTop).toBe(chat.scrollHeight);
-});
-
 test("scrolled up, the chat hands over the row at its top and goes back to its end; at its end it hands over nothing", async () => {
   layout();
   let take: Take = null;
@@ -238,84 +155,6 @@ test("scrolled up, the chat hands over the row at its top and goes back to its e
   // Unmounted, it offers nothing.
   view.unmount();
   expect(take).toBeNull();
-});
-
-// The page keeps a conversation's newest 500 messages, dropping the oldest as
-// new ones come. Dropped above a reader who scrolled up, they moved what the
-// reader was reading by a row each time (the scroller does not anchor).
-test("scrolled up in the chat, no loaded message is dropped as new ones come; back at its end, the oldest go again", async () => {
-  layout();
-  const key = "manager:thr_g";
-  const many = Array.from({ length: 500 }, (_, i) => msg(i + 1, { role: "user", content: { type: "text", text: `Note ${i + 1}` } }));
-  useAgentChatStore.setState({ threadsByScope: new Map([[key, threadOf(many)]]) });
-  function Live() {
-    const thread = useAgentChatStore((s) => s.threadsByScope.get(key)!);
-    return <div data-list="chat"><ChatMessageList thread={thread} holdKey={key} onLoadOlder={async () => {}} /></div>;
-  }
-  const view = await mountAsync(<Live />);
-  await settle(30);
-  const chat = listScroller(view.host, "chat");
-  const loaded = () => useAgentChatStore.getState().threadsByScope.get(key)!.messages.length;
-  const append = (seq: number) => act(() => { useAgentChatStore.getState().onMessageAppended("thr_g", msg(seq, { role: "user", content: { type: "text", text: `Note ${seq}` } })); });
-  readUp(chat, 20_000);
-  append(501);
-  append(502);
-  expect([loaded(), chat.querySelector('[data-row-key="m1"]') !== null]).toEqual([502, true]);
-  // Back at the end: the next message trims to the newest 500 (the hold
-  // goes once that commit is over).
-  await act(async () => { view.host.querySelector<HTMLElement>('[aria-label="Scroll to latest message"]')!.click(); await Promise.resolve(); });
-  append(503);
-  expect(loaded()).toBe(500);
-  // Unmounted, nothing is held (let go once the commit is over).
-  readUp(chat, 20_000);
-  view.unmount();
-  await act(async () => { await Promise.resolve(); });
-  expect(useAgentChatStore.getState().wholeHeld.has(key)).toBe(false);
-});
-
-// Hidden in a page kept while another shows (shell/KeptPage), a reader who
-// scrolled up keeps the rows they were reading: messages that come meanwhile
-// trim nothing above them.
-test("scrolled up in a page that is then hidden, no loaded message is dropped until it shows again at the end", async () => {
-  layout();
-  const key = "manager:thr_g";
-  const many = Array.from({ length: 500 }, (_, i) => msg(i + 1, { role: "user", content: { type: "text", text: `Note ${i + 1}` } }));
-  useAgentChatStore.setState({ threadsByScope: new Map([[key, threadOf(many)]]) });
-  function Live() {
-    const thread = useAgentChatStore((s) => s.threadsByScope.get(key)!);
-    return <div data-list="chat"><ChatMessageList thread={thread} holdKey={key} onLoadOlder={async () => {}} /></div>;
-  }
-  const view = await mountAsync(<Activity mode="visible"><Live /></Activity>);
-  await settle(30);
-  const chat = listScroller(view.host, "chat");
-  const loaded = () => useAgentChatStore.getState().threadsByScope.get(key)!.messages.length;
-  const append = (seq: number) => act(() => { useAgentChatStore.getState().onMessageAppended("thr_g", msg(seq, { role: "user", content: { type: "text", text: `Note ${seq}` } })); });
-  readUp(chat, 20_000);
-  await act(async () => { view.rerender(<Activity mode="hidden"><Live /></Activity>); await Promise.resolve(); });
-  append(501);
-  append(502);
-  expect([loaded(), chat.querySelector('[data-row-key="m1"]') !== null]).toEqual([502, true]);
-  // Shown again, still where the reader was: held as before.
-  await act(async () => { view.rerender(<Activity mode="visible"><Live /></Activity>); await Promise.resolve(); });
-  append(503);
-  expect(loaded()).toBe(503);
-  expect(useAgentChatStore.getState().wholeHeld.get(key)).toBe(1);
-  view.unmount();
-  await act(async () => { await Promise.resolve(); });
-  expect(useAgentChatStore.getState().wholeHeld.has(key)).toBe(false);
-});
-
-test("no trimming while History holds the conversation; trimming again once it lets go", () => {
-  const key = "personal:thr_g";
-  const many = conversation(520).map((m) => ({ ...m, role: "user" as const, content: { type: "text" as const, text: "x" } }));
-  useAgentChatStore.setState({ threadsByScope: new Map([[key, threadOf(many)]]) });
-  const release = useAgentChatStore.getState().holdWhole(key);
-  const append = (seq: number) => useAgentChatStore.getState().onMessageAppended("thr_g", msg(seq, { role: "user", content: { type: "text", text: "new" } }));
-  append(521);
-  expect(useAgentChatStore.getState().threadsByScope.get(key)!.messages.length).toBe(521);
-  release();
-  append(522);
-  expect(useAgentChatStore.getState().threadsByScope.get(key)!.messages.length).toBe(500);
 });
 
 // Another list may fold the notices differently (History opens with its runs

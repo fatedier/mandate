@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { paneHrefFor, terminalBackHref, terminalPlace } from "@/routes/terminal/pane-href";
+import { paneHrefFor, terminalPlace } from "@/routes/terminal/pane-href";
 
 // Slugs carry characters that must be encoded in a path segment: the pane id
 // starts with "%", the worker name has a "/" and a space.
@@ -28,17 +28,6 @@ const hrefRows: Array<{ name: string; sessionName: string; windowName: string; p
 
 test.each(hrefRows)("$name", ({ sessionName, windowName, paneId, href }) => {
   expect(paneHrefFor({ project: PROJECT, sessionName, windowName, paneId })).toBe(href);
-});
-
-test("a Terminals address names the pane's pid when it is known", () => {
-  expect(paneHrefFor({ project: PROJECT, sessionName: "other", windowName: "zsh", paneId: "%1", pid: 7 })).toBe("/terminals/pane/%251?pid=7");
-});
-
-test("a worker terminal's back link leads to the worker's Terminal tab in its thread", () => {
-  expect(terminalBackHref({ id: "wkr_39", ownerThreadId: "thr_9" })).toBe("/threads/thr_9?worker=wkr_39&tab=terminal");
-  // Before the projects load, or a worker without a thread: the projects.
-  expect(terminalBackHref(null)).toBe("/projects");
-  expect(terminalBackHref({ id: "wkr_39", ownerThreadId: null })).toBe("/projects");
 });
 
 test("a worker's pane is named by its worker, by its route slug until the projects load", () => {

@@ -4,11 +4,14 @@ import { MANDATE_USER_AGENT } from "../../platform/http/user-agent.js";
 import { redactSecrets } from "../../platform/text/text.js";
 import { arrayBufferToBase64, base64ToArrayBuffer } from "../../../shared/base64.js";
 import { isRecord } from "../../../shared/guards.js";
+import { isReasoningSummaryRefusal } from "../llm/reasoning.js";
 import { splitForLiveAppend } from "./live-append.js";
 import type {
   VoiceAudioFrame,
   VoiceFrontConfig,
+  VoiceFrontDelegationConfig,
   VoiceFrontEvents,
+  VoiceFrontFunctionCall,
   VoiceFrontProvider,
   VoiceFrontSession,
   VoiceFrontStartOptions,
@@ -91,6 +94,53 @@ function pcm16Rms(pcm: ArrayBuffer): number {
   return Math.sqrt(sumSq / sampleCount);
 }
 
+function buildDelegationStartPayload(
+  delegation?: VoiceFrontDelegationConfig,
+  opts: { includeReasoningSummary?: boolean } = {}
+): Record<string, unknown> {
+  if (!delegation || delegation.type === "client") {
+    return { type: "client" };
+  }
+  const tools: Array<Record<string, unknown>> = [];
+  if (delegation.webSearch) {
+    tools.push({ type: "web_search" });
+  }
+  if (delegation.tools) {
+    for (const tool of delegation.tools) {
+      tools.push({
+        type: "function",
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+        strict: false
+      });
+    }
+  }
+  const responses: Record<string, unknown> = {
+    model: delegation.model.trim()
+  };
+  if (delegation.instructions?.trim()) {
+    responses.instructions = delegation.instructions.trim();
+  }
+  const effort = delegation.reasoningEffort?.trim();
+  const includeSummary = opts.includeReasoningSummary !== false;
+  if (effort === "none") {
+    responses.reasoning = { effort: "none" };
+  } else if (effort && effort !== "provider-default") {
+    responses.reasoning = includeSummary ? { effort, summary: "auto" } : { effort };
+  } else if (includeSummary) {
+    responses.reasoning = { summary: "auto" };
+  }
+  if (tools.length > 0) {
+    responses.tools = tools;
+  }
+  return { type: "responses", responses };
+}
+
+function finiteNonNeg(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
 function toStartInput(replayTurns?: readonly VoiceReplayTurn[]) {
   if (!replayTurns || replayTurns.length === 0) return [];
   return replayTurns
@@ -155,14 +205,62 @@ function classifySocketError(event: unknown): VoiceProviderError {
   return { kind: "network", message };
 }
 
+function isDelegationSummaryRefusal(error: unknown, sentSummaryOnlyReasoning: boolean): boolean {
+  if (isReasoningSummaryRefusal(error)) return true;
+  if (!sentSummaryOnlyReasoning) return false;
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth++) {
+    const e = current as { param?: unknown; message?: unknown; error?: unknown; cause?: unknown };
+    const inner = isRecord(e.error) ? e.error : null;
+    if (e.param === "reasoning" || inner?.param === "reasoning") return true;
+    const msg = [e.message, inner?.message].filter((v): v is string => typeof v === "string").join(" ");
+    if (/\breasoning\b/i.test(msg) && /unsupported|not supported|invalid|unknown/i.test(msg)) return true;
+    current = e.cause;
+  }
+  return false;
+}
+
 /** OpenAI / Azure Foundry full-duplex Live API (`gpt-live-1`) provider. */
 export class OpenAiLiveProvider implements VoiceFrontProvider {
+  private reasoningSummaryRefused = false;
+
   constructor(private readonly deps: OpenAiLiveProviderDeps = {}) {}
 
   async startSession(
     config: VoiceFrontConfig,
     events: VoiceFrontEvents,
     opts: VoiceFrontStartOptions = {}
+  ): Promise<VoiceFrontSession> {
+    const canAskSummary =
+      config.delegation?.type === "responses" &&
+      config.delegation.reasoningEffort !== "none" &&
+      !this.reasoningSummaryRefused;
+    const sentSummaryOnlyReasoning =
+      canAskSummary &&
+      config.delegation?.type === "responses" &&
+      (!config.delegation.reasoningEffort || config.delegation.reasoningEffort === "provider-default");
+    try {
+      return await this.openSession(config, events, opts, {
+        includeReasoningSummary: canAskSummary,
+        sentSummaryOnlyReasoning
+      });
+    } catch (err) {
+      if (canAskSummary && !opts.signal?.aborted && isDelegationSummaryRefusal(err, sentSummaryOnlyReasoning)) {
+        this.reasoningSummaryRefused = true;
+        return this.openSession(config, events, opts, {
+          includeReasoningSummary: false,
+          sentSummaryOnlyReasoning: false
+        });
+      }
+      throw err;
+    }
+  }
+
+  private async openSession(
+    config: VoiceFrontConfig,
+    events: VoiceFrontEvents,
+    opts: VoiceFrontStartOptions,
+    handshakeOpts: { includeReasoningSummary: boolean; sentSummaryOnlyReasoning: boolean }
   ): Promise<VoiceFrontSession> {
     const { signal, replayTurns } = opts;
     if (signal?.aborted) throw new Error("network: cancelled");
@@ -199,6 +297,8 @@ export class OpenAiLiveProvider implements VoiceFrontProvider {
         reject: (err: Error) => void;
         timer: ReturnType<typeof setTimeout>;
       }>();
+      const pendingFunctionCalls = new Map<string, VoiceFrontFunctionCall[]>();
+      const pendingHostedWebSearches = new Map<string, number>();
       let pendingCloseResolve: ((res: { usageSeconds?: number }) => void) | null = null;
       let closeTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -281,6 +381,8 @@ export class OpenAiLiveProvider implements VoiceFrontProvider {
           entry.resolve(false);
         }
         pendingAcks.clear();
+        pendingFunctionCalls.clear();
+        pendingHostedWebSearches.clear();
       };
 
       const sendJson = (payload: Record<string, unknown>) => {
@@ -332,8 +434,32 @@ export class OpenAiLiveProvider implements VoiceFrontProvider {
         signal?.removeEventListener("abort", onAbort);
       };
 
-      const fail = (err: VoiceProviderError) => {
+      const handlePostHandshakeSummaryRefusal = (rawErr: unknown): boolean => {
+        if (
+          !handshakeFinished ||
+          !handshakeOpts.includeReasoningSummary ||
+          !isDelegationSummaryRefusal(rawErr, handshakeOpts.sentSummaryOnlyReasoning)
+        ) {
+          return false;
+        }
+        this.reasoningSummaryRefused = true;
+        if (!closed) {
+          const assistantUnheard = !assistantAudioForwardedForUtterance || assistantPlaybackEndsAt > Date.now();
+          closed = true;
+          // Preserve buffered speech across summary-refusal reconnect, matching ordinary disconnects.
+          flushSpeaker("user", true);
+          flushSpeaker("assistant", assistantUnheard);
+          setSpeaking(false);
+          clearAllTimers();
+          try { ws.close(1000, "reasoning-summary-refused"); } catch { /* ignore */ }
+          events.onClose("reasoning-summary-refused");
+        }
+        return true;
+      };
+
+      const fail = (err: VoiceProviderError, rawCause?: unknown) => {
         if (handshakeFinished) {
+          if (handlePostHandshakeSummaryRefusal(rawCause)) return;
           events.onError(err);
           return;
         }
@@ -345,7 +471,7 @@ export class OpenAiLiveProvider implements VoiceFrontProvider {
         ws.onerror = null;
         ws.onclose = null;
         try { ws.close(1000, "opening failed"); } catch { /* ignore */ }
-        reject(new Error(`${err.kind}: ${err.message}`));
+        reject(new Error(`${err.kind}: ${err.message}`, rawCause !== undefined ? { cause: rawCause } : undefined));
       };
 
       const onAbort = () => fail({ kind: "network", message: "cancelled" });
@@ -379,6 +505,27 @@ export class OpenAiLiveProvider implements VoiceFrontProvider {
         },
         deliverThinking: async ({ text, delegationId, shouldAbort }) => {
           await sendAppend("session.thinking.append", text, delegationId, shouldAbort);
+        },
+        submitToolOutputs: (outputs, opts) => {
+          const trigger = opts?.triggerResponse !== false;
+          if (closed || (outputs.length === 0 && !trigger)) return;
+          for (const item of outputs) {
+            sendJson({
+              type: "response.item.create",
+              event_id: randomUUID(),
+              item: {
+                type: "function_call_output",
+                call_id: item.callId,
+                output: item.output
+              }
+            });
+          }
+          if (trigger) {
+            sendJson({
+              type: "response.create",
+              event_id: randomUUID()
+            });
+          }
         },
         close: async () => {
           if (closed) return { usageSeconds: lastUsageSeconds };
@@ -423,7 +570,9 @@ export class OpenAiLiveProvider implements VoiceFrontProvider {
               format: { type: "audio/pcm", rate: 24000 },
               output: { voice: config.voice }
             },
-            delegation: { type: "client" },
+            delegation: buildDelegationStartPayload(config.delegation, {
+              includeReasoningSummary: handshakeOpts.includeReasoningSummary
+            }),
             input: toStartInput(replayTurns)
           }
         };
@@ -486,7 +635,218 @@ export class OpenAiLiveProvider implements VoiceFrontProvider {
             const delegation = isRecord(data.delegation) ? data.delegation : null;
             const delegationId = typeof delegation?.id === "string" ? delegation.id : randomUUID();
             const offsetMs = typeof data.offset_ms === "number" ? data.offset_ms : undefined;
-            events.onDelegation({ delegationId, offsetMs });
+            const target = delegation?.target === "responses" ? "responses" : "client";
+            events.onDelegation({ delegationId, offsetMs, target });
+            break;
+          }
+          case "response.event": {
+            const delegationId = typeof data.delegation_id === "string" ? data.delegation_id : "";
+            const inner = isRecord(data.event) ? data.event : null;
+            const innerType = typeof inner?.type === "string" ? inner.type : "";
+            if (!inner || !innerType) break;
+
+            if (innerType === "response.created") {
+              pendingFunctionCalls.set(delegationId, []);
+              pendingHostedWebSearches.set(delegationId, 0);
+              const resp = isRecord(inner.response) ? inner.response : null;
+              const respModel = typeof resp?.model === "string" ? resp.model : undefined;
+              events.onDelegationProgress?.({
+                kind: "response-started",
+                delegationId,
+                ...(respModel ? { model: respModel } : {})
+              });
+            } else if (
+              innerType === "response.reasoning_summary_text.delta"
+              || innerType === "response.reasoning_text.delta"
+            ) {
+              const delta = typeof inner.delta === "string" ? inner.delta : "";
+              if (delta) {
+                events.onDelegationProgress?.({
+                  kind: "reasoning-delta",
+                  delegationId,
+                  ...(typeof inner.item_id === "string" ? { itemId: inner.item_id } : {}),
+                  delta
+                });
+              }
+            } else if (
+              innerType === "response.reasoning_summary_text.done"
+              || innerType === "response.reasoning_summary_part.done"
+            ) {
+              const part = isRecord(inner.part) ? inner.part : null;
+              const text = typeof inner.text === "string"
+                ? inner.text
+                : typeof part?.text === "string"
+                  ? part.text
+                  : undefined;
+              events.onDelegationProgress?.({
+                kind: "reasoning-done",
+                delegationId,
+                ...(typeof inner.item_id === "string" ? { itemId: inner.item_id } : {}),
+                ...(text ? { text } : {})
+              });
+            } else if (innerType === "response.output_item.added") {
+              const item = isRecord(inner.item) ? inner.item : null;
+              const itemId = typeof item?.id === "string" ? item.id : undefined;
+              if (item?.type === "web_search_call") {
+                const action = isRecord(item.action) ? item.action : null;
+                const query = typeof action?.query === "string" ? action.query : undefined;
+                events.onDelegationProgress?.({
+                  kind: "web-search-started",
+                  delegationId,
+                  ...(itemId ? { itemId } : {}),
+                  ...(query ? { query } : {})
+                });
+              } else if (item?.type === "function_call" && typeof item.name === "string") {
+                events.onDelegationProgress?.({
+                  kind: "function-call-started",
+                  delegationId,
+                  ...(itemId ? { itemId } : {}),
+                  ...(typeof item.call_id === "string" ? { callId: item.call_id } : {}),
+                  name: item.name
+                });
+              } else if (item?.type === "message") {
+                events.onDelegationProgress?.({ kind: "responding", delegationId });
+              }
+            } else if (
+              innerType === "response.web_search_call.in_progress"
+              || innerType === "response.web_search_call.searching"
+            ) {
+              events.onDelegationProgress?.({
+                kind: "web-search-started",
+                delegationId,
+                ...(typeof inner.item_id === "string" ? { itemId: inner.item_id } : {})
+              });
+            } else if (innerType === "response.web_search_call.completed") {
+              events.onDelegationProgress?.({
+                kind: "web-search-done",
+                delegationId,
+                ...(typeof inner.item_id === "string" ? { itemId: inner.item_id } : {})
+              });
+            } else if (innerType === "response.output_text.delta") {
+              events.onDelegationProgress?.({ kind: "responding", delegationId });
+            } else if (innerType === "response.output_item.done") {
+              const item = isRecord(inner.item) ? inner.item : null;
+              const itemId = typeof item?.id === "string" ? item.id : undefined;
+              if (item?.type === "function_call" && typeof item.call_id === "string" && typeof item.name === "string") {
+                const list = pendingFunctionCalls.get(delegationId) ?? [];
+                list.push({
+                  delegationId,
+                  callId: item.call_id,
+                  name: item.name,
+                  argumentsJson: typeof item.arguments === "string" ? item.arguments : "{}"
+                });
+                pendingFunctionCalls.set(delegationId, list);
+              } else if (item?.type === "web_search_call") {
+                pendingHostedWebSearches.set(delegationId, (pendingHostedWebSearches.get(delegationId) ?? 0) + 1);
+                const action = isRecord(item.action) ? item.action : null;
+                const query = typeof action?.query === "string" ? action.query : undefined;
+                events.onDelegationProgress?.({
+                  kind: "web-search-done",
+                  delegationId,
+                  ...(itemId ? { itemId } : {}),
+                  ...(query ? { query } : {})
+                });
+              } else if (item?.type === "reasoning") {
+                const summaryText = Array.isArray(item.summary)
+                  ? item.summary
+                      .map((p) => (isRecord(p) && typeof p.text === "string" ? p.text : ""))
+                      .filter(Boolean)
+                      .join(" ")
+                      .trim()
+                  : "";
+                events.onDelegationProgress?.({
+                  kind: "reasoning-done",
+                  delegationId,
+                  ...(itemId ? { itemId } : {}),
+                  ...(summaryText ? { text: summaryText } : {})
+                });
+              }
+            } else if (innerType === "error") {
+              const calls = pendingFunctionCalls.get(delegationId) ?? [];
+              const hostedWebSearchCalls = pendingHostedWebSearches.get(delegationId) ?? 0;
+              pendingFunctionCalls.delete(delegationId);
+              pendingHostedWebSearches.delete(delegationId);
+              if (calls.length > 0) {
+                events.onFunctionCalls?.({
+                  delegationId,
+                  calls,
+                  cancelled: true,
+                  cancelReason: "Delegated response failed."
+                });
+              }
+              events.onDelegationResponseComplete?.({
+                delegationId,
+                status: "failed",
+                hasFunctionCalls: false,
+                inputTokens: 0,
+                cachedInputTokens: 0,
+                cacheWriteTokens: 0,
+                outputTokens: 0,
+                reasoningTokens: 0,
+                totalTokens: 0,
+                webSearchRequests: 0,
+                hostedWebSearchCalls
+              });
+              const errObj = isRecord(inner.error) ? inner.error : inner;
+              if (handlePostHandshakeSummaryRefusal(errObj)) break;
+              events.onError(classifyError(errObj));
+            } else if (
+              innerType === "response.completed"
+              || innerType === "response.failed"
+              || innerType === "response.incomplete"
+            ) {
+              const calls = pendingFunctionCalls.get(delegationId) ?? [];
+              const hostedWebSearchCalls = pendingHostedWebSearches.get(delegationId) ?? 0;
+              pendingFunctionCalls.delete(delegationId);
+              pendingHostedWebSearches.delete(delegationId);
+              const resp = isRecord(inner.response) ? inner.response : null;
+              const usage = isRecord(resp?.usage) ? resp.usage : null;
+              const inDetails = isRecord(usage?.input_tokens_details) ? usage.input_tokens_details : null;
+              const outDetails = isRecord(usage?.output_tokens_details) ? usage.output_tokens_details : null;
+              const toolUsage = isRecord(resp?.tool_usage) ? resp.tool_usage : null;
+              const webSearch = isRecord(toolUsage?.web_search) ? toolUsage.web_search : null;
+              const serviceTier = typeof resp?.service_tier === "string" ? resp.service_tier.trim() : "";
+              const status = typeof resp?.status === "string"
+                ? resp.status
+                : innerType === "response.completed"
+                  ? "completed"
+                  : innerType === "response.incomplete"
+                    ? "incomplete"
+                    : "failed";
+              events.onDelegationResponseComplete?.({
+                delegationId,
+                ...(typeof resp?.id === "string" ? { responseId: resp.id } : {}),
+                ...(typeof resp?.model === "string" ? { model: resp.model } : {}),
+                ...(serviceTier ? { serviceTier } : {}),
+                status,
+                hasFunctionCalls: innerType === "response.completed" && calls.length > 0,
+                inputTokens: finiteNonNeg(usage?.input_tokens),
+                cachedInputTokens: finiteNonNeg(inDetails?.cached_tokens),
+                cacheWriteTokens: finiteNonNeg(inDetails?.cache_write_tokens),
+                outputTokens: finiteNonNeg(usage?.output_tokens),
+                reasoningTokens: finiteNonNeg(outDetails?.reasoning_tokens),
+                totalTokens: finiteNonNeg(usage?.total_tokens),
+                webSearchRequests: finiteNonNeg(webSearch?.num_requests),
+                hostedWebSearchCalls
+              });
+              if (innerType === "response.completed" && calls.length > 0) {
+                events.onFunctionCalls?.({ delegationId, calls });
+              } else if (calls.length > 0) {
+                events.onFunctionCalls?.({
+                  delegationId,
+                  calls,
+                  cancelled: true,
+                  cancelReason: innerType === "response.incomplete"
+                    ? "Delegated response ended incomplete."
+                    : "Delegated response failed."
+                });
+              }
+              if (innerType === "response.failed") {
+                const errObj = isRecord(resp?.error) ? resp.error : { message: "Delegated response failed." };
+                if (handlePostHandshakeSummaryRefusal(errObj)) break;
+                events.onError(classifyError(errObj));
+              }
+            }
             break;
           }
           case "session.commentary.appended":
@@ -553,7 +913,7 @@ export class OpenAiLiveProvider implements VoiceFrontProvider {
                 pending.reject(new Error(`${classified.kind}: ${classified.message}`));
               }
             }
-            fail(classified);
+            fail(classified, data.error ?? data);
             break;
           }
         }

@@ -20,9 +20,15 @@ import type {
   SessionToolDefinition
 } from "./mandate-mcp-server.js";
 import {
+  DROID_ISOLATION_ENV,
   DroidPolicyGateError,
   isDroidGateArmedForSession,
-  prepareDroidSpawnArgs
+  neutralizeDroidPromptBlocks,
+  prepareDroidSpawnArgs,
+  readDroidSessionUsageSnapshot,
+  resolveDroidSessionSettingsPath,
+  waitForDroidUsageDelta,
+  type DroidSessionTokenUsage
 } from "./droid-gate.js";
 import {
   DEFAULT_GROK_GATE_WAIT_MS,
@@ -35,16 +41,21 @@ import {
   CodexJsonRpcConnection,
   cancelCodexTurn,
   createCodexSession,
+  effectiveCodexClientName,
+  forkCodexSession,
   initializeCodexAppServer,
   needsCodexSessionResetForEffort,
   prepareCodexAppServerArgs,
   releaseCodexSession,
+  resumeCodexSession,
   runCodexTurn,
+  steerCodexTurn,
   wireCodexAppServerHandlers,
   type CodexAppServerRuntime,
   type CodexToolInvoker
 } from "./codex-app-server.js";
 import {
+  AGY_ACP_ENV,
   acpChildProcessEnv,
   attachSystemPrompt,
   buildAcpStream,
@@ -71,6 +82,7 @@ import {
 } from "./acp-protocol.js";
 
 export {
+  AGY_ACP_ENV,
   acpChildProcessEnv,
   choosePermissionOutcome,
   ensureAgyStrictSettings,
@@ -101,6 +113,9 @@ export interface ManagedAcpProcess {
   listeners: Map<string, Set<AcpUpdateListener>>;
   permissionRejectionListeners: Map<string, Set<AcpPermissionRejectionListener>>;
   sessionMetas: Map<string, AcpSessionMeta>;
+  sessionCwds: Map<string, string>;
+  availableCommandsBySession: Map<string, Set<string>>;
+  droidUsageBaselines: Map<string, DroidSessionTokenUsage>;
   toolNamesById: Map<string, string>;
   stderrTail: string[];
   activeTurns: number;
@@ -113,7 +128,23 @@ export interface ManagedAcpProcess {
 }
 
 const MAX_TRACKED_TOOL_NAMES = 512;
-export const DEFAULT_ACP_IDLE_EVICT_MS = 10 * 60_000;
+export const DEFAULT_ACP_IDLE_EVICT_MS = 30 * 60_000;
+
+/** Whether `managed` supports native session forking (`session/fork` on standard
+ *  ACP backends advertising `sessionCapabilities.fork`, or `thread/fork` on
+ *  Codex app-server). Grok is excluded because its private fork + `session/load`
+ *  flow does not fire `SessionStart` hooks and pins the parent's temp plugin dir. */
+export function supportsAcpForkSession(managed: Pick<ManagedAcpProcess, "codex" | "config" | "initResult">): boolean {
+  if (managed.codex) return true;
+  if (managed.config.preset === "grok") return false;
+  const caps = managed.initResult.agentCapabilities as Record<string, unknown> | undefined;
+  const sessionCaps = caps?.sessionCapabilities;
+  if (!sessionCaps || typeof sessionCaps !== "object" || Array.isArray(sessionCaps)) {
+    return false;
+  }
+  const forkCap = (sessionCaps as Record<string, unknown>).fork;
+  return forkCap !== null && forkCap !== undefined && forkCap !== false;
+}
 
 /**
  * Manages per-thread ACP agent subprocesses with idle eviction.
@@ -241,13 +272,14 @@ export class AcpClientManager {
     let droidGateSentinelPath: string | undefined;
     let grokGateSentinelPath: string | undefined;
     let spawnArgs = config.args;
-    let spawnEnv = acpChildProcessEnv(config.env);
+    let spawnEnv = acpChildProcessEnv(config.env, config.preset === "agy" ? AGY_ACP_ENV : undefined);
     if (config.preset === "droid") {
       tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mandate-droid-acp-"));
       try {
         const prepared = prepareDroidSpawnArgs(config.args, tempDir);
         spawnArgs = prepared.args;
         droidGateSentinelPath = prepared.sentinelPath;
+        spawnEnv = { ...spawnEnv, ...DROID_ISOLATION_ENV };
       } catch (err) {
         fs.rmSync(tempDir, { recursive: true, force: true });
         throw err;
@@ -269,6 +301,9 @@ export class AcpClientManager {
     const listeners = new Map<string, Set<AcpUpdateListener>>();
     const permissionRejectionListeners = new Map<string, Set<AcpPermissionRejectionListener>>();
     const sessionMetas = new Map<string, AcpSessionMeta>();
+    const sessionCwds = new Map<string, string>();
+    const availableCommandsBySession = new Map<string, Set<string>>();
+    const droidUsageBaselines = new Map<string, DroidSessionTokenUsage>();
     const toolNamesById = new Map<string, string>();
     const spawnProc: AcpProcessSpawner = this.spawner ?? ((cmd, args, options) => spawn(cmd, args, options));
     let proc: ChildProcess;
@@ -321,6 +356,23 @@ export class AcpClientManager {
           }
         }
         if (
+          update.sessionUpdate === "available_commands_update" &&
+          Array.isArray(update.availableCommands)
+        ) {
+          const names = new Set<string>();
+          for (const entry of update.availableCommands) {
+            if (
+              entry &&
+              typeof entry === "object" &&
+              typeof (entry as Record<string, unknown>).name === "string"
+            ) {
+              const name = ((entry as Record<string, unknown>).name as string).trim().toLowerCase();
+              if (name) names.add(name);
+            }
+          }
+          availableCommandsBySession.set(ctx.params.sessionId, names);
+        }
+        if (
           (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") &&
           typeof update.toolCallId === "string" &&
           typeof update.name === "string" &&
@@ -355,6 +407,9 @@ export class AcpClientManager {
       listeners,
       permissionRejectionListeners,
       sessionMetas,
+      sessionCwds,
+      availableCommandsBySession,
+      droidUsageBaselines,
       toolNamesById,
       stderrTail,
       activeTurns: 0,
@@ -447,8 +502,12 @@ export class AcpClientManager {
     const listeners = new Map<string, Set<AcpUpdateListener>>();
     const permissionRejectionListeners = new Map<string, Set<AcpPermissionRejectionListener>>();
     const sessionMetas = new Map<string, AcpSessionMeta>();
+    const sessionCwds = new Map<string, string>();
+    const availableCommandsBySession = new Map<string, Set<string>>();
+    const droidUsageBaselines = new Map<string, DroidSessionTokenUsage>();
     const toolNamesById = new Map<string, string>();
-    const proc = spawn(config.command, spawnArgs, {
+    const spawnProc: AcpProcessSpawner = this.spawner ?? ((cmd, args, options) => spawn(cmd, args, options));
+    const proc = spawnProc(config.command, spawnArgs, {
       stdio: ["pipe", "pipe", "pipe"],
       env: spawnEnv
     });
@@ -473,13 +532,17 @@ export class AcpClientManager {
       initResult: {
         protocolVersion: acp.PROTOCOL_VERSION,
         agentCapabilities: {
-          loadSession: false,
+          loadSession: true,
+          sessionCapabilities: { fork: {} },
           promptCapabilities: { image: true }
         }
-      },
+      } as acp.InitializeResponse,
       listeners,
       permissionRejectionListeners,
       sessionMetas,
+      sessionCwds,
+      availableCommandsBySession,
+      droidUsageBaselines,
       toolNamesById,
       stderrTail,
       activeTurns: 0,
@@ -502,7 +565,7 @@ export class AcpClientManager {
     proc.once("error", markClosed);
 
     try {
-      await initializeCodexAppServer(rpc, INIT_TIMEOUT_MS);
+      await initializeCodexAppServer(rpc, INIT_TIMEOUT_MS, undefined, effectiveCodexClientName(config));
       this.pendingProcesses.delete(managed);
       if (this.disposeGeneration !== startGen || this.threadGen(threadId) !== startThreadGen) {
         this.terminateProcess(managed, { force: true });
@@ -531,6 +594,12 @@ export class AcpClientManager {
       const tail = stderrTail.length > 0 ? ` (${stderrTail.slice(-3).join(" | ")})` : "";
       throw new Error(`Codex app-server initialize failed: ${errorText(err)}${tail}`);
     }
+  }
+
+  /** Whether `threadId`'s live ACP subprocess currently has an in-flight turn. */
+  hasActiveTurn(threadId: string): boolean {
+    const managed = this.processes.get(threadId);
+    return Boolean(managed && !managed.closed && managed.activeTurns > 0);
   }
 
   subscribeSession(managed: ManagedAcpProcess, sessionId: string, listener: AcpUpdateListener): () => void {
@@ -628,6 +697,8 @@ export class AcpClientManager {
       model?: string;
       mcpServers: AcpMcpServerSpec[];
       systemPromptAppend?: string;
+      contextWindowTokens?: number;
+      ephemeral?: boolean;
       dynamicTools?: SessionToolDefinition[];
       invokeTool?: CodexToolInvoker;
     },
@@ -641,6 +712,10 @@ export class AcpClientManager {
           cwd: input.cwd,
           model: input.model,
           systemPrompt: input.systemPromptAppend,
+          ...(input.contextWindowTokens !== undefined
+            ? { contextWindowTokens: input.contextWindowTokens }
+            : {}),
+          ...(input.ephemeral !== undefined ? { ephemeral: input.ephemeral } : {}),
           dynamicTools: input.dynamicTools,
           invokeTool: input.invokeTool
         },
@@ -675,7 +750,11 @@ export class AcpClientManager {
     this.verifyDroidPolicyGateArmed(managed, meta);
     await this.verifyGrokPolicyGateArmed(managed, meta, signal);
     await this.enforceDroidNormalMode(managed, meta, signal);
-    if (meta.sessionId) managed.sessionMetas.set(meta.sessionId, meta);
+    if (meta.sessionId) {
+      managed.sessionMetas.set(meta.sessionId, meta);
+      managed.sessionCwds.set(meta.sessionId, input.cwd);
+      this.seedDroidUsageBaseline(managed, meta.sessionId, input.cwd);
+    }
     return meta;
   }
 
@@ -684,14 +763,55 @@ export class AcpClientManager {
     input: {
       sessionId: string;
       cwd: string;
+      model?: string;
       mcpServers: AcpMcpServerSpec[];
       systemPromptAppend?: string;
       defaultThoughtLevel?: string | null;
+      contextWindowTokens?: number;
+      dynamicTools?: SessionToolDefinition[];
+      invokeTool?: CodexToolInvoker;
+      previousModel?: string | null;
+      previousThoughtLevel?: string | null;
     },
     signal?: AbortSignal
   ): Promise<AcpSessionMeta | null> {
+    if (managed.codex) {
+      try {
+        const session = await resumeCodexSession(
+          managed.codex,
+          managed.config,
+          {
+            threadId: input.sessionId,
+            cwd: input.cwd,
+            model: input.model,
+            systemPrompt: input.systemPromptAppend,
+            ...(input.contextWindowTokens !== undefined
+              ? { contextWindowTokens: input.contextWindowTokens }
+              : {}),
+            dynamicTools: input.dynamicTools,
+            invokeTool: input.invokeTool,
+            previousModel: input.previousModel,
+            previousThoughtLevel: input.previousThoughtLevel
+          },
+          signal
+        );
+        const meta: AcpSessionMeta = {
+          sessionId: session.threadId,
+          configOptions: [],
+          availableModelIds: [],
+          currentModelId: session.desiredModel,
+          systemPromptApplied: Boolean(input.systemPromptAppend)
+        };
+        managed.sessionMetas.set(meta.sessionId, meta);
+        return meta;
+      } catch (err) {
+        if (err instanceof WakeCanceledError || signal?.aborted) {
+          throw new WakeCanceledError();
+        }
+        return null;
+      }
+    }
     if (
-      managed.codex ||
       managed.config.preset === "grok" ||
       !managed.connection ||
       !managed.initResult.agentCapabilities?.loadSession
@@ -729,7 +849,121 @@ export class AcpClientManager {
       const meta: AcpSessionMeta = { ...parsed, systemPromptApplied };
       this.verifyDroidPolicyGateArmed(managed, meta);
       await this.enforceDroidNormalMode(managed, meta, signal);
-      if (meta.sessionId) managed.sessionMetas.set(meta.sessionId, meta);
+      if (meta.sessionId) {
+        managed.sessionMetas.set(meta.sessionId, meta);
+        managed.sessionCwds.set(meta.sessionId, input.cwd);
+        this.seedDroidUsageBaseline(managed, meta.sessionId, input.cwd);
+      }
+      return meta;
+    } catch (err) {
+      if (err instanceof WakeCanceledError || signal?.aborted) {
+        throw new WakeCanceledError();
+      }
+      if (err instanceof DroidPolicyGateError) {
+        throw err;
+      }
+      return null;
+    }
+  }
+
+  /** Forks an existing persisted session (`session/fork` on standard ACP
+   *  backends advertising `sessionCapabilities.fork`, or `thread/fork` on
+   *  Codex app-server) into a brand-new independent session ID bound to the
+   *  caller's MCP / dynamic-tool dispatcher. Returns `null` on unsupported
+   *  backends or recoverable RPC failures so callers can fall back to replay. */
+  async forkSession(
+    managed: ManagedAcpProcess,
+    input: {
+      sourceSessionId: string;
+      cwd: string;
+      model?: string;
+      mcpServers: AcpMcpServerSpec[];
+      systemPromptAppend?: string;
+      defaultThoughtLevel?: string | null;
+      contextWindowTokens?: number;
+      ephemeral?: boolean;
+      dynamicTools?: SessionToolDefinition[];
+      invokeTool?: CodexToolInvoker;
+      previousModel?: string | null;
+      previousThoughtLevel?: string | null;
+    },
+    signal?: AbortSignal
+  ): Promise<AcpSessionMeta | null> {
+    if (!supportsAcpForkSession(managed)) {
+      return null;
+    }
+    if (managed.codex) {
+      try {
+        const session = await forkCodexSession(
+          managed.codex,
+          managed.config,
+          {
+            sourceThreadId: input.sourceSessionId,
+            cwd: input.cwd,
+            model: input.model,
+            systemPrompt: input.systemPromptAppend,
+            ...(input.contextWindowTokens !== undefined
+              ? { contextWindowTokens: input.contextWindowTokens }
+              : {}),
+            ...(input.ephemeral !== undefined ? { ephemeral: input.ephemeral } : {}),
+            dynamicTools: input.dynamicTools,
+            invokeTool: input.invokeTool,
+            previousModel: input.previousModel,
+            previousThoughtLevel: input.previousThoughtLevel
+          },
+          signal
+        );
+        const meta: AcpSessionMeta = {
+          sessionId: session.threadId,
+          configOptions: [],
+          availableModelIds: [],
+          currentModelId: session.desiredModel,
+          systemPromptApplied: Boolean(input.systemPromptAppend)
+        };
+        managed.sessionMetas.set(meta.sessionId, meta);
+        return meta;
+      } catch (err) {
+        if (err instanceof WakeCanceledError || signal?.aborted) {
+          throw new WakeCanceledError();
+        }
+        return null;
+      }
+    }
+    if (!managed.connection) {
+      return null;
+    }
+    try {
+      const params: Record<string, unknown> = {
+        sessionId: input.sourceSessionId,
+        cwd: input.cwd,
+        mcpServers: input.mcpServers
+      };
+      const systemPromptApplied = attachSystemPrompt(managed, params, input.systemPromptAppend, "load");
+      const raw = (await withTimeout(
+        managed.connection.agent.request("session/fork" as never, params as never),
+        SESSION_OP_TIMEOUT_MS,
+        "ACP session/fork",
+        signal
+      )) as unknown as Record<string, unknown>;
+      const parsed = parseSessionMeta(raw ?? {});
+      // Never accept an empty id or the parent's own sessionId as a fork result.
+      if (!parsed.sessionId || parsed.sessionId === input.sourceSessionId) {
+        return null;
+      }
+      if (input.defaultThoughtLevel) {
+        const thoughtOpt = parsed.configOptions.find(
+          (o) => o.category === "thought_level" || o.id === "thought_level"
+        );
+        if (thoughtOpt) {
+          thoughtOpt.defaultValue = input.defaultThoughtLevel;
+        }
+      }
+      const meta: AcpSessionMeta = { ...parsed, systemPromptApplied };
+      this.verifyDroidPolicyGateArmed(managed, meta);
+      await this.enforceDroidNormalMode(managed, meta, signal);
+      managed.sessionMetas.set(meta.sessionId, meta);
+      managed.sessionCwds.set(meta.sessionId, input.cwd);
+      this.seedDroidUsageBaseline(managed, meta.sessionId, input.cwd);
       return meta;
     } catch (err) {
       if (err instanceof WakeCanceledError || signal?.aborted) {
@@ -755,8 +989,51 @@ export class AcpClientManager {
 
   releaseSession(managed: ManagedAcpProcess, sessionId: string): void {
     managed.sessionMetas.delete(sessionId);
+    managed.sessionCwds.delete(sessionId);
+    managed.availableCommandsBySession.delete(sessionId);
+    managed.droidUsageBaselines.delete(sessionId);
     if (managed.codex) {
       releaseCodexSession(managed.codex, sessionId, !managed.closed);
+      return;
+    }
+    const supportsClose = Boolean(
+      managed.initResult.agentCapabilities?.sessionCapabilities?.close
+    );
+    if (!managed.closed && supportsClose && managed.connection && sessionId) {
+      void managed.connection.agent
+        .request(acp.methods.agent.session.close, { sessionId })
+        .catch(() => {
+          // Best-effort cleanup on a live ACP connection.
+        });
+    }
+  }
+
+  private droidSettingsPathForSession(
+    managed: ManagedAcpProcess,
+    sessionId: string,
+    cwdOverride?: string
+  ): string | null {
+    if (managed.config.preset !== "droid") return null;
+    const cwd = cwdOverride ?? managed.sessionCwds.get(sessionId);
+    if (!cwd) return null;
+    return resolveDroidSessionSettingsPath({
+      cwd,
+      sessionId,
+      env: { ...process.env, ...managed.config.env },
+      homeDir: this.homeDir
+    });
+  }
+
+  private seedDroidUsageBaseline(
+    managed: ManagedAcpProcess,
+    sessionId: string,
+    cwd: string
+  ): void {
+    const settingsPath = this.droidSettingsPathForSession(managed, sessionId, cwd);
+    if (!settingsPath) return;
+    const snapshot = readDroidSessionUsageSnapshot(settingsPath);
+    if (snapshot) {
+      managed.droidUsageBaselines.set(sessionId, snapshot.tokenUsage);
     }
   }
 
@@ -803,7 +1080,7 @@ export class AcpClientManager {
           "ACP session/set_config_option(model)",
           signal
         );
-        mergeConfigOptionsFromResponse(meta, res);
+        mergeConfigOptionsFromResponse(meta, res, { resetThoughtDefault: true });
         const refreshedModelOpt = meta.configOptions.find((o) => o.id === modelOpt.id);
         if (refreshedModelOpt) refreshedModelOpt.currentValue = matched;
         else modelOpt.currentValue = matched;
@@ -870,19 +1147,46 @@ export class AcpClientManager {
     return { modelId: appliedModel, thoughtLevel: appliedThought };
   }
 
+  canSteer(managed: ManagedAcpProcess): boolean {
+    return Boolean(managed.codex);
+  }
+
+  async steer(
+    managed: ManagedAcpProcess,
+    sessionId: string,
+    blocks: readonly acp.ContentBlock[],
+    opts?: { onAccepted?: () => void }
+  ): Promise<{ steered: boolean; turnId?: string; indeterminate?: boolean }> {
+    if (!managed.codex) {
+      return { steered: false };
+    }
+    return steerCodexTurn(managed.codex, sessionId, blocks, opts);
+  }
+
   async prompt(
     managed: ManagedAcpProcess,
     sessionId: string,
-    blocks: acp.ContentBlock[]
+    blocks: acp.ContentBlock[],
+    opts?: { onTurnReady?: () => void }
   ): Promise<AcpPromptResult> {
     if (managed.codex) {
-      return runCodexTurn(managed.codex, sessionId, blocks);
+      return runCodexTurn(managed.codex, sessionId, blocks, opts);
     }
+    const promptBlocks =
+      managed.config.preset === "droid"
+        ? neutralizeDroidPromptBlocks(blocks, managed.availableCommandsBySession.get(sessionId))
+        : blocks;
+    const droidSettingsPath = this.droidSettingsPathForSession(managed, sessionId);
+    const beforeDroidUsage = droidSettingsPath
+      ? (managed.droidUsageBaselines.get(sessionId) ??
+        readDroidSessionUsageSnapshot(droidSettingsPath)?.tokenUsage ??
+        null)
+      : null;
     let raw: Record<string, unknown>;
     try {
       raw = (await managed.connection!.agent.request(acp.methods.agent.session.prompt, {
         sessionId,
-        prompt: blocks
+        prompt: promptBlocks
       })) as unknown as Record<string, unknown>;
     } catch (err) {
       throw normalizeAcpError(err);
@@ -891,12 +1195,57 @@ export class AcpClientManager {
       raw._meta && typeof raw._meta === "object"
         ? (raw._meta as Record<string, unknown>).usage
         : undefined;
-    const usage = parseUsageSummary(raw.usage) ?? parseUsageSummary(metaUsage);
-    const contextTokens = parsePromptContextTokens(raw, usage);
+    let usage = parseUsageSummary(raw.usage) ?? parseUsageSummary(metaUsage);
+    let contextTokens = parsePromptContextTokens(raw, usage);
+    if (droidSettingsPath) {
+      if (!usage) {
+        const resolved = await waitForDroidUsageDelta(droidSettingsPath, beforeDroidUsage);
+        if (resolved) {
+          usage = resolved.usage;
+          managed.droidUsageBaselines.set(sessionId, resolved.snapshot.tokenUsage);
+          if (contextTokens === undefined && resolved.snapshot.lastCallContextTokens !== undefined) {
+            contextTokens = resolved.snapshot.lastCallContextTokens;
+          }
+        } else {
+          const latest = readDroidSessionUsageSnapshot(droidSettingsPath);
+          if (latest) {
+            managed.droidUsageBaselines.set(sessionId, latest.tokenUsage);
+          }
+        }
+      } else {
+        const latest = readDroidSessionUsageSnapshot(droidSettingsPath);
+        if (latest) {
+          managed.droidUsageBaselines.set(sessionId, latest.tokenUsage);
+        }
+      }
+    }
+    let promptError: AcpPromptResult["error"];
+    if (typeof raw.error === "string" && raw.error.trim()) {
+      promptError = { message: raw.error.trim() };
+    } else if (raw.error && typeof raw.error === "object" && !Array.isArray(raw.error)) {
+      const rec = raw.error as Record<string, unknown>;
+      const message = typeof rec.message === "string" && rec.message.trim() ? rec.message.trim() : undefined;
+      const code =
+        typeof rec.code === "number" || (typeof rec.code === "string" && rec.code.trim())
+          ? rec.code
+          : undefined;
+      const status =
+        typeof rec.status === "number" && Number.isInteger(rec.status) ? rec.status : undefined;
+      const hasData = rec.data !== undefined;
+      if (message !== undefined || code !== undefined || status !== undefined || hasData) {
+        promptError = {
+          ...(message !== undefined ? { message } : {}),
+          ...(code !== undefined ? { code } : {}),
+          ...(status !== undefined ? { status } : {}),
+          ...(hasData ? { data: rec.data } : {})
+        };
+      }
+    }
     return {
-      stopReason: (typeof raw.stopReason === "string" ? raw.stopReason : "end_turn") as acp.StopReason,
+      stopReason: (typeof raw.stopReason === "string" ? raw.stopReason : "end_turn") as AcpPromptResult["stopReason"],
       usage,
-      ...(contextTokens !== undefined ? { contextTokens } : {})
+      ...(contextTokens !== undefined ? { contextTokens } : {}),
+      ...(promptError !== undefined ? { error: promptError } : {})
     };
   }
 
@@ -953,6 +1302,9 @@ export class AcpClientManager {
     managed.closed = true;
     this.clearIdleEvict(managed);
     managed.sessionMetas.clear();
+    managed.sessionCwds.clear();
+    managed.availableCommandsBySession.clear();
+    managed.droidUsageBaselines.clear();
     if (this.processes.get(managed.threadId) === managed) {
       this.processes.delete(managed.threadId);
     }

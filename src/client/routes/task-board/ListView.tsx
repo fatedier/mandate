@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { listFolded, useTaskBoardStore } from "@/store/task-board";
@@ -60,13 +60,24 @@ export function TaskGroup({ id, heading, count, empty, tone, fold, children }: {
 
 /** Every task grouped by status, Cancelled only when asked for; each status
  *  folds from its heading (Backlog and Done start folded), kept in this browser. */
-export function ListView({ tasks, showCancelled, ...rows }: RowsProps & { tasks: readonly TaskDto[]; showCancelled: boolean }) {
-  const statuses = showCancelled ? [...BOARD_STATUSES, "cancelled" as const] : BOARD_STATUSES;
+export function ListView({ tasks, showCancelled, bounded = false, ...rows }: RowsProps & { tasks: readonly TaskDto[]; showCancelled: boolean; bounded?: boolean }) {
+  const statuses = useMemo(
+    () => (showCancelled ? [...BOARD_STATUSES, "cancelled" as const] : BOARD_STATUSES),
+    [showCancelled]
+  );
   const folded = useTaskBoardStore((s) => s.folded);
+  const itemsByStatus = useMemo(() => {
+    const map = new Map<TaskDto["status"], TaskDto[]>();
+    for (const status of statuses) {
+      map.set(status, tasks.filter((t) => t.status === status).sort(columnOrder(status)));
+    }
+    return map;
+  }, [tasks, statuses]);
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-auto px-4 pt-1 pb-6 md:px-6">
+    <div className="flex min-h-0 flex-1 flex-col overflow-auto px-4 pt-3 pb-6 md:px-6">
+      <div className={cn("flex w-full flex-col gap-5", bounded && "mx-auto max-w-[1040px]")}>
       {statuses.map((status) => {
-        const items = tasks.filter((t) => t.status === status).sort(columnOrder(status));
+        const items = itemsByStatus.get(status) ?? [];
         return (
           <TaskGroup
             key={status}
@@ -76,10 +87,11 @@ export function ListView({ tasks, showCancelled, ...rows }: RowsProps & { tasks:
             empty={status === "todo" ? "Nothing waiting to start." : "None."}
             fold={{ folded: listFolded(folded, status), onToggle: () => useTaskBoardStore.getState().toggleFolded(status) }}
           >
-            {items.map((task) => <TaskRow key={task.id} task={task} selected={task.id === rows.selected} agentName={rows.agentName} now={rows.now} onOpen={() => rows.onOpen(task.id)} />)}
+            {items.map((task) => <TaskRow key={task.id} task={task} selected={task.id === rows.selected} agentName={rows.agentName} now={rows.now} onOpen={rows.onOpen} />)}
           </TaskGroup>
         );
       })}
+      </div>
     </div>
   );
 }

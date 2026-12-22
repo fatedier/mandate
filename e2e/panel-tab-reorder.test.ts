@@ -2,15 +2,14 @@ import { expect, test } from "bun:test";
 import type { BrowserContextOptions, Page } from "playwright";
 import { startWorkspaceFixture, THREAD_ID } from "./helpers/workspace-fixture";
 import { browserForFile } from "./helpers/browser";
-import { look, trackPageErrors } from "./helpers/page-diagnostics";
+import { trackPageErrors } from "./helpers/page-diagnostics";
 import { settle } from "./helpers/settle";
 import { waitFor } from "./helpers/wait.js";
 
 // A thread's right panel, its tabs dragged into an order of the person's
-// choosing, or moved a place at a time from a right-click: every tab after
-// Workers moves among all the others, and the order is kept in this browser.
-// On a phone a hold then a drag moves one in the sheet, whose row hides the
-// canvas tabs; those keep their places.
+// choosing: every tab after Workers moves among all the others, and the order
+// is kept in this browser. On a phone a hold then a drag moves one in the
+// sheet, whose row hides the canvas tabs; those keep their places.
 
 const browser = browserForFile();
 const THREAD = `/threads/${THREAD_ID}`;
@@ -80,44 +79,29 @@ test("at 1440 a worker tab dragged onto the canvas tab after it takes its place,
   }
 }, 60_000);
 
-test("right-click Move left and Move right move a tab one place; at the row's ends they are disabled; light and dark", async () => {
+test("right-click on a panel tab omits Move left and Move right while keeping close actions", async () => {
   const f = fixture();
-  for (const colorScheme of ["light", "dark"] as const) {
-    const { page, errors, close } = await openThread(f.baseUrl, { ...DESKTOP, colorScheme }, ["zoom-worker", "other-worker", CANVAS]);
-    try {
-      await waitFor(tabOf(page, CANVAS));
-      const menu = page.locator('[role="menu"][data-state="open"]');
-      const item = (name: string) => menu.getByRole("menuitem", { name, exact: true });
-      // The first after Workers cannot go left.
-      await tabOf(page, "zoom-worker").click({ button: "right" });
-      await waitFor(menu);
-      expect(await menu.getByRole("menuitem").allTextContents()).toEqual(["Move left", "Move right"]);
-      expect([await item("Move left").getAttribute("data-disabled"), await item("Move right").getAttribute("data-disabled")]).toEqual(["", null]);
-      await look(page, `panel-tab-move-menu-${colorScheme}`, { animations: "disabled" });
-      await item("Move right").click();
-      await waitFor(menu, { state: "detached" });
-      // Radix gives the focus back to the tab a moment after the menu goes;
-      // a menu opened before then would lose it and close.
-      await page.waitForFunction(() => document.activeElement?.getAttribute("role") === "tab");
-      expect(await tabIds(page)).toEqual(["first", "other-worker", "zoom-worker", "cnv_RelNotes001"]);
-      // The last cannot go right; Move left takes it a place back.
-      await tabOf(page, CANVAS).click({ button: "right" });
-      await waitFor(menu);
-      expect([await item("Move left").getAttribute("data-disabled"), await item("Move right").getAttribute("data-disabled")]).toEqual([null, ""]);
-      await item("Move left").click();
-      await waitFor(menu, { state: "detached" });
-      await page.waitForFunction(() => document.activeElement?.getAttribute("role") === "tab");
-      expect(await tabIds(page)).toEqual(["first", "other-worker", "cnv_RelNotes001", "zoom-worker"]);
-      // Workers has no menu: it does not move.
-      await panelOf(page).locator('[role="tablist"][aria-label="Worker tabs"] > [role="tab"]').first().click({ button: "right" });
-      await page.waitForTimeout(300);
-      expect(await menu.count()).toBe(0);
-      expect(errors).toEqual([]);
-    } finally {
-      await close();
-    }
+  const { page, errors, close } = await openThread(f.baseUrl, DESKTOP, ["zoom-worker", "other-worker", CANVAS]);
+  try {
+    await waitFor(tabOf(page, CANVAS));
+    const menu = page.locator('[role="menu"][data-state="open"]');
+    await tabOf(page, "zoom-worker").click({ button: "right" });
+    await waitFor(menu);
+    const items = await menu.getByRole("menuitem").allTextContents();
+    expect(items).not.toContain("Move left");
+    expect(items).not.toContain("Move right");
+    expect(items).toContain("Close tab");
+    await page.keyboard.press("Escape");
+    await waitFor(menu, { state: "detached" });
+    // Workers has no context menu.
+    await panelOf(page).locator('[role="tablist"][aria-label="Worker tabs"] > [role="tab"]').first().click({ button: "right" });
+    await page.waitForTimeout(300);
+    expect(await menu.count()).toBe(0);
+    expect(errors).toEqual([]);
+  } finally {
+    await close();
+    f.stop();
   }
-  f.stop();
 }, 60_000);
 
 test("on a phone a hold then a drag moves a tab in the sheet; the canvas tab it hides keeps its place", async () => {

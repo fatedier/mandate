@@ -22,6 +22,7 @@ import type { Config } from "../../config.js";
 import type { ScopeRuntime, WrappedDispatcher } from "../../runtime/scope.js";
 import { registerToolPacks, toolPack, type ToolPack } from "../../runtime/tool-packs.js";
 import { ToolDispatcher, ToolRegistry, type ToolDefinition } from "../agent/tool-registry.js";
+import { DEFERRED_PERSONAL_TOOLS } from "../agent/deferred-tools.js";
 import { wrapReadOnlyWorkersTool } from "../workers/tools/workers-tools.js";
 import { ManagerThreadService } from "../agent/manager-threads.js";
 import { personalAgentDir } from "../../platform/fs/resources.js";
@@ -29,7 +30,8 @@ import { renderPromptFile } from "../../platform/prompts/prompt-template.js";
 import { displayPersonalAgentName } from "../../../shared/personal-agent-name.js";
 import { ASKING_LABEL, isAsking, WAITING_LABEL, waitingOnYou } from "../../../shared/worker-state.js";
 import type { HeldBackSignal, WaitKind } from "../../../shared/thread-dot.js";
-import { readNotesIndex, renderPersonalRuntimeContext, type PersonalContextInput } from "./personal-context.js";
+import { readNotesIndex, renderPersonalRuntimeSections, type PersonalContextInput } from "./personal-context.js";
+import { renderRuntimeContextOutput } from "../agent/wake-runtime-context.js";
 import { attentionInputs, listWaitingOnUser } from "./waiting-on-user.js";
 import { threadContextWord, threadStates } from "./thread-status.js";
 import systemPromptPath from "./prompts/personal.md" with { type: "file" };
@@ -54,7 +56,6 @@ export const PERSONAL_REUSED_TOOLS: ReadonlySet<string> = new Set([
   "alarms",
   "projects",
   "workers",
-  "read_plan",
   "memory",
   "chat_history",
   "skill",
@@ -63,13 +64,14 @@ export const PERSONAL_REUSED_TOOLS: ReadonlySet<string> = new Set([
   "list_tasks",
   "web_search",
   "web_fetch",
-  "canvas"
+  "canvas",
+  "mcp"
 ]);
 
 /** How long a command of the personal agent's runs in the foreground before
  *  it moves to the background: it is one conversation, and while its command
  *  runs the user cannot reach it. */
-export const PERSONAL_FOREGROUND_MS = 30_000;
+export const PERSONAL_FOREGROUND_MS = 10_000;
 
 /** The personal agent's pack of reused tools: the manager's own instances
  *  of PERSONAL_REUSED_TOOLS, so they keep the manager's behaviour. A tool in
@@ -137,6 +139,7 @@ export interface PersonalScopeDeps {
 export function buildPersonalScope(deps: PersonalScopeDeps): ScopeRuntime {
   const registry = new ToolRegistry();
   registerToolPacks(registry, "personal", deps.toolPacks);
+  registry.deferTools(DEFERRED_PERSONAL_TOOLS);
   const dispatcher = new ToolDispatcher(registry);
   const wrappedDispatcher: WrappedDispatcher = {
     registry: {
@@ -168,16 +171,23 @@ export function buildPersonalScope(deps: PersonalScopeDeps): ScopeRuntime {
 
     async buildInitialContext() {
       await deps.skillRegistry.maybeRefresh(5 * 60 * 1000);
+      const name = displayPersonalAgentName(deps.getConfig().agent.personalAgentName);
+      const identity = [
+        "## Identity",
+        "",
+        `- Name: ${name}`,
+        `- Working directory: ${workDir}`
+      ].join("\n");
       // Every active project's skills: an archived project's are loaded by name only.
       const skills = withLearnedSkillGuidance("personal", deps.skillRegistry.renderManifest("personal", { projectIds: deps.projectsStore.listActive().map((p) => p.id) }));
       const rules = renderToolReviewRules(activeToolReviewRules(deps.getConfig()));
-      const parts = [skills ? `## Available skills\n\n${skills}` : "", rules, memorySection()].filter(Boolean);
+      const parts = [identity, skills ? `## Available skills\n\n${skills}` : "", rules, memorySection()].filter(Boolean);
       return parts.length > 0 ? parts.join("\n\n") : null;
     },
 
     buildMemorySection: memorySection,
 
-    async buildRuntimeContext(threadId) {
+    async buildRuntimeContextSections(threadId) {
       if (!deps.agentStore.getThreadById(threadId)) return null;
       const projects = deps.projectsStore.listActive();
       const activeWorkers = deps.workersStore.listAllActive();
@@ -206,13 +216,14 @@ export function buildPersonalScope(deps: PersonalScopeDeps): ScopeRuntime {
           currentStep: step ? step.title : null
         };
       });
-      return renderPersonalRuntimeContext({
-        name: displayPersonalAgentName(deps.getConfig().agent.personalAgentName),
-        threads: inputs.threads.map((t, i) => ({
+      const longLivedById = new Map(threadList.map((t) => [t.id, t.longLived]));
+      return renderPersonalRuntimeSections({
+        threads: inputs.threads.map((t) => ({
+          id: t.id,
           title: t.title,
-          lastActivityAt: threadList[i]!.lastActivityAt,
           state: threadContextWord(t, states.get(t.id) ?? "idle"),
           stopReason: t.failure?.kind === "stopped" ? t.failure.reason : null,
+          longLived: longLivedById.get(t.id) ?? false,
           workerCount: activeWorkers.filter((w) => w.ownerThreadId === t.id).length
         })),
         workers,
@@ -231,7 +242,6 @@ export function buildPersonalScope(deps: PersonalScopeDeps): ScopeRuntime {
         }),
         waits: deps.listOpenWaits?.() ?? [],
         questions: deps.agentStore.openQuestions(threadId),
-        workDir,
         notesIndex: notesIndex(),
         timeZone: deps.timeZone ?? localTimeZone(),
         channels: deps.notificationChannels?.() ?? [],
@@ -239,6 +249,10 @@ export function buildPersonalScope(deps: PersonalScopeDeps): ScopeRuntime {
         ...(deps.stickyNotes ? { stickyNotesSection: stickyNotesSection(deps.stickyNotes, { timeZone: deps.timeZone ?? localTimeZone(), now: Date.now() }) } : {}),
         ...(deps.calendar ? { calendarSection: calendarSectionOf(deps.calendar, deps.timeZone ?? localTimeZone()) } : {})
       });
+    },
+
+    async buildRuntimeContext(threadId) {
+      return renderRuntimeContextOutput(await this.buildRuntimeContextSections!(threadId));
     },
 
     // Its shell starts in its own directory (its notes are there); its file
@@ -252,7 +266,7 @@ export function buildPersonalScope(deps: PersonalScopeDeps): ScopeRuntime {
     },
 
     wrappedDispatcher,
-    get toolDefinitions() { return registry.definitions; }
+    get toolDefinitions() { return registry.rawDefinitions; }
   };
 }
 

@@ -91,8 +91,7 @@ beforeAll(async () => {
       seedStubProvider(dataDir, stub.port, (config) => {
         config.agent = {
           ...config.agent,
-          decisionsEnabled: true,
-          decisionsModel: { model: "openai/gpt-5.5", reasoningEffort: "provider-default" },
+          judgementLlmModel: { model: "openai/gpt-5.5", reasoningEffort: "provider-default" },
           toolReviewEnabled: true,
           personalAgentName: "Atlas"
         };

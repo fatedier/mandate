@@ -34,7 +34,10 @@ type ShortIdPrefix =
   | "sreq"
   | "vcall"
   | "vho"
-  | "prv";
+  | "prv"
+  | "mfe"
+  | "bmk"
+  | "mcp";
 
 export function newId(prefix: ShortIdPrefix): string {
   return `${prefix}_${randomBytes(8).toString("base64url")}`;

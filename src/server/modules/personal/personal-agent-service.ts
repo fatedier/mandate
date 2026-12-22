@@ -27,14 +27,14 @@ export class PersonalAgentService {
   state(): PersonalAgentDto {
     const thread = this.deps.agentStore.getOrCreatePersonalThread();
     const name = this.deps.config.agent.personalAgentName;
-    const lastVisibleSeq = this.deps.agentStore.lastVisibleSeq(thread.id);
+    const { lastVisibleSeq, lastSaidSeq } = this.deps.agentStore.lastVisibleAndSaidSeq(thread.id);
     return {
       threadId: thread.id,
       name,
       named: name !== "",
       // The agent's own words: a notice of another thread is read to
       // (lastVisibleSeq), but lights nothing.
-      unread: this.deps.agentStore.lastSaidSeq(thread.id) > thread.seenSeq,
+      unread: lastSaidSeq > thread.seenSeq,
       voiceConfigured: voiceConfigured(this.deps.config.voice),
       lastVisibleSeq,
       seenSeq: thread.seenSeq,
@@ -73,7 +73,7 @@ export function startPersonalAgentBroadcast(input: { sse: AgentSseEmitter; servi
     // subagent's hold, say) is read again.
     const relevant = e.event === SSE_EVENTS.personalHandoffUpdated || e.event === SSE_EVENTS.threadStatus || (
       (e.event === SSE_EVENTS.agentMessageAppended || e.event === SSE_EVENTS.agentWakeStarted || e.event === SSE_EVENTS.agentWakeFinished)
-      && input.agentStore.getThreadById((e.data as { threadId: string }).threadId)?.scope === "personal"
+      && (((e.data as { scope?: string }).scope ?? input.agentStore.getThreadScope((e.data as { threadId: string }).threadId)) === "personal")
     );
     if (!relevant || pending) return;
     pending = true;

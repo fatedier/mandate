@@ -10,7 +10,9 @@ import {
   formatCount,
   formatPercentileMs,
   formatTokenCount,
+  hasReportedOutput,
   modelLogsParams,
+  reportedCacheInput,
   shortModelName
 } from "../activity-model";
 import { formatUsd, groupSpendLabel } from "../money";
@@ -162,8 +164,11 @@ export function ModelsSection({
               // Encode a legacy row without a recorded connection as `""` so it
               // narrows to the missing-provider bucket instead of wildcarding all connections.
               const filter: SummaryModelFilter = { provider: provider ?? "", model };
-              const fresh = Math.max(0, row.inputTokens - row.cacheReadTokens);
-              const cached = cacheHitRate(row.inputTokens, row.cacheReadTokens);
+              const cacheDenom = reportedCacheInput(row);
+              const cacheUnreported = cacheDenom === 0 && row.inputTokens > 0;
+              const fresh = Math.max(0, cacheDenom - row.cacheReadTokens);
+              const cached = cacheDenom > 0 ? cacheHitRate(cacheDenom, row.cacheReadTokens) : null;
+              const outputReported = hasReportedOutput(row);
               const failRate = row.calls > 0 ? (row.failed / row.calls) * 100 : 0;
               const totalTok = row.inputTokens + row.outputTokens;
               const sharePct = (totalTok / maxTokens) * 100;
@@ -206,10 +211,12 @@ export function ModelsSection({
                   </td>
                   <td className="px-2 @min-[28rem]:px-3 py-2.5 text-right align-middle whitespace-nowrap">
                     <div className="font-medium text-foreground">{formatTokenCount(row.inputTokens)}</div>
-                    <div className="truncate text-2xs text-faint">{formatTokenCount(fresh)} fresh</div>
+                    <div className="truncate text-2xs text-faint">
+                      {cacheUnreported ? "cache unreported" : `${formatTokenCount(fresh)} fresh`}
+                    </div>
                   </td>
                   <td className="px-2 @min-[28rem]:px-3 py-2.5 text-right align-middle font-medium text-foreground whitespace-nowrap @max-[22rem]:hidden">
-                    {formatTokenCount(row.outputTokens)}
+                    {outputReported ? formatTokenCount(row.outputTokens) : "—"}
                   </td>
                   <td className="px-3 py-2.5 text-right align-middle text-muted-foreground @max-[40rem]:hidden">
                     {cached === null ? "—" : `${Math.round(cached)}%`}
@@ -272,7 +279,6 @@ export function ModelsSection({
   return (
     <Section
       title="Models"
-      meta="Click a model to inspect its daily tokens"
       trailing={
         <span className="num shrink-0 text-2xs text-faint">
           {sorted.length} {sorted.length === 1 ? "model" : "models"}

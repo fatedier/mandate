@@ -4,8 +4,16 @@ import type {
 } from "../../../shared/api-contracts.js";
 import {
   DEFAULT_MODEL_INPUTS,
-  type ModelInputType
+  SETTINGS_NUMBER_LIMITS,
+  cindyProtocolForWireApi,
+  fallbackCindyModelProtocol,
+  isLikelyEmbeddingModelId,
+  isOpenCodeProviderType,
+  providerSupportsEmbedding,
+  type ModelInputType,
+  type ModelKind
 } from "../../../shared/settings.js";
+import { cindyModelApi } from "../../config/cindy-model-apis.js";
 import {
   CHATGPT_PLAN_RESOURCE,
   CODEX_AUTH_MESSAGES,
@@ -14,13 +22,16 @@ import {
   type CodexAuthStoreSource
 } from "../codex/codex-auth-store.js";
 import { listChatGptPlanModels } from "../codex/chatgpt-plan-models.js";
+import { getCindyAuthStatus, type CindyAuthStoreSource } from "../cindy/cindy-auth-store.js";
+import { fetchCindyModels } from "../cindy/cindy-api.js";
 import type { ProviderConfig } from "../../config.js";
 import type { HttpClient } from "../../platform/http/http-client.js";
 import { logError } from "../../platform/logger.js";
 import { redactSecrets } from "../../platform/text/text.js";
 import { errorText } from "../../../shared/error-text.js";
-import { anthropicApiBase } from "../llm/anthropic-base-url.js";
 import { kiloApisOfListing, type KiloApi } from "../../config/kilo-model-apis.js";
+import { opencodeStoredModelApi, type OpenCodeWireApi } from "../../config/opencode-model-apis.js";
+import { opencodeHeaders, opencodeModelsUrl, parseOpenCodeModelsCatalog } from "../opencode/opencode-api.js";
 import { isAllowedAcpModelId } from "../../../shared/settings.js";
 import { probeAcpProvider, type AcpProbeResult } from "../acp/acp-client-manager.js";
 import type { AcpProviderConfig } from "../../../shared/settings.js";
@@ -40,6 +51,12 @@ export interface ProviderModelsResult {
   /** A Kilo listing's per-model API tags (models not on Chat), for the
    *  registry; never sent to the client. */
   kiloApis?: ReadonlyMap<string, KiloApi>;
+  /** An OpenCode listing's per-model wire API tags, for the registry;
+   *  never sent to the client. */
+  opencodeApis?: ReadonlyMap<string, OpenCodeWireApi>;
+  /** True when a Cindy listing changed effective per-model wire APIs, so the
+   *  runtime must rebuild providers; never sent to the client. */
+  cindyApisChanged?: boolean;
 }
 
 interface ListingFailure {
@@ -49,9 +66,10 @@ interface ListingFailure {
 
 interface FetchProviderModelsDeps {
   httpClient?: HttpClient;
-  /** The provider's name: a ChatGPT plan's sign-in is kept by it. */
+  /** The provider's name: a ChatGPT or Cindy sign-in is kept by it. */
   providerName?: string;
   authStore?: CodexAuthStoreSource;
+  cindyAuthStore?: CindyAuthStoreSource;
   /** Custom ACP model prober (tests); defaults to `probeAcpProvider` when `httpClient` is set. */
   probeAcp?: (config: AcpProviderConfig) => Promise<AcpProbeResult>;
 }
@@ -70,7 +88,9 @@ export async function fetchProviderModels(
   deps: FetchProviderModelsDeps = {}
 ): Promise<ProviderModelsResult> {
   if (provider.type === "codex") return fetchChatGptPlanModels(provider, deps);
+  if (provider.type === "cindy") return fetchCindyPlanModels(provider, deps);
   if (provider.type === "acp") return fetchAcpProviderModels(provider, deps);
+  if (isOpenCodeProviderType(provider.type)) return fetchOpenCodeModels(provider, deps.httpClient, deps.providerName);
 
   const listing = await fetchLiveModels(provider, deps.httpClient);
   if (!listing.ok) {
@@ -89,8 +109,14 @@ export async function fetchProviderModels(
   const byId = new Map<string, ProviderModelCatalogItem>();
   for (const entry of live) byId.set(entry.id, liveCatalogItem(entry));
   for (const model of provider.models) {
-    const declared = byId.get(model.id)?.declared;
-    byId.set(model.id, { ...toCatalogItem(model), ...(declared ? { declared } : {}) });
+    const liveItem = byId.get(model.id);
+    const declared = liveItem?.declared;
+    const contextWindowTokens = liveItem?.contextWindowTokens;
+    byId.set(model.id, {
+      ...toCatalogItem(model),
+      ...(declared ? { declared } : {}),
+      ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {})
+    });
   }
   return {
     providerType: provider.type,
@@ -101,10 +127,90 @@ export async function fetchProviderModels(
   };
 }
 
+/** Lists models from an OpenCode Go or OpenCode Console `/v1/models` endpoint,
+ *  capturing MIME modalities, context windows, reasoning flags, embeddings,
+ *  and per-model wire APIs while filtering unsupported media/decision models. */
+async function fetchOpenCodeModels(
+  provider: ProviderConfig,
+  httpClient: HttpClient | undefined,
+  providerName?: string
+): Promise<ProviderModelsResult> {
+  const configured = (failure?: ListingFailure): ProviderModelsResult => ({
+    providerType: provider.type,
+    source: "configured",
+    models: provider.models.map(toCatalogItem),
+    ...(failure ? { failure } : {})
+  });
+  if (!isOpenCodeProviderType(provider.type)) return configured();
+  const url = opencodeModelsUrl(provider.baseURL, provider.type);
+  if (!httpClient || !provider.apiKey || !url) return configured();
+  try {
+    const res = await httpClient.fetch(url, {
+      method: "GET",
+      headers: {
+        authorization: `Bearer ${provider.apiKey}`,
+        ...(opencodeHeaders(provider.organizationId) ?? {})
+      },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+    });
+    if (!res.ok) return configured(await refusal(res, provider));
+    let payload: unknown;
+    try {
+      payload = await res.json();
+    } catch {
+      return configured(UNREADABLE);
+    }
+    const parsed = parseOpenCodeModelsCatalog(payload, providerSupportsEmbedding(provider.type));
+    if (!parsed) return configured(UNREADABLE);
+
+    const byId = new Map<string, ProviderModelCatalogItem>();
+    for (const item of parsed.items) byId.set(item.id, item);
+    for (const model of provider.models) {
+      const liveItem = byId.get(model.id);
+      const declared = liveItem?.declared;
+      const contextWindowTokens = liveItem?.contextWindowTokens;
+      byId.set(model.id, {
+        ...toCatalogItem(model),
+        ...(declared ? { declared } : {}),
+        ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {})
+      });
+    }
+    let opencodeApis = parsed.apis;
+    if (opencodeApis && providerName && parsed.degradedIds.size > 0) {
+      opencodeApis = new Map(opencodeApis);
+      for (const id of parsed.degradedIds) {
+        if (!opencodeApis.has(id)) {
+          const existing = opencodeStoredModelApi(providerName, id);
+          if (existing) opencodeApis.set(id, existing);
+        }
+      }
+    }
+    return {
+      providerType: provider.type,
+      source: "live",
+      models: Array.from(byId.values()),
+      listedCount: parsed.items.length,
+      ...(opencodeApis ? { opencodeApis } : {})
+    };
+  } catch (err) {
+    logError("provider-models", err, `live model listing failed for ${provider.type}`);
+    return configured({ message: oneLine(redactProviderMessage(errorText(err), provider)) });
+  }
+}
+
 interface LiveModelEntry {
   id: string;
   inputModalities?: string[];
   supportedParameters?: string[];
+  kind?: ModelKind;
+  contextWindowTokens?: number;
+}
+
+function parseCatalogContextWindow(value: unknown): number | undefined {
+  const limits = SETTINGS_NUMBER_LIMITS.models.contextWindowTokens;
+  return typeof value === "number" && Number.isInteger(value) && value >= limits.min && value <= limits.max
+    ? value
+    : undefined;
 }
 
 /** The request parameters that mean "this model reasons" in an
@@ -135,31 +241,102 @@ async function fetchLiveModels(
       headers: modelsHeaders(provider),
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
     });
-    if (!res.ok) return { ok: false, failure: await refusal(res) };
+    if (!res.ok) return { ok: false, failure: await refusal(res, provider) };
     let payload: unknown;
     try {
       payload = await res.json();
     } catch {
       return { ok: false, failure: UNREADABLE };
     }
-    const entries = provider.type === "google" ? googleEntries(payload) : openAiShapedEntries(payload);
+    const entries = provider.type === "google"
+      ? googleEntries(payload)
+      : openAiShapedEntries(payload, providerSupportsEmbedding(provider.type));
     if (!entries) return { ok: false, failure: UNREADABLE };
     const kiloApis = provider.type === "kilo" ? kiloApisOfListing(payload) : null;
     return { ok: true, entries, ...(kiloApis ? { kiloApis } : {}) };
   } catch (err) {
     logError("provider-models", err, `live model listing failed for ${provider.type}`);
-    return { ok: false, failure: { message: oneLine(redactSecrets(errorText(err))) } };
+    return { ok: false, failure: { message: oneLine(redactProviderMessage(errorText(err), provider)) } };
   }
+}
+
+const SENSITIVE_ACP_ARG_FLAG_RE = /^--?(?:[a-z0-9._-]*(?:key|token|secret|pass|pwd|auth|cred|cookie|header|proxy|bearer)[a-z0-9._-]*|h|u|user|c|config)$/i;
+
+/** Scrubs the provider's own configured API key, proxy credentials, and ACP
+ *  env/arg credentials in addition to pattern-based redaction so custom-format
+ *  keys echoed by an upstream refusal or CLI stderr never leak into responses
+ *  or chat history. */
+function redactProviderMessage(text: string, provider?: ProviderConfig): string {
+  // Pattern-based redaction first preserves proxy scheme/host/port (`socks5://[REDACTED]@host:port`)
+  // before scrubbing any standalone custom-format keys or extracted credentials.
+  let out = redactSecrets(text);
+  const secrets = new Set<string>();
+  const addUrlCredentials = (raw: string | undefined) => {
+    const trimmed = raw?.trim();
+    if (!trimmed) return;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.password && parsed.password.length >= 4) {
+        secrets.add(parsed.password);
+        try {
+          const decoded = decodeURIComponent(parsed.password);
+          if (decoded.length >= 4) secrets.add(decoded);
+        } catch {
+          // leave encoded password
+        }
+      }
+      if (parsed.username && parsed.username.length >= 4) {
+        secrets.add(parsed.username);
+      }
+    } catch {
+      // not a URL
+    }
+  };
+  const addSecret = (raw: string | undefined) => {
+    const trimmed = raw?.trim();
+    if (!trimmed) return;
+    if (trimmed.length >= 4) secrets.add(trimmed);
+    addUrlCredentials(trimmed);
+  };
+  addSecret(provider?.apiKey);
+  if (provider?.proxy && provider.proxy.trim().toLowerCase() !== "direct") {
+    addUrlCredentials(provider.proxy);
+  }
+  if (provider?.acp?.env) {
+    for (const value of Object.values(provider.acp.env)) addSecret(value);
+  }
+  if (Array.isArray(provider?.acp?.args)) {
+    let nextIsSecret = false;
+    for (const arg of provider.acp.args) {
+      if (nextIsSecret) {
+        addSecret(arg);
+        nextIsSecret = false;
+        continue;
+      }
+      const eq = arg.indexOf("=");
+      if (eq > 0 && arg.startsWith("-") && SENSITIVE_ACP_ARG_FLAG_RE.test(arg.slice(0, eq))) {
+        addSecret(arg.slice(eq + 1));
+        continue;
+      }
+      if (SENSITIVE_ACP_ARG_FLAG_RE.test(arg)) {
+        nextIsSecret = true;
+      }
+    }
+  }
+  for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
+    if (out.includes(secret)) out = out.split(secret).join("[REDACTED]");
+  }
+  return out;
 }
 
 /** A refused listing, in the provider's own words where it gave some. Markup
  *  (a gateway's HTML page for a wrong path, whatever its content type) is not
  *  words: the status alone. */
-async function refusal(res: Response): Promise<ListingFailure> {
-  return refusalOf(res.status, res.statusText, await res.text().catch(() => ""));
+async function refusal(res: Response, provider?: ProviderConfig): Promise<ListingFailure> {
+  return refusalOf(res.status, res.statusText, await res.text().catch(() => ""), provider);
 }
 
-function refusalOf(httpStatus: number, statusText: string, body: string): ListingFailure {
+function refusalOf(httpStatus: number, statusText: string, body: string, provider?: ProviderConfig): ListingFailure {
   let detail = body.trimStart().startsWith("<") ? "" : body;
   try {
     const json = JSON.parse(body) as Record<string, unknown>;
@@ -171,7 +348,7 @@ function refusalOf(httpStatus: number, statusText: string, body: string): Listin
     // not JSON: the body text as it came
   }
   const status = `${httpStatus}${statusText ? ` ${statusText}` : ""}`;
-  return { message: oneLine(detail.trim() ? `${status}: ${detail}` : status), httpStatus };
+  return { message: oneLine(redactProviderMessage(detail.trim() ? `${status}: ${detail}` : status, provider)), httpStatus };
 }
 
 /** One line of at most 200 characters. */
@@ -180,8 +357,8 @@ function oneLine(text: string): string {
   return line.length > 200 ? `${line.slice(0, 199)}…` : line;
 }
 
-/** An OpenAI-shaped list (`data[]`): OpenAI, Anthropic, gateways. */
-function openAiShapedEntries(payload: unknown): LiveModelEntry[] | null {
+/** An OpenAI-shaped list (`data[]`): OpenAI and gateways. */
+function openAiShapedEntries(payload: unknown, allowEmbedding: boolean): LiveModelEntry[] | null {
   const data = (payload as { data?: unknown } | null)?.data;
   if (!Array.isArray(data)) return null;
   return data.flatMap((raw): LiveModelEntry[] => {
@@ -191,18 +368,40 @@ function openAiShapedEntries(payload: unknown): LiveModelEntry[] | null {
     const architecture = entry.architecture && typeof entry.architecture === "object"
       ? entry.architecture as Record<string, unknown>
       : {};
+    const mode = typeof entry.mode === "string" ? entry.mode.trim().toLowerCase() : "";
+    const outputModalities = stringArray(architecture.output_modalities)?.map((m) => m.trim().toLowerCase());
+    const explicitEmbedding = mode === "embedding" || mode === "embeddings"
+      || (outputModalities !== undefined
+        && outputModalities.length > 0
+        && outputModalities.every((m) => m === "embedding" || m === "embeddings"));
+    const explicitNonEmbedding = mode === "chat" || mode === "responses"
+      || (outputModalities !== undefined && outputModalities.length > 0 && !explicitEmbedding);
+    const isEmbedding = allowEmbedding && (explicitEmbedding || (!explicitNonEmbedding && !mode && isLikelyEmbeddingModelId(id)));
+    if (isEmbedding) {
+      return [{ id, kind: "embedding" }];
+    }
     const inputModalities = stringArray(architecture.input_modalities);
     const supportedParameters = stringArray(entry.supported_parameters);
+    const topProvider = entry.top_provider && typeof entry.top_provider === "object"
+      ? entry.top_provider as Record<string, unknown>
+      : null;
+    const contextWindowTokens =
+      parseCatalogContextWindow(entry.context_length)
+      ?? parseCatalogContextWindow(topProvider?.context_length)
+      ?? parseCatalogContextWindow(entry.context_window)
+      ?? parseCatalogContextWindow(entry.max_input_tokens)
+      ?? parseCatalogContextWindow(entry.max_context_length);
     return [{
       id,
       ...(inputModalities ? { inputModalities } : {}),
-      ...(supportedParameters ? { supportedParameters } : {})
+      ...(supportedParameters ? { supportedParameters } : {}),
+      ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {})
     }];
   });
 }
 
-/** Google's list (`models[]`, names as `models/<id>`): only the models that
- *  generate content; `thinking` declares reasoning when it is given. */
+/** Google's list (`models[]`, names as `models/<id>`): chat models that
+ *  generate content plus embedding models that support `embedContent`. */
 function googleEntries(payload: unknown): LiveModelEntry[] | null {
   const models = (payload as { models?: unknown } | null)?.models;
   if (!Array.isArray(models)) return null;
@@ -210,16 +409,34 @@ function googleEntries(payload: unknown): LiveModelEntry[] | null {
     const entry = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
     const name = typeof entry.name === "string" ? entry.name.trim() : "";
     const id = name.replace(/^models\//, "");
-    if (!id || !stringArray(entry.supportedGenerationMethods)?.includes("generateContent")) return [];
-    return [{
-      id,
-      ...(typeof entry.thinking === "boolean" ? { supportedParameters: entry.thinking ? ["reasoning"] : [] } : {})
-    }];
+    const methods = stringArray(entry.supportedGenerationMethods);
+    if (!id || !methods) return [];
+    if (methods.includes("generateContent")) {
+      const contextWindowTokens = parseCatalogContextWindow(entry.inputTokenLimit);
+      return [{
+        id,
+        ...(typeof entry.thinking === "boolean" ? { supportedParameters: entry.thinking ? ["reasoning"] : [] } : {}),
+        ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {})
+      }];
+    }
+    if (methods.includes("embedContent")) {
+      return [{ id, kind: "embedding" }];
+    }
+    return [];
   });
 }
 
 /** A listed model: on unless its list declares otherwise. */
 function liveCatalogItem(entry: LiveModelEntry): ProviderModelCatalogItem {
+  if (entry.kind === "embedding") {
+    return {
+      id: entry.id,
+      input: ["text"],
+      supportsReasoning: false,
+      kind: "embedding",
+      declared: { image: false, reasoning: false }
+    };
+  }
   const declared: { image?: boolean; reasoning?: boolean } = {};
   if (entry.inputModalities) declared.image = entry.inputModalities.includes("image");
   if (entry.supportedParameters) {
@@ -229,12 +446,12 @@ function liveCatalogItem(entry: LiveModelEntry): ProviderModelCatalogItem {
     id: entry.id,
     input: declared.image === false ? ["text"] : [...DEFAULT_MODEL_INPUTS],
     ...(declared.reasoning === false ? { supportsReasoning: false } : {}),
-    ...(Object.keys(declared).length > 0 ? { declared } : {})
+    ...(Object.keys(declared).length > 0 ? { declared } : {}),
+    ...(entry.contextWindowTokens !== undefined ? { contextWindowTokens: entry.contextWindowTokens } : {})
   };
 }
 
 function modelsUrl(provider: ProviderConfig): string | null {
-  if (provider.type === "anthropic") return `${anthropicApiBase(provider.baseURL)}/models?limit=1000`;
   // Google pages at most 1000 models; one page holds them all.
   if (provider.type === "google") {
     const base = trimSlash(provider.baseURL);
@@ -248,9 +465,6 @@ function modelsUrl(provider: ProviderConfig): string | null {
 }
 
 function modelsHeaders(provider: ProviderConfig): Record<string, string> {
-  if (provider.type === "anthropic") {
-    return { "x-api-key": provider.apiKey, "anthropic-version": "2023-06-01" };
-  }
   if (provider.type === "google") return { "x-goog-api-key": provider.apiKey };
   // Kilo lists by organisation, as Kilo's own client asks for it.
   const organization = provider.type === "kilo" ? provider.organizationId?.trim() : "";
@@ -267,7 +481,8 @@ function toCatalogItem(model: ProviderConfig["models"][number]): ProviderModelCa
     input: normalizeModelInputs(model.input),
     ...(typeof model.supportsReasoning === "boolean"
       ? { supportsReasoning: model.supportsReasoning }
-      : {})
+      : {}),
+    ...(model.kind ? { kind: model.kind } : {})
   };
 }
 
@@ -292,8 +507,8 @@ async function fetchChatGptPlanModels(
     const listing = await listChatGptPlanModels(access.access, deps.httpClient, provider.baseURL || CHATGPT_PLAN_RESOURCE);
     if (!listing.ok) {
       return configured(listing.httpStatus
-        ? refusalOf(listing.httpStatus, "", listing.body ?? "")
-        : { message: listing.message });
+        ? refusalOf(listing.httpStatus, "", listing.body ?? "", provider)
+        : { message: oneLine(redactProviderMessage(listing.message, provider)) });
     }
     const byId = new Map<string, ProviderModelCatalogItem>();
     for (const id of listing.slugs) byId.set(id, { id, input: [...DEFAULT_MODEL_INPUTS], supportsReasoning: true });
@@ -302,6 +517,67 @@ async function fetchChatGptPlanModels(
     return { providerType: provider.type, source: "plan", models: Array.from(byId.values()), listedCount: listing.slugs.length };
   } catch (err) {
     logError("provider-models", err, "ChatGPT plan model listing failed");
+    return configured({ message: oneLine(redactSecrets(errorText(err))) });
+  }
+}
+
+/** Lists the signed-in Cindy account's available chat models, falling back to configured models on failure. */
+async function fetchCindyPlanModels(
+  provider: ProviderConfig,
+  deps: FetchProviderModelsDeps
+): Promise<ProviderModelsResult> {
+  const cindyConfiguredItem = (model: ProviderConfig["models"][number]): ProviderModelCatalogItem => {
+    const base = toCatalogItem(model);
+    if (base.kind) return base;
+    const detected = deps.providerName
+      ? cindyProtocolForWireApi(cindyModelApi(deps.providerName, model.id))
+      : undefined;
+    return {
+      ...base,
+      protocol: model.protocol ?? detected ?? fallbackCindyModelProtocol(model.id)
+    };
+  };
+  const configured = (failure?: ListingFailure): ProviderModelsResult => ({
+    providerType: provider.type,
+    source: "configured",
+    models: provider.models.map(cindyConfiguredItem),
+    ...(failure ? { failure } : {})
+  });
+  if (!deps.providerName) return configured();
+  if (getCindyAuthStatus(deps.providerName, deps.cindyAuthStore).status !== "authenticated") {
+    return configured({ message: `Cindy "${deps.providerName}" is not signed in.` });
+  }
+  try {
+    const listing = await fetchCindyModels(deps.providerName, {
+      httpClient: deps.httpClient,
+      authStore: deps.cindyAuthStore
+    });
+    const byId = new Map<string, ProviderModelCatalogItem>();
+    for (const item of listing.models) byId.set(item.id, item);
+    for (const model of provider.models) {
+      const liveItem = byId.get(model.id);
+      const declared = liveItem?.declared;
+      const contextWindowTokens = liveItem?.contextWindowTokens;
+      const base = toCatalogItem(model);
+      const protocol = !base.kind
+        ? (liveItem?.protocol ?? model.protocol ?? cindyProtocolForWireApi(cindyModelApi(deps.providerName, model.id)) ?? fallbackCindyModelProtocol(model.id))
+        : undefined;
+      byId.set(model.id, {
+        ...base,
+        ...(protocol ? { protocol } : {}),
+        ...(declared ? { declared } : {}),
+        ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {})
+      });
+    }
+    return {
+      providerType: provider.type,
+      source: "plan",
+      models: Array.from(byId.values()),
+      listedCount: listing.models.length,
+      ...(listing.modelApisChanged ? { cindyApisChanged: true } : {})
+    };
+  } catch (err) {
+    logError("provider-models", err, "Cindy model listing failed");
     return configured({ message: oneLine(redactSecrets(errorText(err))) });
   }
 }
@@ -342,7 +618,7 @@ async function fetchAcpProviderModels(
     };
   } catch (err) {
     logError("provider-models", err, "ACP model probe failed");
-    return configured({ message: oneLine(errorText(err)) });
+    return configured({ message: oneLine(redactProviderMessage(errorText(err), provider)) });
   }
 }
 

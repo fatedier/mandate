@@ -32,10 +32,10 @@ export function AttentionBadge({ count, urgent, failed = false, floating }: { co
       className={cn(
         "inline-flex min-w-[18px] h-[18px] items-center justify-center rounded-full px-1.5 text-2xs font-semibold num",
         failed
-          ? "bg-[color-mix(in_oklab,var(--destructive)_var(--pill-mix),transparent)] text-destructive"
+          ? "bg-[color-mix(in_oklab,var(--destructive)_var(--pill-mix),transparent)] text-destructive shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--destructive)_var(--pill-border-mix),transparent)]"
           : urgent
-            ? "bg-[color-mix(in_oklab,var(--status-input)_var(--pill-mix),transparent)] text-status-input-fg"
-            : "bg-[color-mix(in_oklab,var(--status-review)_var(--pill-mix),transparent)] text-status-review"
+            ? "bg-[color-mix(in_oklab,var(--status-input)_var(--pill-mix),transparent)] text-status-input-fg shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--status-input)_var(--pill-border-mix),transparent)]"
+            : "bg-[color-mix(in_oklab,var(--status-review)_var(--pill-mix),transparent)] text-status-review shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--status-review)_var(--pill-border-mix),transparent)]"
       )}
       role="img"
       aria-label={name}

@@ -1,286 +1,959 @@
-import { Fragment, useMemo, useRef, useState, type DragEvent, type Ref } from "react";
-import { ArrowDown, ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, Plus, X } from "lucide-react";
+import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import {
+  DndContext,
+  DragOverlay,
+  MouseSensor,
+  TouchSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type CollisionDetection,
+  type DragEndEvent,
+  type DragStartEvent
+} from "@dnd-kit/core";
+import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { CSS as DndCSS } from "@dnd-kit/utilities";
+import { ArrowDown, ArrowRight, ArrowUp, ChevronDown, Copy, GripVertical, MoreHorizontal, Plus, Trash2, X } from "lucide-react";
 import { NavButton } from "@/components/NavButton";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu";
-import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { useIsMobile } from "@/hooks/useIsMobile";
+import { useMediaQuery } from "@/hooks/useMediaQuery";
+import { motionAllowed } from "@/lib/motion";
 import { cn } from "@/lib/utils";
 import { markLetter } from "./provider-display";
 import { ProviderMark } from "./ProviderMark";
+import { RouteModelPicker } from "./RouteModelPicker";
 import {
+  adaptStepForModel,
+  effortShortLabel,
   formatModelRefLabel,
+  isAcpModelRef,
   isDecisionModelRef,
   modelMenuGroups,
+  modelSupportsReasoning,
   moveStep,
-  providerDisplayLabel,
+  splitModelRef,
+  stepEffortShown,
   stepTakesTier,
+  stepTierLabel,
   tierKept,
   withoutTier,
-  type ModelMenuGroup,
   type RouteStep
 } from "./routing-form";
-import { REASONING_EFFORT_OPTIONS, SERVICE_TIER_OPTIONS, serviceTierOptionsFor, serviceTierTaken, type AcpPreset, type ProviderType, type ReasoningEffort, type ServiceTier, type SettingsConfigResponse } from "@shared/settings";
+import {
+  REASONING_EFFORT_OPTIONS,
+  serviceTierOptionsFor,
+  type ReasoningEffort,
+  type ServiceTier,
+  type SettingsConfigResponse
+} from "@shared/settings";
 
 /** From this many fallbacks on, the chain says what a long one costs. */
 const LONG_CHAIN_FALLBACKS = 4;
 
-/** The editor's anchor before its card has mounted. */
-const EMPTY_RECT = { getBoundingClientRect: () => new DOMRect() };
+const QUIET_DND = {
+  announcements: {
+    onDragStart: () => undefined,
+    onDragMove: () => undefined,
+    onDragOver: () => undefined,
+    onDragEnd: () => undefined,
+    onDragCancel: () => undefined
+  },
+  screenReaderInstructions: { draggable: "" }
+};
+
+const DROP_ANIMATION = { duration: 180, easing: "cubic-bezier(0.2, 0, 0, 1)" };
+
+export interface CopyChainSource {
+  id: string;
+  label: string;
+  steps: RouteStep[];
+}
+
+interface Point {
+  x: number;
+  y: number;
+}
+
+interface SlotRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+function pointerPointOf(event: Event): Point | null {
+  const touch = (event as TouchEvent).touches?.[0] ?? (event as TouchEvent).changedTouches?.[0];
+  if (touch && Number.isFinite(touch.clientX) && Number.isFinite(touch.clientY)) {
+    return { x: touch.clientX, y: touch.clientY };
+  }
+  if ("clientX" in event && "clientY" in event) {
+    const { clientX, clientY } = event as MouseEvent;
+    if (Number.isFinite(clientX) && Number.isFinite(clientY)) {
+      return { x: clientX, y: clientY };
+    }
+  }
+  return null;
+}
+
+function closestStepIdAtPoint(point: Point, slots: ReadonlyMap<string, SlotRect>): string | null {
+  let bestId: string | null = null;
+  let bestEdge = Number.POSITIVE_INFINITY;
+  let bestCenter = Number.POSITIVE_INFINITY;
+  for (const [id, rect] of slots) {
+    if (rect.width <= 0 && rect.height <= 0) continue;
+    const dx = Math.max(rect.left - point.x, 0, point.x - rect.right);
+    const dy = Math.max(rect.top - point.y, 0, point.y - rect.bottom);
+    const edge = Math.hypot(dx, dy);
+    const center = Math.hypot(point.x - (rect.left + rect.width / 2), point.y - (rect.top + rect.height / 2));
+    if (edge < bestEdge - 1e-6 || (Math.abs(edge - bestEdge) <= 1e-6 && center < bestCenter)) {
+      bestEdge = edge;
+      bestCenter = center;
+      bestId = id;
+    }
+  }
+  return bestId;
+}
+
+function snapshotStepSlotRects(container: HTMLElement | null): Map<string, SlotRect> {
+  const out = new Map<string, SlotRect>();
+  if (!container) return out;
+  for (const el of container.querySelectorAll<HTMLElement>("[data-sort-id]")) {
+    const id = el.dataset.sortId;
+    if (!id) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 && r.height <= 0) continue;
+    out.set(id, { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height });
+  }
+  return out;
+}
 
 /**
- * A route drawn as the chain it is tried in: a card per step, left to right
- * (top to bottom when narrow), joined by "fails" arrows, then "+". A card
- * opens its editor; cards drag onto each other's place to reorder; a card's
- * × (on pointer or focus, always on a touch screen) removes its step, asking
- * first, as the editor's Remove does. Every change goes to `onChange`: the
- * route decides whether it is saved at once. A decision model's step has no
- * effort: it does not reason as a chat model does, and no service tier. A
- * step of a chat model whose provider's API has a service tier has one to
- * set, and loses it with that model.
+ * Vertical ordered failover stepper: numbered rows (#1, #2, ...) with inline
+ * model picker, reasoning effort and service tier menus, desktop drag grip +
+ * up/down/remove buttons, compact 2-row layout with a `⋯` step actions menu and
+ * 350ms long-press drag reorder on mobile/touch, "Copy from…", and "+ Add
+ * fallback". Every edit emits immediately via `onChange`.
  */
 export function RouteChain({
   steps,
   config,
   routeLabel,
   decisions = false,
-  allowAcp = false,
-  onChange
+  decisionsOnly = false,
+  allowAcp = true,
+  allowEmpty = false,
+  maxSteps,
+  emptyLabel,
+  emptyNoModelsNote,
+  copySources = [],
+  onChange,
+  onNotice,
+  onUndoableChange
 }: {
   steps: RouteStep[];
   config: SettingsConfigResponse;
-  /** The route as a removal names it: "the default route", "Personal agent's route". */
   routeLabel: string;
-  /** A route that makes decisions: its menus list decision models too. */
   decisions?: boolean;
-  /** Whether ACP CLI providers may be selected on this route. */
+  decisionsOnly?: boolean;
   allowAcp?: boolean;
+  allowEmpty?: boolean;
+  maxSteps?: number;
+  emptyLabel?: string;
+  emptyNoModelsNote?: ReactNode;
+  copySources?: CopyChainSource[];
   onChange: (steps: RouteStep[]) => void;
+  /** Optional non-blocking notice (e.g. effort auto-cleared on model change). */
+  onNotice?: (message: string) => void;
+  /** Called for destructive/bulk chain changes (remove step, copy from tier)
+   *  with the previous steps so the parent can offer an Undo toast. */
+  onUndoableChange?: (nextSteps: RouteStep[], previousSteps: RouteStep[], message: string) => void;
 }) {
-  // The step being edited, by its model: a route never holds a model twice,
-  // so the editor stays with its step wherever it moves, and closes when a
-  // save's answer replaces the chain without it.
-  const [editingModel, setEditingModel] = useState<string | null>(null);
-  const [dragFrom, setDragFrom] = useState<number | null>(null);
-  // The step whose removal is being asked, by its model, as the editor's.
-  const [confirmingModel, setConfirmingModel] = useState<string | null>(null);
-  // Where focus goes back when the dialog closes. Kept: to the control that
-  // asked (the ×), else to the step's card (the editor's Remove is gone with
-  // the editor). Removed: to the card now in its place, or the last one.
-  // A card is found by its place: a × at that place may be another step's.
+  const isMobile = useIsMobile();
+  const isCoarse = useMediaQuery("(pointer: coarse)");
+  const touchMode = isMobile || isCoarse;
+  const [pickingFor, setPickingFor] = useState<{ mode: "replace"; index: number } | { mode: "add" } | null>(null);
+  const lastPickRef = useRef<{ mode: "replace"; index: number } | { mode: "add" } | null>(null);
+  const openPickerFor = (target: { mode: "replace"; index: number } | { mode: "add" }) => {
+    lastPickRef.current = target;
+    setPickingFor(target);
+  };
+  const [activeDragId, setActiveDragId] = useState<string | null>(null);
   const chainRef = useRef<HTMLDivElement>(null);
-  const askedFrom = useRef<{ control: HTMLElement | null; index: number; removed: boolean } | null>(null);
-  // `control`: the × pressed (a press need not focus it, as in Safari), or
-  // none for the editor's Remove, which closes with the editor.
-  const askRemoval = (model: string, index: number, control: HTMLElement | null) => {
-    askedFrom.current = { control, index, removed: false };
-    setConfirmingModel(model);
-  };
-  const giveFocusBack = () => {
-    const from = askedFrom.current;
-    askedFrom.current = null;
-    if (!from) return;
-    if (!from.removed && from.control?.isConnected) {
-      from.control.focus();
-      return;
-    }
-    const cards = Array.from(chainRef.current?.querySelectorAll<HTMLElement>("[data-step]") ?? []);
-    cards[Math.min(from.index, cards.length - 1)]?.focus();
-  };
-  // One editor for the chain, anchored to the card it edits: moving a step
-  // moves the anchor and keeps the editor open, focus and all.
-  const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
-  const anchorRef = useMemo(() => ({ current: anchor ?? EMPTY_RECT }), [anchor]);
-  const interactedOutside = useRef(false);
-  const used = new Set(steps.map((step) => step.model));
-  const addGroups = modelMenuGroups(config, used, undefined, { decisions, allowAcp });
-  const shared = sharedRouteShortNames(config, steps);
-  const canAdd = addGroups.some((group) => group.models.some((model) => !model.used));
-  const found = editingModel === null ? -1 : steps.findIndex((step) => step.model === editingModel);
-  if (editingModel !== null && found < 0) setEditingModel(null);
-  const editing = found < 0 ? null : found;
-  const editingStep = editing === null ? undefined : steps[editing];
-  const confirming = confirmingModel === null ? -1 : steps.findIndex((step) => step.model === confirmingModel);
-  if (confirmingModel !== null && confirming < 0) setConfirmingModel(null);
+  const pointerRef = useRef<Point | null>(null);
+  const dragSlotsRef = useRef<Map<string, SlotRect> | null>(null);
 
-  const update = (index: number, next: RouteStep) => {
+  const used = useMemo(() => new Set(steps.map((step) => step.model).filter(Boolean)), [steps]);
+  const addGroups = useMemo(
+    () => modelMenuGroups(config, used, undefined, { decisions, decisionsOnly, allowAcp }),
+    [config, used, decisions, decisionsOnly, allowAcp]
+  );
+  const atCapacity = maxSteps !== undefined && steps.length >= maxSteps;
+  const canAdd = !atCapacity && addGroups.some((group) => group.models.some((model) => !model.used));
+  const removable = allowEmpty || steps.length > 1;
+  const reorderable = maxSteps === undefined || maxSteps > 1;
+  const canReorder = reorderable && steps.length > 1;
+  const dragReorderable = canReorder;
+
+  const eligibleCopySources = useMemo(() => {
+    if (decisionsOnly || maxSteps === 1) return [];
+    return copySources
+      .map((src) => ({
+        ...src,
+        steps: src.steps
+          .filter((s) => s.model && (allowAcp || !isAcpModelRef(config, s.model)))
+          .map((s) => tierKept(config, s))
+      }))
+      .filter((src) => src.steps.length > 0);
+  }, [copySources, decisionsOnly, maxSteps, allowAcp, config]);
+
+  const stepIds = useMemo(() => {
+    const seen = new Map<string, number>();
+    return steps.map((step) => {
+      const base = step.model || "__empty__";
+      const count = seen.get(base) ?? 0;
+      seen.set(base, count + 1);
+      return count === 0 ? base : `${base}#${count}`;
+    });
+  }, [steps]);
+
+  // Desktop mouse drag activates after 5px movement. Touch drag activates on a
+  // deliberate 350ms/8px long-press so quick vertical swipes keep scrolling
+  // natively while holding a step lifts it for drag-to-reorder.
+  const sensors = useSensors(
+    useSensor(MouseSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 350, tolerance: 8 } })
+  );
+
+  useEffect(() => {
+    if (!dragReorderable) return;
+    const kinds = ["mousedown", "mousemove", "mouseup", "touchstart", "touchmove", "touchend"] as const;
+    const track = (event: Event) => {
+      const point = pointerPointOf(event);
+      if (point) pointerRef.current = point;
+    };
+    for (const kind of kinds) window.addEventListener(kind, track, true);
+    return () => {
+      for (const kind of kinds) window.removeEventListener(kind, track, true);
+    };
+  }, [dragReorderable]);
+
+  const activeDragIndex = activeDragId === null ? -1 : stepIds.indexOf(activeDragId);
+  const activeDragStep = activeDragIndex >= 0 ? steps[activeDragIndex] : undefined;
+
+  const updateStep = (index: number, next: RouteStep) => {
     const kept = tierKept(config, next);
     onChange(steps.map((step, i) => (i === index ? kept : step)));
-    setEditingModel(next.model);
   };
+
+  const replaceStepModel = (index: number, newModelRef: string) => {
+    const prev = steps[index];
+    if (!prev) return;
+    const { step: adapted, notice } = adaptStepForModel(config, prev, newModelRef);
+    onChange(steps.map((s, i) => (i === index ? adapted : s)));
+    if (notice) onNotice?.(notice);
+  };
+
   const move = (from: number, to: number) => onChange(moveStep(steps, from, to));
-  // Its editor closes with it: the model is no longer on the route.
-  const remove = (index: number) => onChange(steps.filter((_, i) => i !== index));
+
+  const remove = (index: number) => {
+    const removed = steps[index];
+    if (!removed) return;
+    const next = steps.filter((_, i) => i !== index);
+    const modelLabel = removed.model ? formatModelRefLabel(config, removed.model) : "step";
+    if (onUndoableChange) {
+      onUndoableChange(next, steps, `Removed ${modelLabel} from ${routeLabel}`);
+    } else {
+      onChange(next);
+    }
+  };
+
+  const copyFrom = (source: CopyChainSource) => {
+    const next = source.steps.map((s) => ({ ...s }));
+    if (onUndoableChange) {
+      onUndoableChange(next, steps, `Copied chain from ${source.label}`);
+    } else {
+      onChange(next);
+    }
+  };
+
+  const collisionDetection: CollisionDetection = (args) => {
+    const liveSlots = new Map<string, SlotRect>();
+    for (const container of args.droppableContainers) {
+      if (container.disabled) continue;
+      const rect = args.droppableRects.get(container.id);
+      if (!rect || (rect.width <= 0 && rect.height <= 0)) continue;
+      liveSlots.set(String(container.id), {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        width: rect.width,
+        height: rect.height
+      });
+    }
+    if (liveSlots.size > 0) dragSlotsRef.current = liveSlots;
+    const point = pointerRef.current;
+    if (point && liveSlots.size > 0) {
+      const hitId = closestStepIdAtPoint(point, liveSlots);
+      if (hitId !== null) {
+        const container = args.droppableContainers.find((c) => String(c.id) === hitId);
+        if (container) {
+          return [{ id: container.id, data: { droppableContainer: container, value: 0 } }];
+        }
+      }
+    }
+    return closestCenter(args);
+  };
+
+  const handleDragStart = (event: DragStartEvent) => {
+    if (!dragReorderable) return;
+    dragSlotsRef.current = snapshotStepSlotRects(chainRef.current);
+    setActiveDragId(String(event.active.id));
+  };
+
+  const handleDragEnd = (event: DragEndEvent) => {
+    const slots = dragSlotsRef.current;
+    dragSlotsRef.current = null;
+    setActiveDragId(null);
+    if (!dragReorderable) return;
+    const activeId = String(event.active.id);
+    const point = pointerRef.current;
+    const overId =
+      (point && slots && slots.size > 0 ? closestStepIdAtPoint(point, slots) : null) ??
+      (event.over ? String(event.over.id) : null);
+    if (!overId) return;
+    const from = stepIds.indexOf(activeId);
+    const to = stepIds.indexOf(overId);
+    if (from >= 0 && to >= 0 && from !== to) move(from, to);
+  };
+
+  const handleDragCancel = () => {
+    dragSlotsRef.current = null;
+    setActiveDragId(null);
+  };
+
+  const pickerStep = pickingFor?.mode === "replace" ? steps[pickingFor.index] : undefined;
 
   return (
-    <div className="flex flex-col gap-2">
-      <Popover open={editingStep !== undefined} onOpenChange={(open) => { if (!open) setEditingModel(null); }}>
-        <PopoverAnchor virtualRef={anchorRef} />
-        {editing !== null && editingStep ? (
-          <PopoverContent
-            className="w-80 max-w-[calc(100vw-2rem)] p-3.5"
-            align="start"
-            onInteractOutside={(event) => {
-              // A press on the card being edited is its toggle, not a dismissal.
-              if (anchor?.contains(event.target as Node)) event.preventDefault();
-              else interactedOutside.current = true;
-            }}
-            onCloseAutoFocus={(event) => {
-              event.preventDefault();
-              if (!interactedOutside.current) anchor?.focus();
-              interactedOutside.current = false;
-            }}
-          >
-            <StepEditor
-              step={editingStep}
-              index={editing}
-              count={steps.length}
-              config={config}
-              groups={modelMenuGroups(config, used, editingStep.model, { decisions, allowAcp })}
-              shared={shared}
-              decision={isDecisionModelRef(config, editingStep.model)}
-              tier={stepTakesTier(config, editingStep.model)}
-              tierOptions={(() => {
-                const ref = splitRef(config, editingStep.model);
-                return serviceTierOptionsFor(ref.providerType, ref.acpPreset);
-              })()}
-              onChange={(next) => update(editing, next)}
-              onMove={(to) => move(editing, to)}
-              onRemove={() => askRemoval(editingStep.model, editing, null)}
-              onDone={() => setEditingModel(null)}
-            />
-          </PopoverContent>
-        ) : null}
-      </Popover>
-      <div
-        ref={chainRef}
-        className="flex flex-wrap items-stretch gap-1.5 rounded-lg @max-[34rem]:flex-col @max-[34rem]:flex-nowrap"
+    <div data-slot="route-chain" className="flex flex-col gap-2">
+      {maxSteps !== 1 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="label-micro text-faint">
+            Failover · {steps.length}
+          </span>
+          {eligibleCopySources.length > 0 ? (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="ghost" size="xs" className="h-6 gap-1 px-2 text-2xs text-muted-foreground pointer-coarse:h-7">
+                  <Copy className="size-3" aria-hidden />
+                  <span>Copy from…</span>
+                  <ChevronDown className="size-3 text-faint" aria-hidden />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="min-w-52">
+                <DropdownMenuLabel className="label-micro text-faint">
+                  Replace chain with
+                </DropdownMenuLabel>
+                {eligibleCopySources.map((src) => {
+                  const firstId = src.steps[0]?.model
+                    ? splitModelRef(config, src.steps[0].model).modelId || src.steps[0].model
+                    : "";
+                  return (
+                    <DropdownMenuItem
+                      key={src.id}
+                      onSelect={() => copyFrom(src)}
+                      className="flex items-center justify-between gap-3 text-xs"
+                    >
+                      <span className="font-medium">{src.label}</span>
+                      <span className="max-w-36 truncate font-mono text-2xs text-faint">
+                        {firstId}
+                        {src.steps.length > 1 ? ` +${src.steps.length - 1}` : ""}
+                      </span>
+                    </DropdownMenuItem>
+                  );
+                })}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : null}
+        </div>
+      ) : null}
+
+      <DndContext
+        sensors={sensors}
+        collisionDetection={collisionDetection}
+        onDragStart={handleDragStart}
+        onDragEnd={handleDragEnd}
+        onDragCancel={handleDragCancel}
+        accessibility={QUIET_DND}
       >
-        {steps.map((step, index) => (
-          <Fragment key={index}>
-            {index > 0 ? <StepArrow /> : null}
-            <StepCard
-              ref={editing === index ? setAnchor : null}
-              step={step}
-              index={index}
-              config={config}
-              open={editing === index}
-              dragging={dragFrom === index}
-              removable={steps.length > 1}
-              onRemove={(control) => askRemoval(step.model, index, control)}
-              onClick={() => setEditingModel((prev) => (prev === step.model ? null : step.model))}
-              onDragStart={(event) => {
-                setDragFrom(index);
-                event.dataTransfer?.setData("text/plain", String(index));
-              }}
-              onDragOver={(event) => {
-                if (dragFrom !== null) event.preventDefault();
-              }}
-              onDrop={(event) => {
-                event.preventDefault();
-                if (dragFrom !== null) move(dragFrom, index);
-                setDragFrom(null);
-              }}
-              onDragEnd={() => setDragFrom(null)}
-            />
-          </Fragment>
-        ))}
-        <AddStep groups={addGroups} shared={shared} disabled={!canAdd} onPick={(model) => onChange([...steps, { model, reasoningEffort: "provider-default" }])} />
+        <SortableContext items={stepIds} strategy={verticalListSortingStrategy}>
+          <div
+            ref={chainRef}
+            className={
+              touchMode
+                ? "-mx-3.5 divide-y divide-border-soft border-y border-border-soft bg-background"
+                : "flex flex-col gap-1.5"
+            }
+          >
+            {steps.map((step, index) => {
+              const id = stepIds[index]!;
+              return (
+                <SortableStepRow
+                  key={id}
+                  id={id}
+                  step={step}
+                  index={index}
+                  count={steps.length}
+                  config={config}
+                  touchMode={touchMode}
+                  canReorder={dragReorderable}
+                  reorderable={reorderable}
+                  removable={removable}
+                  onPickModel={() => openPickerFor({ mode: "replace", index })}
+                  onChangeStep={(next) => updateStep(index, next)}
+                  onMove={(to) => move(index, to)}
+                  onRemove={() => remove(index)}
+                />
+              );
+            })}
+          </div>
+        </SortableContext>
+        {typeof document !== "undefined"
+          ? createPortal(
+              <DragOverlay dropAnimation={motionAllowed() ? DROP_ANIMATION : null}>
+                {activeDragStep ? (
+                  <StepRowView
+                    step={activeDragStep}
+                    index={activeDragIndex}
+                    count={steps.length}
+                    config={config}
+                    touchMode={touchMode}
+                    canReorder={dragReorderable}
+                    reorderable={reorderable}
+                    removable={removable}
+                    lifted
+                  />
+                ) : null}
+              </DragOverlay>,
+              document.body
+            )
+          : null}
+      </DndContext>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+        {!atCapacity && !(steps.length === 0 && !canAdd && emptyNoModelsNote) ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            data-add-step
+            disabled={!canAdd}
+            onClick={() => openPickerFor({ mode: "add" })}
+            className="gap-1.5 border-dashed"
+          >
+            <Plus className="size-3.5" aria-hidden />
+            <span>{steps.length === 0 ? (emptyLabel ?? "Choose a model") : "Add fallback"}</span>
+          </Button>
+        ) : <span />}
+
+        {steps.length - 1 >= LONG_CHAIN_FALLBACKS ? (
+          <span data-slot="route-long" className="text-2xs text-chrome">
+            Each step is tried in turn, so a long chain waits longer before a call gives up.
+          </span>
+        ) : !atCapacity && !canAdd ? (
+          steps.length === 0 && emptyNoModelsNote ? (
+            <div data-slot="fallback-hint" className="text-2xs text-chrome">{emptyNoModelsNote}</div>
+          ) : (
+            <span data-slot="fallback-hint" className="text-2xs text-chrome">
+              No other model to fall back to. Add one in{" "}
+              <NavButton to="/settings?tab=providers" className="inline underline underline-offset-2 hover:text-foreground">
+                Providers
+              </NavButton>
+              .
+            </span>
+          )
+        ) : null}
       </div>
-      <Dialog open={confirming >= 0} onOpenChange={(open) => { if (!open) setConfirmingModel(null); }}>
-        <DialogContent
-          className="sm:max-w-md"
-          // Opened from a card, not a trigger: Radix has nothing to return to.
-          onCloseAutoFocus={(event) => {
-            event.preventDefault();
-            giveFocusBack();
+
+      <RouteModelPicker
+        open={pickingFor !== null}
+        onOpenChange={(open) => {
+          if (!open) setPickingFor(null);
+        }}
+        title={
+          pickingFor?.mode === "replace"
+            ? `${routeLabel} · Step #${pickingFor.index + 1}`
+            : steps.length === 0
+              ? (emptyLabel ?? `Choose model for ${routeLabel}`)
+              : `Add fallback to ${routeLabel}`
+        }
+        config={config}
+        used={used}
+        current={pickerStep?.model}
+        decisions={decisions}
+        decisionsOnly={decisionsOnly}
+        allowAcp={allowAcp}
+        footerNote={
+          decisionsOnly
+            ? "Decision models only."
+            : !allowAcp
+              ? "Direct API & plan models only."
+              : undefined
+        }
+        emptyNotice={emptyNoModelsNote}
+        resolveFallbackFocus={() => {
+          const last = lastPickRef.current;
+          if (!last) return null;
+          if (last.mode === "replace") {
+            return chainRef.current?.querySelector<HTMLElement>(`[data-step="${last.index}"]`) ?? null;
+          }
+          return chainRef.current?.querySelector<HTMLElement>("[data-add-step]") ?? null;
+        }}
+        onPickModel={(modelRef) => {
+          if (pickingFor?.mode === "replace") {
+            replaceStepModel(pickingFor.index, modelRef);
+          } else {
+            onChange([...steps, { model: modelRef, reasoningEffort: "provider-default" }]);
+          }
+        }}
+      />
+    </div>
+  );
+}
+
+function SortableStepRow({
+  id,
+  step,
+  index,
+  count,
+  config,
+  touchMode,
+  canReorder,
+  reorderable,
+  removable,
+  onPickModel,
+  onChangeStep,
+  onMove,
+  onRemove
+}: {
+  id: string;
+  step: RouteStep;
+  index: number;
+  count: number;
+  config: SettingsConfigResponse;
+  touchMode: boolean;
+  canReorder: boolean;
+  reorderable: boolean;
+  removable: boolean;
+  onPickModel: () => void;
+  onChangeStep: (next: RouteStep) => void;
+  onMove: (to: number) => void;
+  onRemove: () => void;
+}) {
+  const sortable = useSortable({ id, disabled: !canReorder });
+  const style: CSSProperties = {
+    transform: DndCSS.Translate.toString(sortable.transform),
+    transition: motionAllowed() ? sortable.transition : undefined
+  };
+  return (
+    <StepRowView
+      sortId={id}
+      frameRef={sortable.setNodeRef}
+      frameStyle={style}
+      dragListeners={canReorder ? (sortable.listeners as Record<string, (event: never) => void> | undefined) : undefined}
+      step={step}
+      index={index}
+      count={count}
+      config={config}
+      touchMode={touchMode}
+      canReorder={canReorder}
+      reorderable={reorderable}
+      dragging={sortable.isDragging}
+      removable={removable}
+      onPickModel={onPickModel}
+      onChangeStep={onChangeStep}
+      onMove={onMove}
+      onRemove={onRemove}
+    />
+  );
+}
+
+function StepRowView({
+  sortId,
+  frameRef,
+  frameStyle,
+  dragListeners,
+  step,
+  index,
+  count,
+  config,
+  touchMode,
+  canReorder,
+  reorderable,
+  dragging = false,
+  lifted = false,
+  removable,
+  onPickModel,
+  onChangeStep,
+  onMove,
+  onRemove
+}: {
+  sortId?: string;
+  frameRef?: (node: HTMLElement | null) => void;
+  frameStyle?: CSSProperties;
+  dragListeners?: Record<string, (event: never) => void>;
+  step: RouteStep;
+  index: number;
+  count: number;
+  config: SettingsConfigResponse;
+  touchMode: boolean;
+  canReorder: boolean;
+  reorderable: boolean;
+  dragging?: boolean;
+  lifted?: boolean;
+  removable: boolean;
+  onPickModel?: () => void;
+  onChangeStep?: (next: RouteStep) => void;
+  onMove?: (to: number) => void;
+  onRemove?: () => void;
+}) {
+  const { provider, providerName, modelId, providerType, acpPreset } = splitModelRef(config, step.model);
+  const named = Boolean(step.model);
+  const displayRef = named ? formatModelRefLabel(config, step.model) : "";
+  const decision = named && isDecisionModelRef(config, step.model);
+  const supportsReasoning = named && !decision && modelSupportsReasoning(config, step.model);
+  const takesTier = named && stepTakesTier(config, step.model);
+  const tierOptions = takesTier ? serviceTierOptionsFor(providerType, acpPreset) : [];
+  const activeTierLabel = stepTierLabel(config, step);
+  const activeEffortLabel = effortShortLabel(step.reasoningEffort);
+
+  const effortControl = decision ? (
+    <span className="rounded border border-border-soft px-1.5 py-0.5 text-2xs text-faint">
+      Decision model
+    </span>
+  ) : named && !supportsReasoning ? (
+    <span className="rounded border border-border-soft px-1.5 py-0.5 text-2xs text-faint">
+      No reasoning
+    </span>
+  ) : named && !lifted ? (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          data-slot="step-effort"
+          aria-label="Reasoning effort"
+          className={cn(
+            "hit relative inline-flex shrink-0 items-center justify-center gap-1 rounded-md border px-2 text-2xs font-medium outline-none transition-colors hover:bg-sel focus-visible:ring-[3px] focus-visible:ring-ring/30 pointer-coarse:h-8 pointer-coarse:min-w-9 pointer-coarse:px-2.5",
+            touchMode ? "h-8 px-2.5" : "h-7",
+            step.reasoningEffort !== "provider-default"
+              ? "border-status-review/45 bg-status-review/10 text-foreground"
+              : "border-border-soft bg-panel text-muted-foreground"
+          )}
+        >
+          <span className="text-faint">Effort:</span>
+          <span>{activeEffortLabel}</span>
+          <ChevronDown className="size-3 text-faint" aria-hidden />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="min-w-36">
+        <DropdownMenuLabel className="label-micro text-faint">
+          Reasoning effort
+        </DropdownMenuLabel>
+        <DropdownMenuRadioGroup
+          value={step.reasoningEffort}
+          onValueChange={(value) => {
+            if (value) onChangeStep?.({ ...step, reasoningEffort: value as ReasoningEffort });
           }}
         >
-          <DialogHeader>
-            <DialogTitle>Remove step</DialogTitle>
-          </DialogHeader>
-          <DialogDescription>
-            Remove <span className="font-mono text-foreground">{steps[confirming]?.model ? formatModelRefLabel(config, steps[confirming]!.model) : ""}</span> from {routeLabel}?
-            {confirming === 0 ? " The next step becomes the first choice." : ""}
-          </DialogDescription>
-          <DialogFooter>
-            <Button variant="outline" size="sm" onClick={() => setConfirmingModel(null)}>Cancel</Button>
-            <Button
-              variant="destructive"
-              size="sm"
-              onClick={() => {
-                if (confirming >= 0) remove(confirming);
-                if (askedFrom.current) askedFrom.current.removed = true;
-                setConfirmingModel(null);
-              }}
-            >
-              Remove
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-      {steps.length - 1 >= LONG_CHAIN_FALLBACKS ? (
-        <p data-slot="route-long" className="text-xs text-chrome">
-          Each step is tried in turn, so a long chain waits longer before a call gives up.
-        </p>
-      ) : null}
-      {/* Disabled says nothing on its own: every model set up is already
-          on this route, so the way to another step is another model. */}
-      {!canAdd ? (
-        <span data-slot="fallback-hint" className="block text-xs text-chrome">
-          No other model to fall back to. Add one in{" "}
-          <NavButton to="/settings?tab=providers" className="inline underline underline-offset-2 hover:text-foreground">Providers</NavButton>.
+          {REASONING_EFFORT_OPTIONS.map((opt) => (
+            <DropdownMenuRadioItem key={opt.value} value={opt.value} className="text-xs">
+              {opt.value === "provider-default" ? "Default" : opt.label}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  ) : null;
+
+  const tierControl = takesTier && !lifted ? (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          data-slot="step-tier"
+          aria-label="Service tier"
+          className={cn(
+            "hit relative inline-flex shrink-0 items-center justify-center gap-1 rounded-md border px-2 text-2xs font-medium outline-none transition-colors hover:bg-sel focus-visible:ring-[3px] focus-visible:ring-ring/30 pointer-coarse:h-8 pointer-coarse:min-w-9 pointer-coarse:px-2.5",
+            touchMode ? "h-8 px-2.5" : "h-7",
+            activeTierLabel
+              ? "border-status-review/45 bg-status-review/10 text-foreground"
+              : "border-border-soft bg-panel text-muted-foreground"
+          )}
+        >
+          <span className="text-faint">Tier:</span>
+          <span>{activeTierLabel || "Default"}</span>
+          <ChevronDown className="size-3 text-faint" aria-hidden />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="min-w-36">
+        <DropdownMenuLabel className="label-micro text-faint">
+          Service tier
+        </DropdownMenuLabel>
+        <DropdownMenuRadioGroup
+          value={step.serviceTier || NO_TIER}
+          onValueChange={(value) => {
+            if (value) {
+              onChangeStep?.(value === NO_TIER ? withoutTier(step) : { ...step, serviceTier: value as ServiceTier });
+            }
+          }}
+        >
+          {tierOptions.map((opt) => (
+            <DropdownMenuRadioItem key={opt.value || NO_TIER} value={opt.value || NO_TIER} className="text-xs">
+              {opt.label}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  ) : null;
+
+  if (touchMode) {
+    const hasMetaRow = Boolean(effortControl || tierControl);
+    const hasMenuActions = reorderable || removable;
+    return (
+      <div
+        ref={frameRef}
+        style={frameStyle}
+        data-slot={lifted ? "step-card-overlay" : "step-card"}
+        data-sort-id={!lifted ? sortId : undefined}
+        data-dragging={dragging ? "" : undefined}
+        onContextMenu={!lifted && canReorder ? (event) => event.preventDefault() : undefined}
+        className={cn(
+          "flex min-w-0 flex-col gap-1.5 px-3.5 py-2.5 transition-[opacity,box-shadow]",
+          index === 0 && "border-l-2 border-l-status-review/60",
+          canReorder && "select-none [-webkit-touch-callout:none]",
+          dragging && "opacity-40",
+          lifted && "pointer-events-none scale-[1.01] rounded-lg border border-status-review/45 bg-panel shadow-lg ring-2 ring-status-review/40"
+        )}
+        {...(!lifted && canReorder ? dragListeners : undefined)}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            data-slot="step-index"
+            title={index === 0 ? "Primary model" : `Fallback #${index}`}
+            className={cn(
+              "inline-flex size-5.5 shrink-0 items-center justify-center rounded-md text-2xs font-semibold tabular-nums",
+              index === 0 ? "bg-status-review/15 text-status-review" : "bg-sel text-muted-foreground"
+            )}
+          >
+            #{index + 1}
+          </span>
+
+          <button
+            type="button"
+            data-step={index}
+            title={displayRef || undefined}
+            aria-label={`${index === 0 ? "First choice" : `Fallback ${index}`}: ${displayRef || "no model"}`}
+            onClick={onPickModel}
+            className="inline-flex min-h-9 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-border-soft bg-panel px-2.5 py-1.5 text-left outline-none transition-colors hover:border-border hover:bg-sel focus-visible:ring-[3px] focus-visible:ring-ring/30"
+          >
+            {named ? <ProviderMark letter={markLetter(providerName || modelId)} size="sm" /> : null}
+            {named ? (
+              <span className="min-w-0 flex-1 truncate font-mono text-xs font-medium text-foreground">
+                {modelId || step.model}
+              </span>
+            ) : (
+              <span className="min-w-0 flex-1 truncate text-xs text-chrome">Choose a model</span>
+            )}
+            {named && provider ? (
+              <span
+                data-slot="step-provider"
+                className="max-w-24 shrink-0 truncate rounded bg-sel px-1.5 py-0.5 text-2xs text-muted-foreground"
+              >
+                {providerName}
+              </span>
+            ) : null}
+            <ChevronDown className="size-3.5 shrink-0 text-faint" aria-hidden />
+          </button>
+
+          {!lifted && hasMenuActions ? (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  data-slot="step-actions"
+                  aria-label={`Step ${index + 1} actions`}
+                  title="Step actions"
+                  className="hit relative flex size-8 shrink-0 items-center justify-center rounded-md text-chrome outline-none transition-colors hover:bg-sel hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/30"
+                >
+                  <MoreHorizontal className="size-4" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="min-w-40">
+                {reorderable ? (
+                  <>
+                    <DropdownMenuItem disabled={index === 0} onSelect={() => onMove?.(index - 1)}>
+                      <ArrowUp className="h-4 w-4" />
+                      Move up
+                    </DropdownMenuItem>
+                    <DropdownMenuItem disabled={index === count - 1} onSelect={() => onMove?.(index + 1)}>
+                      <ArrowDown className="h-4 w-4" />
+                      Move down
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                  </>
+                ) : null}
+                <DropdownMenuItem
+                  variant="destructive"
+                  disabled={!removable}
+                  onSelect={() => {
+                    if (removable) onRemove?.();
+                  }}
+                >
+                  <Trash2 className="h-4 w-4" />
+                  Remove step
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : null}
+        </div>
+
+        {hasMetaRow ? (
+          <div className="flex flex-wrap items-center gap-1.5 pl-7.5">
+            {effortControl}
+            {tierControl}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      ref={frameRef}
+      style={frameStyle}
+      data-slot={lifted ? "step-card-overlay" : "step-card"}
+      data-sort-id={!lifted ? sortId : undefined}
+      data-dragging={dragging ? "" : undefined}
+      className={cn(
+        "flex min-w-0 flex-wrap items-center gap-2 rounded-lg border bg-background px-2.5 py-2 transition-[border-color,box-shadow]",
+        index === 0 ? "border-status-review/35" : "border-border-soft",
+        dragging && "opacity-40",
+        lifted && "pointer-events-none shadow-lg ring-2 ring-status-review/40"
+      )}
+      {...(!lifted && canReorder ? dragListeners : undefined)}
+    >
+      {canReorder ? (
+        <span
+          data-drag-handle
+          aria-hidden
+          title="Drag to reorder"
+          className="flex shrink-0 cursor-grab select-none items-center justify-center text-faint/70 hover:text-muted-foreground active:cursor-grabbing pointer-coarse:hidden"
+        >
+          <GripVertical className="size-3.5" />
         </span>
+      ) : null}
+
+      <span
+        data-slot="step-index"
+        title={index === 0 ? "Primary model" : `Fallback #${index}`}
+        className={cn(
+          "inline-flex size-5.5 shrink-0 items-center justify-center rounded-md text-2xs font-semibold tabular-nums",
+          index === 0 ? "bg-status-review/15 text-status-review" : "bg-sel text-muted-foreground"
+        )}
+      >
+        #{index + 1}
+      </span>
+
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          data-step={index}
+          title={displayRef || undefined}
+          aria-label={`${index === 0 ? "First choice" : `Fallback ${index}`}: ${displayRef || "no model"}`}
+          onClick={onPickModel}
+          className="inline-flex min-h-7 min-w-0 max-w-full items-center gap-1.5 rounded-md border border-border-soft bg-panel px-2 py-1 text-left outline-none transition-colors hover:border-border hover:bg-sel focus-visible:ring-[3px] focus-visible:ring-ring/30"
+        >
+          {named ? <ProviderMark letter={markLetter(providerName || modelId)} size="sm" /> : null}
+          {named ? (
+            <span className="min-w-0 truncate font-mono text-xs font-medium text-foreground">
+              {modelId || step.model}
+            </span>
+          ) : (
+            <span className="min-w-0 truncate text-xs text-chrome">Choose a model</span>
+          )}
+          {named && provider ? (
+            <span
+              data-slot="step-provider"
+              className="max-w-32 shrink-0 truncate rounded bg-sel px-1.5 py-0.5 text-2xs text-muted-foreground"
+            >
+              {providerName}
+            </span>
+          ) : null}
+          <ChevronDown className="size-3 shrink-0 text-faint" aria-hidden />
+        </button>
+
+        {effortControl}
+        {tierControl}
+      </div>
+
+      {!lifted ? (
+        <div data-slot="step-ops" className="ml-auto flex shrink-0 items-center gap-0.5">
+          {reorderable ? (
+            <>
+              <button
+                type="button"
+                aria-label="Move step up"
+                title="Move up"
+                disabled={index === 0}
+                onClick={() => onMove?.(index - 1)}
+                className="flex size-7 items-center justify-center rounded-md text-chrome outline-none transition-colors hover:bg-sel hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/30 disabled:opacity-35"
+              >
+                <ArrowUp className="size-3.5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Move step down"
+                title="Move down"
+                disabled={index === count - 1}
+                onClick={() => onMove?.(index + 1)}
+                className="flex size-7 items-center justify-center rounded-md text-chrome outline-none transition-colors hover:bg-sel hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/30 disabled:opacity-35"
+              >
+                <ArrowDown className="size-3.5" />
+              </button>
+            </>
+          ) : null}
+          <button
+            type="button"
+            aria-label={`Remove ${displayRef || "this step"}`}
+            title="Remove step"
+            disabled={!removable}
+            onClick={onRemove}
+            className="flex size-7 items-center justify-center rounded-md text-chrome outline-none transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:ring-[3px] focus-visible:ring-ring/30 disabled:opacity-30"
+          >
+            <X className="size-3.5" />
+          </button>
+        </div>
       ) : null}
     </div>
   );
 }
 
-/** A route that follows the default: the chain it follows, in a line. */
-export function FollowsDefault({ steps, config }: { steps: RouteStep[]; config: SettingsConfigResponse }) {
-  const named = steps.filter((step) => step.model);
-  const shared = sharedRouteShortNames(config, named);
-  return (
-    <p data-slot="route-follows" className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-      <span>{named.length > 0 ? "Follows the default:" : "Follows the default."}</span>
-      {named.map((step, index) => {
-        const { provider, providerName, modelId } = splitRef(config, step.model);
-        const label = modelId || step.model;
-        const displayRef = formatModelRefLabel(config, step.model);
-        const showProvider = Boolean(provider && shared.has(shortName(label)));
-        return (
-          <Fragment key={index}>
-            {index > 0 ? <ArrowRight className="size-3 text-faint" aria-hidden /> : null}
-            <span
-              title={displayRef}
-              className={cn(
-                "inline-grid min-w-0 max-w-full items-center rounded-sm bg-sel px-1.5 py-0.5 font-mono text-2xs text-foreground",
-                showProvider ? "grid-cols-[minmax(0,1fr)_minmax(0,max-content)]" : "grid-cols-[minmax(0,1fr)]"
-              )}
-            >
-              <span className="min-w-0 truncate">{label}</span>
-              {showProvider ? (
-                <span className="max-w-48 truncate whitespace-pre font-sans text-muted-foreground">{" · "}{providerName}</span>
-              ) : null}
-            </span>
-          </Fragment>
-        );
-      })}
-    </p>
-  );
-}
-
-/** A route in a row's few words: each named step's model and, when set,
- *  its effort, in the order they are tried. */
+/** Compact inline summary of a route's resolved steps. */
 export function RouteSummary({ steps, config }: { steps: RouteStep[]; config: SettingsConfigResponse }) {
   const named = steps.filter((step) => step.model);
   if (named.length === 0) return <span className="text-xs text-muted-foreground">No model yet</span>;
@@ -288,10 +961,12 @@ export function RouteSummary({ steps, config }: { steps: RouteStep[]; config: Se
   return (
     <>
       {named.map((step, index) => {
-        const { provider, providerName, modelId } = splitRef(config, step.model);
+        const { provider, providerName, modelId } = splitModelRef(config, step.model);
         const label = modelId || step.model;
         const displayRef = formatModelRefLabel(config, step.model);
         const showProvider = Boolean(provider && shared.has(shortName(label)));
+        const effort = stepEffortShown(config, step) ? effortShortLabel(step.reasoningEffort) : "";
+        const tier = stepTierLabel(config, step);
         return (
           <Fragment key={index}>
             {index > 0 ? <ArrowRight className="size-3 text-faint" aria-hidden /> : null}
@@ -304,15 +979,20 @@ export function RouteSummary({ steps, config }: { steps: RouteStep[]; config: Se
               >
                 <span className="min-w-0 truncate">{label}</span>
                 {showProvider ? (
-                  <span className="max-w-48 truncate whitespace-pre font-sans text-muted-foreground">{" · "}{providerName}</span>
+                  <span className="max-w-48 truncate whitespace-pre font-sans text-muted-foreground">
+                    {" · "}
+                    {providerName}
+                  </span>
                 ) : null}
               </span>
-              {effortShown(config, step) ? (
-                <span data-slot="summary-effort" className="text-2xs text-muted-foreground">{effortText(step.reasoningEffort)}</span>
+              {effort ? (
+                <span data-slot="summary-effort" className="text-2xs text-muted-foreground">
+                  {effort}
+                </span>
               ) : null}
-              {tierText(config, step) ? (
+              {tier ? (
                 <span data-slot="summary-tier" className="text-2xs text-muted-foreground">
-                  {effortShown(config, step) ? `· ${tierText(config, step)}` : tierText(config, step)}
+                  {effort ? `· ${tier}` : tier}
                 </span>
               ) : null}
             </span>
@@ -323,318 +1003,10 @@ export function RouteSummary({ steps, config }: { steps: RouteStep[]; config: Se
   );
 }
 
-function StepCard({
-  ref,
-  step,
-  index,
-  config,
-  open,
-  dragging,
-  removable,
-  onRemove,
-  ...props
-}: {
-  ref: Ref<HTMLButtonElement>;
-  step: RouteStep;
-  index: number;
-  config: SettingsConfigResponse;
-  open: boolean;
-  dragging: boolean;
-  /** The route has another step: this one can go. */
-  removable: boolean;
-  /** With the × that was pressed. */
-  onRemove: (control: HTMLElement) => void;
-  onDragStart: (event: DragEvent<HTMLButtonElement>) => void;
-  onDragOver: (event: DragEvent<HTMLButtonElement>) => void;
-  onDrop: (event: DragEvent<HTMLButtonElement>) => void;
-  onDragEnd: () => void;
-  onClick: () => void;
-}) {
-  const { provider, providerName, modelId } = splitRef(config, step.model);
-  const role = index === 0 ? "First choice" : "Then";
-  // A decision model has no effort: its card says what it is instead.
-  const decision = isDecisionModelRef(config, step.model);
-  const effort = decision ? "decision model" : effortText(step.reasoningEffort);
-  const tier = tierText(config, step);
-  // A fresh install's route has no model yet: the card asks for one.
-  const named = Boolean(step.model);
-  const displayRef = named ? formatModelRefLabel(config, step.model) : "";
-  return (
-    // The card is its frame: the step's button and, beside it (never over
-    // it, so their touch areas stay apart), its ×.
-    <div
-      data-slot="step-card"
-      data-state={open ? "open" : "closed"}
-      className={cn(
-        "group/step flex min-w-36 max-w-60 flex-1 basis-0 items-start rounded-lg border border-border-soft bg-background transition-[border-color,box-shadow] hover:border-border has-[[data-step]:focus-visible]:ring-[3px] has-[[data-step]:focus-visible]:ring-ring/30 data-[state=open]:border-status-review/80 data-[state=open]:ring-[3px] data-[state=open]:ring-status-review/20 @max-[34rem]:min-w-0 @max-[34rem]:max-w-none @max-[34rem]:basis-auto",
-        index === 0 && "border-border",
-        dragging && "opacity-50"
-      )}
-    >
-    <button
-      ref={ref}
-      type="button"
-      data-step={index}
-      data-state={open ? "open" : "closed"}
-      aria-haspopup="dialog"
-      aria-expanded={open}
-      title={displayRef}
-      aria-label={`${role}: ${displayRef || "no model"}, ${effort}${tier ? `, ${tier}` : ""}`}
-      draggable
-      className="flex min-w-0 flex-1 flex-col items-stretch gap-1 self-stretch rounded-lg px-2.5 py-2 text-left outline-none"
-      {...props}
-    >
-      <span className="flex min-w-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5">
-        <span className="shrink-0 text-2xs text-faint">{role}</span>
-        {named && provider ? (
-          <span data-slot="step-provider" className="max-w-full truncate rounded bg-sel px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
-            {providerName}
-          </span>
-        ) : null}
-      </span>
-      <span className="flex min-w-0 items-center gap-1.5">
-        {named ? <ProviderMark letter={markLetter(providerName || modelId)} size="sm" /> : null}
-        {named ? (
-          <span className="min-w-0 truncate font-mono text-xs text-foreground">{modelId || step.model}</span>
-        ) : (
-          <span className="min-w-0 truncate text-xs text-chrome">Choose a model</span>
-        )}
-      </span>
-      <span className="truncate rounded-sm text-2xs text-muted-foreground">
-        {named ? `${decision ? "Decision model" : effort}${tier ? ` · ${tier}` : ""}` : effort}
-      </span>
-    </button>
-    {removable ? (
-      <button
-        type="button"
-        aria-label={`Remove ${displayRef || "this step"}`}
-        title="Remove"
-        onClick={(event) => onRemove(event.currentTarget)}
-        className="m-1 flex size-5 shrink-0 items-center justify-center rounded text-chrome opacity-0 outline-none transition-opacity hover:bg-sel hover:text-foreground focus-visible:opacity-100 focus-visible:ring-[3px] focus-visible:ring-ring/30 group-hover/step:opacity-100 group-focus-within/step:opacity-100 pointer-coarse:size-11 pointer-coarse:opacity-100"
-      >
-        <X className="size-3.5" />
-      </button>
-    ) : null}
-    </div>
-  );
-}
-
-function StepArrow() {
-  return (
-    <span data-slot="step-arrow" aria-hidden className="flex shrink-0 items-center self-center text-faint">
-      <span className="flex flex-col items-center gap-px text-[10px] @max-[34rem]:hidden">
-        <ArrowRight className="size-3" />
-        fails
-      </span>
-      <span className="hidden items-center gap-1 py-0.5 pl-4 text-[10px] @max-[34rem]:flex">
-        <ArrowDown className="size-3" />
-        if it fails
-      </span>
-    </span>
-  );
-}
-
-function AddStep({
-  groups,
-  shared,
-  disabled,
-  onPick
-}: {
-  groups: ModelMenuGroup[];
-  shared: ReadonlySet<string>;
-  disabled: boolean;
-  onPick: (model: string) => void;
-}) {
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <button
-          type="button"
-          aria-label="Add a step"
-          title="Add a step"
-          disabled={disabled}
-          className="flex min-h-11 shrink-0 items-center justify-center rounded-lg border border-dashed border-border text-chrome outline-none transition-colors hover:bg-sel hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/30 disabled:opacity-40 @min-[34rem]:w-9 @min-[34rem]:pointer-coarse:w-11"
-        >
-          <Plus className="size-4" />
-        </button>
-      </DropdownMenuTrigger>
-      <ModelMenu groups={groups} shared={shared} onPick={onPick} />
-    </DropdownMenu>
-  );
-}
-
-/** The models set up in Providers, under their provider; one already on the
- *  route is shown but can't be picked. */
-function ModelMenu({
-  groups,
-  shared,
-  current,
-  onPick
-}: {
-  groups: ModelMenuGroup[];
-  shared: ReadonlySet<string>;
-  current?: string;
-  onPick: (model: string) => void;
-}) {
-  return (
-    <DropdownMenuContent align="start" className="max-w-[min(26rem,calc(100vw-2rem))]">
-      {groups.map((group, index) => (
-        <Fragment key={group.provider}>
-          {index > 0 ? <DropdownMenuSeparator /> : null}
-          <DropdownMenuGroup>
-            <DropdownMenuLabel data-slot="model-menu-group">{group.providerName}</DropdownMenuLabel>
-            {group.models.map((model) => (
-              <DropdownMenuItem key={model.ref} data-ref={model.ref} title={`${group.providerName}/${model.modelId}`} textValue={`${model.modelId} ${group.providerName}`} disabled={model.used} onSelect={() => onPick(model.ref)} className="group">
-                <ProviderMark letter={markLetter(group.providerName)} size="sm" />
-                <span className="min-w-0 flex-1 break-words font-mono text-xs">{model.modelId}</span>
-                {shared.has(shortName(model.modelId)) ? (
-                  <span data-slot="model-provider-badge" className="max-w-[50%] shrink-0 truncate rounded border border-border-soft bg-sel px-1.5 py-0.5 text-2xs text-muted-foreground group-focus:text-foreground group-data-[highlighted]:text-foreground">
-                    {group.providerName}
-                  </span>
-                ) : null}
-                {model.used ? <span className="shrink-0 text-2xs text-faint">in this route</span> : null}
-                {model.ref === current ? <Check className="size-3.5 shrink-0" aria-hidden /> : null}
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuGroup>
-        </Fragment>
-      ))}
-    </DropdownMenuContent>
-  );
-}
-
-function StepEditor({
-  step,
-  index,
-  count,
-  config,
-  groups,
-  shared,
-  decision,
-  tier,
-  tierOptions,
-  onChange,
-  onMove,
-  onRemove,
-  onDone
-}: {
-  step: RouteStep;
-  index: number;
-  count: number;
-  config: SettingsConfigResponse;
-  groups: ModelMenuGroup[];
-  shared: ReadonlySet<string>;
-  /** The step's model is a decision model: it has no effort. */
-  decision: boolean;
-  /** The step's provider's API has a service tier: it has one to set. */
-  tier: boolean;
-  /** The tiers its provider has, as configured (a provider with no models listed included). */
-  tierOptions: ReadonlyArray<{ value: string; label: string }>;
-  onChange: (next: RouteStep) => void;
-  onMove: (to: number) => void;
-  onRemove: () => void;
-  onDone: () => void;
-}) {
-  const { providerName } = splitRef(config, step.model);
-  const displayRef = step.model ? formatModelRefLabel(config, step.model) : "";
-  return (
-    <div data-slot="step-editor" className="flex flex-col gap-3">
-      <span className="text-sm font-semibold">{index === 0 ? "First choice" : `Fallback ${index}`}</span>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <button
-            type="button"
-            aria-label="Model"
-            title={displayRef || undefined}
-            className="flex h-9 min-w-0 items-center gap-2 rounded-md border border-border bg-background px-2.5 text-left outline-none pointer-coarse:h-11 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/20"
-          >
-            {step.model ? <ProviderMark letter={markLetter(providerName || step.model)} size="sm" /> : null}
-            {step.model ? (
-              <span className="min-w-0 flex-1 truncate font-mono text-xs">{displayRef}</span>
-            ) : (
-              <span className="min-w-0 flex-1 truncate text-xs text-chrome">Choose a model</span>
-            )}
-            <ChevronDown className="size-3.5 text-chrome" aria-hidden />
-          </button>
-        </DropdownMenuTrigger>
-        <ModelMenu groups={groups} shared={shared} current={step.model} onPick={(model) => onChange({ ...step, model })} />
-      </DropdownMenu>
-      {decision ? null : (
-      <div className="flex flex-col gap-1.5">
-        <span className="text-2xs text-faint">Reasoning effort</span>
-        <ToggleGroup
-          type="single"
-          spacing={1}
-          aria-label="Reasoning effort"
-          className="grid w-full grid-cols-4"
-          value={step.reasoningEffort}
-          onValueChange={(value) => { if (value) onChange({ ...step, reasoningEffort: value as ReasoningEffort }); }}
-        >
-          {REASONING_EFFORT_OPTIONS.map((option) => (
-            <ToggleGroupItem
-              key={option.value}
-              value={option.value}
-              className="h-7 min-w-0 rounded-sm border border-border-soft px-1 text-2xs pointer-coarse:h-11 data-[state=on]:border-status-review/70 data-[state=on]:bg-status-review/10"
-            >
-              {option.value === "provider-default" ? "Default" : option.label}
-            </ToggleGroupItem>
-          ))}
-        </ToggleGroup>
-      </div>
-      )}
-      {tier ? (
-      <div className="flex flex-col gap-1.5">
-        <span className="text-2xs text-faint">Service tier</span>
-        <ToggleGroup
-          type="single"
-          spacing={1}
-          aria-label="Service tier"
-          className={tierOptions.length > 3 ? "grid w-full grid-cols-4" : "grid w-full grid-cols-3"}
-          value={step.serviceTier || NO_TIER}
-          onValueChange={(value) => {
-            if (value) onChange(value === NO_TIER ? withoutTier(step) : { ...step, serviceTier: value as ServiceTier });
-          }}
-        >
-          {tierOptions.map((option) => (
-            <ToggleGroupItem
-              key={option.value}
-              value={option.value || NO_TIER}
-              className="h-7 min-w-0 rounded-sm border border-border-soft px-1 text-2xs pointer-coarse:h-11 data-[state=on]:border-status-review/70 data-[state=on]:bg-status-review/10"
-            >
-              {option.label}
-            </ToggleGroupItem>
-          ))}
-        </ToggleGroup>
-      </div>
-      ) : null}
-      <div className="flex flex-wrap items-center gap-1.5 pointer-coarse:gap-y-4">
-        <Button variant="outline" size="xs" disabled={index === 0} onClick={() => onMove(index - 1)}>
-          <ChevronLeft className="size-3.5" />
-          Earlier
-        </Button>
-        <Button variant="outline" size="xs" disabled={index === count - 1} onClick={() => onMove(index + 1)}>
-          <ChevronRight className="size-3.5" />
-          Later
-        </Button>
-        <Button variant="ghost" size="xs" className="text-destructive hover:text-destructive" disabled={count === 1} onClick={onRemove}>
-          Remove
-        </Button>
-        <span className="flex-1" />
-        <Button size="xs" onClick={onDone}>Done</Button>
-      </div>
-    </div>
-  );
-}
-
-/** The model's bare name, after its last "/": "x-ai/grok-4.7" → "grok-4.7",
- *  used to detect the same model across different providers. */
 function shortName(ref: string): string {
   return ref.slice(ref.lastIndexOf("/") + 1) || ref;
 }
 
-/** Short model names offered by two or more providers across provider lists,
- *  configured routes, or the shown route steps, so summaries and menus name the
- *  provider where the model id alone would be ambiguous across providers. */
 function sharedRouteShortNames(config: SettingsConfigResponse, steps: readonly RouteStep[] = []): ReadonlySet<string> {
   const providersByShort = new Map<string, Set<string>>();
   const add = (provider: string, modelId: string) => {
@@ -650,7 +1022,7 @@ function sharedRouteShortNames(config: SettingsConfigResponse, steps: readonly R
   };
   const addRef = (ref: string | undefined) => {
     if (!ref) return;
-    const { provider, modelId } = splitRef(config, ref);
+    const { provider, modelId } = splitModelRef(config, ref);
     add(provider, modelId);
   };
   for (const [provider, settings] of Object.entries(config.models.providers)) {
@@ -658,17 +1030,6 @@ function sharedRouteShortNames(config: SettingsConfigResponse, steps: readonly R
   }
   addRef(config.models.default?.model);
   for (const fallback of config.models.default?.modelFallbacks ?? []) addRef(fallback.model);
-  if (config.agent) {
-    for (const value of Object.values(config.agent)) {
-      if (Array.isArray(value)) {
-        for (const item of value) {
-          if (item && typeof item === "object" && "model" in item && typeof item.model === "string") addRef(item.model);
-        }
-      } else if (value && typeof value === "object" && "model" in value && typeof value.model === "string") {
-        addRef(value.model);
-      }
-    }
-  }
   for (const step of steps) addRef(step.model);
   const shared = new Set<string>();
   for (const [short, providers] of providersByShort) {
@@ -677,39 +1038,4 @@ function sharedRouteShortNames(config: SettingsConfigResponse, steps: readonly R
   return shared;
 }
 
-function splitRef(
-  config: SettingsConfigResponse,
-  ref: string
-): { provider: string; providerName: string; modelId: string; providerType: ProviderType; acpPreset?: AcpPreset } {
-  const slash = ref.indexOf("/");
-  const provider = slash > 0 ? ref.slice(0, slash) : "";
-  const providers = config.models?.providers;
-  const cfg = providers && provider && Object.hasOwn(providers, provider) ? providers[provider] : undefined;
-  return {
-    provider,
-    providerName: providerDisplayLabel(config, provider),
-    modelId: ref.slice(slash + 1),
-    providerType: cfg?.type ?? "openai-compatible",
-    acpPreset: cfg?.acp?.preset
-  };
-}
-
-/** The toggle's value for no tier: a toggle group reads "" as nothing chosen. */
 const NO_TIER = "default";
-
-/** Whether a row's summary names the step's effort: one that is set, on a model that reasons. */
-function effortShown(config: SettingsConfigResponse, step: RouteStep): boolean {
-  return step.reasoningEffort !== "provider-default" && !isDecisionModelRef(config, step.model);
-}
-
-/** The step's tier in words, when it has one and its provider's API takes it. */
-function tierText(config: SettingsConfigResponse, step: RouteStep): string {
-  const ref = splitRef(config, step.model);
-  if (!step.serviceTier || !stepTakesTier(config, step.model) || !serviceTierTaken(ref.providerType, step.serviceTier, ref.acpPreset)) return "";
-  return SERVICE_TIER_OPTIONS.find((option) => option.value === step.serviceTier)?.label ?? "";
-}
-
-function effortText(effort: ReasoningEffort): string {
-  if (effort === "provider-default") return "default effort";
-  return REASONING_EFFORT_OPTIONS.find((option) => option.value === effort)?.label ?? effort;
-}

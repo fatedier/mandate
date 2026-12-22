@@ -16,8 +16,11 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(stopTouchHarness);
 
+const TABLIST = '[role="tablist"][aria-label="Activity views"]';
+
 async function open(reduced = false): Promise<{ page: Page; close: () => Promise<void> }> {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  // Below md (768px) ActivityPage renders PillTabs with the sliding TabMark rather than desktop PaneHeaderTabs.
+  const context = await browser.newContext({ viewport: { width: 640, height: 800 } });
   const page = await context.newPage();
   page.setDefaultTimeout(8000);
   await page.addInitScript(() => {
@@ -31,16 +34,17 @@ async function open(reduced = false): Promise<{ page: Page; close: () => Promise
   });
   if (reduced) await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto(`${server.baseUrl}/activity`);
-  await waitFor(page.locator('[data-slot="tab-mark"]'), { state: "attached" });
+  await waitFor(page.locator(`${TABLIST} [data-slot="tab-mark"]`), { state: "attached" });
   return { page, close: () => context.close() };
 }
-const markOverChosen = (page: Page) => page.evaluate(() => {
-  const mark = document.querySelector<HTMLElement>('[data-slot="tab-mark"]')!.getBoundingClientRect();
-  const tab = document.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')!.getBoundingClientRect();
+const markOverChosen = (page: Page) => page.evaluate((sel) => {
+  const list = document.querySelector<HTMLElement>(sel)!;
+  const mark = list.querySelector<HTMLElement>('[data-slot="tab-mark"]')!.getBoundingClientRect();
+  const tab = list.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')!.getBoundingClientRect();
   return Math.abs(mark.left - tab.left) < 1 && Math.abs(mark.width - tab.width) < 1;
-});
-const moving = (page: Page) => page.evaluate(() => document.querySelector('[data-slot="tab-mark"]')!.getAnimations().map((a) => (a as CSSTransition).transitionProperty));
-const settled = (page: Page) => page.waitForFunction(() => document.querySelector('[data-slot="tab-mark"]')!.getAnimations().length === 0);
+}, TABLIST);
+const moving = (page: Page) => page.evaluate((sel) => document.querySelector(`${sel} [data-slot="tab-mark"]`)!.getAnimations().map((a) => (a as CSSTransition).transitionProperty), TABLIST);
+const settled = (page: Page) => page.waitForFunction((sel) => document.querySelector(`${sel} [data-slot="tab-mark"]`)!.getAnimations().length === 0, TABLIST);
 const faded = (page: Page) => page.evaluate(() => (window as unknown as { __faded: string[] }).__faded.slice());
 
 test("the chosen tab's fill slides to the next tab chosen, and what it shows fades in", async () => {

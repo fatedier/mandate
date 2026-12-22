@@ -36,7 +36,7 @@ const RETENTION_MAX_ROWS_PER_TICK = 200;
  *  consumes, are kept. Everything else about the call -- model, token counts,
  *  latency, status, errors -- is kept forever, so historical analysis is
  *  unaffected. */
-const LLM_PAYLOAD_RETENTION_DAYS = 90;
+const LLM_PAYLOAD_RETENTION_DAYS = 60;
 
 /** Mirrors runtimeContextKind() in the agent module's wake-runtime-context.ts: a
  *  runtime-context message is "initial" when its metadata says so.
@@ -77,14 +77,19 @@ export interface ToolResultCut {
  *  connection does it: one writer, so no transaction of the server's meets a
  *  write it did not make (see retention-away.ts). */
 export interface RetentionWork {
-  /** Superseded runtime context and plan reminders. */
+  /** Superseded runtime context and plan reminders before the latest `initial`. */
   runtimeContextIds: string[];
+  /** Model-only runtime context / plan reminders on dead (archived / finished) threads. */
+  deadRuntimeContextIds?: string[];
   /** Calls past the payload window that still hold a payload. */
   llmPayloadIds: string[];
   toolResults: ToolResultCut[];
   /** Replies a compaction has passed that still hold their replay copy or
    *  their reasoning. */
   replayStateIds: string[];
+  /** Assistant replies on dead (archived / finished) threads that still hold
+   *  their replay copy or hidden reasoning. */
+  deadReplayStateIds?: string[];
   /** Rows nothing reads again (findBacklogs). */
   mailboxIds: string[];
   skipMarkerIds: string[];
@@ -125,9 +130,20 @@ export function findRetentionWork(
   const cutoff = new Date(now.getTime() - retention.chatRetentionDays * 24 * 60 * 60 * 1000);
   const cutoffIso = cutoff.toISOString();
   const overCeiling = isOverCeiling(db, retention.chatMaxTableBytes, now.getTime());
+  const runtimeContextIds = findSupersededRuntimeContext(db, RETENTION_MAX_ROWS_PER_TICK);
+  const deadRuntimeContextIds =
+    runtimeContextIds.length < RETENTION_MAX_ROWS_PER_TICK
+      ? findDeadThreadRuntimeContext(db, RETENTION_MAX_ROWS_PER_TICK - runtimeContextIds.length, runtimeContextIds)
+      : [];
+  const replayStateIds = findCompactedReplayState(db, REPLAY_STATE_ROWS_PER_TICK);
+  const deadReplayStateIds =
+    replayStateIds.length < REPLAY_STATE_ROWS_PER_TICK
+      ? findDeadThreadReplayState(db, REPLAY_STATE_ROWS_PER_TICK - replayStateIds.length, replayStateIds)
+      : [];
   return {
-    runtimeContextIds: findSupersededRuntimeContext(db),
-    llmPayloadIds: findOldLlmPayloads(db, now),
+    runtimeContextIds,
+    ...(deadRuntimeContextIds.length > 0 ? { deadRuntimeContextIds } : {}),
+    llmPayloadIds: findOldLlmPayloads(db, now, RETENTION_MAX_ROWS_PER_TICK),
     // The idle gate. Over the ceiling the age gate is dropped and there is by
     // definition work, so the probe is skipped; otherwise it answers whether the
     // candidate query could return anything at all, for about a millisecond against
@@ -142,7 +158,8 @@ export function findRetentionWork(
         overCeiling
       })
       : [],
-    replayStateIds: findCompactedReplayState(db),
+    replayStateIds,
+    ...(deadReplayStateIds.length > 0 ? { deadReplayStateIds } : {}),
     ...findBacklogs(db, now)
   };
 }
@@ -150,15 +167,365 @@ export function findRetentionWork(
 /** Does what findRetentionWork found, in one short write. Each part asks again
  *  of each row as it writes it, so work found a while ago changes only what
  *  it still applies to (a row deleted meanwhile, a result shortened by the
- *  manual cleanup). */
+ *  manual cleanup, or a worker restored between find and apply). */
 export function applyRetentionWork(db: Database, work: RetentionWork, now: Date = new Date()): RetentionPassResult {
   return db.transaction(() => ({
-    runtimeContextDeleted: deleteMessages(db, work.runtimeContextIds),
+    runtimeContextDeleted:
+      deleteMessages(db, work.runtimeContextIds) +
+      deleteDeadThreadMessages(db, work.deadRuntimeContextIds ?? []),
     llmPayloadsCleared: clearLlmPayloads(db, work.llmPayloadIds, now),
     toolResultsTruncated: applyToolResultCuts(db, work.toolResults),
-    replayStateCleared: clearReplayState(db, work.replayStateIds),
+    replayStateCleared:
+      clearReplayState(db, work.replayStateIds) +
+      clearDeadThreadReplayState(db, work.deadReplayStateIds ?? []),
     ...clearBacklogs(db, work, now)
   })).immediate();
+}
+
+export interface DatabaseRetentionDrainResult {
+  runtimeContextDeleted: number;
+  replayStateCleared: number;
+  llmPayloadsCleared: number;
+}
+
+type DrainYieldKind = "flushed" | "scan";
+
+const DEFAULT_YIELD_SLICE_MS = 25;
+const TOOL_TRUNCATE_ROWID_WINDOW = 20_000;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function runGeneratorAsync<T>(
+  gen: Generator<DrainYieldKind, T, void>,
+  yieldSliceMs: number,
+  yieldFn: () => Promise<void> = yieldToEventLoop
+): Promise<T> {
+  let lastYieldMs = performance.now();
+  for (;;) {
+    const step = gen.next();
+    if (step.done) return step.value;
+    if (step.value === "flushed" || performance.now() - lastYieldMs >= yieldSliceMs) {
+      await yieldFn();
+      lastYieldMs = performance.now();
+    }
+  }
+}
+
+/** Single-pass chunked drain of all lossless retention units (superseded/dead
+ *  runtime-context, compacted/dead replay state, and expired LLM debug
+ *  payloads). Unlike the bounded hourly find/apply functions -- which always
+ *  start from the beginning of each table -- each phase here tracks a cursor
+ *  or iterates its thread list once so draining a large backlog is O(1 pass)
+ *  instead of O(chunks * table). */
+function* drainDatabaseRetentionSteps(
+  db: Database,
+  now: Date,
+  chunkRows: number
+): Generator<DrainYieldKind, DatabaseRetentionDrainResult, void> {
+  const limit = Math.max(1, Math.floor(chunkRows));
+  let runtimeContextDeleted = 0;
+  let replayStateCleared = 0;
+  let llmPayloadsCleared = 0;
+
+  // 1. Superseded runtime-context and plan-reminder rows (before latest initial).
+  {
+    const threads = db.prepare(
+      "select distinct thread_id from agent_messages where source = 'runtime-context' order by thread_id"
+    ).all() as Array<{ thread_id: string }>;
+    const latestInitial = db.prepare(`
+      select seq from agent_messages
+      where thread_id = ? and source = 'runtime-context' and ${IS_INITIAL_CONTEXT}
+      order by seq desc limit 1
+    `);
+    const beforeFirst = db.prepare(`
+      select id, seq from agent_messages
+      where thread_id = ? and source in (${MODEL_ONLY_SOURCES_SQL}) and seq < ?
+      order by seq asc limit ?
+    `);
+    const beforeNext = db.prepare(`
+      select id, seq from agent_messages
+      where thread_id = ? and source in (${MODEL_ONLY_SOURCES_SQL}) and seq > ? and seq < ?
+      order by seq asc limit ?
+    `);
+    for (const { thread_id: threadId } of threads) {
+      const marker = latestInitial.get(threadId) as { seq: number } | null;
+      if (!marker) { yield "scan"; continue; }
+      let afterSeq: number | null = null;
+      for (;;) {
+        const rows = (afterSeq === null
+          ? beforeFirst.all(threadId, marker.seq, limit)
+          : beforeNext.all(threadId, afterSeq, marker.seq, limit)) as Array<{ id: string; seq: number }>;
+        if (rows.length === 0) break;
+        const ids = rows.map((row) => row.id);
+        runtimeContextDeleted += db.transaction(() => deleteMessages(db, ids)).immediate();
+        yield "flushed";
+        if (rows.length < limit) break;
+        afterSeq = rows[rows.length - 1]!.seq;
+      }
+      yield "scan";
+    }
+  }
+
+  // 2. Remaining model-only rows on dead threads, preserving per-thread safe
+  //    deletion ordering (plan-reminder -> runtime-context updates desc -> initial last).
+  if (hasDeadThreadSchema(db)) {
+    const deadThreads = db.prepare(`
+      select distinct m.thread_id
+      from agent_messages m
+      join agent_threads t on t.id = m.thread_id
+      where m.source = 'runtime-context' and ${DEAD_THREAD_SQL("t")}
+      order by m.thread_id
+    `).all() as Array<{ thread_id: string }>;
+    const rowsForThread = db.prepare(`
+      select id from agent_messages
+      where thread_id = ? and source in (${MODEL_ONLY_SOURCES_SQL})
+      order by
+        case
+          when source = 'runtime-context' and ${IS_INITIAL_CONTEXT} then 2
+          when source = 'runtime-context' then 1
+          else 0
+        end asc,
+        case
+          when source = 'runtime-context' and ${IS_INITIAL_CONTEXT} then seq
+          else -seq
+        end asc
+      limit ?
+    `);
+    for (const { thread_id: threadId } of deadThreads) {
+      for (;;) {
+        const rows = rowsForThread.all(threadId, limit) as Array<{ id: string }>;
+        if (rows.length === 0) break;
+        const ids = rows.map((row) => row.id);
+        const n = db.transaction(() => deleteDeadThreadMessages(db, ids)).immediate();
+        runtimeContextDeleted += n;
+        yield "flushed";
+        if (n === 0 || rows.length < limit) break;
+      }
+      yield "scan";
+    }
+  }
+
+  // 3. Compacted replay state (single pass per compacted thread via (thread_id, seq)).
+  {
+    const compacted = db.prepare(`
+      select thread_id, max(seq) as max_seq
+      from agent_messages
+      where source = 'compression'
+      group by thread_id
+      order by thread_id
+    `).all() as Array<{ thread_id: string; max_seq: number }>;
+    const firstStmt = db.prepare(`
+      select id, seq from agent_messages
+      where thread_id = ? and seq < ? and role = 'assistant' and ${HOLDS_REPLAY_STATE("agent_messages")}
+      order by seq asc limit ?
+    `);
+    const nextStmt = db.prepare(`
+      select id, seq from agent_messages
+      where thread_id = ? and seq > ? and seq < ? and role = 'assistant' and ${HOLDS_REPLAY_STATE("agent_messages")}
+      order by seq asc limit ?
+    `);
+    let batch: string[] = [];
+    for (const { thread_id: threadId, max_seq: maxSeq } of compacted) {
+      let afterSeq: number | null = null;
+      for (;;) {
+        const budget = limit - batch.length;
+        const rows = (afterSeq === null
+          ? firstStmt.all(threadId, maxSeq, budget)
+          : nextStmt.all(threadId, afterSeq, maxSeq, budget)) as Array<{ id: string; seq: number }>;
+        for (const row of rows) batch.push(row.id);
+        if (batch.length >= limit) {
+          const toClear = batch;
+          batch = [];
+          replayStateCleared += db.transaction(() => clearReplayState(db, toClear)).immediate();
+          yield "flushed";
+        }
+        if (rows.length < budget) break;
+        afterSeq = rows[rows.length - 1]!.seq;
+      }
+      yield "scan";
+    }
+    if (batch.length > 0) {
+      replayStateCleared += db.transaction(() => clearReplayState(db, batch)).immediate();
+      yield "flushed";
+    }
+  }
+
+  // 4. Dead-thread replay state (single pass per dead thread via (thread_id, seq)).
+  if (hasDeadThreadSchema(db)) {
+    const deadThreads = db.prepare(`
+      select t.id as thread_id from agent_threads t
+      where ${DEAD_THREAD_SQL("t")}
+      order by t.id
+    `).all() as Array<{ thread_id: string }>;
+    const firstStmt = db.prepare(`
+      select id, seq from agent_messages
+      where thread_id = ? and role = 'assistant' and ${HOLDS_REPLAY_STATE("agent_messages")}
+      order by seq asc limit ?
+    `);
+    const nextStmt = db.prepare(`
+      select id, seq from agent_messages
+      where thread_id = ? and seq > ? and role = 'assistant' and ${HOLDS_REPLAY_STATE("agent_messages")}
+      order by seq asc limit ?
+    `);
+    let batch: string[] = [];
+    for (const { thread_id: threadId } of deadThreads) {
+      let afterSeq: number | null = null;
+      for (;;) {
+        const budget = limit - batch.length;
+        const rows = (afterSeq === null
+          ? firstStmt.all(threadId, budget)
+          : nextStmt.all(threadId, afterSeq, budget)) as Array<{ id: string; seq: number }>;
+        for (const row of rows) batch.push(row.id);
+        if (batch.length >= limit) {
+          const toClear = batch;
+          batch = [];
+          replayStateCleared += db.transaction(() => clearDeadThreadReplayState(db, toClear)).immediate();
+          yield "flushed";
+        }
+        if (rows.length < budget) break;
+        afterSeq = rows[rows.length - 1]!.seq;
+      }
+      yield "scan";
+    }
+    if (batch.length > 0) {
+      replayStateCleared += db.transaction(() => clearDeadThreadReplayState(db, batch)).immediate();
+      yield "flushed";
+    }
+  }
+
+  // 5. Expired llm_calls debug payloads (single pass via idx_llm_calls_created).
+  if (hasLlmCallsTable(db)) {
+    const cutoff = payloadCutoff(now);
+    const firstStmt = db.prepare(`
+      select id, created_at from llm_calls
+      where created_at < ? and ${LLM_PAYLOAD_NEEDS_CLEARING}
+      order by created_at asc, id asc limit ?
+    `);
+    const nextStmt = db.prepare(`
+      select id, created_at from llm_calls
+      where created_at < ? and (created_at, id) > (?, ?) and ${LLM_PAYLOAD_NEEDS_CLEARING}
+      order by created_at asc, id asc limit ?
+    `);
+    let cursor: { createdAt: string; id: string } | null = null;
+    for (;;) {
+      const rows = (cursor === null
+        ? firstStmt.all(cutoff, limit)
+        : nextStmt.all(cutoff, cursor.createdAt, cursor.id, limit)) as Array<{ id: string; created_at: string }>;
+      if (rows.length === 0) break;
+      const ids = rows.map((row) => row.id);
+      llmPayloadsCleared += db.transaction(() => clearLlmPayloads(db, ids, now)).immediate();
+      yield "flushed";
+      if (rows.length < limit) break;
+      const last = rows[rows.length - 1]!;
+      cursor = { createdAt: last.created_at, id: last.id };
+    }
+  }
+
+  return { runtimeContextDeleted, replayStateCleared, llmPayloadsCleared };
+}
+
+/** Drains all lossless retention units synchronously in a single pass. */
+export function drainDatabaseRetention(
+  db: Database,
+  now: Date = new Date(),
+  chunkRows = 500
+): DatabaseRetentionDrainResult {
+  const gen = drainDatabaseRetentionSteps(db, now, chunkRows);
+  for (;;) {
+    const step = gen.next();
+    if (step.done) return step.value;
+  }
+}
+
+/** Async version of `drainDatabaseRetention` for foreground cleanup routes:
+ *  yields to the event loop between chunk writes and periodic scan slices so
+ *  HTTP/SSE requests remain responsive while draining large backlogs. */
+export function drainDatabaseRetentionAsync(
+  db: Database,
+  now: Date = new Date(),
+  chunkRows = 500,
+  yieldSliceMs = DEFAULT_YIELD_SLICE_MS,
+  yieldFn: () => Promise<void> = yieldToEventLoop
+): Promise<DatabaseRetentionDrainResult> {
+  return runGeneratorAsync(drainDatabaseRetentionSteps(db, now, chunkRows), yieldSliceMs, yieldFn);
+}
+
+/** Single-pass rowid-windowed truncation of all oversized string tool results
+ *  (equivalent to unthrottled `overCeiling: true`, without recomputing thread
+ *  last-activity timestamps across the whole table on every chunk). */
+function* drainChatToolResultsSteps(
+  db: Database,
+  opts: { headChars: number; chunkRows: number }
+): Generator<DrainYieldKind, number, void> {
+  const limit = Math.max(1, Math.floor(opts.chunkRows));
+  const bounds = db.prepare(
+    "select min(rowid) as min_rowid, max(rowid) as max_rowid from agent_messages"
+  ).get() as { min_rowid: number | null; max_rowid: number | null } | null;
+  if (!bounds || bounds.min_rowid === null || bounds.max_rowid === null) return 0;
+
+  const scanStmt = db.prepare(`
+    select rowid, id, content
+    from agent_messages
+    where rowid > ? and rowid <= ?
+      and role = 'tool'
+      and length(content) > ?
+      and ${toolResultNeedsTruncation("agent_messages")}
+    order by rowid asc
+    limit ?
+  `);
+  const nextRowidStmt = db.prepare(
+    "select rowid from agent_messages where rowid > ? order by rowid asc limit 1"
+  );
+
+  let cur = bounds.min_rowid - 1;
+  const maxRowid = bounds.max_rowid;
+  let truncated = 0;
+
+  while (cur < maxRowid) {
+    const windowEnd = Math.min(maxRowid, cur + TOOL_TRUNCATE_ROWID_WINDOW);
+    const rows = scanStmt.all(cur, windowEnd, opts.headChars, opts.headChars, limit) as Array<{
+      rowid: number;
+      id: string;
+      content: string;
+    }>;
+    const cuts: ToolResultCut[] = [];
+    for (const row of rows) {
+      const next = truncateToolResultContent(row.content, opts.headChars);
+      if (next) cuts.push({ id: row.id, content: next });
+    }
+    if (cuts.length > 0) {
+      truncated += db.transaction(() => applyToolResultCuts(db, cuts)).immediate();
+      yield "flushed";
+    } else {
+      yield "scan";
+    }
+    if (rows.length === limit) {
+      cur = rows[rows.length - 1]!.rowid;
+    } else if (windowEnd >= maxRowid) {
+      cur = maxRowid;
+    } else {
+      // Jump straight over sparse deleted-rowid gaps in O(log N).
+      const next = nextRowidStmt.get(windowEnd) as { rowid: number } | null;
+      cur = next ? next.rowid - 1 : maxRowid;
+    }
+  }
+
+  return truncated;
+}
+
+/** Async single-pass truncation of all oversized tool results for manual
+ *  Settings -> Storage cleanup, yielding between windows and chunk writes. */
+export function drainChatToolResultsAsync(
+  db: Database,
+  opts: { headChars: number; chunkRows?: number; yieldSliceMs?: number; yieldFn?: () => Promise<void> }
+): Promise<number> {
+  return runGeneratorAsync(
+    drainChatToolResultsSteps(db, { headChars: opts.headChars, chunkRows: opts.chunkRows ?? 500 }),
+    opts.yieldSliceMs ?? DEFAULT_YIELD_SLICE_MS,
+    opts.yieldFn
+  );
 }
 
 /** Rows of each backlog one pass removes: a few milliseconds of the server's
@@ -248,7 +615,82 @@ const HOLDS_REPLAY_STATE = (alias: string) => `(
     else 0 end
 )`;
 
-function findCompactedReplayState(db: Database): string[] {
+const deadThreadSchemaCache = new WeakMap<Database, boolean>();
+const seqFloorsTableCache = new WeakMap<Database, boolean>();
+const llmCallsTableCache = new WeakMap<Database, boolean>();
+
+function hasLlmCallsTable(db: Database): boolean {
+  const cached = llmCallsTableCache.get(db);
+  if (cached !== undefined) return cached;
+  const row = db.prepare(
+    "select 1 from sqlite_master where type = 'table' and name = 'llm_calls'"
+  ).get();
+  const ready = row !== null;
+  llmCallsTableCache.set(db, ready);
+  return ready;
+}
+
+function hasSeqFloorsTable(db: Database): boolean {
+  const cached = seqFloorsTableCache.get(db);
+  if (cached !== undefined) return cached;
+  const row = db.prepare(
+    "select 1 from sqlite_master where type = 'table' and name = 'agent_message_seq_floors'"
+  ).get();
+  const exists = row !== null;
+  seqFloorsTableCache.set(db, exists);
+  return exists;
+}
+
+/** True when the database holds the full Mandate schema needed to identify
+ *  archived workers and finished subagents (minimal unit-test schemas omit
+ *  `workers`, `background_tasks`, or `agent_threads.archived_at`). */
+function hasDeadThreadSchema(db: Database): boolean {
+  const cached = deadThreadSchemaCache.get(db);
+  if (cached !== undefined) return cached;
+  const cols = new Set(
+    (db.prepare("pragma table_info(agent_threads)").all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  const tables = new Set(
+    (db.prepare(
+      "select name from sqlite_master where type = 'table' and name in ('workers', 'background_tasks', 'agent_wakes')"
+    ).all() as Array<{ name: string }>).map((t) => t.name)
+  );
+  const ready =
+    cols.has("scope") &&
+    cols.has("archived_at") &&
+    cols.has("scope_id") &&
+    tables.has("workers") &&
+    tables.has("background_tasks") &&
+    tables.has("agent_wakes");
+  deadThreadSchemaCache.set(db, ready);
+  return ready;
+}
+
+/** A thread that is permanently archived (or whose worker is archived, or whose
+ *  subagent task reached a terminal status) and has no currently running wake.
+ *  Excludes `side_chat` threads because side chats are never permanently
+ *  archived: `archived_at` on a side chat is a transient stopping / pending-send
+ *  lock that `SideChatService.stop()`/`send()` or startup recovery can reopen
+ *  (and once ended, `deleteSideChat()` deletes the thread outright).
+ *  Re-checked at write time so restoring a worker between find and apply
+ *  leaves its messages untouched. */
+const DEAD_THREAD_SQL = (alias: string) => `(
+  ${alias}.scope != 'side_chat'
+  and (
+    ${alias}.archived_at is not null
+    or (${alias}.scope = 'worker' and exists (
+      select 1 from workers w where w.id = ${alias}.scope_id and w.archived_at is not null
+    ))
+    or (${alias}.scope = 'subagent' and exists (
+      select 1 from background_tasks bt where bt.child_thread_id = ${alias}.id and bt.status not in ('queued', 'running')
+    ))
+  )
+  and not exists (
+    select 1 from agent_wakes aw where aw.thread_id = ${alias}.id and aw.status = 'running'
+  )
+)`;
+
+function findCompactedReplayState(db: Database, maxRows = REPLAY_STATE_ROWS_PER_TICK): string[] {
   return (db.prepare(`
     with last as (
       select thread_id, max(seq) s from agent_messages where source = 'compression' group by thread_id
@@ -257,7 +699,29 @@ function findCompactedReplayState(db: Database): string[] {
     join agent_messages m on m.thread_id = l.thread_id and m.seq < l.s
     where m.role = 'assistant' and ${HOLDS_REPLAY_STATE("m")}
     limit ?
-  `).all(REPLAY_STATE_ROWS_PER_TICK) as Array<{ id: string }>).map((row) => row.id);
+  `).all(maxRows) as Array<{ id: string }>).map((row) => row.id);
+}
+
+function findDeadThreadReplayState(db: Database, maxRows: number, excludeIds: readonly string[]): string[] {
+  if (maxRows <= 0 || !hasDeadThreadSchema(db)) return [];
+  const excluded = excludeIds.length > 0 ? new Set(excludeIds) : null;
+  const rows = db.prepare(`
+    with dead as (
+      select t.id as thread_id from agent_threads t where ${DEAD_THREAD_SQL("t")}
+    )
+    select m.id from dead d
+    join agent_messages m on m.thread_id = d.thread_id
+    where m.role = 'assistant' and ${HOLDS_REPLAY_STATE("m")}
+    limit ?
+  `).all(maxRows + (excluded ? excluded.size : 0)) as Array<{ id: string }>;
+  if (!excluded) return rows.map((row) => row.id);
+  const out: string[] = [];
+  for (const row of rows) {
+    if (excluded.has(row.id)) continue;
+    out.push(row.id);
+    if (out.length >= maxRows) break;
+  }
+  return out;
 }
 
 function clearReplayState(db: Database, ids: string[]): number {
@@ -266,6 +730,23 @@ function clearReplayState(db: Database, ids: string[]): number {
     update agent_messages as m
     set content = json_remove(m.content, '$.sdkAssistantMessages', '$.reasoning')
     where m.id in (select value from json_each(?)) and m.role = 'assistant' and ${HOLDS_REPLAY_STATE("m")}
+  `).run(JSON.stringify(ids));
+  return directChanges(db);
+}
+
+function clearDeadThreadReplayState(db: Database, ids: string[]): number {
+  if (ids.length === 0 || !hasDeadThreadSchema(db)) return 0;
+  // Also strip `writtenBy` alongside `sdkAssistantMessages`/`reasoning` so if
+  // an archived worker is later restored on the same reasoning-required model
+  // (e.g. DeepSeek), `assistantMessagesForModel` inserts its reasoning
+  // placeholder instead of emitting tool calls without reasoning.
+  db.prepare(`
+    update agent_messages as m
+    set content = json_remove(m.content, '$.sdkAssistantMessages', '$.reasoning', '$.writtenBy')
+    where m.id in (select value from json_each(?))
+      and m.role = 'assistant'
+      and ${HOLDS_REPLAY_STATE("m")}
+      and exists (select 1 from agent_threads t where t.id = m.thread_id and ${DEAD_THREAD_SQL("t")})
   `).run(JSON.stringify(ids));
   return directChanges(db);
 }
@@ -332,7 +813,7 @@ function hasAgeEligibleRow(db: Database, cutoffIso: string, headChars: number): 
  *  `initial` has overtaken is never shown to a model again. They are also excluded
  *  from the history search index. Deleting them changes nothing any agent can see;
  *  the rule is the one the prompt path already applies. */
-function findSupersededRuntimeContext(db: Database): string[] {
+function findSupersededRuntimeContext(db: Database, maxRows = RETENTION_MAX_ROWS_PER_TICK): string[] {
   const threads = db.prepare(
     "select distinct thread_id from agent_messages where source = 'runtime-context'"
   ).all() as Array<{ thread_id: string }>;
@@ -357,11 +838,61 @@ function findSupersededRuntimeContext(db: Database): string[] {
 
   const ids: string[] = [];
   for (const { thread_id: threadId } of threads) {
-    if (ids.length >= RETENTION_MAX_ROWS_PER_TICK) break;
+    if (ids.length >= maxRows) break;
     const marker = latestInitial.get(threadId) as { seq: number } | null;
     if (!marker) continue;
-    const budget = RETENTION_MAX_ROWS_PER_TICK - ids.length;
+    const budget = maxRows - ids.length;
     for (const row of before.all(threadId, marker.seq, budget) as Array<{ id: string }>) ids.push(row.id);
+  }
+  return ids;
+}
+
+/** Finds all remaining model-only rows (`runtime-context` and `plan-reminder`)
+ *  on dead (archived / finished) threads. Starts from the partial
+ *  `idx_agent_messages_runtime_context` index so drained dead threads drop out
+ *  permanently. Orders deletions per thread so `plan-reminder` rows go first,
+ *  incremental `runtime-context` updates go newest-first (`seq desc`), and the
+ *  latest `initial` `runtime-context` anchor goes last: if a worker is restored
+ *  between bounded hourly ticks, either an unbroken `[initial, update_1, ...]`
+ *  prefix remains or no runtime-context rows remain (triggering a fresh initial
+ *  snapshot). */
+function findDeadThreadRuntimeContext(db: Database, maxRows: number, excludeIds: readonly string[]): string[] {
+  if (maxRows <= 0 || !hasDeadThreadSchema(db)) return [];
+  const deadThreads = db.prepare(`
+    select distinct m.thread_id
+    from agent_messages m
+    join agent_threads t on t.id = m.thread_id
+    where m.source = 'runtime-context' and ${DEAD_THREAD_SQL("t")}
+  `).all() as Array<{ thread_id: string }>;
+  if (deadThreads.length === 0) return [];
+
+  const excluded = excludeIds.length > 0 ? new Set(excludeIds) : null;
+  const rowsForThread = db.prepare(`
+    select id from agent_messages
+    where thread_id = ? and source in (${MODEL_ONLY_SOURCES_SQL})
+    order by
+      case
+        when source = 'runtime-context' and ${IS_INITIAL_CONTEXT} then 2
+        when source = 'runtime-context' then 1
+        else 0
+      end asc,
+      case
+        when source = 'runtime-context' and ${IS_INITIAL_CONTEXT} then seq
+        else -seq
+      end asc
+    limit ?
+  `);
+
+  const ids: string[] = [];
+  for (const { thread_id: threadId } of deadThreads) {
+    if (ids.length >= maxRows) break;
+    const budget = maxRows - ids.length;
+    const rows = rowsForThread.all(threadId, budget + (excluded ? excluded.size : 0)) as Array<{ id: string }>;
+    for (const row of rows) {
+      if (excluded?.has(row.id)) continue;
+      ids.push(row.id);
+      if (ids.length >= maxRows) break;
+    }
   }
   return ids;
 }
@@ -371,6 +902,34 @@ function findSupersededRuntimeContext(db: Database): string[] {
 function deleteMessages(db: Database, ids: string[]): number {
   if (ids.length === 0) return 0;
   db.prepare("delete from agent_messages where id in (select value from json_each(?))").run(JSON.stringify(ids));
+  return directChanges(db);
+}
+
+/** Deletes dead-thread model-only messages after re-checking that the thread
+ *  is still dead and not running a wake (protects restored workers). Records
+ *  each affected thread's highest deleted `seq` into `agent_message_seq_floors`
+ *  so restoring an archived worker never reuses sequence numbers clients hold. */
+function deleteDeadThreadMessages(db: Database, ids: string[]): number {
+  if (ids.length === 0 || !hasDeadThreadSchema(db)) return 0;
+  const payload = JSON.stringify(ids);
+  if (hasSeqFloorsTable(db)) {
+    db.prepare(`
+      insert into agent_message_seq_floors (thread_id, seq)
+      select m.thread_id, max(m.seq)
+      from agent_messages m
+      where m.id in (select value from json_each(?))
+        and m.source in (${MODEL_ONLY_SOURCES_SQL})
+        and exists (select 1 from agent_threads t where t.id = m.thread_id and ${DEAD_THREAD_SQL("t")})
+      group by m.thread_id
+      on conflict(thread_id) do update set seq = max(seq, excluded.seq)
+    `).run(payload);
+  }
+  db.prepare(`
+    delete from agent_messages
+    where id in (select value from json_each(?))
+      and source in (${MODEL_ONLY_SOURCES_SQL})
+      and exists (select 1 from agent_threads t where t.id = agent_messages.thread_id and ${DEAD_THREAD_SQL("t")})
+  `).run(payload);
   return directChanges(db);
 }
 
@@ -440,20 +999,20 @@ const METADATA_NEEDS_REDUCTION = `(
 const LLM_PAYLOAD_NEEDS_CLEARING = `(${METADATA_NEEDS_REDUCTION} or usage_json is not null)`;
 
 /** Drops stream statistics from `metadata_json` and clears raw `usage_json` on
- *  calls past the 90-day retention window. The row and its numeric token/cost
+ *  calls past the 60-day retention window. The row and its numeric token/cost
  *  columns stay intact so Activity summaries, pricing, and breakdowns remain
  *  unchanged; only the raw-JSON debug sections in the detail panel are cleared.
  *
  *  Capped for the same reason the delete is: this statement is synchronous, and the
- *  backlog it drains is whatever accumulated while the 90-day window was closed. */
-function findOldLlmPayloads(db: Database, now: Date): string[] {
+ *  backlog it drains is whatever accumulated while the 60-day window was closed. */
+function findOldLlmPayloads(db: Database, now: Date, maxRows = RETENTION_MAX_ROWS_PER_TICK): string[] {
   const cutoff = payloadCutoff(now);
   return (db.prepare(`
     select id from llm_calls
     where created_at < ?
       and ${LLM_PAYLOAD_NEEDS_CLEARING}
     limit ?
-  `).all(cutoff, RETENTION_MAX_ROWS_PER_TICK) as Array<{ id: string }>).map((row) => row.id);
+  `).all(cutoff, maxRows) as Array<{ id: string }>).map((row) => row.id);
 }
 
 /** The rewrite, asked again of each row: metadata already reduced (or non-object)

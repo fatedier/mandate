@@ -2,6 +2,7 @@ import type { AgentScope } from "../modules/agent/agent-store.js";
 import type { ToolSet } from "ai";
 import type { AgentScope as AgentToolScope } from "../modules/agent/tool-scope.js";
 import type { OfferedToolSpec, RegisteredToolDefinition, ToolContext } from "../modules/agent/tool-registry.js";
+import type { RuntimeContextSection } from "../modules/agent/wake-runtime-context.js";
 
 /** What the WakeScheduler hands tool dispatchers — looks like a tiny ToolDispatcher
  *  but each scope wraps the real one to inject scope-specific ctx (e.g. the worker
@@ -40,11 +41,14 @@ export interface ScopeRuntime {
    *  the right place for capability manifests such as skills that should not
    *  repeat every step but may need to refresh after compaction. */
   buildInitialContext?(threadId: string): Promise<string | null> | string | null;
-  /** Build an append-only user-role runtime context snapshot. This may
-   *  include live project/worker/pane/task state and is appended only when
-   *  the rendered content changes. Never memory: that opens a window and does
-   *  not change inside it. */
+  /** Build an append-only user-role runtime context snapshot (plain Markdown
+   *  for non-wake-loop consumers such as voice seeding). Never memory: that
+   *  opens a window and does not change inside it. */
   buildRuntimeContext?(threadId: string): Promise<string | null> | string | null;
+  /** Structured per-section runtime context for incremental `<runtime_state>`
+   *  updates in WakeRuntimeContext. When implemented, wake turns read this
+   *  instead of `buildRuntimeContext`. */
+  buildRuntimeContextSections?(threadId: string): Promise<RuntimeContextSection[] | null> | RuntimeContextSection[] | null;
   /** The memory section of this thread's initial context. Also what voice
    *  puts in its instructions. */
   buildMemorySection?(threadId: string): string;

@@ -6,24 +6,24 @@ import type { AgentScope, AgentStore } from "../../agent/agent-store.js";
 import type { ProjectRow, ProjectsStore } from "../../projects/projects-store.js";
 import type { MemoryManager } from "../manager.js";
 import type { MemoryEntry } from "../types.js";
-import { MIN_USER_QUOTE_CHARS, quoteMatcher } from "../user-quote.js";
+import { matchedUserQuote, MIN_USER_QUOTE_CHARS, quoteMatcher } from "../user-quote.js";
 import { describeAge } from "../age.js";
 import { VOICE_TOOL_WAKE_ID } from "../../personal/handoff-service.js";
 import { memoryParams, readOnlyMemoryParams } from "./memory-schema.js";
 
 const FULL_DESCRIPTION = [
-  "Mandate's memory: the user's preferences and working rules, and project knowledge. Actions:",
-  "- search: search memories (`query`, optional `project`, `type`, `includeArchived`, `maxResults`). Workers' task records are found with chat_history (action: \"search\"). Use it before working in a project, and when the user refers to something from an earlier conversation.",
-  "- read: read one memory or task record by `id` (`target: \"memory\"`), a project's whole brief with its recent task records (`target: \"project\"`, `project`), or the user brief (`target: \"user\"`). Only that target's field is read.",
-  "- remember: remember one durable thing for future conversations (`type`, `scope`, `content`, optional `project`, `userQuote`). When the user asks you to remember something, pass their words as `userQuote`. Do not remember what the project's files or their history already show, temporary state, or one-off details of the current task.",
-  "- update: correct a memory in place (`id`, `content`, optional `userQuote` when the correction is the user's).",
-  "- forget: forget a memory when the user asks you to, or when it has proved wrong (`id`, `reason`). It is archived with the reason."
+  "Mandate memory (user rules/preferences & project knowledge). Actions:",
+  "- `search`: search memories (use `chat_history` `search` for worker task records).",
+  "- `read`: read a memory/task record (`target: \"memory\"`, `id`), project brief (`target: \"project\"`, `project`), or user brief (`target: \"user\"`).",
+  "- `remember`: save one durable item (`type`, `scope`, `content`, optional `project`/`userQuote`). Skip repo/git facts, temporary state, or one-off task details.",
+  "- `update`: replace a memory (`id`, `content`, optional `userQuote`).",
+  "- `forget`: archive a memory (`id`, `reason`) when user asks or it proved wrong."
 ].join("\n");
 
 export const READONLY_MEMORY_DESCRIPTION = [
-  "Read Mandate's memory: the user's preferences and working rules, and project knowledge (read-only). Actions:",
-  "- search: search memories (`query`, optional `project`, `type`, `includeArchived`, `maxResults`). Workers' task records are found with chat_history (action: \"search\").",
-  "- read: read one memory or task record by `id` (`target: \"memory\"`), a project's whole brief with its recent task records (`target: \"project\"`, `project`), or the user brief (`target: \"user\"`). Only that target's field is read."
+  "Read Mandate memory (read-only). Actions:",
+  "- `search`: search memories (use `chat_history` `search` for worker task records).",
+  "- `read`: read a memory/task record (`target: \"memory\"`, `id`), project brief (`target: \"project\"`, `project`), or user brief (`target: \"user\"`)."
 ].join("\n");
 
 /** A value the model gave, or undefined for a blank or null one. */
@@ -107,7 +107,7 @@ async function handleSearch(
   const results = await deps.memory.search({
     query,
     projectId: project?.id ?? null,
-    type: args.type ?? undefined,
+    type: args.type || undefined,
     includeArchived: args.includeArchived ?? undefined,
     maxResults: args.maxResults ?? undefined
   });
@@ -301,7 +301,7 @@ async function checkedQuote(quote: string | undefined, ctx: ToolContext, deps: M
     if (!matches) return null;
     const found = deps.agentStore.newestUserStatement(ctx.threadId, matches, readTo);
     readTo = found.newestSeq;
-    return found.said?.at ?? null;
+    return found.said;
   };
   let latest = said();
   if (latest === null && spoken) {
@@ -314,14 +314,14 @@ async function checkedQuote(quote: string | undefined, ctx: ToolContext, deps: M
   // A spoken call answers what the user is saying now, even when an earlier
   // message holds the same words and this utterance's transcript is still on
   // its way: it is dated no earlier than the call.
-  const saidAt = latest !== null && spoken && askedAt > latest ? askedAt : latest;
-  if (saidAt === null) {
+  if (latest === null) {
     throw new Error(
       `Those words are not in the user's messages in this conversation (at least ${MIN_USER_QUOTE_CHARS} characters, as they wrote them). `
       + "Pass the user's exact words, or save without userQuote."
     );
   }
-  return { quote: quote.trim(), saidAt };
+  const saidAt = spoken && askedAt > latest.at ? askedAt : latest.at;
+  return { quote: matchedUserQuote(quote, latest.text) ?? quote.trim(), saidAt };
 }
 
 function projectForWrite(ref: string | undefined, ctx: ToolContext, deps: MemoryToolDeps): ProjectRow {

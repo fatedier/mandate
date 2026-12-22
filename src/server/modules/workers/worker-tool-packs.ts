@@ -1,4 +1,5 @@
 import type { AgentStore } from "../agent/agent-store.js";
+import type { PlanStore } from "../plans/plan-store.js";
 import { buildWorkersTool } from "./tools/workers-tools.js";
 import type { WorkersStore } from "./workers-store.js";
 import type { ProjectsStore } from "../projects/projects-store.js";
@@ -13,6 +14,7 @@ import type { TaskListItem } from "../../runtime/task-list.js";
 
 export function buildWorkerToolPacks(input: {
   agentStore: AgentStore;
+  planStore?: PlanStore;
   projectsStore: ProjectsStore;
   workersStore: WorkersStore;
   getSnapshot: () => TmuxSnapshot | null;
@@ -31,6 +33,7 @@ export function buildWorkerToolPacks(input: {
         workersStore: input.workersStore,
         projectsStore: input.projectsStore,
         agentStore: input.agentStore,
+        ...(input.planStore ? { planStore: input.planStore } : {}),
         getSnapshot: input.getSnapshot,
         ...(input.tasksOfThread ? { tasksOfThread: input.tasksOfThread } : {}),
         tmuxClient: input.tmuxClient,

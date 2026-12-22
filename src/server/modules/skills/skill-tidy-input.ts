@@ -11,6 +11,8 @@ export interface TidyLine {
   lastChangedAt: string;
   lines: number;
   references?: number;
+  /** Optional activity-aware idle annotation for skills 30+ days without use/edit. */
+  idleNote?: string;
 }
 
 /** How long the opening may be before its descriptions are cut. */
@@ -23,7 +25,7 @@ const HEAD = "A tidy of the learned skills. One line each: name — description 
 const day = (iso: string) => iso.slice(0, 10);
 
 const lineOf = (s: TidyLine, description: string) =>
-  `- ${s.name} — ${description} (${s.where}; revision ${s.revision}; ${s.uses30} and ${s.uses90} uses; last used ${s.lastUsedAt ? day(s.lastUsedAt) : "never"}; last changed ${day(s.lastChangedAt)}; ${s.lines} lines${s.references ? `; ${s.references} ${s.references === 1 ? "reference" : "references"}` : ""})`;
+  `- ${s.name} — ${description} (${s.where}; revision ${s.revision}; ${s.uses30} and ${s.uses90} uses; last used ${s.lastUsedAt ? day(s.lastUsedAt) : "never"}; last changed ${day(s.lastChangedAt)}; ${s.lines} lines${s.references ? `; ${s.references} ${s.references === 1 ? "reference" : "references"}` : ""}${s.idleNote ? `; ${s.idleNote}` : ""})`;
 
 /** The one message a tidy starts from: every learned skill, available ones
  *  first, one line each; bodies and references are read with `skill` (`action: "read"`). Past the

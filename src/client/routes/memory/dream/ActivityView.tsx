@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Play, Settings2 } from "lucide-react";
+import { ChevronRight, Play, Settings2 } from "lucide-react";
 import { NavButton } from "@/components/NavButton";
 import type {
   SkillReviewRunDto, SkillTidyRunDto,
@@ -39,12 +39,25 @@ import { personalAgentLabel } from "@/lib/personal-agent-label";
 const SAMPLE = 25;
 const DREAM_SAMPLE = 30;
 
-const KIND_LABEL: Record<ActivityKind | "all", string> = {
+type ActivityFilter = ActivityKind | "skills" | "all";
+
+const FILTER_OPTIONS: readonly ActivityFilter[] = ["all", ...ACTIVITY_KINDS, "skills"];
+
+const KIND_LABEL: Record<ActivityFilter, string> = {
   all: "Everything",
   learned: "Learned",
   updated: "Updated",
   forgotten: "Forgotten",
-  dream: "Dreams"
+  dream: "Dreams",
+  skills: "Skills"
+};
+
+const EMPTY_FILTER_NOUN: Record<Exclude<ActivityFilter, "all">, string> = {
+  learned: "learned",
+  updated: "updated",
+  forgotten: "forgotten",
+  dream: "dream",
+  skills: "skill"
 };
 
 /**
@@ -76,7 +89,7 @@ export function ActivityView({
   // which is an action's (opening or running a dream).
   const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState("");
-  const [kind, setKind] = useState<ActivityKind | "all">("all");
+  const [kind, setKind] = useState<ActivityFilter>("all");
   const [triggering, setTriggering] = useState(false);
   const [notice, setNotice] = useState("");
 
@@ -158,7 +171,12 @@ export function ActivityView({
     [learned, updated, archived, dreams, reviews, tidies]
   );
   const filtered = useMemo(
-    () => (kind === "all" ? feed : feed.filter((event) => event.kind === kind)),
+    () =>
+      kind === "all"
+        ? feed
+        : kind === "skills"
+          ? feed.filter((event) => event.kind === "review" || event.kind === "tidy")
+          : feed.filter((event) => event.kind === kind),
     [feed, kind]
   );
   const days = useMemo(() => groupByDay(filtered), [filtered]);
@@ -181,20 +199,23 @@ export function ActivityView({
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-3 pointer-coarse:gap-y-5">
-        {/* 16px between wrapped rows on a touch screen: a 28px filter's area
-            reaches 8px past it. */}
-        <div className="flex flex-wrap gap-1 pointer-coarse:gap-y-4">
-          {(["all", ...ACTIVITY_KINDS] as const).map((option) => (
+      <div className="flex flex-wrap items-center justify-between gap-3 pointer-coarse:gap-y-3">
+        <div
+          data-slot="activity-kind-filter"
+          role="group"
+          aria-label="Filter activity"
+          className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-border-soft bg-panel p-0.5 pointer-coarse:gap-1"
+        >
+          {FILTER_OPTIONS.map((option) => (
             <button
               key={option}
               type="button"
               aria-pressed={kind === option}
               className={cn(
-                "hit relative rounded-md border px-2.5 py-1 text-xs transition-colors",
+                "inline-flex h-7 shrink-0 items-center rounded-md px-2.5 text-xs font-medium transition-colors pointer-coarse:min-h-9 pointer-coarse:px-2.5",
                 kind === option
-                  ? "border-border bg-sel text-foreground"
-                  : "border-border-soft text-muted-foreground hover:text-foreground"
+                  ? "bg-sel text-foreground"
+                  : "text-chrome hover:bg-sel/60 hover:text-foreground"
               )}
               onClick={() => setKind(option)}
             >
@@ -224,7 +245,7 @@ export function ActivityView({
       </div>
 
       {error || runDialog.error ? <p className="text-xs text-destructive">{error || runDialog.error}</p> : null}
-      {notice ? <p className="text-xs text-amber">{notice}</p> : null}
+      {notice ? <p className="text-xs text-live">{notice}</p> : null}
 
       {days.length > 0 && loadError && (
         <InlineError detail={loadError} onRetry={() => void load()}>
@@ -244,6 +265,18 @@ export function ActivityView({
           : loadError ? <InlineError detail={loadError} onRetry={() => void load()}>Couldn't load activity.</InlineError>
             // Not while the reviews are unread: they may be all there is.
             : reviewsError ? null
+              : kind !== "all" ? (
+                <div className="flex flex-col items-center gap-2 py-12 text-center">
+                  <p className="text-sm text-chrome">No {EMPTY_FILTER_NOUN[kind]} events in recent activity.</p>
+                  <button
+                    type="button"
+                    onClick={() => setKind("all")}
+                    className="hit relative text-xs text-chrome underline underline-offset-2 hover:text-foreground"
+                  >
+                    Show everything
+                  </button>
+                </div>
+              )
               : <p className="py-12 text-center text-sm text-chrome">Nothing has happened yet.</p>
       ) : (
         <div className="flex flex-col">
@@ -483,18 +516,23 @@ function DreamEvent({ dream, onOpenRun }: { dream: DreamBatch; onOpenRun: (run: 
         <span className="text-2xs text-chrome">{dreamSummary(dream, reviewed, changed)}</span>
       </div>
       {/* One row per partition, each opening that partition's run. */}
-      <div className="mt-1 flex w-full flex-col rounded-md border border-border-soft bg-panel p-1">
-        {dream.runs.map((run) => (
-          <button
-            key={run.id}
-            type="button"
-            onClick={() => onOpenRun(run)}
-            className="flex min-h-7 min-w-0 items-center gap-2 rounded-sm px-2 py-1 text-left text-xs hover:bg-sel pointer-coarse:min-h-11"
-          >
-            <DreamPartitionPill run={run} />
-            <span className="min-w-0 truncate text-muted-foreground">{partitionTally(run)}</span>
-          </button>
-        ))}
+      <div className="@container mt-1 flex w-full flex-col rounded-md border border-border-soft bg-panel p-1">
+        {dream.runs.map((run) => {
+          const took = formatDreamDuration(run.startedAt, run.finishedAt);
+          return (
+            <button
+              key={run.id}
+              type="button"
+              onClick={() => onOpenRun(run)}
+              className="flex min-h-7 min-w-0 items-center gap-2 rounded-sm px-2 py-1 text-left text-xs hover:bg-sel pointer-coarse:min-h-11"
+            >
+              <DreamPartitionPill run={run} className="min-w-0 shrink" />
+              <span className="min-w-0 flex-1 truncate text-muted-foreground">{partitionTally(run)}</span>
+              {took && <span className="num shrink-0 text-2xs text-faint @max-[24rem]:hidden">took {took}</span>}
+              <ChevronRight aria-hidden className="size-3 shrink-0 text-chrome" />
+            </button>
+          );
+        })}
       </div>
     </div>
   );

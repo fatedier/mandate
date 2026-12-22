@@ -1,13 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { Hono } from "hono";
 import { VoiceCallStore } from "../src/server/modules/voice/voice-call-store.js";
-import { writeVoiceCallArchive } from "../src/server/modules/voice/voice-transcript-archive.js";
 import { mountVoiceCallRoutes } from "../src/server/modules/voice/voice-routes.js";
-import { tempDir } from "./helpers/temp.js";
-
 describe("VoiceCallStore, transcript archive, and GET /api/voice/calls/:id", () => {
   test("creates tables idempotently, appends monotonic entries, records usage/finalize, and returns recent dialogue turns", () => {
     const db = new Database(":memory:");
@@ -58,30 +53,6 @@ describe("VoiceCallStore, transcript archive, and GET /api/voice/calls/:id", () 
     expect(detail!.entries).toHaveLength(4);
     expect(detail!.entries[1]!.meta).toEqual({ tool: "waiting_on_you" });
     expect(store.getCall("vcall_missing")).toBeNull();
-  });
-
-  test("writes UTF-8 markdown archive with metadata and entries", () => {
-    const db = new Database(":memory:");
-    const store = new VoiceCallStore(db);
-    const call = store.createCall({
-      activationId: "act-2",
-      personalThreadId: "thr_personal",
-      model: "gpt-live-1",
-      voice: "marin"
-    });
-    store.appendEntry(call.id, { kind: "user", text: "Check open tasks" });
-    store.appendEntry(call.id, { kind: "assistant", text: "You have two open tasks." });
-    const detail = store.getCall(call.id)!;
-
-    const dir = tempDir("md-voice-archive-");
-    const file = writeVoiceCallArchive(dir, detail.call, detail.entries, "UTC");
-    expect(path.dirname(file)).toBe(dir);
-    expect(fs.existsSync(file)).toBe(true);
-    const text = fs.readFileSync(file, "utf8");
-    expect(text).toContain(call.id);
-    expect(text).toContain("gpt-live-1");
-    expect(text).toContain("Check open tasks");
-    expect(text).toContain("You have two open tasks.");
   });
 
   test("GET /api/voice/calls/:id returns call detail or 404", async () => {

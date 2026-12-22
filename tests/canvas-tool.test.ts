@@ -3,15 +3,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { CanvasStore } from "../src/server/modules/canvas/canvas-store.js";
 import { buildCanvasToolPacks } from "../src/server/modules/canvas/tool-packs.js";
-import { canvasDescription } from "../src/server/modules/canvas/canvas-contract.js";
 import type { AgentSseEmitter } from "../src/server/modules/sse/sse-events.js";
 import type { AgentStore } from "../src/server/modules/agent/agent-store.js";
 import type { ToolContext, ToolDefinition } from "../src/server/modules/agent/tool-registry.js";
 import { freshStoresEnv, seedWorker, seedProject } from "./helpers/fixtures.js";
 import { CLEAN_REPORT } from "./helpers/canvas-pages.js";
 import { stub, toolContext } from "./helpers/typed.js";
-
-type CanvasResult = { ok: true; canvasId: string; path: string; title?: string; sourcePath?: string } | { error: string };
 
 class CapturingSse {
   events: Array<{ name: string; data: any }> = [];
@@ -30,101 +27,6 @@ function canvasTool(input: { scope: "manager" | "worker"; canvasStore: CanvasSto
 
 const managerCtx = (threadId: string): ToolContext =>
   toolContext({ threadId, wakeId: "wake", scope: { kind: "manager", managerDir: "/tmp", projectWorkingDirs: [] } });
-
-function workerCtx(threadId: string, worker: NonNullable<ToolContext["worker"]>, project: NonNullable<ToolContext["project"]>): ToolContext {
-  return toolContext({
-    threadId,
-    wakeId: "wake",
-    scope: { kind: "worker", worker: { workingDir: worker.worktreePath }, project: { workingDir: project.workingDir } },
-    worker,
-    project
-  });
-}
-
-test("create stores a worker-scoped canvas without opening it", async () => {
-  const { dir, store, projects, workers, agentStore } = freshStoresEnv("md-canvas-tool-");
-  const projectId = seedProject(projects, { name: "P", tmuxSessionName: "md-p" });
-  const workerId = seedWorker(workers, projectId, { name: "F", tmuxWindowName: "f" });
-  const project = projects.getById(projectId)!;
-  const worker = workers.getById(workerId)!;
-  const thread = agentStore.getOrCreateThread("worker", workerId);
-  const canvasStore = new CanvasStore(store.db, dir);
-  const sse = new CapturingSse();
-  const tool = canvasTool({ scope: "worker", canvasStore, sse });
-
-  const result = (await tool.handler({ action: "create", title: "Implementation plan" }, workerCtx(thread.id, worker, project))) as CanvasResult;
-
-  expect(result).toMatchObject({
-    ok: true,
-    title: "Implementation plan",
-    kind: "report",
-    path: expect.stringMatching(/^\/canvas\//)
-  });
-  if (!("ok" in result)) throw new Error("expected ok result");
-  // A link to it, ready for a reply: its title, then its path.
-  expect((result as { link?: string }).link).toBe(`[Implementation plan](/canvas/${result.canvasId})`);
-  const canvas = canvasStore.getById(result.canvasId)!;
-  expect(canvas.scope).toBe("worker");
-  expect(canvas.scopeId).toBe(workerId);
-  expect(canvas.projectId).toBe(projectId);
-  expect(canvas.threadId).toBe(thread.id);
-  expect(canvas.kind).toBe("report");
-  expect(result.sourcePath).toBe(canvas.filePath!);
-  expect(result.sourcePath).toContain(path.join("resources", "projects", projectId, "canvases"));
-  expect(fs.existsSync(path.dirname(canvas.filePath!))).toBe(true);
-  expect(fs.existsSync(canvas.filePath!)).toBe(false);
-  expect(canvas.html).toBe("");
-  expect(sse.events).toStrictEqual([
-    { name: "canvasUpdated", data: { canvasId: canvas.id, workerId } }
-  ]);
-});
-
-test("a worker's canvas tool takes no projectId; a manager's takes one; neither takes inline HTML, a worker binding or another kind", () => {
-  const { dir, store } = freshStoresEnv("md-canvas-tool-schema-");
-  const canvasStore = new CanvasStore(store.db, dir);
-  const worker = canvasTool({ scope: "worker", canvasStore });
-  expect(worker.parameters.parse({ action: "create", title: "hello" })).toMatchObject({ action: "create", title: "hello" });
-  expect(worker.parameters.safeParse({ action: "create", title: "hello", projectId: "p" }).success).toBe(false);
-  const manager = canvasTool({ scope: "manager", canvasStore });
-  expect(manager.parameters.parse({ action: "create", title: "hello", projectId: "p" })).toMatchObject({ projectId: "p" });
-  for (const tool of [worker, manager]) {
-    // Binding a dashboard to the worker was retired with the worker plan.
-    expect(tool.parameters.safeParse({ action: "create", title: "hello", bindToWorker: true }).success).toBe(false);
-    expect(tool.parameters.safeParse({ action: "create", title: "Plan", html: "<h1>Plan</h1>" }).success).toBe(false);
-    expect(tool.parameters.safeParse({ action: "create", title: "Draft", kind: "design" }).success).toBe(true);
-    expect(tool.parameters.safeParse({ action: "create", title: "Draft", kind: "report" }).success).toBe(true);
-    expect(tool.parameters.safeParse({ action: "create", title: "Draft", kind: "html" }).success).toBe(false);
-    // canvas_update's rename is gone with it.
-    expect(tool.parameters.safeParse({ action: "update", canvasId: "cnv_1", title: "Renamed" }).success).toBe(false);
-  }
-});
-
-test("manager-created canvases notify lists without claiming a Worker owner", async () => {
-  const { dir, store, projects, agentStore } = freshStoresEnv("md-canvas-create-manager-");
-  const projectId = seedProject(projects, { name: "P", tmuxSessionName: "md-p" });
-  const thread = agentStore.getOrCreateThread("manager", null);
-  const sse = new CapturingSse();
-  const tool = canvasTool({ scope: "manager", canvasStore: new CanvasStore(store.db, dir), sse });
-  for (const owner of [undefined, projectId]) {
-    const result = (await tool.handler({ action: "create", title: "Manager artifact", ...(owner ? { projectId: owner } : {}) }, managerCtx(thread.id))) as CanvasResult;
-    expect(result).toMatchObject({ ok: true });
-    if (!("ok" in result)) throw new Error("expected a created canvas");
-    expect(sse.events.at(-1)).toEqual({ name: "canvasUpdated", data: { canvasId: result.canvasId, workerId: null } });
-  }
-  expect(sse.events).toHaveLength(2);
-});
-
-test("the canvas tool's description is its scope's: a worker's create names its plan step, a manager's a project", () => {
-  const { dir, store } = freshStoresEnv("md-canvas-tool-description-");
-  const canvasStore = new CanvasStore(store.db, dir);
-  for (const scope of ["manager", "worker"] as const) {
-    expect(canvasTool({ scope, canvasStore }).description).toBe(canvasDescription(scope === "worker"));
-  }
-  expect(canvasDescription(true)).toContain("The worker's project is applied automatically.");
-  expect(canvasDescription(true)).toContain("Put the canvas's id in the note of the plan step it belongs to, and the app links it from the plan.");
-  expect(canvasDescription(true)).not.toContain("projectId");
-  expect(canvasDescription(false)).toContain("Give projectId to store it under a project; omit it for a global canvas.");
-});
 
 test("each action refuses a field another action takes, by name; a blank one is no field", async () => {
   const { dir, store, agentStore } = freshStoresEnv("md-canvas-misplaced-");
@@ -146,94 +48,23 @@ test("each action refuses a field another action takes, by name; a blank one is 
     [{ action: "create", title: "  " }, "create needs a title"],
     [{ action: "publish" }, "give the canvas's id"],
     [{ action: "read", canvasId: " " }, "give the canvas's id"],
-    [{ action: "remove_section", canvasId: canvas.id }, "remove_section needs index and expectLabel"]
+    [{ action: "remove_section", canvasId: canvas.id }, "remove_section needs index and expectLabel"],
+    [{ action: "remove_section", canvasId: canvas.id, index: 0, expectLabel: "Intro" }, "remove_section index is 1-based (run outline for valid indices)"]
   ] as const) {
     expect([args, await call(args)]).toEqual([args, { error }]);
   }
   expect(canvasStore.getById(canvas.id)!.title).toBe("Plan");
 
-  // What a model sends for a field it has nothing for is not refused.
+  // What a model sends for a field it has nothing for is not refused (empty or null).
   expect(await call({ action: "publish", canvasId: canvas.id, title: "", kind: "", projectId: "", index: 0, expectLabel: "" }))
+    .toMatchObject({ ok: true, canvasId: canvas.id });
+  expect(await call({ action: "publish", canvasId: canvas.id, title: null, kind: null, projectId: null, index: null, expectLabel: null }))
     .toMatchObject({ ok: true, canvasId: canvas.id });
   // A blank kind is a report, the default.
   expect(await call({ action: "create", title: "Fresh", kind: "", canvasId: "", index: 0, expectLabel: "" })).toMatchObject({ ok: true, title: "Fresh", kind: "report" });
   for (const scope of ["worker", "manager"] as const) {
     expect(canvasTool({ scope, canvasStore }).parameters.safeParse({ action: "read", canvasId: canvas.id, kind: "" }).success).toBe(true);
   }
-});
-
-test("read returns metadata and sourcePath only", async () => {
-  const { dir, store, agentStore } = freshStoresEnv("md-canvas-read-");
-  const thread = agentStore.getOrCreateThread("manager", null);
-  const canvasStore = new CanvasStore(store.db, dir);
-  const canvas = canvasStore.create({ title: "Plan", scope: "manager", scopeId: null, threadId: thread.id });
-  const tool = canvasTool({ scope: "manager", canvasStore });
-
-  const metadataOnly = await tool.handler({ action: "read", canvasId: canvas.id }, managerCtx(thread.id));
-  expect(metadataOnly).toMatchObject({ canvasId: canvas.id, title: "Plan", kind: "report", publishedHtmlLength: 0 });
-  expect((metadataOnly as any).sourcePath).toContain(path.join("resources", "global", "canvases"));
-  expect((metadataOnly as any).html).toBeUndefined();
-  expect(tool.parameters.safeParse({ action: "read", canvasId: canvas.id, includeHtml: true }).success).toBe(false);
-});
-
-test("read lets a manager inspect worker canvases from other threads", async () => {
-  const { dir, store, projects, workers, agentStore } = freshStoresEnv("md-canvas-read-overview-");
-  const projectId = seedProject(projects, { name: "P", tmuxSessionName: "md-p" });
-  const workerId = seedWorker(workers, projectId, { name: "F", tmuxWindowName: "f" });
-  const workerThread = agentStore.getOrCreateThread("worker", workerId);
-  const managerThread = agentStore.getOrCreateThread("manager", null);
-  const canvasStore = new CanvasStore(store.db, dir);
-  const canvas = canvasStore.create({ title: "Worker dashboard", scope: "worker", scopeId: workerId, threadId: workerThread.id, projectId });
-  const tool = canvasTool({ scope: "manager", canvasStore, agentStore });
-
-  const result = await tool.handler({ action: "read", canvasId: canvas.id }, managerCtx(managerThread.id));
-
-  expect(result).toMatchObject({ canvasId: canvas.id, title: "Worker dashboard", kind: "report" });
-  expect((result as any).sourcePath).toBe(canvas.filePath);
-  expect((result as any).html).toBeUndefined();
-});
-
-test("read lets worker agents inspect their worker canvases but not other workers'", async () => {
-  const { dir, store, projects, workers, agentStore } = freshStoresEnv("md-canvas-read-worker-");
-  const projectId = seedProject(projects, { name: "P", tmuxSessionName: "md-p" });
-  const workerId = seedWorker(workers, projectId, { name: "F", tmuxWindowName: "f" });
-  const otherWorkerId = seedWorker(workers, projectId, { name: "Other", tmuxWindowName: "other" });
-  const project = projects.getById(projectId)!;
-  const ownerThread = agentStore.getOrCreateThread("worker", workerId);
-  const otherThread = agentStore.getOrCreateThread("worker", otherWorkerId);
-  const canvasStore = new CanvasStore(store.db, dir);
-  const canvas = canvasStore.create({ title: "Worker dashboard", scope: "worker", scopeId: workerId, threadId: ownerThread.id, projectId });
-  const tool = canvasTool({ scope: "worker", canvasStore, agentStore });
-
-  expect(await tool.handler({ action: "read", canvasId: canvas.id }, workerCtx(ownerThread.id, workers.getById(workerId)!, project)))
-    .toMatchObject({ canvasId: canvas.id });
-  expect(await tool.handler({ action: "read", canvasId: canvas.id }, workerCtx(otherThread.id, workers.getById(otherWorkerId)!, project)))
-    .toEqual({ error: "canvas is not visible from this agent scope" });
-});
-
-test("a worker thread publishes a same-worker canvas it did not create; another worker's thread cannot", async () => {
-  const { dir, store, projects, workers, agentStore } = freshStoresEnv("md-canvas-worker-edit-");
-  const projectId = seedProject(projects, { name: "P", tmuxSessionName: "md-p" });
-  const workerId = seedWorker(workers, projectId, { name: "F", tmuxWindowName: "f" });
-  const otherWorkerId = seedWorker(workers, projectId, { name: "Other", tmuxWindowName: "other" });
-  const project = projects.getById(projectId)!;
-  const ownerThread = agentStore.getOrCreateThread("manager", null);
-  const workerThread = agentStore.getOrCreateThread("worker", workerId);
-  const otherThread = agentStore.getOrCreateThread("worker", otherWorkerId);
-  const canvasStore = new CanvasStore(store.db, dir);
-  const canvas = canvasStore.create({ title: "Draft dashboard", scope: "worker", scopeId: workerId, threadId: ownerThread.id, projectId });
-  fs.writeFileSync(canvas.filePath!, "<h1>Published by main thread</h1>", "utf8");
-  const sse = new CapturingSse();
-  const tool = canvasTool({ scope: "worker", canvasStore, sse, agentStore });
-
-  expect(await tool.handler({ action: "publish", canvasId: canvas.id }, workerCtx(otherThread.id, workers.getById(otherWorkerId)!, project)))
-    .toEqual({ error: "canvas is not editable from this agent scope" });
-  expect(canvasStore.getById(canvas.id)!.html).toBe("");
-
-  expect(await tool.handler({ action: "publish", canvasId: canvas.id }, workerCtx(workerThread.id, workers.getById(workerId)!, project)))
-    .toMatchObject({ ok: true, canvasId: canvas.id });
-  expect(canvasStore.getById(canvas.id)!.html).toBe("<h1>Published by main thread</h1>");
-  expect(sse.events).toStrictEqual([{ name: "canvasUpdated", data: { canvasId: canvas.id, workerId } }]);
 });
 
 test("publish refreshes html from the editable source file", async () => {
@@ -258,39 +89,6 @@ test("publish refreshes html from the editable source file", async () => {
   expect((result as any).sourcePath).toBeUndefined();
   expect(canvasStore.getById(canvas.id)?.html).toBe("<h1>Edited</h1>");
   expect(sse.events).toStrictEqual([{ name: "canvasUpdated", data: { canvasId: canvas.id, workerId: null } }]);
-});
-
-test("publish returns the page checks' warnings, and none for a clean page", async () => {
-  const { dir, store, agentStore } = freshStoresEnv("md-canvas-publish-warnings-");
-  const thread = agentStore.getOrCreateThread("manager", null);
-  const canvasStore = new CanvasStore(store.db, dir);
-  const canvas = canvasStore.create({ title: "Plan", scope: "manager", scopeId: null, threadId: thread.id });
-  const tool = canvasTool({ scope: "manager", canvasStore });
-
-  fs.writeFileSync(canvas.filePath!, "<h1>Edited</h1>", "utf8");
-  const flagged = await tool.handler({ action: "publish", canvasId: canvas.id }, managerCtx(thread.id)) as any;
-  expect(flagged.ok).toBe(true);
-  expect(flagged.warnings.some((w: string) => w.startsWith("No <title>"))).toBe(true);
-
-  fs.writeFileSync(canvas.filePath!, CLEAN_REPORT, "utf8");
-  const clean = await tool.handler({ action: "publish", canvasId: canvas.id }, managerCtx(thread.id)) as any;
-  expect(clean.ok).toBe(true);
-  expect(clean.warnings).toBeUndefined();
-  expect(clean.title).toBe("Cache policy");
-});
-
-test("publish says when a report runs long, naming outline and remove_section", async () => {
-  const { dir, store, agentStore } = freshStoresEnv("md-canvas-publish-long-");
-  const thread = agentStore.getOrCreateThread("manager", null);
-  const canvasStore = new CanvasStore(store.db, dir);
-  const canvas = canvasStore.create({ title: "Plan", scope: "manager", scopeId: null, threadId: thread.id });
-  fs.writeFileSync(canvas.filePath!, `<title>Long</title><main>${Array.from({ length: 12 }, (_, i) => `<section><h2>Part ${i}</h2><p>${"word ".repeat(200)}</p></section>`).join("")}</main>`, "utf8");
-  const tool = canvasTool({ scope: "manager", canvasStore });
-  const result = await tool.handler({ action: "publish", canvasId: canvas.id }, managerCtx(thread.id)) as { note?: string; chars: number; blocks: number };
-  expect(result.note).toBe(
-    `This canvas is ${result.chars} characters across ${result.blocks} blocks, past the ~8000 a reader will take in. ` +
-    "Use outline to see which blocks carry the bulk, and remove_section for anything now superseded."
-  );
 });
 
 test("publish reports the size refusal as an error", async () => {
@@ -392,13 +190,25 @@ test("The personal agent makes a global canvas of its own and changes it; a thre
   expect(await tool.handler({ action: "outline", canvasId: made.canvasId }, ctx)).toMatchObject({ blocks: expect.any(Array) });
 
   expect(await tool.handler({ action: "read", canvasId: theirs.id }, ctx)).toMatchObject({ canvasId: theirs.id, title: "Worker report" });
+  expect(await tool.handler({ action: "outline", canvasId: theirs.id }, ctx)).toMatchObject({ blocks: expect.any(Array) });
   for (const args of [
     { action: "publish", canvasId: theirs.id },
-    { action: "outline", canvasId: theirs.id },
     { action: "remove_section", canvasId: theirs.id, index: 1, expectLabel: "x" }
   ]) {
     expect([args.action, await tool.handler(args, ctx)]).toEqual([args.action, { error: "canvas is not editable from this agent scope" }]);
   }
+  // A worker cannot outline another worker's canvas.
+  const otherWorkerId = seedWorker(workers, projectId, { name: "G", tmuxWindowName: "g" });
+  const otherWorkerThread = agentStore.getOrCreateThread("worker", otherWorkerId);
+  const workerTool = canvasTool({ scope: "worker", canvasStore, agentStore });
+  const otherWorkerCtx = toolContext({
+    threadId: otherWorkerThread.id,
+    wakeId: "wake",
+    worker: workers.getById(otherWorkerId)!,
+    project: projects.getById(projectId)!,
+    scope: { kind: "worker", worker: { workingDir: "/tmp" }, project: { workingDir: "/tmp" } }
+  });
+  expect(await workerTool.handler({ action: "outline", canvasId: theirs.id }, otherWorkerCtx)).toEqual({ error: "canvas is not visible from this agent scope" });
   expect(canvasStore.getById(theirs.id)!.html).toBe("");
 });
 

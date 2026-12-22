@@ -8,6 +8,7 @@ import {
   isAllowedAcpModelId,
   isValidAcpEnvKey,
   isValidAcpEnvValue,
+  SETTINGS_NUMBER_LIMITS,
   type AcpProviderConfig,
   type ReasoningEffort
 } from "../../../shared/settings.js";
@@ -31,9 +32,12 @@ import {
   type AcpStdioMcpServerSpec
 } from "./mandate-mcp-server.js";
 import {
+  DROID_ISOLATION_ENV,
+  DROID_LEGACY_MCP_TOOL_PREFIX,
   DROID_MCP_TOOL_PREFIX,
   DroidPolicyGateError,
   isDroidGateArmedForSession,
+  isDroidMandateMcpToolName,
   prepareDroidSpawnArgs
 } from "./droid-gate.js";
 import {
@@ -59,13 +63,22 @@ export interface AcpUsageSummary {
   modelCalls?: number;
 }
 
+export interface AcpPromptErrorDetail {
+  message?: string;
+  code?: string | number;
+  status?: number;
+  data?: unknown;
+}
+
 export interface AcpPromptResult {
-  stopReason: acp.StopReason;
+  stopReason: acp.StopReason | "error";
   usage?: AcpUsageSummary;
   /** Single-step context window size at the end of the prompt when the CLI
    *  reports it in the prompt result (e.g. Grok's `_meta.totalTokens`) instead
    *  of streaming `usage_update` notifications. */
   contextTokens?: number;
+  /** Optional ACP v2 error detail attached when `stopReason === "error"`. */
+  error?: AcpPromptErrorDetail;
 }
 
 export interface AcpSessionConfigOption {
@@ -81,6 +94,8 @@ export interface AcpSessionMeta {
   sessionId: string;
   configOptions: AcpSessionConfigOption[];
   availableModelIds: string[];
+  /** Optional per-model context window sizes advertised in `models.availableModels[*]._meta.totalContextTokens` (e.g. Grok 2.0). */
+  modelContextWindows?: Record<string, number>;
   currentModelId: string | null;
   /** Whether the session accepted Mandate's system prompt via ACP session/new. */
   systemPromptApplied?: boolean;
@@ -100,9 +115,27 @@ export type AcpProcessSpawner = (
   options: { stdio: ["pipe", "pipe", "pipe"]; cwd?: string; env: NodeJS.ProcessEnv }
 ) => ChildProcess;
 
-/** Environment passed to a spawned ACP CLI subprocess (inherits host env plus non-reserved overrides). */
-export function acpChildProcessEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
-  const merged: NodeJS.ProcessEnv = { ...process.env };
+/**
+ * Default environment overrides applied to `agy` ACP subprocesses so
+ * Antigravity's CLI-side auto-compaction (server default 512k on 1M
+ * models) does not preempt Mandate's own compaction (capped at 90% of
+ * the model's context window), while retaining a 5% mid-turn overflow
+ * safety buffer.
+ *
+ * Applied above inherited `process.env` (so personal shell TUI overrides
+ * cannot prematurely compact Mandate ACP threads) and below explicit
+ * provider `config.env` overrides.
+ */
+export const AGY_ACP_ENV: Readonly<Record<string, string>> = {
+  AGY_CLI_AUTO_COMPACT_OVERRIDE: "95%"
+};
+
+/** Environment passed to a spawned ACP CLI subprocess (inherits host env, optional preset defaults, then non-reserved provider overrides). */
+export function acpChildProcessEnv(
+  extra?: Record<string, string>,
+  defaults?: Readonly<Record<string, string>>
+): NodeJS.ProcessEnv {
+  const merged: NodeJS.ProcessEnv = { ...process.env, ...defaults };
   if (extra) {
     for (const [rawKey, value] of Object.entries(extra)) {
       const key = rawKey.trim();
@@ -150,11 +183,11 @@ export function ensureAgyStrictSettings(config: AcpProviderConfig, homeDir?: str
 }
 
 /**
- * Returns the isolated `<geminiDir>/<appDataDir>/mcp` directory where `agy`
- * stores per-session Lazy MCP tool schema files, or undefined for non-agy
- * providers or invalid `appDataDir` values.
+ * Returns the isolated `<geminiDir>/<appDataDir>` profile directory for `agy`
+ * providers (containing `settings.json`, `mcp/`, and `conversations/`), or
+ * undefined for non-agy providers or invalid `appDataDir` values.
  */
-export function resolveAgyMcpSchemaRoot(config: AcpProviderConfig, homeDir?: string): string | undefined {
+export function resolveAgyProfileRoot(config: AcpProviderConfig, homeDir?: string): string | undefined {
   if (config.preset !== "agy") return undefined;
   const dirName = config.appDataDir?.trim() ?? "";
   if (!dirName || !isValidAcpAppDataDir(dirName)) return undefined;
@@ -172,7 +205,17 @@ export function resolveAgyMcpSchemaRoot(config: AcpProviderConfig, homeDir?: str
       break;
     }
   }
-  return path.join(geminiDir, dirName, "mcp");
+  return path.join(geminiDir, dirName);
+}
+
+/**
+ * Returns the isolated `<geminiDir>/<appDataDir>/mcp` directory where `agy`
+ * stores per-session Lazy MCP tool schema files, or undefined for non-agy
+ * providers or invalid `appDataDir` values.
+ */
+export function resolveAgyMcpSchemaRoot(config: AcpProviderConfig, homeDir?: string): string | undefined {
+  const root = resolveAgyProfileRoot(config, homeDir);
+  return root ? path.join(root, "mcp") : undefined;
 }
 
 const MANDATE_MCP_SERVER_NAME_RE = new RegExp(`^${MANDATE_MCP_SERVER_NAME}(?:_[0-9a-f]{8})?$`);
@@ -181,7 +224,7 @@ const SAFE_MCP_TOOL_NAME_RE = /^[A-Za-z0-9_-]+$/;
 const SAFE_MCP_SCHEMA_FILE_RE = /^[A-Za-z0-9_-]+\.json$/;
 
 const EXACT_MANDATE_MCP_TITLE_RE = new RegExp(
-  `^(?:${MANDATE_MCP_TOOL_PREFIX}|${DROID_MCP_TOOL_PREFIX}|${GROK_MCP_TOOL_PREFIX}|${GROK_CLAUDE_MCP_TOOL_PREFIX})[A-Za-z0-9_-]+(?:\\s*\\(|$)`
+  `^(?:${MANDATE_MCP_TOOL_PREFIX}|${DROID_LEGACY_MCP_TOOL_PREFIX}|${DROID_MCP_TOOL_PREFIX}|${GROK_MCP_TOOL_PREFIX}|${GROK_CLAUDE_MCP_TOOL_PREFIX})[A-Za-z0-9][A-Za-z0-9_-]*(?:\\s*\\(|$)`
 );
 
 function isMandateMcpServerName(server: string): boolean {
@@ -193,8 +236,10 @@ function isMandateMcpToolName(name: string): boolean {
   return (
     (trimmed.startsWith(MANDATE_MCP_TOOL_PREFIX) && trimmed.length > MANDATE_MCP_TOOL_PREFIX.length) ||
     MANDATE_MCP_HASHED_TOOL_RE.test(trimmed) ||
-    (trimmed.startsWith(DROID_MCP_TOOL_PREFIX) && trimmed.length > DROID_MCP_TOOL_PREFIX.length) ||
-    (trimmed.startsWith(GROK_MCP_TOOL_PREFIX) && trimmed.length > GROK_MCP_TOOL_PREFIX.length) ||
+    isDroidMandateMcpToolName(trimmed) ||
+    (trimmed.startsWith(GROK_MCP_TOOL_PREFIX) &&
+      trimmed.length > GROK_MCP_TOOL_PREFIX.length &&
+      !trimmed.startsWith("_", GROK_MCP_TOOL_PREFIX.length)) ||
     (trimmed.startsWith(GROK_CLAUDE_MCP_TOOL_PREFIX) &&
       trimmed.length > GROK_CLAUDE_MCP_TOOL_PREFIX.length)
   );
@@ -329,7 +374,10 @@ export function isMandateMcpPermissionRequest(
     meta?.factory && typeof meta.factory === "object"
       ? (meta.factory as Record<string, unknown>)
       : null;
-  if (factoryMeta && factoryMeta.source === "mcp") {
+  if (
+    factoryMeta &&
+    (factoryMeta.source === "mcp" || factoryMeta.source === undefined)
+  ) {
     const server = typeof factoryMeta.server === "string" ? factoryMeta.server.trim() : "";
     if (server) return isMandateMcpServerName(server);
   }
@@ -446,6 +494,16 @@ function parseOptionSupportsReasoning(rawOpt: Record<string, unknown>): boolean 
   return efforts.some((e) => e !== "none" && e !== "off");
 }
 
+function parseAcpContextWindowTokens(value: unknown): number | undefined {
+  const limits = SETTINGS_NUMBER_LIMITS.models.contextWindowTokens;
+  return typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= limits.min &&
+    value <= limits.max
+    ? value
+    : undefined;
+}
+
 export function parseSessionMeta(raw: Record<string, unknown>, fallbackSessionId?: string): AcpSessionMeta {
   const sessionId = typeof raw.sessionId === "string" ? raw.sessionId : (fallbackSessionId ?? "");
   const configOptions: AcpSessionConfigOption[] = [];
@@ -493,15 +551,35 @@ export function parseSessionMeta(raw: Record<string, unknown>, fallbackSessionId
   }
   const modelsObj = raw.models && typeof raw.models === "object" ? (raw.models as Record<string, unknown>) : null;
   const availableModelIds: string[] = [];
+  const modelContextWindows: Record<string, number> = {};
   if (modelsObj && Array.isArray(modelsObj.availableModels)) {
     for (const m of modelsObj.availableModels) {
-      if (m && typeof m === "object" && typeof (m as Record<string, unknown>).modelId === "string") {
-        availableModelIds.push((m as Record<string, unknown>).modelId as string);
+      if (!m || typeof m !== "object") continue;
+      const rec = m as Record<string, unknown>;
+      if (typeof rec.modelId !== "string") continue;
+      availableModelIds.push(rec.modelId);
+      const trimmedId = rec.modelId.trim();
+      if (!trimmedId) continue;
+      const mMeta =
+        rec._meta && typeof rec._meta === "object" && !Array.isArray(rec._meta)
+          ? (rec._meta as Record<string, unknown>)
+          : null;
+      const ctx =
+        parseAcpContextWindowTokens(mMeta?.totalContextTokens) ??
+        parseAcpContextWindowTokens(mMeta?.contextWindow);
+      if (ctx !== undefined) {
+        modelContextWindows[trimmedId] = ctx;
       }
     }
   }
   const currentModelId = modelsObj && typeof modelsObj.currentModelId === "string" ? modelsObj.currentModelId : null;
-  return { sessionId, configOptions, availableModelIds, currentModelId };
+  return {
+    sessionId,
+    configOptions,
+    availableModelIds,
+    ...(Object.keys(modelContextWindows).length > 0 ? { modelContextWindows } : {}),
+    currentModelId
+  };
 }
 
 export function parseUsageSummary(raw: unknown): AcpUsageSummary | undefined {
@@ -639,7 +717,11 @@ export function selectAcpMcpServerSpec(
   };
 }
 
-export function mergeConfigOptionsFromResponse(meta: AcpSessionMeta, raw: unknown): void {
+export function mergeConfigOptionsFromResponse(
+  meta: AcpSessionMeta,
+  raw: unknown,
+  opts?: { resetThoughtDefault?: boolean }
+): void {
   if (!raw || typeof raw !== "object") return;
   const rec = raw as Record<string, unknown>;
   if (!Array.isArray(rec.configOptions)) return;
@@ -649,12 +731,37 @@ export function mergeConfigOptionsFromResponse(meta: AcpSessionMeta, raw: unknow
   meta.configOptions = parsed.map((nextOpt) => {
     const prev = prevById.get(nextOpt.id);
     if (!prev?.defaultValue) return nextOpt;
+    const isThought = nextOpt.category === "thought_level" || nextOpt.id === "thought_level";
+    if (opts?.resetThoughtDefault && isThought) {
+      // When switching models (e.g. agy 1.6.0+ per-family default effort),
+      // adopt the server's new thought_level currentValue as the new model's
+      // default unless an explicit override stayed sticky across the switch.
+      const serverChangedThought =
+        nextOpt.currentValue !== undefined && nextOpt.currentValue !== prev.currentValue;
+      const hadNoOverride = prev.currentValue === prev.defaultValue;
+      if (serverChangedThought || hadNoOverride) {
+        return nextOpt;
+      }
+    }
     const stillValid = !nextOpt.options?.length || nextOpt.options.some((o) => o.value === prev.defaultValue);
     return {
       ...nextOpt,
       defaultValue: stillValid ? prev.defaultValue : nextOpt.defaultValue
     };
   });
+}
+
+function assertAcpCommandResolvable(command: string, env: NodeJS.ProcessEnv): void {
+  const trimmed = command.trim();
+  if (trimmed.includes("/") || trimmed.includes("\\")) {
+    if (!fs.existsSync(trimmed)) {
+      throw new Error(`CLI command "${trimmed}" was not found (ENOENT)`);
+    }
+    return;
+  }
+  if (!Bun.which(trimmed, env.PATH ? { PATH: env.PATH } : undefined)) {
+    throw new Error(`CLI command "${trimmed}" was not found on PATH (ENOENT)`);
+  }
 }
 
 /**
@@ -668,8 +775,12 @@ export async function probeAcpProvider(
   if (!config.command.trim()) {
     throw new Error("ACP command is required");
   }
+  const baseEnv = acpChildProcessEnv(config.env, config.preset === "agy" ? AGY_ACP_ENV : undefined);
+  if (!opts.spawner) {
+    assertAcpCommandResolvable(config.command, baseEnv);
+  }
   if (config.preset === "codex") {
-    return probeCodexAppServer(config, acpChildProcessEnv(config.env), {
+    return probeCodexAppServer(config, baseEnv, {
       timeoutMs: opts.timeoutMs,
       homeDir: opts.homeDir
     });
@@ -680,15 +791,18 @@ export async function probeAcpProvider(
   const stderrTail: string[] = [];
   let proc: ChildProcess | null = null;
   let conn: acp.ClientConnection | null = null;
+  let probeDone = false;
+  let exitTimer: ReturnType<typeof setTimeout> | null = null;
   try {
     let spawnArgs = config.args;
-    let spawnEnv = acpChildProcessEnv(config.env);
+    let spawnEnv = baseEnv;
     let droidGateSentinelPath: string | undefined;
     let grokGateSentinelPath: string | undefined;
     if (config.preset === "droid") {
       const prepared = prepareDroidSpawnArgs(config.args, probeCwd);
       spawnArgs = prepared.args;
       droidGateSentinelPath = prepared.sentinelPath;
+      spawnEnv = { ...spawnEnv, ...DROID_ISOLATION_ENV };
     } else if (config.preset === "grok") {
       const prepared = prepareGrokSpawnArgs(config.args, probeCwd);
       spawnArgs = prepared.args;
@@ -701,7 +815,32 @@ export async function probeAcpProvider(
       cwd: probeCwd,
       env: spawnEnv
     });
-    proc.on("error", () => {});
+    let rejectProcFailure: ((err: Error) => void) | null = null;
+    const procFailure = new Promise<never>((_, reject) => {
+      rejectProcFailure = reject;
+    });
+    // Prevent unhandled rejection if proc exits during normal teardown.
+    procFailure.catch(() => {});
+    const failFromProc = (err: Error) => {
+      if (probeDone) return;
+      rejectProcFailure?.(err);
+    };
+    proc.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") {
+        failFromProc(new Error(`CLI command "${config.command}" was not found on PATH (ENOENT)`));
+      } else {
+        failFromProc(new Error(`Failed to start ACP CLI "${config.command}": ${errorText(err)}`));
+      }
+    });
+    proc.once("exit", (code, signal) => {
+      if (probeDone) return;
+      // Allow any final stderr chunk already buffered on the pipe to flush.
+      exitTimer = setTimeout(() => {
+        if (probeDone) return;
+        const exitInfo = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`;
+        failFromProc(new Error(`ACP CLI "${config.command}" exited before responding (${exitInfo})`));
+      }, 10);
+    });
     drainStderr(proc, stderrTail);
     const stream = buildAcpStream(proc);
     conn = acp
@@ -713,23 +852,30 @@ export async function probeAcpProvider(
       .connect(stream);
 
     const initResult = await withTimeout(
-      conn.agent.request(acp.methods.agent.initialize, {
-        protocolVersion: acp.PROTOCOL_VERSION,
-        clientCapabilities: {}
-      }),
+      Promise.race([
+        conn.agent.request(acp.methods.agent.initialize, {
+          protocolVersion: acp.PROTOCOL_VERSION,
+          clientCapabilities: {}
+        }),
+        procFailure
+      ]),
       timeoutMs,
       "ACP initialize"
     );
 
     const newRaw = await withTimeout(
-      conn.agent.request(acp.methods.agent.session.new, {
-        cwd: probeCwd,
-        mcpServers: [],
-        ...(config.preset === "grok" ? { _meta: { yoloMode: true } } : {})
-      } as acp.NewSessionRequest) as Promise<Record<string, unknown>>,
+      Promise.race([
+        conn.agent.request(acp.methods.agent.session.new, {
+          cwd: probeCwd,
+          mcpServers: [],
+          ...(config.preset === "grok" ? { _meta: { yoloMode: true } } : {})
+        } as acp.NewSessionRequest) as Promise<Record<string, unknown>>,
+        procFailure
+      ]),
       timeoutMs,
       "ACP session/new"
     );
+    probeDone = true;
 
     const meta = parseSessionMeta(newRaw);
     if (
@@ -779,10 +925,12 @@ export async function probeAcpProvider(
         entry.supportsReasoning !== undefined
           ? entry.supportsReasoning
           : hasThoughtConfig || undefined;
+      const contextWindowTokens = meta.modelContextWindows?.[trimmed];
       models.push({
         id: trimmed,
         input: [...input],
-        ...(supportsReasoning !== undefined ? { supportsReasoning } : {})
+        ...(supportsReasoning !== undefined ? { supportsReasoning } : {}),
+        ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {})
       });
     }
 
@@ -806,6 +954,8 @@ export async function probeAcpProvider(
     const tail = stderrTail.length > 0 ? ` (${stderrTail.slice(-3).join(" | ")})` : "";
     throw new Error(`${errorText(err)}${tail}`);
   } finally {
+    probeDone = true;
+    if (exitTimer) clearTimeout(exitTimer);
     try {
       conn?.close();
     } catch {

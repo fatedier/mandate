@@ -60,9 +60,9 @@ function renderMessage(message: AgentMessage): string | null {
       if (content.voiceCall) return null;
       const text = content.text.trim();
       if (!text) return null;
-      const who = message.role === "user" && (message.source === "user" || message.source === "voice")
-        ? "user"
-        : `${message.role}/${message.source}`;
+      const isDirectUser = message.role === "user" && (message.source === "user" || message.source === "voice");
+      const isRelayed = isDirectUser && Boolean(content.relay || content.voiceHandoff);
+      const who = isRelayed ? "user/relay" : isDirectUser ? "user" : `${message.role}/${message.source}`;
       return `[${who}] ${text}`;
     }
     case "assistant": {

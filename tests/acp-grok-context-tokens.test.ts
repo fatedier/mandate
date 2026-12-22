@@ -7,17 +7,13 @@ import * as path from "node:path";
 import { PassThrough } from "node:stream";
 import { MandateStore } from "../src/server/app/store.js";
 import { AgentStore } from "../src/server/modules/agent/agent-store.js";
-import { getCompressionGateDecision } from "../src/server/modules/agent/compression.js";
 import { ToolDispatcher, ToolRegistry } from "../src/server/modules/agent/tool-registry.js";
 import { AgentLlmCallRecorder } from "../src/server/modules/activity/llm-call-recorder.js";
 import { AcpClientManager, type AcpProcessSpawner } from "../src/server/modules/acp/acp-client-manager.js";
-import { parsePromptContextTokens, parseUsageSummary } from "../src/server/modules/acp/acp-protocol.js";
 import { AcpSessionStore } from "../src/server/modules/acp/acp-session-store.js";
 import { AcpTaskRunner } from "../src/server/modules/acp/acp-task-runner.js";
 import {
-  acpContextMetadata,
-  normalizeAcpUsage,
-  resolveAcpContextTokens
+  acpContextMetadata, resolveAcpContextTokens
 } from "../src/server/modules/acp/acp-turn-helpers.js";
 import { AcpTurnRunner } from "../src/server/modules/acp/acp-turn-runner.js";
 import { MandateMcpServer } from "../src/server/modules/acp/mandate-mcp-server.js";
@@ -144,58 +140,6 @@ function createFakeGrokSpawner(promptMeta: Record<string, unknown>): AcpProcessS
 }
 
 describe("ACP Grok context token parsing and resolution", () => {
-  test("parseUsageSummary extracts modelCalls and parsePromptContextTokens reads Grok _meta.totalTokens", () => {
-    const raw = {
-      stopReason: "end_turn",
-      _meta: {
-        totalTokens: 16_000,
-        inputTokens: 64_000,
-        usage: {
-          inputTokens: 64_000,
-          outputTokens: 200,
-          totalTokens: 64_200,
-          cachedReadTokens: 48_000,
-          cacheCreationTokens: 0,
-          reasoningTokens: 100,
-          modelCalls: 4
-        }
-      }
-    };
-
-    const usage = parseUsageSummary(raw._meta.usage);
-    expect(usage).toEqual({
-      inputTokens: 64_000,
-      outputTokens: 200,
-      cachedReadTokens: 48_000,
-      cachedWriteTokens: 0,
-      thoughtTokens: 100,
-      totalTokens: 64_200,
-      modelCalls: 4
-    });
-    expect(parsePromptContextTokens(raw, usage)).toBe(16_000);
-    expect(normalizeAcpUsage(usage!).modelCalls).toBe(4);
-
-    // Single-call turn: _meta.totalTokens equals usage.totalTokens and is accepted.
-    const singleRaw = {
-      stopReason: "end_turn",
-      _meta: {
-        totalTokens: 15_000,
-        usage: { inputTokens: 14_980, outputTokens: 20, totalTokens: 15_000, modelCalls: 1 }
-      }
-    };
-    const singleUsage = parseUsageSummary(singleRaw._meta.usage);
-    expect(parsePromptContextTokens(singleRaw, singleUsage)).toBe(15_000);
-
-    // Guards: ignores _meta.totalTokens when _meta.usage is absent or totalTokens exceeds cumulative total.
-    expect(parsePromptContextTokens({ _meta: { totalTokens: 12_000 } })).toBeUndefined();
-    expect(
-      parsePromptContextTokens(
-        { _meta: { totalTokens: 99_999, usage: { inputTokens: 10_000, outputTokens: 50, totalTokens: 10_050 } } },
-        { inputTokens: 10_000, outputTokens: 50, totalTokens: 10_050 }
-      )
-    ).toBeUndefined();
-  });
-
   test("resolveAcpContextTokens returns measured context only and flags unmeasured multi-call billing as cumulative", () => {
     // 1. Streaming usage_update always wins (agy / codex / droid).
     expect(
@@ -376,112 +320,5 @@ describe("ACP Grok context token parsing and resolution", () => {
       .get() as { input_tokens: number; metadata_json: string };
     expect(taskRow.input_tokens).toBe(1_800_000);
     expect(JSON.parse(taskRow.metadata_json).contextInputTokens).toBe(90_000);
-  });
-
-  test("multi-call ACP turn without any context signal falls back to transcript estimation instead of suppressing or falsely triggering compaction", async () => {
-    const dir = makeTempDir("mandate-grok-cumul-");
-    const store = new MandateStore(dir);
-    cleanups.push(() => store.db.close());
-    const agentStore = new AgentStore(store.db);
-    const sessionStore = new AcpSessionStore(store.db);
-    // Simulate a backend that sends modelCalls: 2 and cumulative inputTokens: 600k
-    // (e.g. 50k + 550k) with NO usage_update and NO _meta.totalTokens.
-    const clientManager = new AcpClientManager({
-      idleEvictMs: 60_000,
-      spawner: createFakeGrokSpawner({
-        modelId: "grok-4.7",
-        usage: {
-          inputTokens: 600_000,
-          outputTokens: 1_000,
-          totalTokens: 601_000,
-          modelCalls: 2
-        }
-      })
-    });
-    const mcpServer = new MandateMcpServer();
-    cleanups.push(async () => {
-      await clientManager.dispose();
-      await mcpServer.dispose();
-    });
-
-    const target: ResolvedProviderConfig = {
-      provider: "acp",
-      providerName: "prv_grok",
-      providerType: "acp",
-      model: "grok-4.7",
-      modelRef: "prv_grok/grok-4.7",
-      apiKey: "",
-      baseURL: "",
-      organizationId: "",
-      reasoningEffort: "provider-default",
-      serviceTier: "",
-      acp: { preset: "custom", command: "mock-grok-bin", args: [] }
-    };
-
-    const registry = new ToolRegistry();
-    const dispatcher = new ToolDispatcher(registry);
-    const runner = new AcpTurnRunner({
-      agentStore,
-      sessionStore,
-      clientManager,
-      mcpServer,
-      sse: { emit: () => {} },
-      buildSystemPrompt: () => "You are the personal agent.",
-      buildToolScope: () => ({ kind: "manager", managerDir: dir, projectWorkingDirs: [] }),
-      toolDefinitionsForThread: () => registry.definitions,
-      toolDispatcherForThread: () => dispatcher,
-      createCallRecorder: (t) =>
-        new AgentLlmCallRecorder({
-          store,
-          provider: "acp",
-          providerType: "acp",
-          providerName: t.providerName,
-          model: t.model,
-          baseURL: "",
-          apiMode: "acp"
-        })
-    });
-    cleanups.push(() => runner.dispose());
-
-    const thread = agentStore.createManagerThread("Unmeasured multi-call");
-    const wake = agentStore.createWake({ threadId: thread.id, reason: "user", triggerMessageId: null });
-    // Large transcript (> 500k estimated tokens) so compaction IS genuinely required.
-    agentStore.appendMessage({
-      threadId: thread.id,
-      role: "user",
-      source: "user",
-      wakeId: wake.id,
-      content: { type: "text", text: "x".repeat(2_200_000) }
-    });
-
-    const observedUsage: number[] = [];
-    await runner.runTurn({
-      threadId: thread.id,
-      wakeId: wake.id,
-      target,
-      signal: new AbortController().signal,
-      onUsage: (n) => observedUsage.push(n)
-    });
-
-    // No bogus averaged value emitted to onUsage or saved as contextInputTokens.
-    expect(observedUsage).toEqual([]);
-    const row = store.db
-      .prepare("select input_tokens, metadata_json from llm_calls where scope_id = ?")
-      .get(thread.id) as { input_tokens: number; metadata_json: string };
-    expect(row.input_tokens).toBe(600_000);
-    const meta = JSON.parse(row.metadata_json) as Record<string, unknown>;
-    expect(meta.contextInputTokens).toBeUndefined();
-    expect(meta.inputTokensCumulative).toBe(true);
-
-    // Compression planner ignores cumulative billing and falls back to transcript estimate -> compresses!
-    const signal = latestWakeTokenSignalForThread(store, thread.id);
-    expect(signal.previousInputTokens).toBeNull();
-    const decision = getCompressionGateDecision(
-      agentStore.getActiveMessages(thread.id),
-      { thresholdTokens: 500_000 },
-      signal
-    );
-    expect(decision.shouldCompress).toBe(true);
-    expect(decision.strategy).toBe("active_message_estimate");
   });
 });

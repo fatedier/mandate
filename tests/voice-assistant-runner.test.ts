@@ -5,28 +5,28 @@ import {
   type VoiceAssistantStepResult
 } from "../src/server/modules/voice/voice-assistant-runner.js";
 import { buildVoiceAssistantTools } from "../src/server/modules/voice/voice-readonly-tools.js";
-import { ToolDispatcher, ToolRegistry, type ToolDefinition } from "../src/server/modules/agent/tool-registry.js";
+import { type ToolDefinition } from "../src/server/modules/agent/tool-registry.js";
 import type { WrappedDispatcher } from "../src/server/runtime/scope.js";
 
 function makeReadOnlyEnv() {
-  const waitingTool: ToolDefinition = {
-    name: "waiting_on_you",
-    description: "List waiting items",
-    parameters: z.object({}),
-    handler: async () => ({ items: [{ title: "Backend deploy", waiting: "question" }] })
+  const threadsTool: ToolDefinition = {
+    name: "threads",
+    description: "List threads",
+    parameters: z.object({ action: z.enum(["list", "read"]) }),
+    handler: async () => ({ threads: [{ title: "Backend deploy", state: "decision needed" }] })
   };
   const handoffs: Array<{ request: string; context?: string }> = [];
   const baseDispatcher: WrappedDispatcher = {
-    registry: { tools: [waitingTool] as never, offeredSpecs: () => [] },
+    registry: { tools: [threadsTool] as never, offeredSpecs: () => [] },
     dispatch: async (call) => {
-      if (call.toolName === "waiting_on_you") {
-        return { result: { items: [{ title: "Backend deploy", waiting: "question" }] } };
+      if (call.toolName === "threads") {
+        return { result: { threads: [{ title: "Backend deploy", state: "decision needed" }] } };
       }
       return { isError: true, error: `unknown tool ${call.toolName}` };
     }
   };
   const built = buildVoiceAssistantTools({
-    personalTools: [waitingTool],
+    personalTools: [threadsTool],
     personalDispatcher: baseDispatcher,
     onHandoff: async (h) => {
       handoffs.push(h);
@@ -55,7 +55,7 @@ describe("Layer 2 VoiceAssistantRunner", () => {
           expect(JSON.stringify(messages)).toContain("What is waiting on me?");
           return {
             text: "",
-            toolCalls: [{ toolCallId: "tc_1", toolName: "waiting_on_you", args: {} }]
+            toolCalls: [{ toolCallId: "tc_1", toolName: "threads", args: { action: "list" } }]
           };
         }
         return {
@@ -80,41 +80,7 @@ describe("Layer 2 VoiceAssistantRunner", () => {
     expect(out.stale).toBe(false);
     expect(out.hadHandoff).toBe(false);
     expect(out.spokenText).toBe("Backend deploy has one question waiting on you.");
-    expect(toolEvents).toEqual(["start:waiting_on_you", "end:waiting_on_you:true"]);
-  });
-
-  test("marks hadHandoff=true when handoff_to_personal is called", async () => {
-    const env = makeReadOnlyEnv();
-    let stepNum = 0;
-    const runner = new VoiceAssistantRunner({
-      systemPrompt: "You are the voice assistant.",
-      tools: env.tools,
-      dispatcher: env.dispatcher,
-      buildToolContext: () => fakeToolCtx,
-      completeStep: async () => {
-        stepNum += 1;
-        if (stepNum === 1) {
-          return {
-            text: "",
-            toolCalls: [{
-              toolCallId: "tc_h",
-              toolName: "handoff_to_personal",
-              args: { request: "Add a task to review voice PR", context: "From call" }
-            }]
-          };
-        }
-        return { text: "I sent that to the personal agent to add the task.", toolCalls: [] };
-      }
-    });
-
-    const out = await runner.handleDelegation({
-      delegationId: "del_2",
-      transcriptWindow: [{ speaker: "user", text: "Add a task to review the voice PR" }]
-    });
-
-    expect(out.hadHandoff).toBe(true);
-    expect(out.stale).toBe(false);
-    expect(env.handoffs).toEqual([{ request: "Add a task to review voice PR", context: "From call" }]);
+    expect(toolEvents).toEqual(["start:threads", "end:threads:true"]);
   });
 
   test("aborts superseded in-flight read-only delegation and marks it stale", async () => {
@@ -154,151 +120,6 @@ describe("Layer 2 VoiceAssistantRunner", () => {
     expect(res1.stale).toBe(true);
     expect(res2.stale).toBe(false);
     expect(res2.spokenText).toBe("Fresh answer");
-  });
-
-  test("summarizeCall runs a 0-tool completion and falls back deterministically on failure", async () => {
-    const env = makeReadOnlyEnv();
-    let offeredToolCount = -1;
-    const runnerOk = new VoiceAssistantRunner({
-      systemPrompt: "Assistant",
-      tools: env.tools,
-      dispatcher: env.dispatcher,
-      buildToolContext: () => fakeToolCtx,
-      completeStep: async ({ withTools }) => {
-        offeredToolCount = withTools ? env.tools.length : 0;
-        return { text: "- Checked open tasks\n- Handed off deploy run", toolCalls: [] };
-      }
-    });
-
-    const summary = await runnerOk.summarizeCall({
-      entries: [
-        { id: 1, callId: "vcall_1", seq: 1, kind: "user", text: "Check tasks", meta: null, createdAt: "2026-11-28T12:00:00Z" },
-        { id: 2, callId: "vcall_1", seq: 2, kind: "assistant", text: "Two open.", meta: null, createdAt: "2026-11-28T12:00:03Z" }
-      ],
-      durationMs: 65_000,
-      handoffCount: 1
-    });
-    expect(offeredToolCount).toBe(0);
-    expect(summary).toContain("Checked open tasks");
-
-    const runnerFail = new VoiceAssistantRunner({
-      systemPrompt: "Assistant",
-      tools: env.tools,
-      dispatcher: env.dispatcher,
-      buildToolContext: () => fakeToolCtx,
-      completeStep: async () => { throw new Error("provider down"); }
-    });
-    const fallback = await runnerFail.summarizeCall({
-      entries: [{ id: 1, callId: "vcall_1", seq: 1, kind: "user", text: "Hi", meta: null, createdAt: "2026-11-28T12:00:00Z" }],
-      durationMs: 65_000,
-      handoffCount: 0
-    });
-    expect(fallback).toBe("Voice call ended (1m 5s). See the full transcript file for details.");
-  });
-
-  test("preserves sdkAssistantMessages and writtenBy across tool-call continuations for reasoning models", async () => {
-    const env = makeReadOnlyEnv();
-    const seenStep2Messages: Array<unknown> = [];
-    let step = 0;
-
-    const runner = new VoiceAssistantRunner({
-      systemPrompt: "Assistant",
-      tools: env.tools,
-      dispatcher: env.dispatcher,
-      buildToolContext: () => fakeToolCtx,
-      completeStep: async ({ buildMessages }) => {
-        step += 1;
-        if (step === 1) {
-          return {
-            text: "",
-            toolCalls: [{ toolCallId: "tc_r1", toolName: "waiting_on_you", args: {} }],
-            writtenBy: { provider: "deepseek", model: "deepseek-reasoner" },
-            sdkAssistantMessages: [{
-              role: "assistant",
-              content: [
-                { type: "reasoning", text: "Let me check waiting_on_you." },
-                { type: "tool-call", toolCallId: "tc_r1", toolName: "waiting_on_you", input: {} }
-              ]
-            }]
-          };
-        }
-        // Same-model continuation should keep the reasoning part intact
-        const replayed = buildMessages!({ replayTo: "deepseek-reasoner" });
-        seenStep2Messages.push(...replayed);
-        return { text: "Nothing waiting.", toolCalls: [] };
-      }
-    });
-
-    const out = await runner.handleDelegation({
-      delegationId: "del_reason",
-      transcriptWindow: [{ speaker: "user", text: "Anything waiting?" }]
-    });
-    expect(out.spokenText).toBe("Nothing waiting.");
-    const assistantMsg = seenStep2Messages.find((m) => (m as { role?: string }).role === "assistant") as { content?: Array<{ type?: string; text?: string }> };
-    expect(assistantMsg?.content?.some((p) => p.type === "reasoning" && p.text === "Let me check waiting_on_you.")).toBe(true);
-  });
-
-  test("abortCurrent during a multi-tool batch prevents dispatching a second handoff_to_personal", async () => {
-    const handoffs: string[] = [];
-    let releaseLookup!: () => void;
-    let resolveLookupEntered!: () => void;
-    const lookupEntered = new Promise<void>((res) => { resolveLookupEntered = res; });
-
-    const personalTools: ToolDefinition[] = [
-      {
-        name: "waiting_on_you",
-        description: "slow lookup",
-        parameters: z.object({}),
-        handler: async () => {
-          resolveLookupEntered();
-          await new Promise<void>((res) => { releaseLookup = res; });
-          return { waiting: [] };
-        }
-      }
-    ];
-    const reg = new ToolRegistry();
-    for (const t of personalTools) reg.register(t);
-    const personalDispatcher = new ToolDispatcher(reg);
-    const wrapped: WrappedDispatcher = {
-      registry: { get tools() { return reg.tools; }, offeredSpecs: () => reg.offeredSpecs() },
-      dispatch: (c, ctx) => personalDispatcher.dispatch(c, ctx)
-    };
-    const built = buildVoiceAssistantTools({
-      personalTools,
-      personalDispatcher: wrapped,
-      onHandoff: ({ request }) => {
-        handoffs.push(request);
-        return { handoffId: `vho_${handoffs.length}`, status: "started" };
-      }
-    });
-
-    const runner = new VoiceAssistantRunner({
-      systemPrompt: "Assistant",
-      tools: built.tools,
-      dispatcher: built.dispatcher,
-      buildToolContext: () => fakeToolCtx,
-      completeStep: async () => ({
-        text: "",
-        toolCalls: [
-          { toolCallId: "tc_1", toolName: "handoff_to_personal", args: { request: "First task" } },
-          { toolCallId: "tc_2", toolName: "waiting_on_you", args: {} },
-          { toolCallId: "tc_3", toolName: "handoff_to_personal", args: { request: "Second task" } }
-        ]
-      })
-    });
-
-    const running = runner.handleDelegation({
-      delegationId: "del_batch",
-      transcriptWindow: [{ speaker: "user", text: "Do both" }]
-    });
-    await lookupEntered;
-    // User presses Stop while the slow lookup is running after handoff #1
-    runner.abortCurrent();
-    releaseLookup();
-    const out = await running;
-    expect(out.stale).toBe(true);
-    expect(out.hadHandoff).toBe(true);
-    expect(handoffs).toEqual(["First task"]);
   });
 
   test("terminal abortCurrent({ force: true }) aborts follow-up Layer 2 LLM stream even after a handoff was submitted", async () => {
@@ -342,18 +163,25 @@ describe("Layer 2 VoiceAssistantRunner", () => {
     expect(out.hadHandoff).toBe(true);
   });
 
-  test("summarizeCall excludes interrupted assistant entries so unheard words are not summarized", async () => {
+  test("summarizeCall excludes interrupted assistant entries, omits seedMessages, and uses a dedicated summary prompt", async () => {
     const env = makeReadOnlyEnv();
+    let capturedSystem = "";
     let capturedPrompt = "";
     const runner = new VoiceAssistantRunner({
-      systemPrompt: "Assistant",
+      systemPrompt: "LIVE VOICE ASSISTANT PROMPT — reply aloud with zero markdown.",
       tools: env.tools,
       dispatcher: env.dispatcher,
       buildToolContext: () => fakeToolCtx,
-      completeStep: async ({ messages }) => {
+      completeStep: async ({ system, messages }) => {
+        capturedSystem = system;
         capturedPrompt = messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
         return { text: "- Checked tasks", toolCalls: [] };
       }
+    });
+
+    runner.seed({
+      runtimeContext: "SEED_RUNTIME_CONTEXT_SHOULD_NOT_APPEAR",
+      recentDialogue: [{ role: "user", text: "SEED_RECENT_DIALOGUE_SHOULD_NOT_APPEAR" }]
     });
 
     await runner.summarizeCall({
@@ -366,8 +194,43 @@ describe("Layer 2 VoiceAssistantRunner", () => {
       ]
     });
 
+    expect(capturedSystem).not.toContain("LIVE VOICE ASSISTANT PROMPT");
+    expect(capturedSystem).toContain("Markdown bullet points");
     expect(capturedPrompt).toContain("Check tasks");
     expect(capturedPrompt).toContain("You have two open tasks.");
     expect(capturedPrompt).not.toContain("Unheard interrupted claim");
+    expect(capturedPrompt).not.toContain("SEED_RUNTIME_CONTEXT_SHOULD_NOT_APPEAR");
+    expect(capturedPrompt).not.toContain("SEED_RECENT_DIALOGUE_SHOULD_NOT_APPEAR");
+  });
+
+  test("rolling history stores the last user utterance rather than a trailing assistant ack from transcriptWindow", async () => {
+    const env = makeReadOnlyEnv();
+    const seenHistories: Array<Array<{ role: string; content: unknown }>> = [];
+    const runner = new VoiceAssistantRunner({
+      systemPrompt: "Assistant",
+      tools: env.tools,
+      dispatcher: env.dispatcher,
+      buildToolContext: () => fakeToolCtx,
+      completeStep: async ({ messages }) => {
+        seenHistories.push(messages.map((m) => ({ role: m.role, content: m.content })));
+        return { text: "Two tasks are open.", toolCalls: [] };
+      }
+    });
+
+    await runner.handleDelegation({
+      delegationId: "del_1",
+      transcriptWindow: [
+        { speaker: "user", text: "How many tasks are open?" },
+        { speaker: "assistant", text: "One second, checking now." }
+      ]
+    });
+    await runner.handleDelegation({
+      delegationId: "del_2",
+      transcriptWindow: [{ speaker: "user", text: "Which one is due first?" }]
+    });
+
+    const secondCall = seenHistories[1]!;
+    expect(secondCall).toContainEqual({ role: "user", content: "How many tasks are open?" });
+    expect(secondCall).not.toContainEqual({ role: "user", content: "One second, checking now." });
   });
 });

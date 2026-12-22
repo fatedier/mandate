@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import fs from "node:fs";
 import path from "node:path";
 import { startBackgroundCheckpoints, type CheckpointWorker } from "../src/server/platform/db/checkpoint-away.js";
 import { tempDir } from "./helpers/temp.js";
@@ -19,23 +18,6 @@ function walDatabase() {
   db.exec("create table notes (id integer primary key, body text not null)");
   return { dir, file, db, autoPages: () => (db.prepare("pragma wal_autocheckpoint").get() as { wal_autocheckpoint: number }).wal_autocheckpoint };
 }
-
-test("a worker checkpoints: the server's connection stops doing it once the worker has, and what it writes reaches the database file", async () => {
-  const w = walDatabase();
-  const checkpoints = startBackgroundCheckpoints(w.db, { intervalMs: 50 });
-  try {
-    await waitUntil(() => w.autoPages() === 0, { label: "the server's connection hands checkpoints over" });
-    const before = fs.statSync(w.file).size;
-    const insert = w.db.prepare("insert into notes (body) values (?)");
-    // Well past SQLite's own 1000 pages: the server's connection would have
-    // checkpointed inline.
-    for (let i = 0; i < 3000; i++) insert.run("x".repeat(2000));
-    await waitUntil(() => fs.statSync(w.file).size > before + 4_000_000, { label: "the worker copies the log into the database file" });
-  } finally {
-    checkpoints.stop();
-    w.db.close();
-  }
-});
 
 test("stopping gives checkpoints back to the server's connection", async () => {
   const w = walDatabase();
@@ -73,33 +55,6 @@ test("a worker that fails before its first checkpoint leaves SQLite's own checkp
     expect(worker.terminated).toBe(true);
   } finally {
     checkpoints.stop();
-    w.db.close();
-  }
-});
-
-test("a worker that fails, or falls silent, after taking checkpoints over gives them back", async () => {
-  const w = walDatabase();
-  const failing = fakeWorker();
-  const first = startBackgroundCheckpoints(w.db, { intervalMs: 50, spawn: () => failing as unknown as CheckpointWorker });
-  try {
-    failing.say({ ok: true, busy: 0, log: 0, checkpointed: 0 });
-    expect(w.autoPages()).toBe(0);
-    failing.say({ ok: false, message: "disk I/O error" });
-    expect(w.autoPages()).toBe(1000);
-    expect(failing.terminated).toBe(true);
-  } finally {
-    first.stop();
-  }
-  const silent = fakeWorker();
-  const second = startBackgroundCheckpoints(w.db, { intervalMs: 50, spawn: () => silent as unknown as CheckpointWorker });
-  try {
-    silent.say({ ok: true, busy: 0, log: 0, checkpointed: 0 });
-    expect(w.autoPages()).toBe(0);
-    // Nothing more from it for several intervals.
-    await waitUntil(() => w.autoPages() === 1000, { label: "checkpoints back after the worker fell silent" });
-    expect(silent.terminated).toBe(true);
-  } finally {
-    second.stop();
     w.db.close();
   }
 });

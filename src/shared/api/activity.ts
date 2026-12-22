@@ -190,6 +190,12 @@ export interface ActivityDailyDto {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  /** Input tokens across calls that reported `cache_read_tokens` (non-null).
+   *  Omitted on older payloads, where callers treat `inputTokens` as reported. */
+  cacheReportedInputTokens?: number;
+  /** Calls that reported `output_tokens` (non-null).
+   *  Omitted on older payloads, where callers treat `outputTokens` as reported. */
+  outputReportedCalls?: number;
   p50Ms: number;
   p95Ms: number;
 }
@@ -231,6 +237,10 @@ export interface ActivityGroupDto {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  /** Input tokens across calls that reported `cache_read_tokens` (non-null). */
+  cacheReportedInputTokens?: number;
+  /** Calls that reported `output_tokens` (non-null). */
+  outputReportedCalls?: number;
   /** Most frequent first. Empty when the group had no failures. */
   reasons: Array<{ reason: string; calls: number }>;
   /** Reported and estimated spend, micro-dollars. */
@@ -436,3 +446,107 @@ export interface ActivitySummaryResponse {
   /** The models whose cache seal is paused now, whatever the window. */
   cacheSeal?: { paused: CacheSealPauseDto[] };
 }
+
+export type ModelHealthStatus = "healthy" | "degraded" | "checking" | "paused";
+export type ModelPauseKind = "quota" | "other";
+export type ModelFailoverEventKind = "switch" | "return" | "paused" | "extended" | "recovered" | "resumed";
+export type ModelFailoverEventGroup = "switch" | "status";
+
+export type ActivityThreadLinkDto =
+  | { to: "thread"; threadId: string }
+  | { to: "agent" }
+  | { to: "worker"; threadId: string; workerId: string };
+
+/** Compact summary of one currently paused model, embedded in Activity Overview. */
+export interface ActivityPausedModelNoticeDto {
+  ref: string;
+  label: string;
+  until: string;
+  kind: ModelPauseKind;
+  reason?: string;
+}
+
+/** Live health entry for one configured routed (or actively paused/degraded) model. */
+export interface ModelStatusDto {
+  ref: string;
+  label: string;
+  status: ModelHealthStatus;
+  routes: string[];
+  kind?: ModelPauseKind;
+  pausedUntil?: string;
+  pausedAt?: string;
+  reason?: string;
+  failureCount?: number;
+  failureThreshold?: number;
+  quotaProbing?: boolean;
+  /** True when paused by a configured low-quota threshold guard rather than a transient failure. */
+  quotaGuarded?: boolean;
+}
+
+/** An active thread currently sticky-locked onto a fallback model. */
+export interface StickyFallbackThreadDto {
+  threadId: string;
+  title: string;
+  scope: "personal" | "manager" | "worker" | "side_chat";
+  link: ActivityThreadLinkDto | null;
+  fromRef: string | null;
+  fromLabel: string | null;
+  toRef: string;
+  toLabel: string;
+  updatedAt: string;
+  reason: string | null;
+}
+
+/** Persisted model switch or pause/recovery lifecycle event. */
+export interface ModelFailoverEventDto {
+  id: string;
+  kind: ModelFailoverEventKind;
+  group: ModelFailoverEventGroup;
+  createdAt: string;
+  modelRef: string;
+  modelLabel: string;
+  fromRef: string | null;
+  fromLabel: string | null;
+  reason: string;
+  detail: string | null;
+  pauseKind: ModelPauseKind | null;
+  durationMs: number | null;
+  sticky: boolean;
+  /** Stable thread/scope identifier when scoped (used to keep distinct threads with matching titles separate). */
+  scopeId?: string | null;
+  scopeLabel: string | null;
+  link: ActivityThreadLinkDto | null;
+}
+
+export interface FailoverWindowSummaryDto {
+  switches: number;
+  pauses: number;
+  mostPaused: { ref: string; label: string; count: number } | null;
+}
+
+export interface ActivityFailoverResponse {
+  days: number;
+  models: ModelStatusDto[];
+  stickyThreads: StickyFallbackThreadDto[];
+  events: ModelFailoverEventDto[];
+  eventModels: Array<{ ref: string; label: string }>;
+  pausedCount: number;
+  /** Total events matching the window and filters (independent of page cursor/limit). */
+  totalEvents: number;
+  /** True when older matching events exist after the last entry in `events`. */
+  hasMore: boolean;
+  /** Window-level switch/pause counts across the selected `days` window. */
+  summary?: FailoverWindowSummaryDto;
+}
+
+export interface ActivityFailoverPausesResponse {
+  paused: ActivityPausedModelNoticeDto[];
+}
+
+export interface ActivityFailoverResumeRequest {
+  modelRef: string;
+}
+
+export type ActivityFailoverResumeResponse =
+  | { ok: true; resumed: boolean; modelRef: string }
+  | ApiErrorResponse;

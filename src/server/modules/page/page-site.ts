@@ -31,7 +31,18 @@ export function siteDigest(entries: ReadonlyArray<{ path: string; digest: string
 /** Names that begin with a dot (.DS_Store, an editor's folder) are not the page's. */
 const hidden = (name: string) => name.startsWith(".");
 
-interface Found { path: string; file: string; stat: fs.Stats }
+/** Racy-clean stat snapshot of `site/`: skips reading & hashing file bytes when
+ *  every file's `(path, ino, size, mtimeNs, ctimeNs)` matches a verified scan
+ *  whose newest file timestamp was strictly older than the racy window. */
+export interface SiteStatCache {
+  signature: string;
+  digest: string;
+  stable: boolean;
+}
+
+const STAT_CACHE_RACY_MS = 1000;
+
+interface Found { path: string; file: string; stat: fs.BigIntStats }
 
 /** Every regular file under `dir`, by its path from `root`. A link is not
  *  followed: what it points at, inside site/ or out, is not the page's. */
@@ -40,7 +51,7 @@ function walk(root: string, dir: string, found: Found[]): void {
     if (hidden(entry.name)) continue;
     const file = path.join(dir, entry.name);
     if (entry.isDirectory()) walk(root, file, found);
-    else if (entry.isFile()) found.push({ path: path.relative(root, file).split(path.sep).join("/"), file, stat: fs.statSync(file) });
+    else if (entry.isFile()) found.push({ path: path.relative(root, file).split(path.sep).join("/"), file, stat: fs.statSync(file, { bigint: true }) });
   }
 }
 
@@ -60,34 +71,73 @@ const isOwnFolder = (siteDir: string) => entryAt(siteDir)?.isDirectory() === tru
 /** site/ as it is now; null when it is missing, not a folder of its own,
  *  or holds no files: no page to publish. */
 export function readSite(siteDir: string): SiteRead | null {
-  if (!isOwnFolder(siteDir)) return null;
+  return readSiteChecked(siteDir, null, null).read;
+}
+
+/** Reads `site/` only when its stat signature cannot prove it matches
+ *  `knownDigest` under the racy-clean rule. Returns `{ unchanged: true }` when
+ *  file reads & SHA-256 were skipped safely. */
+export function readSiteChecked(
+  siteDir: string,
+  knownDigest: string | null,
+  cache: SiteStatCache | null,
+  nowMs: number = Date.now()
+): { read: SiteRead | null; unchanged: boolean; cache: SiteStatCache | null } {
+  if (!isOwnFolder(siteDir)) return { read: null, unchanged: false, cache: null };
   const found: Found[] = [];
   try {
     walk(siteDir, siteDir, found);
   } catch (err) {
-    return { digest: `unreadable:${errorText(err)}`, refused: `site/ could not be read: ${errorText(err)}` };
+    return {
+      read: { digest: `unreadable:${errorText(err)}`, refused: `site/ could not be read: ${errorText(err)}` },
+      unchanged: false,
+      cache: null
+    };
   }
-  if (found.length === 0) return null;
+  if (found.length === 0) return { read: null, unchanged: false, cache: null };
   found.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   // What was there, by size and time: a refusal's digest, read without the bytes.
-  const seen = sha256(found.map((f) => `${f.path}\0${f.stat.size}\0${f.stat.mtimeMs}\n`).join(""));
+  const seen = sha256(found.map((f) => `${f.path}\0${f.stat.size}\0${Number(f.stat.mtimeNs) / 1_000_000}\n`).join(""));
   const refused = (reason: string): SiteRead => ({ digest: `refused:${seen}`, refused: reason });
   if (found.length > AGENT_PAGE_LIMITS.siteFiles) {
-    return refused(`site/ holds ${found.length} files, over the limit of ${AGENT_PAGE_LIMITS.siteFiles}`);
+    return { read: refused(`site/ holds ${found.length} files, over the limit of ${AGENT_PAGE_LIMITS.siteFiles}`), unchanged: false, cache: null };
   }
   // Sized on disk first: an oversized site is refused without reading it.
-  const total = found.reduce((sum, f) => sum + f.stat.size, 0);
-  if (total > CANVAS_PAGE_MAX_BYTES) return refused(`site/ is ${(total / 1024 / 1024).toFixed(1)} MB, over the 16 MB limit`);
-  if (!found.some((f) => f.path === AGENT_PAGE_FIRST)) return refused(`site/ has no ${AGENT_PAGE_FIRST}`);
+  const total = found.reduce((sum, f) => sum + Number(f.stat.size), 0);
+  if (total > CANVAS_PAGE_MAX_BYTES) {
+    return { read: refused(`site/ is ${(total / 1024 / 1024).toFixed(1)} MB, over the 16 MB limit`), unchanged: false, cache: null };
+  }
+  if (!found.some((f) => f.path === AGENT_PAGE_FIRST)) {
+    return { read: refused(`site/ has no ${AGENT_PAGE_FIRST}`), unchanged: false, cache: null };
+  }
+
+  let newestStatNs = 0n;
+  const statLines: string[] = [];
+  for (const f of found) {
+    if (f.stat.mtimeNs > newestStatNs) newestStatNs = f.stat.mtimeNs;
+    if (f.stat.ctimeNs > newestStatNs) newestStatNs = f.stat.ctimeNs;
+    statLines.push(`${f.path}\0${f.stat.ino}\0${f.stat.size}\0${f.stat.mtimeNs}\0${f.stat.ctimeNs}\n`);
+  }
+  const signature = sha256(statLines.join(""));
+  const stable = Number(newestStatNs / 1_000_000n) <= nowMs - STAT_CACHE_RACY_MS;
+  if (cache && cache.stable && knownDigest !== null && cache.digest === knownDigest && cache.signature === signature) {
+    return { read: null, unchanged: true, cache };
+  }
+
   const files: SiteFile[] = [];
   for (const f of found) {
     try {
       files.push({ path: f.path, bytes: new Uint8Array(fs.readFileSync(f.file)) });
     } catch (err) {
-      return refused(`site/${f.path} could not be read: ${errorText(err)}`);
+      return { read: refused(`site/${f.path} could not be read: ${errorText(err)}`), unchanged: false, cache: null };
     }
   }
-  return { digest: siteDigest(files.map((f) => ({ path: f.path, digest: siteFileDigest(f.bytes) }))), files };
+  const digest = siteDigest(files.map((f) => ({ path: f.path, digest: siteFileDigest(f.bytes) })));
+  return {
+    read: { digest, files },
+    unchanged: false,
+    cache: { signature, digest, stable }
+  };
 }
 
 /** site/ made as given: every entry not hidden goes, then the files are

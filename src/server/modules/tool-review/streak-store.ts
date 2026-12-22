@@ -60,6 +60,14 @@ export class ToolReviewStreaks {
     return row && row.streak >= HELD_STREAK_MARK ? { times: row.streak, reason: row.reason } : null;
   }
 
+  /** All threads currently at or above the hold threshold. */
+  allMarks(): Map<string, HeldBack> {
+    const rows = this.deps.db.prepare(
+      `select thread_id, streak, reason from tool_review_streaks where streak >= ?`
+    ).all(HELD_STREAK_MARK) as Array<{ thread_id: string; streak: number; reason: string }>;
+    return new Map(rows.map((row) => [row.thread_id, { times: row.streak, reason: row.reason }]));
+  }
+
   /** The user spoke in a thread (or their words wait behind its running
    *  turn): its run ends, and so do those of the workers its manager owns,
    *  archived ones too (a restore brings them back). */

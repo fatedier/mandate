@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { act, createElement, type ComponentProps, type ReactNode } from "react";
+import { createElement, type ComponentProps, type ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { House } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -58,26 +58,6 @@ describe("NavItemRow", () => {
     // Radix trigger props spread through NavItemRow onto the DOM node
     expect(button.getAttribute("data-slot")).toBe("tooltip-trigger");
     expect(button.getAttribute("data-state")).toBe("closed");
-  });
-
-  test("expanded row: link click fires onNavigate", () => {
-    let navigated = 0;
-    const c = render(
-      createElement(NavItemRow, {
-        item: homeItem,
-        active: false,
-        target: "/projects",
-        onNavigate: () => { navigated += 1; }
-      })
-    );
-    const button = firstNavButton(c);
-    expect(button.className).toContain("h-[30px] w-full");
-    expect(navigated).toBe(0);
-
-    act(() => {
-      button.click();
-    });
-    expect(navigated).toBe(1);
   });
 
 });

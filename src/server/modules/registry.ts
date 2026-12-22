@@ -35,10 +35,12 @@ import { notificationsModule } from "./notifications/module.js";
 import { schedulesModule } from "./schedules/module.js";
 import { taskBoardModule } from "./task-board/module.js";
 import { stickyNotesModule } from "./sticky-notes/module.js";
+import { bookmarksModule } from "./bookmarks/module.js";
 import { calendarModule } from "./calendar/module.js";
 import { sideChatModule } from "./side-chat/module.js";
 import { filesModule } from "./files/module.js";
 import { secretsModule } from "./secrets/module.js";
+import { mcpModule } from "./mcp/module.js";
 
 const MODULES: readonly MandateModule[] = [
   sseModule,
@@ -47,9 +49,9 @@ const MODULES: readonly MandateModule[] = [
   plansModule,
   gitModule,
   sessionsModule,
-  skillsModule,
   acpModule,
   agentModule,
+  skillsModule,
   personalModule,
   pageModule,
   analysisModule,
@@ -66,10 +68,12 @@ const MODULES: readonly MandateModule[] = [
   schedulesModule,
   taskBoardModule,
   stickyNotesModule,
+  bookmarksModule,
   calendarModule,
   sideChatModule,
   filesModule,
   secretsModule,
+  mcpModule,
   setupModule,
   settingsModule
 ];

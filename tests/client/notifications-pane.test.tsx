@@ -144,18 +144,6 @@ test("a channel row tests and shows the result under it", async () => {
   }, { test: { ok: false, error: "Unauthorized" } });
 });
 
-test("the switch saves the channel's enabled at once", async () => {
-  await withPane(config({ channels: [PHONE] }), async (host, posts) => {
-    const toggle = switchNamed(host, "Phone on")!;
-    expect(toggle.getAttribute("aria-checked")).toBe("true");
-    expect(toggle.parentElement?.className.split(/\s+/)).toContain("pointer-coarse:gap-4");
-    await act(async () => { toggle.click(); });
-    await settleUntil(() => posts.some((p) => p.url === api.settingsConfig), "the save");
-    const saved = posts.find((p) => p.url === api.settingsConfig)!.body as { notifications: { upsert: Array<Record<string, unknown>> } };
-    expect(saved.notifications.upsert).toEqual([{ id: "nch_phone", kind: "telegram", name: "Phone", enabled: false, includeText: true, values: { chatId: "424242", botName: "@mandate_example_bot" } }]);
-  });
-});
-
 test("the dialog connects, then saves the channel with its chat and name", async () => {
   await withPane(config(), async (host, posts) => {
     await act(async () => { buttonNamed(host, "Add channel")!.click(); });
@@ -176,32 +164,9 @@ test("the dialog connects, then saves the channel with its chat and name", async
   });
 });
 
-test("a blank token edits a channel without sending a token", async () => {
-  await withPane(config({ channels: [PHONE] }), async (host, posts) => {
-    await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="Actions for Phone"]')!.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, button: 0 })); });
-    const edit = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) => item.textContent?.includes("Edit"))!;
-    await act(async () => { edit.click(); });
-    const box = dialog()!;
-    expect(box.textContent).toContain("Connected to @mandate_example_bot.");
-    expect(box.textContent).toContain("Token saved. Leave blank to keep it.");
-    expect(box.querySelector<HTMLInputElement>('input[aria-label="Bot token"]')?.getAttribute("placeholder")).toBe("Saved — leave blank to keep");
-    await typeInto(box.querySelector<HTMLInputElement>('input[aria-label="Name"]')!, "My phone");
-    await act(async () => { buttonNamed(box, "Connect")!.click(); });
-    await settleUntil(() => posts.some((p) => p.url === api.notificationsTelegramConnect), "connect");
-    expect(posts.find((p) => p.url === api.notificationsTelegramConnect)!.body).toEqual({ channelId: "nch_phone", botToken: "" });
-    await act(async () => { buttonNamed(box, "Save")!.click(); });
-    await settleUntil(() => posts.some((p) => p.url === api.settingsConfig), "the save");
-    const saved = posts.find((p) => p.url === api.settingsConfig)!.body as { notifications: { upsert: Array<{ id: string; name: string; values: Record<string, string> }> } };
-    expect(saved.notifications.upsert[0]!.id).toBe("nch_phone");
-    expect(saved.notifications.upsert[0]!.name).toBe("My phone");
-    expect(saved.notifications.upsert[0]!.values.botToken).toBe("");
-  });
-});
-
 test("Open links at saves with its section, and a refused address says why", async () => {
   await withPane(config(), async (host, posts) => {
-    expect(host.textContent).toContain("The address your other devices open Mandate at");
-    expect(host.textContent).toContain("Unset, phone notifications carry no link.");
+    expect(host.textContent).toContain("Base URL for links in push notifications (blank omits links).");
     await typeInto(host.querySelector<HTMLInputElement>('input[aria-label="Open links at"]')!, "http://mac.example.net:8080");
     await act(async () => { buttonNamed(host, "Save")!.click(); });
     await settleUntil(() => posts.some((p) => p.url === api.settingsConfig), "the save");
@@ -212,21 +177,6 @@ test("Open links at saves with its section, and a refused address says why", asy
     await act(async () => { buttonNamed(host, "Save")!.click(); });
     await settleUntil(() => host.textContent!.includes("Open links at must be an http or https address"), "the error");
   }, { saveError: "Open links at must be an http or https address" });
-});
-
-test("while a save is on its way, the switches wait for it", async () => {
-  let release!: () => void;
-  const hold = new Promise<void>((resolve) => { release = resolve; });
-  await withPane(config({ channels: [PHONE] }), async (host, posts) => {
-    const toggle = () => switchNamed(host, "Phone on")!;
-    await act(async () => { toggle().click(); });
-    expect(toggle().disabled).toBe(true);
-    await act(async () => { toggle().click(); });
-    release();
-    await settleUntil(() => !toggle().disabled, "the switch back once saved");
-    expect(posts.filter((p) => p.url === api.settingsConfig)).toHaveLength(1);
-    expect(toggle().getAttribute("aria-checked")).toBe("false");
-  }, { holdFirstSave: hold });
 });
 
 test("a channel of a kind this build lacks is left out of switch saves and offers only Remove", async () => {

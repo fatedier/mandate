@@ -113,14 +113,12 @@ async function blocksInside(page: Page): Promise<string[]> {
 test("the Calendar page: Week first, tomorrow's Day with its blocks, details with Pause, Resume and Delete, Month and List", async () => {
   const page = await open({ width: 1440, height: 900 }, "/home");
   try {
-    const nav = page.locator('button[data-slot="calendar-nav"]');
-    await waitFor(nav, { timeout: 15_000 });
-    // After Notes in the sidebar, with no count.
-    expect(await page.evaluate(() => {
-      const links = [...document.querySelectorAll('button[data-slot]')].map((a) => a.getAttribute("data-slot"));
-      return links.indexOf("calendar-nav") === links.indexOf("notes-nav") + 1;
-    })).toBe(true);
-    await nav.click();
+    const deskNav = page.locator('button[data-slot="desk-nav"]');
+    await waitFor(deskNav, { timeout: 15_000 });
+    await deskNav.click();
+    const calendarTab = page.locator('[data-slot="desk-tab-calendar"]');
+    await waitFor(calendarTab, { timeout: 10_000 });
+    await calendarTab.click();
     await waitFor(view(page), { timeout: 10_000 });
     expect(await view(page).getAttribute("data-view")).toBe("week");
     await lookBoth(page, "calendar-week");
@@ -259,7 +257,9 @@ test("phone: List first, a row's details in a sheet, Month as dots, and the draw
     await waitFor(page.getByRole("menuitem", { name: "Calendar" }));
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "Open navigation" }).click();
-    await page.locator('button[data-slot="calendar-nav"]').click();
+    await page.locator('button[data-slot="desk-nav"]').click();
+    await waitFor(page.locator('[data-slot="desk-tab-calendar"]'), { timeout: 10_000 });
+    await page.locator('[data-slot="desk-tab-calendar"]').click();
     await waitFor(view(page), { timeout: 15_000 });
     expect([await view(page).getAttribute("data-place"), await view(page).getAttribute("data-view")]).toEqual(["phone", "list"]);
     const row = page.locator('[data-slot="calendar-list-row"]').first();

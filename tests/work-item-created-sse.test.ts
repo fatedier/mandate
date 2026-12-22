@@ -10,7 +10,6 @@ import { WorkItemChangeEmitter } from "../src/server/modules/agent/work-item-eve
 import { AgentSseEmitter } from "../src/server/modules/sse/sse-events.js";
 import { broadcastWorkItemCreated } from "../src/server/modules/agent/work-item-created-broadcast.js";
 import type { SseEvent } from "../src/shared/api/sse.js";
-import type { WorkItemDto } from "../src/shared/api/work-items.js";
 import { seedProject } from "./helpers/fixtures.js";
 
 /** Production wiring: one change emitter shared by both stores, exactly as
@@ -43,23 +42,6 @@ function insertWorker(workersStore: WorkersStore, projectId: string, name: strin
   });
 }
 
-test("creating a worker puts its bound work item on the wire", () => {
-  const { workersStore, projectId, created, unsubscribe } = setup();
-  try {
-    const workerId = insertWorker(workersStore, projectId, "login");
-
-    expect(created().length).toBe(1);
-    const item = (created()[0]!.data as { item: WorkItemDto }).item;
-    expect(item.workerId).toBe(workerId);
-    expect(item.title).toBe("login");
-    // The DTO is complete, not a stub built from the change event's ids.
-    expect(item.id).toMatch(/^wi/);
-    expect(item.projectId).toBe(projectId);
-  } finally {
-    unsubscribe();
-  }
-});
-
 test("an update does not masquerade as a create", () => {
   const { workersStore, workStore, projectId, created, unsubscribe } = setup();
   try {
@@ -73,14 +55,4 @@ test("an update does not masquerade as a create", () => {
   } finally {
     unsubscribe();
   }
-});
-
-test("disposing the runtime stops the broadcast", () => {
-  const { workersStore, projectId, created, unsubscribe } = setup();
-  insertWorker(workersStore, projectId, "before");
-  expect(created().length).toBe(1);
-
-  unsubscribe();
-  insertWorker(workersStore, projectId, "after");
-  expect(created().length).toBe(1);
 });

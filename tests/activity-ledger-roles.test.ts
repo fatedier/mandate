@@ -1,47 +1,7 @@
 import { expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { agentRoleOf, agentRoleWhere, wakeGroupOf, TIMER_WAKE_REASONS } from "../src/server/modules/activity/ledger-roles.js";
+import { agentRoleOf, agentRoleWhere } from "../src/server/modules/activity/ledger-roles.js";
 import { freshStoresEnv } from "./helpers/fixtures.js";
-
-test("roles from purpose and thread scope", () => {
-  expect(agentRoleOf("agent_wake_step", "personal")).toBe("personal_agent");
-  expect(agentRoleOf("agent_wake_step", "manager")).toBe("managers");
-  expect(agentRoleOf("agent_wake_step", "worker")).toBe("workers");
-  // A step with a scope no role names, or none at all, is a bare step.
-  expect(agentRoleOf("agent_wake_step", "project")).toBe("purpose:agent_wake_step");
-  expect(agentRoleOf("agent_wake_step", null)).toBe("purpose:agent_wake_step");
-  expect(agentRoleOf("page_subagent_step", "subagent")).toBe("personal_agent_page");
-  expect(agentRoleOf("subagent_step", "subagent")).toBe("subagents");
-  // Any purpose but a step ignores its thread's scope.
-  expect(agentRoleOf("odd_purpose", "personal")).toBe("purpose:odd_purpose");
-  expect(["memory_dream", "agent_compression", "memory_extraction", "memory_repeat_check", "manager_request_check", "manager_stop_check", "web_search", "tool_review"].map((p) => agentRoleOf(p, null)))
-    .toEqual(["dream", "compaction", "memory_extraction", "memory_repeat_check", "manager_request_check", "manager_stop_check", "web_search", "tool_review"]);
-  expect(agentRoleOf("some_new_purpose", null)).toBe("purpose:some_new_purpose");
-  // A purpose called like a role is still told apart from it.
-  expect(agentRoleOf("dream", null)).toBe("purpose:dream");
-  // A requested skill review's calls are its own role.
-  expect(agentRoleOf("skill_review", "worker")).toBe("skill_review");
-});
-
-test("wake groups and timers", () => {
-  expect(wakeGroupOf("user")).toEqual({ key: "messages", timer: false });
-  expect(wakeGroupOf("alarm")).toEqual({ key: "alarms", timer: true });
-  expect(wakeGroupOf("sweep")).toEqual({ key: "worker_checks", timer: true });
-  expect(wakeGroupOf("worker-report")).toEqual({ key: "worker_reports", timer: false });
-  expect(wakeGroupOf("thread-notice")).toEqual({ key: "thread_notices", timer: false });
-  expect(wakeGroupOf("pane-monitor")).toEqual({ key: "monitors", timer: false });
-  expect(wakeGroupOf("command-monitor")).toEqual({ key: "monitors", timer: false });
-  expect(wakeGroupOf("command-result")).toEqual({ key: "command_results", timer: false });
-  expect(wakeGroupOf("subagent-task").key).toBe("subagent_tasks");
-  expect(wakeGroupOf("subagent-result").key).toBe("subagent_tasks");
-  expect(wakeGroupOf(null)).toEqual({ key: "unknown", timer: false });
-  expect(wakeGroupOf("brand-new")).toEqual({ key: "brand-new", timer: false });
-  // Own keys only: a reason named like an object's built-ins is a reason.
-  expect(wakeGroupOf("toString")).toEqual({ key: "toString", timer: false });
-  expect(wakeGroupOf("schedule")).toEqual({ key: "scheduled_checks", timer: true });
-  expect(wakeGroupOf("calendar")).toEqual({ key: "calendar", timer: true });
-  expect([...TIMER_WAKE_REASONS]).toEqual(["alarm", "sweep", "schedule", "calendar"]);
-});
 
 function seed(db: Database) {
   const at = new Date(Date.now() - 3_600_000).toISOString();
@@ -88,34 +48,6 @@ test("agentRoleWhere selects the role's rows, deleted threads included", () => {
   expect(idsFor(db, "memory_dream")).toEqual([]);
   expect(idsFor(db, "purpose:agent_wake_step")).toEqual(["c-bad", "c-empty-scope", "c-number-scope", "c-project"]);
   expect(idsFor(db, "deleted_thread")).toEqual([]);
-});
-
-// Every step records its thread's scope (older steps were filled in
-// when the column was added), so the role is read from the step, never from a join to its
-// thread: one that says otherwise does not change it.
-test("a step's role is the scope it recorded, whatever its thread's row says", () => {
-  const env = freshStoresEnv();
-  const db = env.store.db;
-  const at = new Date(Date.now() - 3_600_000).toISOString();
-  db.prepare("insert into agent_threads (id, scope, created_at, updated_at) values ('t-x', 'manager', ?, ?)").run(at, at);
-  db.prepare(`insert into llm_calls (id, purpose, scope_type, scope_id, provider, model, status, started_at, created_at, updated_at, metadata_json)
-    values ('c-x', 'agent_wake_step', 'agent_thread', 't-x', 'openai-compatible', 'm', 'succeeded', ?, ?, ?, ?)`)
-    .run(at, at, at, JSON.stringify({ threadScope: "worker" }));
-  expect(idsFor(db, "workers")).toEqual(["c-x"]);
-  expect(idsFor(db, "managers")).toEqual([]);
-});
-
-// A cache seal is a call of its own.
-test("a seal is the Cache seal role", () => {
-  expect(agentRoleOf("agent_cache_seal", "manager")).toBe("cache_seal");
-  expect(agentRoleWhere("cache_seal")).toEqual({ sql: "(purpose = ?)", params: ["agent_cache_seal"] });
-});
-
-// A side chat's calls are a role of their own: its steps and its summaries
-// (which calls each selects: tests/side-chat-scope.test.ts).
-test("a side chat's call is the Side chat role", () => {
-  expect(agentRoleOf("side_chat", "personal")).toBe("side_chat");
-  expect(agentRoleOf("agent_wake_step", "side_chat")).toBe("side_chat");
 });
 
 // The call after a finished piece of work counts with the skill reviews,

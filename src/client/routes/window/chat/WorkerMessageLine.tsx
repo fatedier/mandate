@@ -158,7 +158,7 @@ export function WorkerMessageLine({ message, named }: {
             </DialogDescription>
           </DialogHeader>
           <div className="min-h-0 overflow-auto px-5 py-4 text-sm">
-            <MarkdownView text={text} />
+            <MarkdownView text={text} chatProse />
           </div>
         </DialogContent>
       </Dialog>

@@ -139,9 +139,9 @@ export function SkillsView({
     <div
       data-slot="skills-list-pane"
       className={cn(
-        "flex min-h-0 min-w-0 flex-col bg-panel",
+        "flex min-h-0 min-w-0 flex-col bg-sidebar",
         isSplit
-          ? "max-h-[320px] border-b border-border @min-[48rem]:max-h-[max(360px,calc(100vh-12rem))] @min-[48rem]:border-b-0 @min-[48rem]:border-r"
+          ? "max-h-[320px] border-b border-border @min-[48rem]:max-h-[max(360px,calc(100dvh-12rem))] @min-[48rem]:border-b-0 @min-[48rem]:border-r"
           : "overflow-hidden rounded-lg border border-border"
       )}
     >
@@ -153,7 +153,7 @@ export function SkillsView({
             value={filters.query}
             aria-label="Search skills"
             placeholder="Search skills…"
-            className="h-8 w-full rounded-md border border-border bg-background pl-8 pr-7 text-xs outline-none placeholder:text-chrome focus:border-ring [&::-webkit-search-cancel-button]:hidden"
+            className="h-8 w-full rounded-md border border-border bg-background pl-8 pr-7 text-xs outline-none placeholder:text-chrome focus:border-ring pointer-coarse:h-9 [&::-webkit-search-cancel-button]:hidden"
             onChange={(event) => updateFilters({ ...filters, query: event.target.value })}
           />
           {filters.query && (
@@ -183,7 +183,12 @@ export function SkillsView({
             onValueChange={(sort) => updateFilters({ ...filters, sort: sort as SkillSort })}
           />
         </div>
-        <div data-slot="skill-status-pills" className="flex flex-wrap items-center gap-1.5 pointer-coarse:mt-1 pointer-coarse:gap-y-5">
+        <div
+          data-slot="skill-status-pills"
+          role="group"
+          aria-label="Filter skills by status"
+          className="grid grid-cols-3 gap-0.5 rounded-lg border border-border-soft bg-background p-0.5 pointer-coarse:gap-1"
+        >
           {([
             ["available", "Available", counts.available],
             ["unused", "Unused 30d", counts.unused],
@@ -197,16 +202,21 @@ export function SkillsView({
                 data-slot="skill-status-pill"
                 data-bucket={bucket}
                 aria-pressed={active}
+                title={
+                  bucket === "unused"
+                    ? "0 uses in 30 days. Skill tidy reviews after 30 days of active work; auto-archives at 60 days if still unused across active work (paused for dormant projects)."
+                    : undefined
+                }
                 onClick={() => updateFilters({ ...filters, bucket })}
                 className={cn(
-                  "hit relative inline-flex h-6.5 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors",
+                  "inline-flex h-7 min-w-0 items-center justify-center gap-1 rounded-md px-1.5 text-2xs font-medium transition-colors pointer-coarse:min-h-9",
                   active
-                    ? "border-foreground/30 bg-sel font-medium text-foreground"
-                    : "border-border bg-background text-muted-foreground hover:bg-sel hover:text-foreground"
+                    ? "bg-sel text-foreground"
+                    : "text-chrome hover:bg-sel/60 hover:text-foreground"
                 )}
               >
-                <span>{label}</span>
-                <span className={cn("num text-[10px]", active ? "text-foreground" : "text-chrome")}>{count}</span>
+                <span className="truncate">{label}</span>
+                <span className={cn("num shrink-0 text-[10px]", active ? "text-muted-foreground" : "text-faint")}>{count}</span>
               </button>
             );
           })}
@@ -222,7 +232,7 @@ export function SkillsView({
           <LoadingLine className="p-3" />
         ) : allSkills.length === 0 ? (
           <p className="px-4 py-8 text-center text-xs leading-relaxed text-muted-foreground">
-            No learned skills yet. They're written from finished work when an agent asks for a review; you'll be told when one is written.
+            No learned skills yet.
           </p>
         ) : filtered.length === 0 ? (
           <div className="flex flex-col items-center gap-2 px-4 py-8 text-center">
@@ -250,12 +260,6 @@ export function SkillsView({
           </ul>
         )}
       </div>
-
-      {!isSplit && (
-        <div className="border-t border-border-soft bg-panel px-3 py-2 text-2xs text-chrome">
-          To change a skill, ask your agent: undo a change, go back to a revision, archive, restore or move it.
-        </div>
-      )}
     </div>
   );
 
@@ -267,10 +271,10 @@ export function SkillsView({
     <div ref={hostRef} className="min-w-0">
       <div
         data-slot="skills-workbench"
-        className="grid min-h-[min(560px,max(360px,calc(100vh-12rem)))] min-w-0 grid-cols-1 overflow-hidden rounded-lg border border-border bg-background @min-[48rem]:grid-cols-[300px_minmax(0,1fr)] @min-[60rem]:grid-cols-[340px_minmax(0,1fr)] @min-[72rem]:grid-cols-[360px_minmax(0,1fr)]"
+        className="grid min-h-[min(560px,max(360px,calc(100dvh-12rem)))] min-w-0 grid-cols-1 overflow-hidden rounded-lg border border-border bg-background @min-[48rem]:grid-cols-[300px_minmax(0,1fr)] @min-[60rem]:grid-cols-[340px_minmax(0,1fr)] @min-[72rem]:grid-cols-[360px_minmax(0,1fr)]"
       >
         {listPane}
-        <div className="flex min-h-0 min-w-0 flex-col @min-[48rem]:max-h-[max(360px,calc(100vh-12rem))]">
+        <div className="flex min-h-0 min-w-0 flex-col @min-[48rem]:max-h-[max(360px,calc(100dvh-12rem))]">
           {activeId ? (
             <SkillDetail
               key={activeId}
@@ -310,7 +314,7 @@ export function SkillsView({
                 {error
                   ? "Select a skill once the list loads."
                   : allSkills.length === 0
-                    ? "Learned skills appear here with their instructions, references, and revision history."
+                    ? "No skill selected."
                     : "No skills match your filters."}
               </p>
             </div>
@@ -325,21 +329,22 @@ function SkillRow({ skill, selected, onOpen }: { skill: LearnedSkillSummaryDto; 
   const where = skillWhere(skill);
   return (
     <li data-slot="skill-row" data-selected={selected ? "true" : undefined} className="relative min-w-0">
-      {selected && <span aria-hidden className="pointer-events-none absolute bottom-1.5 left-0 top-1.5 w-[2.5px] rounded-r bg-status-review" />}
       <button
         type="button"
         aria-current={selected ? "true" : undefined}
         onClick={onOpen}
         className={cn(
-          "flex w-full min-w-0 flex-col gap-1 px-3 py-2.5 text-left transition-colors focus-visible:-outline-offset-2 pointer-coarse:py-3.5",
-          selected ? "bg-pick" : "hover:bg-sel"
+          "relative flex w-full min-w-0 flex-col gap-1 px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60 pointer-coarse:py-3.5",
+          selected
+            ? "bg-sel before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-full before:bg-primary"
+            : "hover:bg-sel"
         )}
       >
         <span className="flex min-w-0 items-center gap-2">
           <span data-slot="skill-name" className="min-w-0 flex-1 truncate font-mono text-xs font-medium text-foreground">{skill.name}</span>
           <span
             data-slot="skill-uses"
-            title={`Uses (30 days): ${skill.uses30}`}
+            title={`Uses (30 days): ${skill.uses30} · 90 days: ${skill.uses90}`}
             className={cn(
               "num shrink-0 rounded-full px-1.5 text-[10.5px] leading-4",
               skill.uses30 > 0 ? "bg-live/12 font-medium text-live" : "bg-muted text-faint"
@@ -349,25 +354,29 @@ function SkillRow({ skill, selected, onOpen }: { skill: LearnedSkillSummaryDto; 
           </span>
         </span>
         <span className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">{skill.description}</span>
-        <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-chrome">
+        <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-2xs text-chrome">
           {/* A long project name is cut at half the row, never past it, and
               leaves room for the remaining metadata. */}
           <span
             data-slot="skill-where"
             className={cn(
-              "min-w-0 max-w-[50%] truncate rounded-sm bg-sel px-1.5",
-              skill.scope === "user" ? "font-medium text-foreground" : "text-chrome"
+              "min-w-0 max-w-[50%] truncate",
+              skill.scope === "user" ? "font-medium text-foreground" : "text-muted-foreground"
             )}
           >
             {where}
           </span>
+          <span aria-hidden className="text-faint/50">·</span>
           <span className="num">v{skill.revision}</span>
           {skill.referenceCount > 0 && (
-            <span data-slot="skill-ref-count" className="num">
-              {skill.referenceCount} {skill.referenceCount === 1 ? "ref" : "refs"}
-            </span>
+            <>
+              <span aria-hidden className="text-faint/50">·</span>
+              <span data-slot="skill-ref-count" className="num">
+                {skill.referenceCount} {skill.referenceCount === 1 ? "ref" : "refs"}
+              </span>
+            </>
           )}
-          <span className="ml-auto shrink-0">
+          <span className="ml-auto shrink-0 text-faint">
             {skill.lastUsedAt ? formatRelativeTime(skill.lastUsedAt) : "Never used"}
           </span>
         </span>

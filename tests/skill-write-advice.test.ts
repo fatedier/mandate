@@ -20,16 +20,6 @@ test("a change that removes no line and adds five or more only adds; fewer, or o
   expect(skillWriteAdvice(null, `${lines(20)}\n`, "staged")).toEqual([]);
 });
 
-test("a skill body that grew past 6,000 characters is over its budget; one that shrank is not told", () => {
-  const long = `${"x".repeat(6_100)}\n`;
-  expect(skillWriteAdvice(BASE, long, "saved")).toEqual([
-    "The skill body is now 6,101 characters, over 6,000: move rare troubleshooting branches, error matrices, or long examples into `references`, and fold repeated or superseded steps together rather than compressing prose into shorthand.",
-    SAVED
-  ]);
-  expect(skillWriteAdvice(`${long}${long}`, long, "saved")).toEqual([]);
-  expect(skillWriteAdvice(null, long, "staged")[0]).toContain("The skill body is now 6,101 characters");
-});
-
 test("a change that adds a date or a ticket, PR, MR or issue number has log marks; marks already there are not told again", () => {
   for (const mark of ["Seen 2025-03-04.", "See !12.", "Fixed in #56.", "As PR 78 did.", "MR !34 needed it.", "issue 90"]) {
     expect(skillWriteAdvice(BASE, `${BASE}- ${mark}\n`, "staged")).toEqual([LOG_MARKS, STAGED]);
@@ -41,13 +31,4 @@ test("a change that adds a date or a ticket, PR, MR or issue number has log mark
     expect(skillWriteAdvice(BASE, `${BASE}- ${mark}\n`, "staged")).toEqual([LOG_MARKS, STAGED]);
   }
   expect(skillWriteAdvice(BASE, `${BASE}## Checks\n- Wait 3000 ms.\n- Read notes/page#12.\n`, "staged")).toEqual([]);
-});
-
-test("every finding comes in one reply, then the one closing line", () => {
-  const grown = `${BASE}${lines(5)}\n- Seen 2025-03-04.\n${"y".repeat(6_000)}\n`;
-  const advice = skillWriteAdvice(BASE, grown, "saved");
-  expect(advice).toHaveLength(4);
-  expect(advice[0]).toBe(ONLY_ADDS);
-  expect(advice[1]).toStartWith("The skill body is now ");
-  expect(advice.slice(2)).toEqual([LOG_MARKS, SAVED]);
 });

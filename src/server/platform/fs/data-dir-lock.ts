@@ -144,7 +144,7 @@ export async function lockDataDir(
   dir: string,
   options: { waitMs?: number; pollMs?: number } = {}
 ): Promise<DataDirLock | null> {
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const key = canonicalDir(dir);
   const file = path.join(key, DATA_DIR_LOCK_FILE);
   const system = systemFlock();

@@ -107,17 +107,29 @@ export class BroadcastCenter {
     return this.lastTmuxState ? this.computeProjects(this.lastTmuxState) : null;
   }
 
-  /** Compute + emit the projects DTO with JSON-dedup. */
-  async projectsState(): Promise<void> {
-    const read = ++this.projectsReads;
+  /** Reserve a monotonic read token before starting an external tmux poll so
+   *  an older poll result cannot overwrite a newer lifecycle refresh. */
+  beginProjectsRead(): number {
+    return ++this.projectsReads;
+  }
+
+  /** Compute + emit the projects DTO with JSON-dedup. When `prefetched` is
+   *  supplied (from `TmuxPoller`'s `list-windows -a`), avoids spawning a
+   *  second redundant `tmux list-windows -a` call. */
+  async projectsState(prefetched?: { sessions: Map<string, string[]>; read?: number }): Promise<void> {
+    const read = prefetched?.read ?? ++this.projectsReads;
     let tmuxState: ProjectTmuxState;
-    try {
-      tmuxState = await this.buildProjectTmuxState();
-    } catch (err) {
-      // Not known this time: what was last sent stands, rather than every
-      // project read as gone. The next tick asks again.
-      if (err instanceof CommandDidNotAnswerError) return;
-      throw err;
+    if (prefetched) {
+      tmuxState = { sessions: prefetched.sessions };
+    } else {
+      try {
+        tmuxState = await this.buildProjectTmuxState();
+      } catch (err) {
+        // Not known this time: what was last sent stands, rather than every
+        // project read as gone. The next tick asks again.
+        if (err instanceof CommandDidNotAnswerError) return;
+        throw err;
+      }
     }
     if (read < this.projectsShown) return;
     this.projectsShown = read;
@@ -132,7 +144,22 @@ export class BroadcastCenter {
 
   private computeProjects(tmuxState: ProjectTmuxState): ProjectStateDto[] {
     const projects = this.deps.projectsStore.listActive();
-    const workers = projects.flatMap((p) => this.deps.workersStore.listActiveByProject(p.id));
+    if (projects.length === 0) return [];
+    let workers: ReturnType<WorkersStore["listAllActive"]>;
+    if (typeof this.deps.workersStore.listAllActive === "function") {
+      const workersByProject = new Map<string, ReturnType<WorkersStore["listAllActive"]>>();
+      for (const worker of this.deps.workersStore.listAllActive()) {
+        let list = workersByProject.get(worker.projectId);
+        if (!list) {
+          list = [];
+          workersByProject.set(worker.projectId, list);
+        }
+        list.push(worker);
+      }
+      workers = projects.flatMap((p) => workersByProject.get(p.id) ?? []);
+    } else {
+      workers = projects.flatMap((p) => this.deps.workersStore.listActiveByProject(p.id));
+    }
     return computeProjectsState(projects, workers, tmuxState.sessions);
   }
 

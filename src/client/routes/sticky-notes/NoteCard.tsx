@@ -54,7 +54,7 @@ export function NoteCard({ note, isNew, agentName, now, onDone }: {
   const SourceIcon = note.about?.kind === "thread" ? MessageSquareText : note.about?.kind === "task" ? SquareCheckBig : Sparkles;
   return (
     <article data-slot="sticky-note" data-note-id={note.id} data-kind={note.kind} data-new={isNew ? "" : undefined} data-whole={whole ? "" : undefined} className="sticky-note group">
-      <span data-slot="sticky-note-kind" className="absolute top-[9px] left-4 flex items-center gap-1.5 text-[11.5px] leading-none font-semibold tracking-[0.01em] text-[var(--note-label)]">
+      <span data-slot="sticky-note-kind" className="absolute top-[9px] left-4 flex items-center gap-1.5 text-2xs leading-none font-semibold tracking-[0.01em] text-[var(--note-label)]">
         <Icon aria-hidden className="size-3 shrink-0" strokeWidth={2.2} />
         {word}
       </span>
@@ -70,7 +70,7 @@ export function NoteCard({ note, isNew, agentName, now, onDone }: {
           type="button"
           aria-expanded={whole}
           onClick={() => setWhole((v) => !v)}
-          className="hit relative -mt-1 self-start rounded-sm text-[11.5px] font-medium text-[var(--note-ink-faint)] hover:text-[var(--note-ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+          className="hit relative -mt-1 self-start rounded-sm text-2xs font-medium text-[var(--note-ink-faint)] hover:text-[var(--note-ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
         >
           {whole ? "Less" : "More"}
         </button>
@@ -78,7 +78,7 @@ export function NoteCard({ note, isNew, agentName, now, onDone }: {
       <div
         data-slot="sticky-note-meta"
         className={cn(
-          "mt-auto flex min-w-0 items-center gap-1.5 pt-1.5 pr-5 text-[11.5px] leading-tight text-[var(--note-ink-faint)]",
+          "mt-auto flex min-w-0 items-center gap-1.5 pt-1.5 pr-5 text-2xs leading-tight text-[var(--note-ink-faint)]",
           (cut || whole) && sourceHref && "pointer-coarse:pt-6"
         )}
       >

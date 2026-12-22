@@ -141,12 +141,14 @@ Model references use `provider-name/model-id`. Provider names are user-defined k
 Supported provider `type` values:
 
 - `openai` — OpenAI API.
-- `openai-compatible` — any OpenAI-compatible endpoint.
-- `openrouter` — OpenRouter.
+- `custom` — Custom API endpoint (supports OpenAI Responses/Chat Completions and Anthropic Messages per model).
 - `kilo` — Kilo Gateway. Set `organizationId` when your Kilo account requires `X-KiloCode-OrganizationId`.
+- `opencode-go` — OpenCode Go subscription gateway with live quota tracking.
+- `opencode` — OpenCode Console (pay-as-you-go & BYOK).
 - `codex` — your ChatGPT plan, through OpenAI's Sign in with ChatGPT. Add the provider, save it, then choose Continue with ChatGPT in Settings and allow ChatGPT plan usage. Its models are the ones your account lists. Tokens are stored in `auth.json` in the active data directory, not in `config.json`.
-- `anthropic` — Anthropic Messages API.
+- `cindy` — Cindy personal subscription or Enterprise SSO.
 - `google` — Google Generative AI.
+- `acp` — local Agent Client Protocol CLI (`codex`, `agy`, `grok`, `droid`, or custom).
 
 `logging.level` controls runtime service logs. Supported values are `silent`, `error`, `warn`, `info`, and `debug`; the default is `info`. `"stacks": true` in `logging` also prints an error's stack at `debug`, and `"streamTrace": false` stops a failed model call from logging its part-by-part trace.
 

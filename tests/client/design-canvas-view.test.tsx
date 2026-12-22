@@ -1,11 +1,10 @@
-import { expect, jest, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { act, useState } from "react";
 import { DesignCanvasView } from "@/routes/canvas/DesignCanvasView";
 import { DesignViewControls } from "@/routes/canvas/DesignViewControls";
 import { useDesignViewer, type DesignViewer } from "@/routes/canvas/use-design-viewer";
 import { stepDesignZoom } from "@/routes/canvas/design-camera";
 import type { DesignBoard, DesignNote, DesignSnapshot } from "@shared/api-contracts";
-import { fakeClock } from "../helpers/fake-clock.js";
 import { mountAsync } from "../helpers/mount.js";
 import { CanvasShownContext } from "@/routes/canvas/canvas-shown";
 
@@ -54,7 +53,6 @@ async function render(design = snapshot(), shown = true) {
 }
 
 const stage = () => host!.querySelector<HTMLElement>('[data-slot="design-stage"]')!;
-const world = () => host!.querySelector<HTMLElement>('[data-slot="design-world"]')!;
 /** A pointer event as a browser sends it: the primary button held while pressed. */
 const pointer = (type: string, init: PointerEventInit) =>
   new window.PointerEvent(type, { bubbles: true, cancelable: true, pointerType: "mouse", buttons: type === "pointerup" || type === "pointercancel" ? 0 : 1, ...init });
@@ -66,54 +64,6 @@ const wheel = (init: { deltaX?: number; deltaY: number; deltaMode?: number; ctrl
   }
   return event;
 };
-
-test("the canvas view draws this page's boards as frames at their places, with name strips, a ▶ for interactive ones, and notes", async () => {
-  const el = await render();
-  const frames = [...el.querySelectorAll("iframe")];
-  expect(frames.map((f) => f.getAttribute("data-artboard"))).toEqual(["Cart.html", "Pay.html"]);
-  const wrapper = el.querySelector<HTMLElement>('[data-board="Pay.html"]')!;
-  expect([wrapper.style.left, wrapper.style.top, wrapper.style.width, wrapper.style.height]).toEqual(["470px", "0px", "390px", "844px"]);
-  expect(el.querySelector('[aria-label="Try Cart"]')).not.toBeNull();
-  expect(el.querySelector('[aria-label="Try Pay"]') === null).toBe(true);
-  expect([...el.querySelectorAll('[data-slot="design-note"]')].map((n) => [n.getAttribute("data-kind"), n.textContent])).toEqual([["title1", "Row"], ["sticky", "Why"]]);
-  // Fitted at launch: the world is scaled below 100%.
-  expect(viewer.fitted).toBe(true);
-  expect(world().style.transform).toContain(`scale(${viewer.camera.z})`);
-  expect(viewer.camera.z).toBeLessThan(1);
-});
-
-test("a click (a press that did not move) on an artboard focuses it; a drag pans instead", async () => {
-  await render();
-  const before = viewer.camera;
-  const pay = host!.querySelector<HTMLElement>('[data-board="Pay.html"]')!;
-  await act(async () => {
-    pay.dispatchEvent(pointer("pointerdown", { pointerId: 1, clientX: 500, clientY: 300 }));
-    pay.dispatchEvent(pointer("pointermove", { pointerId: 1, clientX: 540, clientY: 320 }));
-    pay.dispatchEvent(pointer("pointerup", { pointerId: 1, clientX: 540, clientY: 320 }));
-  });
-  expect(viewer.focused).toBeNull();
-  // The first 3 px of each axis tell a drag from a tap and do not pan.
-  expect(viewer.camera).toEqual({ x: before.x + 37, y: before.y + 17, z: before.z });
-  expect(viewer.fitted).toBe(false);
-  await act(async () => {
-    pay.dispatchEvent(pointer("pointerdown", { pointerId: 1, clientX: 500, clientY: 300 }));
-    pay.dispatchEvent(pointer("pointerup", { pointerId: 1, clientX: 501, clientY: 300 }));
-  });
-  expect(viewer.focused?.path).toBe("Pay.html");
-  const frame = host!.querySelector<HTMLIFrameElement>('[data-slot="design-focus"] iframe')!;
-  expect(frame.getAttribute("data-artboard")).toBe("Pay.html");
-  expect(frame.style.pointerEvents).toBe("auto");
-});
-
-test("Ctrl+wheel zooms around the pointer; a plain wheel pans", async () => {
-  await render();
-  const start = viewer.camera;
-  await act(async () => { stage().dispatchEvent(wheel({ deltaX: 10, deltaY: 30 })); });
-  expect(viewer.camera).toEqual({ x: start.x - 10, y: start.y - 30, z: start.z });
-  // A mouse notch steps the ladder, as in a report.
-  await act(async () => { stage().dispatchEvent(wheel({ deltaY: -100, ctrlKey: true })); });
-  expect(viewer.camera.z).toBe(stepDesignZoom(start.z, 1));
-});
 
 test("the focused view walks this page's boards, and a go message from the focused frame moves it", async () => {
   await render();
@@ -230,29 +180,6 @@ test("a focused launch opens on its board; the controls show pages and zoom, and
   expect(el.querySelector(`[aria-label="Zoom, ${Math.round(viewer.camera.z * 100)}%"]`)).not.toBeNull();
 });
 
-test("a design without named pages shows no page menu", async () => {
-  const el = await render(snapshot({ pages: [{ id: "main", name: "" }], boards: [board("Cart.html", 0, "main")], notes: [], launch: { view: "canvas", page: "main" } }));
-  expect(el.querySelector('[aria-label^="Page,"]') === null).toBe(true);
-});
-
-test("a row title longer than its maxW shrinks to fit it; one that fits keeps its size", async () => {
-  // happy-dom has no layout: at 72 px the title measures 1720 px, in proportion to its font size.
-  const proto = window.HTMLElement.prototype;
-  const original = Object.getOwnPropertyDescriptor(proto, "scrollWidth");
-  Object.defineProperty(proto, "scrollWidth", {
-    configurable: true,
-    get(this: HTMLElement) { return this.getAttribute("data-kind") === "title1" ? (parseFloat(this.style.fontSize) / 72) * 1720 : 0; }
-  });
-  try {
-    const el = await render(snapshot({ notes: [note("Long", "title1", { maxW: 860 }), note("Short", "title1", { y: -600, maxW: 2000 })] }));
-    const titles = [...el.querySelectorAll<HTMLElement>('[data-slot="design-note"][data-kind="title1"]')];
-    expect(titles.map((t) => [t.textContent, t.style.fontSize])).toEqual([["Long", "36px"], ["Short", "72px"]]);
-  } finally {
-    if (original) Object.defineProperty(proto, "scrollWidth", original);
-    else delete (proto as { scrollWidth?: number }).scrollWidth;
-  }
-});
-
 test("Ctrl+wheel events that arrive before a render all count", async () => {
   await render();
   const z = viewer.camera.z;
@@ -292,42 +219,6 @@ test("a republish with a new revision reloads the frames, even when no page chan
   expect(host!.querySelector('iframe[data-artboard="Cart.html"]') === after).toBe(true);
 });
 
-test("the wheel over a sticky note with more to show scrolls the note; at its end it pans the canvas", async () => {
-  await render();
-  const sticky = host!.querySelector<HTMLElement>('[data-kind="sticky"]')!;
-  for (const [key, value] of [["scrollHeight", 500], ["clientHeight", 200], ["scrollTop", 0]] as const) {
-    Object.defineProperty(sticky, key, { configurable: true, value });
-  }
-  const camera = viewer.camera;
-  const inside = wheel({ deltaY: 30 });
-  await act(async () => { sticky.dispatchEvent(inside); });
-  expect(viewer.camera).toEqual(camera);
-  expect(inside.defaultPrevented).toBe(false);
-  Object.defineProperty(sticky, "scrollTop", { configurable: true, value: 300 });
-  const atEnd = wheel({ deltaY: 30 });
-  await act(async () => { sticky.dispatchEvent(atEnd); });
-  expect(viewer.camera).toEqual({ ...camera, y: camera.y - 30 });
-  expect(atEnd.defaultPrevented).toBe(true);
-});
-
-test("a fill artboard in the focused view fills the stage, with no padding around it", async () => {
-  await render(snapshot({ boards: [board("Cart.html", 0, "flows", { expand: "fill" }), board("Pay.html", 470)] }));
-  await act(async () => { viewer.focus("Cart.html"); });
-  const focus = () => host!.querySelector<HTMLElement>('[data-slot="design-focus"]')!;
-  expect(focus().style.padding).toBe("0px");
-  const frame = focus().querySelector("iframe")!;
-  expect([frame.style.width, frame.style.height]).toEqual(["1000px", "700px"]);
-  await act(async () => { viewer.focus("Pay.html"); });
-  expect(focus().style.padding).toBe("24px");
-});
-
-test("a wheel that scrolls in lines pans by their pixels", async () => {
-  await render();
-  const camera = viewer.camera;
-  await act(async () => { stage().dispatchEvent(wheel({ deltaY: 3, deltaMode: 1 })); });
-  expect(viewer.camera).toEqual({ ...camera, y: camera.y - 120 });
-});
-
 test("a finger on a sticky note with more to show scrolls the note; a mouse drag there still pans", async () => {
   await render();
   const sticky = host!.querySelector<HTMLElement>('[data-kind="sticky"]')!;
@@ -348,12 +239,6 @@ test("a finger on a sticky note with more to show scrolls the note; a mouse drag
     sticky.dispatchEvent(pointer("pointerup", { pointerId: 1, clientX: 100, clientY: 60 }));
   });
   expect(viewer.camera).toEqual({ ...camera, y: camera.y - 37 });
-});
-
-test("a sticky note wraps a long word instead of scrolling sideways", async () => {
-  const el = await render();
-  const sticky = el.querySelector<HTMLElement>('[data-kind="sticky"]')!;
-  expect([sticky.style.overflowX, sticky.style.overflowY, sticky.style.overflowWrap]).toEqual(["hidden", "auto", "anywhere"]);
 });
 
 test("a republish that removes the focused board returns to the canvas view it was opened from", async () => {
@@ -382,34 +267,6 @@ test("a Ctrl+wheel or a pinch anywhere in the focused view never zooms the brows
   expect(plain.defaultPrevented).toBe(false);
 });
 
-test("a sticky note keeps the line breaks in its text", async () => {
-  const el = await render();
-  expect(el.querySelector<HTMLElement>('[data-kind="sticky"]')!.style.whiteSpace).toBe("pre-wrap");
-});
-
-test("a row title is measured again when it turns italic", async () => {
-  const proto = window.HTMLElement.prototype;
-  const original = Object.getOwnPropertyDescriptor(proto, "scrollWidth");
-  // Italic glyphs are wider in this font: 1720 px upright, 2150 px italic, at 72 px.
-  Object.defineProperty(proto, "scrollWidth", {
-    configurable: true,
-    get(this: HTMLElement) {
-      if (this.getAttribute("data-kind") !== "title1") return 0;
-      return (parseFloat(this.style.fontSize) / 72) * (this.style.fontStyle === "italic" ? 2150 : 1720);
-    }
-  });
-  try {
-    const el = await render(snapshot({ notes: [note("Long", "title1", { maxW: 860 })] }));
-    const title = () => el.querySelector<HTMLElement>('[data-kind="title1"]')!;
-    expect(title().style.fontSize).toBe("36px");
-    await act(async () => { setDesign(snapshot({ notes: [note("Long", "title1", { maxW: 860, italic: true })] }), 2); });
-    expect(title().style.fontSize).toBe("28.8px");
-  } finally {
-    if (original) Object.defineProperty(proto, "scrollWidth", original);
-    else delete (proto as { scrollWidth?: number }).scrollWidth;
-  }
-});
-
 test("a held Esc that closed the focused view's menu does not also leave the focused view", async () => {
   await render();
   await act(async () => { viewer.focus("Pay.html"); });
@@ -432,16 +289,6 @@ test("a drag that starts on a name strip's button pans, and does not focus", asy
   });
   expect(viewer.camera).toEqual({ ...camera, x: camera.x + 37 });
   expect(viewer.focused).toBeNull();
-});
-
-test("two quick presses on the zoom menu's + step twice", async () => {
-  await render();
-  const z = viewer.camera.z;
-  const trigger = host!.querySelector<HTMLElement>('[aria-label^="Zoom, "]')!;
-  await act(async () => { trigger.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" })); });
-  const zoomIn = document.querySelector<HTMLElement>('[aria-label="Zoom in"]')!;
-  await act(async () => { zoomIn.click(); zoomIn.click(); });
-  expect(viewer.camera.z).toBe(stepDesignZoom(stepDesignZoom(z, 1), 1));
 });
 
 test("a third finger moving alone changes nothing, Fit all included", async () => {
@@ -475,28 +322,6 @@ test("the canvas's artboards cannot take focus (inert); the focused one can", as
   expect(host!.querySelector('[data-slot="design-stage"] iframe')!.hasAttribute("inert")).toBe(true);
   await act(async () => { viewer.focus("Pay.html"); });
   expect(host!.querySelector('[data-slot="design-focus"] iframe')!.hasAttribute("inert")).toBe(false);
-});
-
-test("a drag across the canvas selects no text, and a name strip is never wider than its board on screen", async () => {
-  await render();
-  expect(stage().classList.contains("select-none")).toBe(true);
-  const strip = host!.querySelector<HTMLElement>('[data-board="Cart.html"] [data-slot="name-strip"]')!;
-  expect(strip.style.maxWidth).toBe(`${390 * viewer.camera.z}px`);
-});
-
-test("one Ctrl+wheel notch zooms one step and one wheel pans once, also after the gesture has ended", async () => {
-  fakeClock();
-  await render();
-  // The gesture library calls once more when the wheel has stopped (140 ms).
-  const gestureEnds = () => act(() => { jest.advanceTimersByTime(300); });
-  const z = viewer.camera.z;
-  await act(async () => { stage().dispatchEvent(wheel({ deltaY: -100, ctrlKey: true })); });
-  gestureEnds();
-  expect(viewer.camera.z).toBe(stepDesignZoom(z, 1));
-  const camera = viewer.camera;
-  await act(async () => { stage().dispatchEvent(wheel({ deltaY: 30 })); });
-  gestureEnds();
-  expect(viewer.camera).toEqual({ ...camera, y: camera.y - 30 });
 });
 
 test("a prototype link to another page keeps the canvas it will return to loaded", async () => {

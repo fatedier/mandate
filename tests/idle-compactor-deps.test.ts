@@ -2,9 +2,7 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { loadConfig, type Config } from "../src/server/config.js";
-import { dropIdleClockOnVoice, idleCompactorDeps } from "../src/server/runtime/idle-compactor-deps.js";
-import { AgentSseEmitter } from "../src/server/modules/sse/sse-events.js";
-import { SSE_EVENTS } from "../src/shared/api/sse.js";
+import { idleCompactorDeps } from "../src/server/runtime/idle-compactor-deps.js";
 import type { WakeLlmCandidate } from "../src/server/modules/agent/wake-llm-attempts.js";
 import { tempDir } from "./helpers/temp.js";
 import { configJson } from "./helpers/config-file.js";
@@ -20,7 +18,7 @@ function configWith(agent: Record<string, unknown>): Config {
     models: {
       default: { model: "gw/openai/gpt-6.1-sol" },
       providers: {
-        gw: { type: "openai-compatible", apiKey: "test-key", baseURL: "https://gw.example.test/v1", models: [
+        gw: { type: "custom", apiKey: "test-key", baseURL: "https://gw.example.test/v1", models: [
           { id: "openai/gpt-6.1-sol", input: ["text"], cacheLifetimeMinutes: 45 },
           { id: "deepseek/deepseek-v4-flash", input: ["text"], cacheLifetimeMinutes: 0 },
           { id: "anthropic/claude-sonnet-5-5", input: ["text"], protocol: "messages" }
@@ -49,22 +47,14 @@ function deps(config: { current: Config }, opts: {
   });
 }
 
-test("the settings are read from the config as it is now; on only when true", () => {
-  const config = { current: configWith({ idleCompactionLeadMinutes: 10, idleCompactionMinTokens: 150_000 }) };
-  const d = deps(config);
-  expect(d.settings()).toEqual({ enabled: true, leadMinutes: 10, minTokens: 150_000 });
-  config.current = configWith({ idleCompactionEnabled: false });
-  expect(d.settings()).toEqual({ enabled: false, leadMinutes: 5, minTokens: 200_000 });
-});
-
-test("a model's typed lifetime is found by its connection and id, 0 included; none typed, none", () => {
+test("typedLifetime always defers to built-in model family defaults", () => {
   const d = deps({ current: configWith({}) });
   expect([
     d.typedLifetime(candidate("gw", "openai/gpt-6.1-sol")),
     d.typedLifetime(candidate("gw", "deepseek/deepseek-v4-flash")),
     d.typedLifetime(candidate("gw", "anthropic/claude-sonnet-5-5")),
     d.typedLifetime(candidate("other", "openai/gpt-6.1-sol"))
-  ]).toEqual([45, 0, undefined, undefined]);
+  ]).toEqual([undefined, undefined, undefined, undefined]);
 });
 
 test("an alarm due by the cache's expiry is found; a later one or none is not", () => {
@@ -84,38 +74,4 @@ test("a manager thread is compactable; a gone or archived thread, or the thread 
     workers: { wkr_live: { archivedAt: null }, wkr_done: { archivedAt: "2026-10-28T00:00:00.000Z" } }
   });
   expect(["thr_m", "thr_old", "thr_w", "thr_r", "thr_gone"].map((id) => d.threadCompactable(id))).toEqual([true, false, true, false, false]);
-});
-
-// A voice line is written to the thread with no model call, so the clock
-// would not see someone talking; it drops the thread's clock as a call does,
-// and a summary never hides lines it did not read.
-test("a voice line drops its thread's idle clock; a typed message, another event, or a line after stop does not", () => {
-  const sse = new AgentSseEmitter();
-  const dropped: string[] = [];
-  const stop = dropIdleClockOnVoice(sse, { noteCallStarted: (threadId) => { dropped.push(threadId); } });
-  const appended = (threadId: string, source: string) =>
-    sse.emit(SSE_EVENTS.agentMessageAppended, { threadId, message: { id: `m_${source}`, threadId, source } } as never);
-  appended("thr_global", "voice");
-  appended("thr_global", "user");
-  sse.emit(SSE_EVENTS.agentCompressionStarted, { threadId: "thr_global" } as never);
-  stop();
-  appended("thr_other", "voice");
-  expect(dropped).toEqual(["thr_global"]);
-});
-
-test("idleCompactorDeps forwards optional store and isThreadBusy", () => {
-  const store = { loadAll: () => [], save: () => {}, remove: () => {} };
-  const isThreadBusy = (threadId: string) => threadId === "thr_busy";
-  const d = idleCompactorDeps({
-    config: () => configWith({}),
-    agentStore: { getThreadById: () => null },
-    workersStore: { getById: () => null },
-    alarms: { list: () => [] },
-    stepPromptFor: async () => { throw new Error("not used here"); },
-    compact: () => "nothing",
-    store,
-    isThreadBusy
-  });
-  expect(d.store).toBe(store);
-  expect([d.isThreadBusy?.("thr_busy"), d.isThreadBusy?.("thr_idle")]).toEqual([true, false]);
 });

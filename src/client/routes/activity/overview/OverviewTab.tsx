@@ -15,7 +15,6 @@ import { formatWindow, type SummaryModelFilter } from "../useActivitySummary";
 import { AgentsSection } from "./AgentsSection";
 import { ModelDailySection } from "./ModelDailySection";
 import { ModelsSection } from "./ModelsSection";
-import { SealPauseNotes } from "./SealPauseNotes";
 import type { UsageChartMetric } from "./UsageChart";
 import { UsageSection } from "./UsageSection";
 
@@ -107,8 +106,6 @@ export function OverviewTab({
               </button>
             )}
           </div>
-          {/* A paused cache seal outlives the window's calls. */}
-          <SealPauseNotes pauses={data.cacheSeal?.paused ?? []} modelFilter={renderedFilter} />
         </Section>
         {afterUsage ? <div className="mt-6">{afterUsage}</div> : null}
       </div>
@@ -147,7 +144,7 @@ export function OverviewTab({
           {formatModelScope(renderedFilter.providerName ?? renderedFilter.provider, renderedFilter.model)}
         </span>
       )
-      : "Click a model to inspect its daily tokens";
+      : undefined;
 
   const logsHref = `/activity?${logsQuery(searchParams, {
     ...modelLogsParams(renderedFilter),

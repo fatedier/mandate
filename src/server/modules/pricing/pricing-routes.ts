@@ -33,7 +33,12 @@ function matchFor(catalog: PriceCatalog, provider: ProviderConfig, model: string
   const found = catalog.match(model, provider.baseURL, provider.type);
   // At a plan's address the way forward is its Billing, not a list price.
   const suggestion = found || catalog.isPlanProvider(provider.baseURL) ? null : catalog.suggest(model);
-  return { found: found ? priceMatchDto(found) : null, suggestion: suggestion ? priceMatchDto(suggestion) : null };
+  const contextWindow = catalog.suggestContextWindow(model, provider.baseURL, provider.type);
+  return {
+    found: found ? priceMatchDto(found) : null,
+    suggestion: suggestion ? priceMatchDto(suggestion) : null,
+    ...(contextWindow ? { contextWindow } : {})
+  };
 }
 
 function providerNamed(providers: Record<string, ProviderConfig> | undefined, name: string | undefined): ProviderConfig | null {

@@ -2,19 +2,31 @@ import {
   PROVIDER_TYPES,
   REASONING_EFFORTS,
   assertValidAcpEnvPatch,
+  assertValidCodexClientNamePatch,
   isJsonObject,
   isValidProviderName,
   normalizeAcpProviderConfig,
+  normalizeModelInputs,
+  normalizeProviderType,
   type JsonObject
 } from "../../config/normalizers.js";
 import {
-  LOG_LEVEL_VALUES,
   PROVIDER_BILLING_VALUES,
   SETTINGS_NUMBER_LIMITS,
+  VOICE_DELEGATION_MODE_VALUES,
   VOICE_ENDPOINT_VALUES,
+  VOICE_QWEN_REGION_VALUES,
   isValidProviderProxy,
+  isValidProviderQuotaPausePercent,
+  isValidQwenWorkspaceId,
   normalizeProviderDisplayName,
-  normalizeProviderProxy
+  normalizeProviderProxy,
+  providerSupportsDecision,
+  providerSupportsEmbedding,
+  providerSupportsOrganizationId,
+  providerSupportsQuota,
+  type AcpProviderConfig,
+  type VoiceProviderType
 } from "../../../shared/settings.js";
 import { PERSONAL_AGENT_NAME_MAX, normalizePersonalAgentName } from "../../../shared/personal-agent-name.js";
 import {
@@ -47,35 +59,16 @@ const AGENT_KEYS = [
   "voiceAssistantModelFallbacks",
   "dreamModel",
   "dreamModelFallbacks",
-  "extractionModel",
-  "extractionModelFallbacks",
-  "subagentModel",
-  "subagentModelFallbacks",
-  "pageModel",
-  "pageModelFallbacks",
-  "skillReviewModel",
-  "skillReviewModelFallbacks",
-  "decisionsEnabled",
-  "decisionsModel",
-  "decisionsModelFallbacks",
-  "managerRequestCheckModel",
-  "managerRequestCheckModelFallbacks",
-  "managerRequestCheckEnabled",
-  "managerStopCheckModel",
-  "managerStopCheckModelFallbacks",
-  "managerStopCheckEnabled",
-  "memoryRepeatCheckModel",
-  "memoryRepeatCheckModelFallbacks",
-  "memoryRepeatCheckEnabled",
+  "fastModel",
+  "fastModelFallbacks",
+  "decisionModel",
+  "judgementLlmModel",
+  "judgementLlmModelFallbacks",
+  "judgementLlmFollowFast",
   "toolReviewEnabled",
   "toolReviewRules",
-  "toolReviewScreenModel",
-  "toolReviewScreenModelFallbacks",
-  "toolReviewSecondLookModel",
-  "toolReviewSecondLookModelFallbacks",
   "compressionThresholdTokens",
   "idleCompactionEnabled",
-  "idleCompactionLeadMinutes",
   "idleCompactionMinTokens",
   "personalAgentName"
 ] as const;
@@ -113,16 +106,22 @@ export function applySingleProviderPatch(
     }
   }
   setEnum(target, providerPatch, "type", PROVIDER_TYPES);
+  const normalizedType = normalizeProviderType(target.type);
+  if (normalizedType) target.type = normalizedType;
   if (!target.type) throw new Error(`${label}.type is required`);
   setString(target, providerPatch, "baseURL");
   setEnum(target, providerPatch, "billing", BILLING_VALUES);
   setProviderModels(target, providerPatch);
-  // Only a custom provider chooses its models' API, or serves decision
-  // models; the others have one API and chat models only.
-  if (target.type !== "openai-compatible") dropCustomModelFields(target);
   if (target.type === "codex") {
     setCodexServiceTier(target, providerPatch);
     applyProviderProxyPatch(target, providerPatch, label);
+    delete target.baseURL;
+    delete target.apiKey;
+    delete target.organizationId;
+    delete target.acp;
+  } else if (target.type === "cindy") {
+    applyProviderProxyPatch(target, providerPatch, label);
+    delete target.serviceTier;
     delete target.baseURL;
     delete target.apiKey;
     delete target.organizationId;
@@ -134,6 +133,9 @@ export function applySingleProviderPatch(
       : {};
     if (Object.hasOwn(patchAcp, "env")) {
       assertValidAcpEnvPatch(patchAcp.env);
+    }
+    if (Object.hasOwn(patchAcp, "clientName")) {
+      assertValidCodexClientNamePatch(patchAcp.clientName);
     }
     const mergedAcp = Object.hasOwn(providerPatch, "acp")
       ? (isJsonObject(providerPatch.acp) ? { ...existingAcp, ...patchAcp } : {})
@@ -154,12 +156,33 @@ export function applySingleProviderPatch(
     delete target.acp;
     applyProviderProxyPatch(target, providerPatch, label);
     setSecret(target, providerPatch, "apiKey", "clearApiKey");
-    if (target.type === "kilo") {
+    if (providerSupportsOrganizationId(typeof target.type === "string" ? target.type : undefined)) {
       setString(target, providerPatch, "organizationId");
     } else {
       delete target.organizationId;
     }
   }
+  const supportsQuota = providerSupportsQuota({
+    type: typeof target.type === "string" ? target.type : undefined,
+    acp: isJsonObject(target.acp) ? (target.acp as Partial<AcpProviderConfig>) : undefined
+  });
+  if (supportsQuota) {
+    if (Object.hasOwn(providerPatch, "quotaPauseBelowPercent") && providerPatch.quotaPauseBelowPercent !== undefined) {
+      const raw = providerPatch.quotaPauseBelowPercent;
+      if (raw === null) {
+        delete target.quotaPauseBelowPercent;
+      } else if (isValidProviderQuotaPausePercent(raw)) {
+        target.quotaPauseBelowPercent = raw;
+      } else {
+        const { min, max } = SETTINGS_NUMBER_LIMITS.models.quotaPauseBelowPercent;
+        throw new Error(`${label}.quotaPauseBelowPercent must be a whole number from ${min} to ${max}`);
+      }
+    }
+  } else {
+    delete target.quotaPauseBelowPercent;
+  }
+  // Drop unsupported protocol, kind, and quota threshold fields once type + ACP preset are finalized.
+  dropUnsupportedModelFields(target, supportsQuota);
   return target;
 }
 
@@ -232,28 +255,88 @@ function applyPlanModels(section: JsonObject, value: unknown) {
   if (!isJsonObject(value)) throw new Error("models.planModels must be an object");
   const provider = typeof value.provider === "string" ? value.provider.trim() : "";
   if (!isValidProviderName(provider)) throw new Error("models.planModels.provider is invalid");
-  if (!Array.isArray(value.models) || !value.models.every((id) => typeof id === "string" && id.trim())) {
+  if (!Array.isArray(value.models)) {
     throw new Error("models.planModels.models must be model ids");
   }
-  const ids = Array.from(new Set((value.models as string[]).map((id) => id.trim())));
+  const seen = new Set<string>();
+  const entries: Array<{ id: string; input: string[]; supportsReasoning: boolean; kind?: "decision" | "embedding" }> = [];
+  for (const raw of value.models) {
+    if (typeof raw === "string") {
+      const id = raw.trim();
+      if (!id) throw new Error("models.planModels.models must be model ids");
+      if (seen.has(id)) continue;
+      seen.add(id);
+      entries.push({ id, input: ["text", "image"], supportsReasoning: true });
+      continue;
+    }
+    if (isJsonObject(raw) && typeof raw.id === "string" && raw.id.trim()) {
+      const id = raw.id.trim();
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const input = raw.input === undefined ? ["text", "image"] : normalizeModelInputs(raw.input);
+      if (raw.supportsReasoning !== undefined && typeof raw.supportsReasoning !== "boolean") {
+        throw new Error("models.planModels.models[].supportsReasoning must be a boolean");
+      }
+      if (raw.kind !== undefined && raw.kind !== null && raw.kind !== "decision" && raw.kind !== "embedding") {
+        throw new Error("models.planModels.models[].kind must be decision or embedding");
+      }
+      entries.push({
+        id,
+        input,
+        supportsReasoning: raw.supportsReasoning !== false,
+        ...(raw.kind === "decision" || raw.kind === "embedding" ? { kind: raw.kind } : {})
+      });
+      continue;
+    }
+    throw new Error("models.planModels.models must be model ids");
+  }
   const providers = isJsonObject(section.providers) ? section.providers : {};
   const target = providers[provider];
-  if (ids.length === 0 || !isJsonObject(target) || target.type !== "codex") return;
+  if (entries.length === 0 || !isJsonObject(target) || (target.type !== "codex" && target.type !== "cindy")) return;
   if (Array.isArray(target.models) && target.models.length > 0) return;
-  target.models = ids.map((id) => ({ id, input: ["text", "image"], supportsReasoning: true }));
+  const providerType = String(target.type);
+  target.models = entries.map((entry) => {
+    if (entry.kind === "decision" && !providerSupportsDecision(providerType)) {
+      const { kind: _dropped, ...rest } = entry;
+      return rest;
+    }
+    if (entry.kind === "embedding" && !providerSupportsEmbedding(providerType)) {
+      const { kind: _dropped, ...rest } = entry;
+      return rest;
+    }
+    return entry;
+  });
   const defaults = sectionFor(section, "default");
-  if (typeof defaults.model !== "string" || !defaults.model.trim()) defaults.model = `${provider}/${ids[0]}`;
+  const firstChat = entries.find((entry) => !entry.kind);
+  if (firstChat && (typeof defaults.model !== "string" || !defaults.model.trim())) {
+    defaults.model = `${provider}/${firstChat.id}`;
+  }
 }
 
 const BILLING_VALUES: ReadonlySet<string> = new Set(PROVIDER_BILLING_VALUES);
 
-function dropCustomModelFields(target: JsonObject) {
+function dropUnsupportedModelFields(target: JsonObject, supportsQuota = false) {
+  const providerType = normalizeProviderType(target.type);
+  const allowProtocol = providerType === "custom" || providerType === "cindy";
+  const stripResponses = providerType === "custom";
+  const allowDecision = providerSupportsDecision(providerType);
+  const allowEmbedding = providerSupportsEmbedding(providerType);
   if (!Array.isArray(target.models)) return;
   target.models = target.models.map((model) => {
-    if (!isJsonObject(model) || (!Object.hasOwn(model, "protocol") && !Object.hasOwn(model, "kind"))) return model;
+    if (!isJsonObject(model)) return model;
+    const dropKind = Object.hasOwn(model, "kind")
+      && ((model.kind === "decision" && !allowDecision)
+        || (model.kind === "embedding" && !allowEmbedding)
+        || (model.kind !== "decision" && model.kind !== "embedding"));
+    const keptKind = !dropKind && (model.kind === "decision" || model.kind === "embedding");
+    const dropProtocol = Object.hasOwn(model, "protocol")
+      && (!allowProtocol || keptKind || (stripResponses && model.protocol === "responses"));
+    const dropQuotaPause = Object.hasOwn(model, "quotaPauseBelowPercent") && !supportsQuota;
+    if (!dropProtocol && !dropKind && !dropQuotaPause) return model;
     const rest = { ...model };
-    delete rest.protocol;
-    delete rest.kind;
+    if (dropProtocol) delete rest.protocol;
+    if (dropKind) delete rest.kind;
+    if (dropQuotaPause) delete rest.quotaPauseBelowPercent;
     return rest;
   });
 }
@@ -273,38 +356,31 @@ export function applyAgentPatch(root: JsonObject, patch: unknown) {
   setAgentModelSelectionArray(section, patch, "voiceAssistantModelFallbacks");
   setAgentModelSelection(section, patch, "dreamModel");
   setAgentModelSelectionArray(section, patch, "dreamModelFallbacks");
-  setAgentModelSelection(section, patch, "extractionModel");
-  setAgentModelSelectionArray(section, patch, "extractionModelFallbacks");
-  setAgentModelSelection(section, patch, "subagentModel");
-  setAgentModelSelectionArray(section, patch, "subagentModelFallbacks");
-  setAgentModelSelection(section, patch, "pageModel");
-  setAgentModelSelectionArray(section, patch, "pageModelFallbacks");
-  setAgentModelSelection(section, patch, "skillReviewModel");
-  setAgentModelSelectionArray(section, patch, "skillReviewModelFallbacks");
-  setBoolean(section, patch, "decisionsEnabled");
-  setAgentModelSelection(section, patch, "decisionsModel");
-  setAgentModelSelectionArray(section, patch, "decisionsModelFallbacks");
-  setAgentModelSelection(section, patch, "managerRequestCheckModel");
-  setAgentModelSelectionArray(section, patch, "managerRequestCheckModelFallbacks");
-  setBoolean(section, patch, "managerRequestCheckEnabled");
-  setAgentModelSelection(section, patch, "managerStopCheckModel");
-  setAgentModelSelectionArray(section, patch, "managerStopCheckModelFallbacks");
-  setBoolean(section, patch, "managerStopCheckEnabled");
-  setAgentModelSelection(section, patch, "memoryRepeatCheckModel");
-  setAgentModelSelectionArray(section, patch, "memoryRepeatCheckModelFallbacks");
-  setBoolean(section, patch, "memoryRepeatCheckEnabled");
+  setAgentModelSelection(section, patch, "fastModel");
+  setAgentModelSelectionArray(section, patch, "fastModelFallbacks");
+  setAgentModelSelection(section, patch, "decisionModel");
+  setAgentModelSelection(section, patch, "judgementLlmModel");
+  setAgentModelSelectionArray(section, patch, "judgementLlmModelFallbacks");
+  setBoolean(section, patch, "judgementLlmFollowFast");
+  const patchedExplicitJudge =
+    (Object.hasOwn(patch, "judgementLlmModel") && section.judgementLlmModel !== undefined) ||
+    (Object.hasOwn(patch, "judgementLlmModelFallbacks") && Array.isArray(section.judgementLlmModelFallbacks) && section.judgementLlmModelFallbacks.length > 0);
+  if (Object.hasOwn(patch, "judgementLlmFollowFast") && patch.judgementLlmFollowFast === true && !patchedExplicitJudge) {
+    delete section.judgementLlmModel;
+    delete section.judgementLlmModelFallbacks;
+  } else if (patchedExplicitJudge && patch.judgementLlmFollowFast !== true) {
+    delete section.judgementLlmFollowFast;
+  }
+  if (section.judgementLlmFollowFast === false) {
+    delete section.judgementLlmFollowFast;
+  }
   setBoolean(section, patch, "toolReviewEnabled");
   setString(section, patch, "toolReviewRules");
-  setAgentModelSelection(section, patch, "toolReviewScreenModel");
-  setAgentModelSelectionArray(section, patch, "toolReviewScreenModelFallbacks");
-  setAgentModelSelection(section, patch, "toolReviewSecondLookModel");
-  setAgentModelSelectionArray(section, patch, "toolReviewSecondLookModelFallbacks");
   setPositiveNumber(section, patch, "compressionThresholdTokens", {
     min: SETTINGS_NUMBER_LIMITS.agent.compressionThresholdTokens.min,
     integer: true
   });
   setBoolean(section, patch, "idleCompactionEnabled");
-  setWholeNumber(section, patch, "idleCompactionLeadMinutes", SETTINGS_NUMBER_LIMITS.agent.idleCompactionLeadMinutes);
   setWholeNumber(section, patch, "idleCompactionMinTokens", SETTINGS_NUMBER_LIMITS.agent.idleCompactionMinTokens);
   if (Object.hasOwn(patch, "personalAgentName")) {
     const value = patch.personalAgentName;
@@ -337,6 +413,92 @@ export function applyMemoryPatch(root: JsonObject, patch: unknown) {
 }
 
 const VOICE_ENDPOINT_SET: ReadonlySet<string> = new Set(VOICE_ENDPOINT_VALUES);
+const VOICE_QWEN_REGION_SET: ReadonlySet<string> = new Set(VOICE_QWEN_REGION_VALUES);
+const VOICE_DELEGATION_MODE_SET: ReadonlySet<string> = new Set(VOICE_DELEGATION_MODE_VALUES);
+
+const OPENAI_VOICE_PROFILE_KEYS = [
+  "endpoint",
+  "model",
+  "voice",
+  "baseURL",
+  "deployment",
+  "proxy",
+  "delegationMode",
+  "delegationModel",
+  "delegationReasoningEffort",
+  "delegationWebSearch",
+  "apiKey"
+] as const;
+
+const QWEN_VOICE_PROFILE_KEYS = [
+  "region",
+  "workspaceId",
+  "baseURL",
+  "model",
+  "voice",
+  "proxy",
+  "delegationMode",
+  "delegationModel",
+  "delegationWebSearch",
+  "apiKey"
+] as const;
+
+const ALL_VOICE_PROFILE_FLAT_KEYS = [
+  ...new Set([...OPENAI_VOICE_PROFILE_KEYS, ...QWEN_VOICE_PROFILE_KEYS])
+] as const;
+
+function applyOpenAiVoiceProfilePatch(target: JsonObject, patch: JsonObject, label: string) {
+  setEnum(target, patch, "endpoint", VOICE_ENDPOINT_SET);
+  setString(target, patch, "model");
+  setString(target, patch, "voice");
+  setString(target, patch, "baseURL");
+  setString(target, patch, "deployment");
+  applyProviderProxyPatch(target, patch, label);
+  setEnum(target, patch, "delegationMode", VOICE_DELEGATION_MODE_SET);
+  setString(target, patch, "delegationModel");
+  setEnum(target, patch, "delegationReasoningEffort", REASONING_EFFORTS);
+  setBoolean(target, patch, "delegationWebSearch");
+  setSecret(target, patch, "apiKey", "clearApiKey");
+}
+
+function applyQwenVoiceProfilePatch(target: JsonObject, patch: JsonObject, label: string) {
+  setEnum(target, patch, "region", VOICE_QWEN_REGION_SET);
+  if (Object.hasOwn(patch, "workspaceId")) {
+    const raw = patch.workspaceId;
+    if (raw === null || raw === "") {
+      delete target.workspaceId;
+    } else if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        delete target.workspaceId;
+      } else if (!isValidQwenWorkspaceId(trimmed)) {
+        throw new Error(`${label}.workspaceId must be a valid workspace ID (letters, digits, hyphens)`);
+      } else {
+        target.workspaceId = trimmed;
+      }
+    } else if (raw !== undefined) {
+      throw new Error(`${label}.workspaceId must be a string`);
+    }
+  }
+  setString(target, patch, "baseURL");
+  setString(target, patch, "model");
+  setString(target, patch, "voice");
+  applyProviderProxyPatch(target, patch, label);
+  setEnum(target, patch, "delegationMode", VOICE_DELEGATION_MODE_SET);
+  setString(target, patch, "delegationModel");
+  setBoolean(target, patch, "delegationWebSearch");
+  setSecret(target, patch, "apiKey", "clearApiKey");
+}
+
+function copyFlatVoiceKeys(source: JsonObject, keys: readonly string[]): JsonObject {
+  const out: JsonObject = {};
+  for (const key of keys) {
+    if (Object.hasOwn(source, key) && source[key] !== undefined) {
+      out[key] = source[key];
+    }
+  }
+  return out;
+}
 
 export function applyVoicePatch(root: JsonObject, patch: unknown) {
   if (!isJsonObject(patch)) throw new Error("voice settings must be an object");
@@ -345,29 +507,83 @@ export function applyVoicePatch(root: JsonObject, patch: unknown) {
   if (Object.hasOwn(patch, "provider") && patch.provider !== null && typeof patch.provider !== "string") {
     throw new Error("provider must be a string");
   }
-  // Voice credentials are standalone; strip any legacy provider coupling on save.
-  delete section.provider;
-  setEnum(section, patch, "endpoint", VOICE_ENDPOINT_SET);
-  setString(section, patch, "model");
-  setString(section, patch, "voice");
+
+  const prevProvider: VoiceProviderType =
+    typeof section.provider === "string" && section.provider.trim().toLowerCase() === "qwen"
+      ? "qwen"
+      : "openai";
+
+  // Materialize per-provider profiles from legacy flat fields before mutating
+  // so switching providers never discards existing saved credentials.
+  const profiles = isJsonObject(section.profiles) ? { ...section.profiles } : {};
+  const openAiProfile: JsonObject = isJsonObject(profiles.openai)
+    ? { ...profiles.openai }
+    : prevProvider === "openai"
+      ? copyFlatVoiceKeys(section, OPENAI_VOICE_PROFILE_KEYS)
+      : {};
+  const qwenProfile: JsonObject = isJsonObject(profiles.qwen)
+    ? { ...profiles.qwen }
+    : prevProvider === "qwen"
+      ? copyFlatVoiceKeys(section, QWEN_VOICE_PROFILE_KEYS)
+      : {};
+
+  let activeProvider: VoiceProviderType = prevProvider;
+  if (Object.hasOwn(patch, "provider")) {
+    const rawProvider = typeof patch.provider === "string" ? patch.provider.trim().toLowerCase() : "";
+    activeProvider = rawProvider === "qwen" ? "qwen" : "openai";
+  }
+
+  // Keep `provider` omitted for default/legacy OpenAI values and persisted for `"qwen"`.
+  if (activeProvider === "qwen") {
+    section.provider = "qwen";
+  } else {
+    delete section.provider;
+  }
+
+  // Apply explicit nested profile patches first, if provided.
+  if (Object.hasOwn(patch, "profiles")) {
+    if (!isJsonObject(patch.profiles)) throw new Error("voice.profiles must be an object");
+    if (Object.hasOwn(patch.profiles, "openai")) {
+      if (!isJsonObject(patch.profiles.openai)) throw new Error("voice.profiles.openai must be an object");
+      applyOpenAiVoiceProfilePatch(openAiProfile, patch.profiles.openai, "voice.profiles.openai");
+    }
+    if (Object.hasOwn(patch.profiles, "qwen")) {
+      if (!isJsonObject(patch.profiles.qwen)) throw new Error("voice.profiles.qwen must be an object");
+      applyQwenVoiceProfilePatch(qwenProfile, patch.profiles.qwen, "voice.profiles.qwen");
+    }
+  }
+
+  // Apply flat profile fields onto the active provider's profile.
+  if (activeProvider === "qwen") {
+    applyQwenVoiceProfilePatch(qwenProfile, patch, "voice");
+  } else {
+    applyOpenAiVoiceProfilePatch(openAiProfile, patch, "voice");
+  }
+
+  // Shared settings across all voice providers.
   setString(section, patch, "language");
-  setString(section, patch, "baseURL");
-  setString(section, patch, "deployment");
-  applyProviderProxyPatch(section, patch, "voice");
-  setPositiveNumber(section, patch, "idleTimeoutMs", {
-    min: SETTINGS_NUMBER_LIMITS.voice.idleTimeoutMs.min,
-    integer: true
-  });
   setPositiveNumber(section, patch, "maxSessionMs", {
     min: SETTINGS_NUMBER_LIMITS.voice.maxSessionMs.min,
     integer: true
   });
-  setPositiveNumber(section, patch, "contextMessageCount", {
-    min: SETTINGS_NUMBER_LIMITS.voice.contextMessageCount.min,
-    max: SETTINGS_NUMBER_LIMITS.voice.contextMessageCount.max,
-    integer: true
-  });
-  setSecret(section, patch, "apiKey", "clearApiKey");
+
+  section.profiles = {
+    openai: openAiProfile,
+    qwen: qwenProfile
+  };
+
+  // Mirror the active profile onto top-level keys for seamless compatibility
+  // with flat config readers and existing tests.
+  for (const key of ALL_VOICE_PROFILE_FLAT_KEYS) {
+    delete section[key];
+  }
+  const activeProfile = activeProvider === "qwen" ? qwenProfile : openAiProfile;
+  const activeKeys = activeProvider === "qwen" ? QWEN_VOICE_PROFILE_KEYS : OPENAI_VOICE_PROFILE_KEYS;
+  for (const key of activeKeys) {
+    if (Object.hasOwn(activeProfile, key) && activeProfile[key] !== undefined) {
+      section[key] = activeProfile[key];
+    }
+  }
 }
 
 /** The chat history limit, the one retention setting the page shows; the
@@ -376,35 +592,6 @@ export function applyRetentionPatch(root: JsonObject, patch: unknown) {
   if (!isJsonObject(patch)) throw new Error("retention settings must be an object");
   const section = sectionFor(root, "retention");
   setWholeNumber(section, patch, "chatMaxTableBytes", SETTINGS_NUMBER_LIMITS.retention.chatMaxTableBytes);
-}
-
-export function applyLoggingPatch(root: JsonObject, patch: unknown) {
-  if (!isJsonObject(patch)) throw new Error("logging settings must be an object");
-  const section = sectionFor(root, "logging");
-  if (Object.hasOwn(patch, "level")) {
-    const raw = patch.level;
-    if (raw === null) {
-      delete section.level;
-    } else if (typeof raw === "string") {
-      const normalized = raw.trim().toLowerCase();
-      if (!(LOG_LEVEL_VALUES as readonly string[]).includes(normalized)) {
-        throw new Error(`logging.level must be one of ${LOG_LEVEL_VALUES.join(", ")}`);
-      }
-      section.level = normalized;
-    } else if (raw !== undefined) {
-      throw new Error(`logging.level must be one of ${LOG_LEVEL_VALUES.join(", ")}`);
-    }
-  }
-  if (Object.hasOwn(patch, "streamTrace")) {
-    const raw = patch.streamTrace;
-    if (raw === null) {
-      delete section.streamTrace;
-    } else if (typeof raw === "boolean") {
-      section.streamTrace = raw;
-    } else if (raw !== undefined) {
-      throw new Error("logging.streamTrace must be true or false");
-    }
-  }
 }
 
 export function applySchedulesPatch(root: JsonObject, patch: unknown) {

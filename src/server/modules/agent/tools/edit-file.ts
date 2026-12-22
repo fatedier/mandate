@@ -1,5 +1,4 @@
 import * as path from "node:path";
-import { z } from "zod";
 import type { ToolDefinition } from "../tool-registry.js";
 import { assertWriteInScope, type AgentScope } from "../tool-scope.js";
 import { hasThreadReadFile } from "./read-file.js";
@@ -9,19 +8,14 @@ import {
   type TextFileSystem
 } from "../../../platform/fs/text-file-system.js";
 import type { LineChanges } from "../../../../shared/line-diff.js";
-import { params } from "./edit-file-schema.js";
+import { params, type EditFileInput } from "./edit-file-schema.js";
+import { applyFileEdits, normalizeEditItems } from "./apply-file-edits.js";
+export { applyFileEdits, normalizeEditItems };
 type Result = string;
-
-function countOccurrences(haystack: string, needle: string): number {
-  if (needle.length === 0) return 0;
-  let count = 0, i = 0;
-  while ((i = haystack.indexOf(needle, i)) !== -1) { count++; i += needle.length; }
-  return count;
-}
 
 export function buildEditFileTool(
   deps: { fileSystem?: TextFileSystem } = {}
-): ToolDefinition<z.infer<typeof params>, Result> {
+): ToolDefinition<EditFileInput, Result> {
   const fileSystem = deps.fileSystem ?? nodeTextFileSystem;
   return {
     name: "edit",
@@ -29,33 +23,25 @@ export function buildEditFileTool(
       "Perform exact string replacements in a UTF-8 file inside the current scope. " +
       "The path must be absolute. You must call read on that exact path before editing. " +
       "Do not include read line-number prefixes in oldString or newString. " +
-      "By default, oldString must be unique; use replaceAll for file-wide replacement.",
+      "For one edit, pass oldString and newString (with optional replaceAll). " +
+      "For multiple disjoint edits in the same file, pass edits: [{ oldString, newString, replaceAll? }] in one call instead of calling edit repeatedly. " +
+      "Each oldString is matched against the original file before any edit is applied (edits must not overlap) and must be unique unless replaceAll is true; if any edit fails, nothing is written and every failing edit is reported.",
     parameters: params,
-    handler: async ({ path: p, oldString, newString, replaceAll }, ctx) => {
-      const abs = resolveScopedAbsolutePath(p, ctx.scope);
+    handler: async (input, ctx) => {
+      const abs = resolveScopedAbsolutePath(input.path, ctx.scope);
       if (!hasThreadReadFile(ctx.threadId, abs)) {
         throw new Error(`read must be called before editing file: ${abs}`);
       }
-      if (oldString.length === 0) throw new Error("oldString is required");
-      if (newString === oldString) throw new Error("newString must be different from oldString");
+      const { items, isBatch } = normalizeEditItems(input);
 
       let original: string;
       try { original = fileSystem.readText(abs); }
       catch (err) { throw new Error((err as Error).message); }
 
-      const matches = countOccurrences(original, oldString);
-      if (matches === 0) throw new Error("oldString not found");
-      if (!replaceAll && matches > 1) throw new Error("oldString is not unique");
-
-      // A function, not the string itself: as a replacement string newString
-      // would have `$'`, `$&`, `` $` `` and `$$` read as patterns — `-run '^$'`
-      // in a shell line wrote the rest of the file into the middle of it.
-      const updated = replaceAll
-        ? original.split(oldString).join(newString)
-        : original.replace(oldString, () => newString);
+      const { updated, replacements } = applyFileEdits(original, items, { batch: isBatch });
       try {
-        fileSystem.atomicWriteText(abs, updated, ".editfile");
-        return editSummary(abs, matches, fileLineChanges(original, updated));
+        fileSystem.writeText(abs, updated);
+        return editSummary(abs, replacements, fileLineChanges(original, updated));
       } catch (err) {
         throw new Error((err as Error).message);
       }

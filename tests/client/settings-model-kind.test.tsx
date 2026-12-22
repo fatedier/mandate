@@ -1,10 +1,9 @@
 import { expect, test } from "bun:test";
 import { act, useState } from "react";
-import { EditModelDialog } from "@/routes/settings/EditModelDialog";
+import { EditModelPanel } from "@/routes/settings/EditModelPanel";
 import { ProviderModels } from "@/routes/settings/ProviderModels";
 import type { ModelForm } from "@/routes/settings/provider-form";
-import { modelRoutingUses, routingUseLabel } from "@/routes/settings/provider-display";
-import { modelMenuGroups, modelRefOptions } from "@/routes/settings/routing-form";
+import { embeddingModelRefOptions, modelMenuGroups, modelRefOptions } from "@/routes/settings/routing-form";
 import type { ProviderType, SettingsConfigResponse } from "@shared/settings";
 import { mount } from "../helpers/mount.js";
 
@@ -13,27 +12,24 @@ import { mount } from "../helpers/mount.js";
 // is offered only where decisions are made; a model an agent route uses
 // cannot become one.
 
-const HELP = "Answers typed questions through OpenRouter's Decisions API instead of chatting. Only Decisions can use it.";
 const CHAT: ModelForm = { id: "row-1", modelId: "vendor/judge-1", input: ["text", "image"], supportsReasoning: true, protocol: "responses", kind: "chat" };
 
-const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
+const dialog = () => document.querySelector<HTMLElement>('[data-slot="model-editor"]')!;
 const group = (label: string) => dialog().querySelector<HTMLElement>(`[aria-label="${label}"]:not([role="radio"])`);
 const kindRadios = () => Array.from(group("Kind")?.querySelectorAll<HTMLButtonElement>('[role="radio"]') ?? []);
 const kindRadio = (name: string) => kindRadios().find((el) => el.textContent?.includes(name))!;
 const has = (text: string) => dialog().textContent?.includes(text) ?? false;
-const hasSwitch = (label: string) => dialog().querySelector(`[role="switch"][aria-label="${label}"]`) !== null;
 const button = (text: string) => Array.from(dialog().querySelectorAll("button")).find((el) => el.textContent?.trim() === text)!;
 const click = (el: HTMLElement) => act(() => el.click());
 const flush = () => act(async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); });
 
-// ---- the edit dialog ----
+// ---- a model's settings ----
 
 let saved: ModelForm[] = [];
 function renderDialog(providerType: ProviderType, model: ModelForm = CHAT, kindBlocked: string | null = null) {
   saved = [];
-  mount(
-    <EditModelDialog
-      open
+  return mount(
+    <EditModelPanel
       model={model}
       providerType={providerType}
       providerName="gw"
@@ -46,55 +42,20 @@ function renderDialog(providerType: ProviderType, model: ModelForm = CHAT, kindB
   );
 }
 
-test("a custom provider's model has a kind, Chat model or Decision model; one never marked is a chat model", () => {
-  renderDialog("openai-compatible");
-  expect(kindRadios().map((el) => [el.textContent, el.getAttribute("aria-checked")])).toEqual([["Chat model", "true"], ["Decision model", "false"]]);
-  expect([has(HELP), hasSwitch("Image input"), hasSwitch("Reasoning"), group("Protocol") !== null]).toEqual([false, true, true, true]);
-});
-
-test("a decision model hides image input, reasoning and protocol, says what it is, and saves its kind", () => {
-  renderDialog("openai-compatible");
-  click(kindRadio("Decision model"));
-  expect([has(HELP), hasSwitch("Image input"), hasSwitch("Reasoning"), group("Protocol") !== null, has("Capabilities")]).toEqual([true, false, false, false, false]);
-  click(button("Save"));
-  expect(saved.map((model) => model.kind)).toStrictEqual(["decision"]);
-});
-
-test("another provider type has no kind to choose", () => {
-  renderDialog("openai");
-  expect([group("Kind") !== null, has("Decision model"), hasSwitch("Reasoning")]).toEqual([false, false, true]);
-});
-
-test("a decision model can always go back to being a chat model", () => {
-  renderDialog("openai-compatible", { ...CHAT, kind: "decision" }, "In use by Routing (default model). Change that first.");
-  expect([kindRadio("Chat model").disabled, has("In use by")]).toEqual([false, false]);
-  click(kindRadio("Chat model"));
-  expect([has(HELP), hasSwitch("Reasoning")]).toEqual([false, true]);
-});
-
 // ---- the models list ----
 
 const config = {
   models: {
     default: { model: "gw/chat-a", reasoningEffort: "provider-default", modelFallbacks: [] },
     providers: {
-      gw: { type: "openai-compatible", models: [{ id: "chat-a", input: ["text"] }, { id: "judge", input: ["text"], kind: "decision" }, { id: "chat-b", input: ["text"] }] }
+      gw: { type: "custom", models: [{ id: "chat-a", input: ["text"] }, { id: "judge", input: ["text"], kind: "decision" }, { id: "chat-b", input: ["text"] }] }
     }
   },
   agent: {
-    modelOverrides: { manager: false, worker: false, personal: false, dream: false, extraction: false, subagent: false, page: false, skillReview: false, managerRequestCheck: true, managerStopCheck: false, memoryRepeatCheck: false },
-    managerRequestCheckEnabled: true,
-    managerStopCheckEnabled: false,
-    managerStopCheckModel: { model: "", reasoningEffort: "provider-default" },
-    managerStopCheckModelFallbacks: [],
-    memoryRepeatCheckEnabled: false,
-    memoryRepeatCheckModel: { model: "", reasoningEffort: "provider-default" },
-    memoryRepeatCheckModelFallbacks: [],
-    decisionsEnabled: true,
-    decisionsModel: { model: "gw/judge", reasoningEffort: "provider-default" },
-    decisionsModelFallbacks: [{ model: "gw/chat-b", reasoningEffort: "provider-default" }],
-    managerRequestCheckModel: { model: "gw/chat-b", reasoningEffort: "provider-default" },
-    managerRequestCheckModelFallbacks: []
+    modelOverrides: { manager: false, worker: false, personal: false, voiceAssistant: false, dream: false, extraction: false, page: false },
+    decisionModel: { model: "gw/judge", reasoningEffort: "provider-default" },
+    judgementLlmModel: { model: "gw/chat-b", reasoningEffort: "provider-default" },
+    judgementLlmModelFallbacks: []
   },
   memory: { embedding: { model: "" } }
 } as unknown as SettingsConfigResponse;
@@ -111,7 +72,7 @@ function Harness() {
   return (
     <ProviderModels
       providerKey="gw"
-      providerType="openai-compatible"
+      providerType="custom"
       models={models}
       config={config}
       catalog={{ models: [], source: "configured" }}
@@ -124,59 +85,175 @@ function Harness() {
 
 const row = (host: HTMLElement, id: string) => host.querySelector<HTMLElement>(`[data-model-row="${id}"]`)!;
 async function edit(host: HTMLElement, id: string) {
-  act(() => row(host, id).querySelector<HTMLButtonElement>("button")!.click());
+  act(() => row(host, id).querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
   await flush();
 }
 
-test("a decision model's row carries the Decision model tag and its uses, and no image, reasoning or protocol", () => {
-  const { host } = mount(<Harness />);
-  const judge = row(host, "judge");
-  expect(judge.textContent).toContain("Decision model");
-  expect(judge.textContent).toContain("Decisions");
-  expect([judge.querySelector('[aria-label="Image input"]') !== null, judge.querySelector('[aria-label="Reasoning"]') !== null, judge.textContent?.includes("Chat Completions")]).toEqual([false, false, false]);
-  expect(row(host, "chat-b").textContent).toContain("Manager request check");
-  expect(row(host, "chat-a").textContent?.includes("Decision model")).toBe(false);
-});
-
-test("the default model cannot become a decision model; one that only Decisions and manager request check use can", async () => {
+test("a model used by the default route or Judgement LLM cannot become a decision model", async () => {
   const { host } = mount(<Harness />);
   await edit(host, "chat-a");
   expect([kindRadio("Decision model").disabled, has("In use by Routing (default model). Change that first.")]).toEqual([true, true]);
   click(button("Cancel"));
   await flush();
   await edit(host, "chat-b");
-  expect([kindRadio("Decision model").disabled, has("In use by")]).toEqual([false, false]);
+  expect([kindRadio("Decision model").disabled, has("In use by Routing (judgement LLM). Change that first.")]).toEqual([true, true]);
 });
 
 // ---- where a decision model is offered ----
 
-test("agent route menus and the embeddings list leave decision models out; Decisions' menus list them", () => {
-  const refs = (groups: ReturnType<typeof modelMenuGroups>) => groups.flatMap((g) => g.models.map((m) => m.ref));
-  expect(refs(modelMenuGroups(config, new Set()))).toEqual(["gw/chat-a", "gw/chat-b"]);
-  expect(refs(modelMenuGroups(config, new Set(), undefined, { decisions: true }))).toEqual(["gw/chat-a", "gw/judge", "gw/chat-b"]);
-  expect(modelRefOptions(config).map((o) => o.value)).toEqual(["gw/chat-a", "gw/chat-b"]);
-  // One already chosen is still offered, first, as a ref no provider serves is.
-  expect(modelRefOptions(config, "gw/judge").map((o) => o.value)).toEqual(["gw/judge", "gw/chat-a", "gw/chat-b"]);
+// ---- embedding models: filter bar, row tags, kind locks, and Memory picker ----
+
+test("ProviderModels hides kind filter bar for chat-only lists, shows it on demand, tags embedding models, and skips price suggestions", () => {
+  const chatOnlyModels: ModelForm[] = [
+    { id: "c1", modelId: "chat-a", input: ["text"], supportsReasoning: false, protocol: "responses", kind: "chat" }
+  ];
+  const chatMount = mount(
+    <ProviderModels
+      providerKey="gw"
+      providerType="custom"
+      models={chatOnlyModels}
+      config={config}
+      catalog={{ models: [], source: "configured" }}
+      locked={false}
+      onRefreshCatalog={() => {}}
+      onSaveModels={async () => {}}
+    />
+  );
+  expect(chatMount.host.querySelector('[data-slot="model-kind-filter"]') === null).toBe(true);
+
+  const mixedModels: ModelForm[] = [
+    ...MODELS,
+    { id: "r4", modelId: "text-embedding-3-small", input: ["text", "image"], supportsReasoning: true, protocol: "chat", kind: "embedding" }
+  ];
+  const mixedConfig = {
+    ...config,
+    memory: { embedding: { model: "gw/text-embedding-3-small" } }
+  } as unknown as SettingsConfigResponse;
+  const pricing = {
+    planSuggested: false,
+    models: {
+      "text-embedding-3-small": {
+        found: null,
+        suggestion: {
+          ref: "litellm:gpt-5",
+          origin: "litellm" as const,
+          label: "OpenAI gpt-5",
+          dataDate: "2026-12-01",
+          rates: { input: 1, output: 2, cacheRead: null, cacheWrite: null, cacheWrite1h: null }
+        }
+      }
+    }
+  };
+  const { host } = mount(
+    <ProviderModels
+      providerKey="gw"
+      providerType="custom"
+      models={mixedModels}
+      config={mixedConfig}
+      catalog={{ models: [], source: "configured" }}
+      pricing={pricing}
+      locked={false}
+      onRefreshCatalog={() => {}}
+      onSaveModels={async () => {}}
+    />
+  );
+  const embRow = row(host, "text-embedding-3-small");
+  expect(embRow.textContent).toContain("Embedding");
+  expect(embRow.textContent).not.toContain("Memory");
+  expect(embRow.querySelector('[aria-label="Image input"]') === null).toBe(true);
+  expect(embRow.querySelector('[aria-label="Reasoning"]') === null).toBe(true);
+  expect(embRow.textContent?.includes("Chat Completions")).toBe(false);
+  expect(host.querySelector('[data-price-suggestion="text-embedding-3-small"]') === null).toBe(true);
+
+  // Opening the embedding model shows its Memory usage inside the editor dialog.
+  click(embRow.querySelector<HTMLButtonElement>("button[aria-expanded]")!);
+  expect(document.querySelector('[data-slot="model-used-by"]')?.textContent).toContain("Memory");
+  click(button("Cancel"));
+
+  const filterBar = host.querySelector<HTMLElement>('[data-slot="model-kind-filter"]');
+  expect(filterBar !== null).toBe(true);
+  const embFilterBtn = host.querySelector<HTMLButtonElement>('[data-kind-filter="embedding"]')!;
+  click(embFilterBtn);
+  expect(Array.from(host.querySelectorAll<HTMLElement>("[data-model-row]")).map((el) => el.dataset.modelRow)).toEqual(["text-embedding-3-small"]);
 });
 
-test("Decisions while on, and manager request check's own route while on, count as uses", () => {
-  expect(modelRoutingUses(config, "gw/judge")).toEqual(["decisions"]);
-  expect(modelRoutingUses(config, "gw/chat-b")).toEqual(["fallback", "managerRequestCheck"]);
-  const off = { ...config, agent: { ...config.agent, decisionsEnabled: false, modelOverrides: { ...config.agent.modelOverrides, managerRequestCheck: false } } } as SettingsConfigResponse;
-  expect([modelRoutingUses(off, "gw/judge"), modelRoutingUses(off, "gw/chat-b")]).toEqual([[], []]);
-  expect([routingUseLabel("decisions", "tag"), routingUseLabel("decisions", "subline")]).toEqual(["Decisions", "decisions"]);
+test("embeddingModelRefOptions lists only kind=embedding models on supporting providers while keeping legacy current choices", () => {
+  const mixed = {
+    models: {
+      default: { model: "oa/gpt-5", reasoningEffort: "provider-default", modelFallbacks: [] },
+      providers: {
+        oa: {
+          type: "openai",
+          name: "OpenAI",
+          models: [
+            { id: "gpt-5", input: ["text"] },
+            { id: "text-embedding-3-small", input: ["text"], kind: "embedding" }
+          ]
+        },
+        ant: {
+          type: "kilo",
+          name: "Kilo",
+          models: [
+            { id: "claude-sonnet", input: ["text"] },
+            { id: "bad-emb", input: ["text"], kind: "embedding" }
+          ]
+        },
+        gw: {
+          type: "custom",
+          name: "Gateway",
+          models: [
+            { id: "judge", input: ["text"], kind: "decision" },
+            { id: "legacy-emb", input: ["text"] },
+            { id: "vec-1", input: ["text"], kind: "embedding" }
+          ]
+        }
+      }
+    },
+    agent: config.agent,
+    memory: { embedding: { model: "" } }
+  } as unknown as SettingsConfigResponse;
+
+  expect(embeddingModelRefOptions(mixed, "").options).toEqual([
+    { value: "oa/text-embedding-3-small", label: "OpenAI/text-embedding-3-small" },
+    { value: "gw/vec-1", label: "Gateway/vec-1" }
+  ]);
+  // Chat menus and modelRefOptions exclude embedding models.
+  expect(modelRefOptions(mixed).map((o) => o.value)).toEqual(["oa/gpt-5", "ant/claude-sonnet", "gw/legacy-emb"]);
+  expect(modelMenuGroups(mixed, new Set()).flatMap((g) => g.models.map((m) => m.ref))).toEqual([
+    "oa/gpt-5",
+    "ant/claude-sonnet",
+    "gw/legacy-emb"
+  ]);
+
+  const legacyRes = embeddingModelRefOptions(mixed, "gw/legacy-emb");
+  expect(legacyRes.currentIsLegacy).toBe(true);
+  expect(legacyRes.currentProviderLabel).toBe("Gateway");
+  expect(legacyRes.options[0]).toEqual({ value: "gw/legacy-emb", label: "Gateway/legacy-emb" });
+
+  // RouteModelPicker's embeddingsOnly menu mirrors the same provider + kind filter while keeping legacy current choices.
+  expect(modelMenuGroups(mixed, new Set(), undefined, { embeddingsOnly: true }).flatMap((g) => g.models.map((m) => m.ref))).toEqual([
+    "oa/text-embedding-3-small",
+    "gw/vec-1"
+  ]);
+  expect(modelMenuGroups(mixed, new Set(), "gw/legacy-emb", { embeddingsOnly: true }).flatMap((g) => g.models.map((m) => m.ref))).toEqual([
+    "oa/text-embedding-3-small",
+    "gw/legacy-emb",
+    "gw/vec-1"
+  ]);
 });
 
-// A use of Decisions counts while its On is on and its own route is set.
-test("manager request check and manager stop check count as uses only while each is on", () => {
-  const withAgent = (agent: Record<string, unknown>) => ({ ...config, agent: { ...config.agent, ...agent } }) as SettingsConfigResponse;
-  const stopOwn = { modelOverrides: { ...config.agent.modelOverrides, managerStopCheck: true }, managerStopCheckModel: { model: "gw/chat-a", reasoningEffort: "provider-default" } };
-  expect(modelRoutingUses(withAgent({ ...stopOwn, managerStopCheckEnabled: true }), "gw/chat-a")).toEqual(["default", "managerStopCheck"]);
-  expect(modelRoutingUses(withAgent(stopOwn), "gw/chat-a")).toEqual(["default"]);
-  expect(modelRoutingUses(withAgent({ managerRequestCheckEnabled: false }), "gw/chat-b")).toEqual(["fallback"]);
-  expect([routingUseLabel("managerStopCheck", "tag"), routingUseLabel("managerStopCheck", "subline")]).toEqual(["Manager stop check", "manager stop check"]);
-  const repeatOwn = { modelOverrides: { ...config.agent.modelOverrides, memoryRepeatCheck: true }, memoryRepeatCheckModel: { model: "gw/chat-a", reasoningEffort: "provider-default" } };
-  expect(modelRoutingUses(withAgent({ ...repeatOwn, memoryRepeatCheckEnabled: true }), "gw/chat-a")).toEqual(["default", "memoryRepeatCheck"]);
-  expect(modelRoutingUses(withAgent(repeatOwn), "gw/chat-a")).toEqual(["default"]);
-  expect([routingUseLabel("memoryRepeatCheck", "tag"), routingUseLabel("memoryRepeatCheck", "subline")]).toEqual(["Memory repeat check", "memory repeat check"]);
+test("switching from incomplete Your price to Embedding and back to Chat restores price validity", () => {
+  renderDialog("custom");
+  const priceGroup = group("Price")!;
+  const yourPrice = Array.from(priceGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
+    .find((el) => el.textContent?.includes("Your price"))!;
+  click(yourPrice);
+  // Make another edit so Save is disabled solely because Your price is incomplete.
+  click(dialog().querySelector<HTMLElement>('[role="switch"][aria-label="Reasoning"]')!);
+  expect(button("Save").disabled).toBe(true);
+  click(kindRadio("Embedding model"));
+  expect(button("Save").disabled).toBe(false);
+  // Returning to Chat remounts PriceField in Automatic mode; Save must stay enabled.
+  click(kindRadio("Chat model"));
+  expect(button("Save").disabled).toBe(false);
 });

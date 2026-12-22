@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { useTerminalsStore } from "@/store/terminals";
+import { refreshPinnedModelsIfLoaded } from "@/routes/window/chat/pinned-models";
 import { useSnapshotStore } from "@/store/snapshot";
 import { useAgentChatStore } from "@/store/agent-chat";
 import { api } from "@/lib/api-paths";
@@ -103,6 +104,9 @@ export function afterStreamReconnect(): void {
   // The terminals' pins: a pin or unpin on another device while the stream
   // was down is in the list (only if it was ever read).
   useTerminalsStore.getState().changed();
+  // Model picker pins: reload if loaded so cross-device changes missed while
+  // disconnected appear.
+  refreshPinnedModelsIfLoaded();
   // A notice card waits for its withdraw, which may have come while the
   // stream was down.
   dropNoticeCards();

@@ -3,8 +3,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Config } from "../../config.js";
+import { normalizeProviderType } from "../../config/normalizers.js";
 import { resolveDataDir } from "../../platform/fs/data-dir.js";
 import { SECRETS_DIR } from "../../../shared/secrets.js";
+import { normalizeMcpNameKey, type McpServerDto } from "../../../shared/mcp.js";
+import { unwrapDeferredToolCall } from "../../../shared/deferred-tools.js";
 import { personalAgentDir, managerResourcesDir } from "../../platform/fs/resources.js";
 import { logError } from "../../platform/logger.js";
 import { checkReadOnlyBash } from "../../platform/shell/read-only-command.js";
@@ -18,6 +21,7 @@ import type { JudgementCandidate } from "../manager-checks/judge.js";
 import type { ProjectsStore } from "../projects/projects-store.js";
 import { buildReviewContext, type HeldCall } from "./context.js";
 import { REVIEW_UNAVAILABLE, reviewCalls, type ReviewedCall } from "./reviewer.js";
+import type { DecisionScreenCalibrationStore } from "../manager-checks/screen-calibration.js";
 import type { ToolReviewStreaks } from "./streak-store.js";
 
 /**
@@ -35,6 +39,9 @@ export interface ReviewKindDeps {
   thread: "personal" | "manager" | "worker" | "subagent";
   registeredRepos: readonly string[];
   workers: WorkersStore;
+  config?: Config;
+  /** Configured external MCP servers (for classifying stdio vs HTTP settings calls). */
+  mcpServers?: readonly Pick<McpServerDto, "id" | "name" | "transport">[];
   home?: string;
   dataDir?: string;
   /** The scratch roots every scope may write in (tests give their own). */
@@ -46,7 +53,15 @@ export function heldText(reason: string): string {
   return `Held back by the tool-call review; this is not a failure. ${reason} Go on with the work this does not touch. If this step is needed, get the user's word for exactly this step the way your instructions say, then try again. Do not reach the same effect another way.`;
 }
 
-export async function reviewKind(call: ToolCallSpec, scope: AgentScope, deps: ReviewKindDeps): Promise<ReviewKind> {
+function effectiveReviewCall(call: ToolCallSpec): ToolCallSpec {
+  const unwrapped = unwrapDeferredToolCall(call);
+  return unwrapped.deferred
+    ? { toolCallId: call.toolCallId, toolName: unwrapped.toolName, args: unwrapped.args }
+    : call;
+}
+
+export async function reviewKind(rawCall: ToolCallSpec, scope: AgentScope, deps: ReviewKindDeps): Promise<ReviewKind> {
+  const call = effectiveReviewCall(rawCall);
   const args = isObject(call.args) ? call.args : {};
   switch (call.toolName) {
     case "bash": {
@@ -63,6 +78,7 @@ export async function reviewKind(call: ToolCallSpec, scope: AgentScope, deps: Re
         secretFiles: [
           path.join(data, "config.json"),
           path.join(data, "auth.json"),
+          path.join(data, "cindy-auth.json"),
           path.join(data, "mandate.db"),
           path.join(data, "mandate.db-wal"),
           path.join(data, "mandate.db-shm"),
@@ -119,13 +135,171 @@ export async function reviewKind(call: ToolCallSpec, scope: AgentScope, deps: Re
       const threadId = typeof args.threadId === "string" ? args.threadId.trim() : "";
       const owned = threadId ? deps.workers.listActiveOwnedBy(threadId) : [];
       const deletes = owned.some((worker) => {
-        const cleanup = resolveArchiveWorkerCleanup(worker, {});
-        return cleanup.removeWorktree || cleanup.deleteBranch;
+        const cleanup = resolveArchiveWorkerCleanup(worker, {
+          cleanup: args.forceDeleteBranches === true ? { forceDeleteBranch: true } : undefined
+        });
+        return cleanup.removeWorktree || cleanup.deleteBranch || cleanup.forceDeleteBranch;
       });
       return deletes ? { kind: "review" } : { kind: "skip" };
     }
     case "projects":
       return args.action === "archive" && args.killTmux === true ? { kind: "review" } : { kind: "skip" };
+    case "settings":
+      return reviewSettingsCall(args, deps.config, deps.mcpServers);
+    case "mcp":
+      return args.action === "call" ? { kind: "review" } : { kind: "skip" };
+    default:
+      return { kind: "skip" };
+  }
+}
+
+/** Resolves whether a `settings` tool call executes or writes a local ACP /
+ *  stdio MCP command, or alters safety-critical settings (tool review, server
+ *  bind, or extra skill directories). Plain API-provider and HTTP-MCP edits skip review. */
+function reviewSettingsCall(
+  args: Record<string, unknown>,
+  config?: Config,
+  mcpServers?: readonly Pick<McpServerDto, "id" | "name" | "transport">[]
+): ReviewKind {
+  const action = typeof args.action === "string" ? args.action : "";
+  const providerArg = isObject(args.provider) ? args.provider : null;
+  const normalizedType = normalizeProviderType(providerArg?.type);
+  const mcpArg = isObject(args.mcp) ? args.mcp : null;
+  const mcpIdArg = typeof args.mcpId === "string" && args.mcpId.trim() ? args.mcpId.trim() : "";
+  const normalizedMcpTransport = typeof mcpArg?.transport === "string" ? mcpArg.transport.trim().toLowerCase() : "";
+  const hasStdioMcpFields = Boolean(
+    mcpArg &&
+    (normalizedMcpTransport === "stdio" ||
+      mcpArg.command !== undefined ||
+      mcpArg.args !== undefined ||
+      mcpArg.cwd !== undefined ||
+      mcpArg.env !== undefined)
+  );
+  const resolvesToStdioMcp = (ref: string): boolean => {
+    if (!ref || !mcpServers) return false;
+    const exact = mcpServers.find((server) => server.id === ref);
+    if (exact) return exact.transport === "stdio";
+    const key = normalizeMcpNameKey(ref);
+    return mcpServers.some((server) => normalizeMcpNameKey(server.name) === key && server.transport === "stdio");
+  };
+  const providerIdArg =
+    typeof args.providerId === "string" && args.providerId.trim()
+      ? args.providerId.trim()
+      : providerArg && typeof providerArg.providerId === "string" && providerArg.providerId.trim()
+        ? providerArg.providerId.trim()
+        : providerArg && typeof providerArg.providerName === "string" && providerArg.providerName.trim()
+          ? providerArg.providerName.trim()
+          : "";
+
+  const resolveProviderKeys = (ref: string): string[] => {
+    if (!ref || !config) return [];
+    const providers = config.models.providers;
+    if (Object.hasOwn(providers, ref)) return [ref];
+    const lowered = ref.toLowerCase();
+    return Object.entries(providers)
+      .filter(([, cfg]) => (cfg.name ?? "").trim().toLowerCase() === lowered)
+      .map(([key]) => key);
+  };
+
+  const resolvesToAcpProvider = (ref: string): boolean =>
+    resolveProviderKeys(ref).some((key) => config?.models.providers[key]?.type === "acp");
+
+  const isJudgementLlmProvider = (ref: string): boolean => {
+    if (!config) return false;
+    const keys = resolveProviderKeys(ref);
+    if (keys.length === 0) return false;
+    const refs = [
+      config.agent.judgementLlmModel?.model ?? "",
+      ...(config.agent.judgementLlmModelFallbacks ?? []).map((step) => step.model),
+      config.agent.judgementLlm?.modelRef ?? "",
+      ...(config.agent.judgementLlmFallbacks ?? []).map((step) => step.modelRef),
+      ...(config.agent.judgementLlmFollowFast
+        ? [
+            config.agent.fastModel?.model ?? "",
+            ...(config.agent.fastModelFallbacks ?? []).map((step) => step.model),
+            config.models.default?.model ?? "",
+            ...(config.models.default?.modelFallbacks ?? []).map((step) => step.model)
+          ]
+        : [])
+    ];
+    return refs.some((modelRef) => {
+      const slash = modelRef.indexOf("/");
+      return slash > 0 && keys.includes(modelRef.slice(0, slash));
+    });
+  };
+
+  switch (action) {
+    case "probe_models": {
+      if (!providerArg) return { kind: "skip" };
+      if (normalizedType === "acp" || providerArg.acp !== undefined) return { kind: "review" };
+      if (!normalizedType && resolvesToAcpProvider(providerIdArg)) return { kind: "review" };
+      return { kind: "skip" };
+    }
+    case "create_provider": {
+      if (providerArg && (normalizedType === "acp" || providerArg.acp !== undefined)) {
+        return { kind: "review" };
+      }
+      return { kind: "skip" };
+    }
+    case "update_provider": {
+      if (providerArg && (normalizedType === "acp" || providerArg.acp !== undefined)) {
+        return { kind: "review" };
+      }
+      // Updating a Judgement LLM provider (e.g. changing model kind/type or clearing its key)
+      // can automatically turn off agent.toolReviewEnabled.
+      if (isJudgementLlmProvider(providerIdArg)) return { kind: "review" };
+      return { kind: "skip" };
+    }
+    case "delete_provider":
+      return { kind: "review" };
+    case "create_mcp":
+      return hasStdioMcpFields ? { kind: "review" } : { kind: "skip" };
+    case "update_mcp":
+      return hasStdioMcpFields || resolvesToStdioMcp(mcpIdArg) ? { kind: "review" } : { kind: "skip" };
+    case "delete_mcp":
+      return { kind: "review" };
+    case "check_mcp":
+      return resolvesToStdioMcp(mcpIdArg) ? { kind: "review" } : { kind: "skip" };
+    case "list_models":
+    case "check_provider":
+      return resolvesToAcpProvider(providerIdArg) ? { kind: "review" } : { kind: "skip" };
+    case "quotas": {
+      if (!config) return { kind: "skip" };
+      if (providerIdArg) return resolvesToAcpProvider(providerIdArg) ? { kind: "review" } : { kind: "skip" };
+      return Object.values(config.models.providers).some((cfg) => cfg.type === "acp")
+        ? { kind: "review" }
+        : { kind: "skip" };
+    }
+    case "update": {
+      const patch = isObject(args.patch) ? args.patch : null;
+      if (!patch) return { kind: "skip" };
+      if (
+        isObject(patch.agent) &&
+        (Object.hasOwn(patch.agent, "toolReviewEnabled") ||
+          Object.hasOwn(patch.agent, "toolReviewRules") ||
+          Object.hasOwn(patch.agent, "judgementLlmModel") ||
+          Object.hasOwn(patch.agent, "judgementLlmModelFallbacks") ||
+          Object.hasOwn(patch.agent, "judgementLlmFollowFast") ||
+          (config?.agent.judgementLlmFollowFast &&
+            (Object.hasOwn(patch.agent, "fastModel") || Object.hasOwn(patch.agent, "fastModelFallbacks"))))
+      ) {
+        return { kind: "review" };
+      }
+      if (
+        isObject(patch.models) &&
+        (Object.hasOwn(patch.models, "providers") ||
+          (config?.agent.judgementLlmFollowFast && Object.hasOwn(patch.models, "default")))
+      ) {
+        return { kind: "review" };
+      }
+      if (isObject(patch.server) && (Object.hasOwn(patch.server, "host") || Object.hasOwn(patch.server, "port"))) {
+        return { kind: "review" };
+      }
+      if (isObject(patch.skills) && Object.hasOwn(patch.skills, "extraDirs")) {
+        return { kind: "review" };
+      }
+      return { kind: "skip" };
+    }
     default:
       return { kind: "skip" };
   }
@@ -291,8 +465,32 @@ function isProjectScopeChange(call: ToolCallSpec): boolean {
   return call.toolName === "projects" && isObject(call.args) && (call.args.action === "create" || call.args.action === "archive");
 }
 
+function isSettingsMutation(call: ToolCallSpec): boolean {
+  return call.toolName === "settings" && isObject(call.args) && (
+    call.args.action === "update" ||
+    call.args.action === "create_provider" ||
+    call.args.action === "update_provider" ||
+    call.args.action === "delete_provider" ||
+    call.args.action === "create_mcp" ||
+    call.args.action === "update_mcp" ||
+    call.args.action === "delete_mcp"
+  );
+}
+
+function isStateDependentSettingsCall(call: ToolCallSpec): boolean {
+  return call.toolName === "settings" && isObject(call.args) && (
+    call.args.action === "update_provider" ||
+    call.args.action === "probe_models" ||
+    call.args.action === "list_models" ||
+    call.args.action === "check_provider" ||
+    call.args.action === "quotas" ||
+    call.args.action === "update_mcp" ||
+    call.args.action === "check_mcp"
+  );
+}
+
 function changesScopes(call: ToolCallSpec): boolean {
-  return isWorkerScopeChange(call) || isThreadArchive(call) || isProjectScopeChange(call);
+  return isWorkerScopeChange(call) || isThreadArchive(call) || isProjectScopeChange(call) || isSettingsMutation(call);
 }
 
 /** A write that makes or changes what git takes for a repository: one
@@ -311,7 +509,7 @@ const REPOSITORY_MARKERS = new Set([".git", "head", "objects", "refs"]);
 const STATE_DEPENDENT = new Set(["bash", "write", "edit"]);
 
 function isStateDependent(call: ToolCallSpec): boolean {
-  return STATE_DEPENDENT.has(call.toolName) || isWorkerArchive(call) || isThreadArchive(call) || isProjectArchive(call);
+  return STATE_DEPENDENT.has(call.toolName) || isWorkerArchive(call) || isThreadArchive(call) || isProjectArchive(call) || isStateDependentSettingsCall(call);
 }
 
 /** How many holds a thread keeps for the next review's context. */
@@ -320,7 +518,10 @@ const HOLDS_KEPT = 10;
 export interface ToolReviewGateDeps {
   /** The models paused now (model-pauses.ts); absent, none is skipped. */
   modelPauses?: ModelPauses;
+  calibration?: DecisionScreenCalibrationStore;
   config: () => Config;
+  /** Configured external MCP servers (for classifying stdio vs HTTP settings calls). */
+  mcpServers?: () => readonly Pick<McpServerDto, "id" | "name" | "transport">[];
   /** Whether the review has a second look to run on (toolReviewAvailable). */
   available: (config: Config) => boolean;
   agentStore: AgentStore;
@@ -388,10 +589,13 @@ export class ToolReviewGate implements ToolCallReview {
       thread: thread?.scope === "side_chat" ? "personal" : thread?.scope ?? "worker",
       registeredRepos: this.registeredRepos(threadId),
       workers: this.deps.workers,
+      config,
+      ...(this.deps.mcpServers ? { mcpServers: this.deps.mcpServers() } : {}),
       ...(this.deps.scratch ? { scratch: this.deps.scratch } : {})
     };
+    const effectiveCalls = calls.map(effectiveReviewCall);
     const kinds: Array<{ call: ToolCallSpec; fastPath?: string }> = [];
-    for (const [i, call] of calls.entries()) {
+    for (const [i, call] of effectiveCalls.entries()) {
       // A call earlier in the step that creates, restores or archives a
       // project, a worker or a thread changes the scopes and cleanups the
       // later calls were judged by: those are reviewed.
@@ -400,8 +604,8 @@ export class ToolReviewGate implements ToolCallReview {
       // A repository marker written before a bash moves where its git reads.
       const changedEarlier = isStateDependent(call)
         && (kinds.length > 0
-          || calls.slice(0, i).some(changesScopes)
-          || calls.slice(0, i).some(writesRepositoryMarker));
+          || effectiveCalls.slice(0, i).some(changesScopes)
+          || effectiveCalls.slice(0, i).some(writesRepositoryMarker));
       const kind: ReviewKind = changedEarlier ? { kind: "review" } : await reviewKind(call, scope, kindDeps);
       if (kind.kind === "skip") continue;
       kinds.push({ call, ...(kind.fastPath ? { fastPath: kind.fastPath } : {}) });
@@ -418,7 +622,7 @@ export class ToolReviewGate implements ToolCallReview {
     const stoppedHolds = () => new Map(kinds.map(({ call }) => [call.toolCallId, REVIEW_UNAVAILABLE] as const));
     for (const { call, fastPath } of kinds) {
       if (signal?.aborted) return stoppedHolds();
-      const building = buildReviewContext({ threadId, scope, call, stepCalls: calls, at }, {
+      const building = buildReviewContext({ threadId, scope, call, stepCalls: effectiveCalls, at }, {
         agentStore: this.deps.agentStore,
         workers: this.deps.workers,
         handoffs: this.deps.handoffs,
@@ -433,7 +637,15 @@ export class ToolReviewGate implements ToolCallReview {
       reviewed.push({ call, context, ...(fastPath ? { fastPath } : {}) });
     }
     const models = this.deps.models(threadId);
-    const verdicts = await reviewCalls({ threadId, calls: reviewed, ownModel: models.own, ...(signal ? { signal } : {}) }, { screen: models.screen, secondLook: models.secondLook, ...(this.deps.modelPauses ? { modelPauses: this.deps.modelPauses } : {}) });
+    const verdicts = await reviewCalls(
+      { threadId, calls: reviewed, ownModel: models.own, ...(signal ? { signal } : {}) },
+      {
+        screen: models.screen,
+        secondLook: models.secondLook,
+        ...(this.deps.modelPauses ? { modelPauses: this.deps.modelPauses } : {}),
+        ...(this.deps.calibration ? { calibration: this.deps.calibration } : {})
+      }
+    );
     // Cut short by a stop, its holds are the stop's, not the review's: none
     // is remembered or counted (the step's calls are cancelled anyway).
     if (signal?.aborted) {

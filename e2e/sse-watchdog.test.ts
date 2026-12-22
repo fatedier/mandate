@@ -102,7 +102,7 @@ test("SSE activity replaces info polling and a silent stream reconnects even whi
     // the word, so read the visible one.
     const word = header.locator('[data-slot="connection-word"]');
     expect([await word.isVisible(), await word.textContent()]).toEqual([true, "Reconnecting…"]);
-    const title = header.locator('[data-slot="pane-default-title"]');
+    const title = header.locator('[data-slot="pane-title"]');
     // Where the title's visible text ends, not its box, which could stretch.
     const titleRight = await title.evaluate((node) => {
       const range = document.createRange();

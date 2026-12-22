@@ -78,6 +78,7 @@ test("a worker's secrets only lists; a manager's asks, and an ask for a name it 
   const thread = s.env.agentStore.createManagerThread("Release");
   const ctx = { threadId: thread.id, wakeId: "wake_x", scope: { kind: "manager" } } as never;
   expect(await workerTool.handler({ action: "list" }, ctx)).toEqual({ dir: s.dir, secrets: [{ name: "dev-key", for: "dev key", path: `${s.dir}/dev-key`, updatedAt: expect.any(String) }] });
+  expect(askingTool.parameters.safeParse({ action: "list", name: null, for: null, why: null }).success).toBe(true);
   const bad = askingTool.parameters.safeParse({ action: "ask", name: "a b" });
   expect(bad.success ? [] : bad.error.issues.map((i) => i.message)).toEqual(["Use only letters, digits, -, _ and .", "`ask` needs what the secret is `for`", "`ask` needs `why` you need it now"]);
   const first = await askingTool.handler({ action: "ask", name: "dev-key", for: "dev key", why: "to check the admin API" }, ctx) as { requestId: string };
@@ -188,22 +189,25 @@ test("the secrets tool by scope: a worker lists, a manager and the personal agen
     if (!("schedule" in made)) throw new Error(JSON.stringify(made));
     const dutyThreadId = made.schedule.threadId;
     const dutyDispatcher = runtime.scopes.manager.dispatcherForThread!(dutyThreadId);
-    const dutySecrets = dutyDispatcher.registry.tools.secrets!;
-    expect(dutySecrets.description).toBe(secretsDutyDescription(s.dir));
-    expect(dutySecrets.description).toContain("When a secret you need is not listed, name it and what it is for in your report; never ask for the value itself.");
-    expect(dutySecrets.description).not.toContain("tell your manager");
-    expect(buildSecretsTool({ store: s.store, mode: "duty" }).parameters.safeParse({ action: "ask", name: "dev-key", for: "dev key", why: "now" }).success).toBe(false);
     const ctx = { threadId: dutyThreadId, wakeId: "w1" } as ToolContext;
-    expect(await dutyDispatcher.dispatch({ toolCallId: "c1", toolName: "secrets", args: { action: "ask", name: "dev-key", for: "dev", why: "now" } }, ctx))
+    const dutyDesc = await dutyDispatcher.dispatch({ toolCallId: "d1", toolName: "describe_tools", args: { tools: ["secrets"] } }, ctx);
+    expect(dutyDesc.isError).toBeFalsy();
+    const dutySecretsSpec = String((dutyDesc.result as { specs?: string }).specs);
+    expect(dutySecretsSpec).toContain(secretsDutyDescription(s.dir));
+    expect(dutySecretsSpec).toContain("When a secret you need is not listed, name it and what it is for in your report; never ask for the value itself.");
+    expect(dutySecretsSpec).not.toContain("tell your manager");
+    expect(buildSecretsTool({ store: s.store, mode: "duty" }).parameters.safeParse({ action: "ask", name: "dev-key", for: "dev key", why: "now" }).success).toBe(false);
+    expect(await dutyDispatcher.dispatch({ toolCallId: "c1", toolName: "call_tool", args: { tool: "secrets", args: { action: "ask", name: "dev-key", for: "dev", why: "now" } } }, ctx))
       .toMatchObject({ isError: true });
-    expect(await dutyDispatcher.dispatch({ toolCallId: "c2", toolName: "secrets", args: { action: "list" } }, ctx))
+    expect(await dutyDispatcher.dispatch({ toolCallId: "c2", toolName: "call_tool", args: { tool: "secrets", args: { action: "list" } } }, ctx))
       .toEqual({ result: { dir: s.dir, secrets: [expect.objectContaining({ name: "dev-key" })] } });
 
     // Deleting its last schedule restores the asking tool.
     runtime.schedules.delete(made.schedule.id);
     const restoredDispatcher = runtime.scopes.manager.dispatcherForThread!(dutyThreadId);
-    expect(restoredDispatcher.registry.tools.secrets!.description).toBe(secretsDescription(s.dir));
-    expect(await restoredDispatcher.dispatch({ toolCallId: "c3", toolName: "secrets", args: { action: "ask", name: "dev-key", for: "dev key", why: "now" } }, ctx))
+    const restoredDesc = await restoredDispatcher.dispatch({ toolCallId: "d2", toolName: "describe_tools", args: { tools: ["secrets"] } }, ctx);
+    expect(String((restoredDesc.result as { specs?: string }).specs)).toContain(secretsDescription(s.dir));
+    expect(await restoredDispatcher.dispatch({ toolCallId: "c3", toolName: "call_tool", args: { tool: "secrets", args: { action: "ask", name: "dev-key", for: "dev key", why: "now" } } }, ctx))
       .toMatchObject({ result: { asked: true, name: "dev-key" } });
   } finally {
     runtime.dispose();

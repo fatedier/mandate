@@ -40,7 +40,7 @@ export function TerminalMenuItems() {
         return (
           <DropdownMenuItem key={pin.paneId} onSelect={() => openTerminalBeside(pin.paneId, pin.pid, phone, navigate)}>
             {icon}
-            <span className="min-w-0 flex-1 truncate">{name}</span>
+            <span title={name} className="min-w-0 flex-1 truncate">{name}</span>
             {!phone && openTabs.includes(terminalTabId(pin.paneId, pin.pid)) && <Check role="img" aria-label="Open" className="size-3.5 text-faint" />}
           </DropdownMenuItem>
         );

@@ -13,10 +13,13 @@ import { dutyEmptyReply } from "./schedule-messages.js";
 export const NO_REPORT = "NO_REPORT";
 
 /** No report: NO_REPORT alone, or as the last line under a note the thread
- *  keeps for its own record. */
-function isNoReport(text: string): boolean {
+ *  keeps for its own record. Tolerates inline-code backticks or a trailing
+ *  period that models sometimes copy from markdown instructions. */
+export function isNoReport(text: string): boolean {
   const lines = text.split("\n").map((line) => line.trim()).filter((line) => line !== "");
-  return lines.at(-1) === NO_REPORT;
+  const last = lines.at(-1);
+  if (!last) return false;
+  return last.replace(/\.+$/, "").trim().replace(/^`+|`+$/g, "").replace(/\.+$/, "").trim() === NO_REPORT;
 }
 
 /** What the personal agent's model is given of a report or a failed round's reply. */

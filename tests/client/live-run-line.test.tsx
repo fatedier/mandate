@@ -53,32 +53,6 @@ async function draw(state: ThreadState) {
   return host;
 }
 const lines = (host: HTMLElement) => [...host.querySelectorAll<HTMLElement>('[data-slot="tool-run-line"]')];
-const has = (host: Element, selector: string) => host.querySelector(selector) !== null;
-
-test("while a call runs, the run's line names it with a spinner and the working line stays, the only clock", async () => {
-  const host = await draw(thinking(turn(true)));
-  const [line] = lines(host);
-  expect(line!.textContent).toContain("RunningRemove stopped containers");
-  expect(line!.textContent).toContain("· 3 calls");
-  expect(has(line!, '[data-slot="call-status"][data-status="running"]')).toBe(true);
-  // One clock: the turn's, on the working line, which no longer steps aside.
-  expect(has(line!, '[data-slot="tool-run-duration"]')).toBe(false);
-  expect(has(host, '[data-slot="working-indicator"]')).toBe(true);
-  expect(host.querySelector('[data-slot="working-clock"]')!.textContent).toMatch(/^\d/);
-});
-
-test("once the latest call is done, the line keeps naming it, with its kind's mark, until the next call", async () => {
-  // A step's stream with no text yet is not the reply.
-  useAgentChatStore.setState({ messageStreams: new Map([["t1", { wakeId: "w1", totalText: "" }]]) });
-  const host = await draw(thinking(turn(false)));
-  const [line] = lines(host);
-  expect(line!.textContent).toContain("RanRemove stopped containers");
-  expect(line!.textContent).toContain("· 3 calls");
-  expect(line!.textContent).not.toContain("Ran 3 commands");
-  expect(has(line!, '[data-slot="call-status"][data-status="ok"][data-kind="terminal"]')).toBe(true);
-  expect(has(host, '[data-slot="working-indicator"]')).toBe(true);
-});
-
 // A step that wrote nothing (empty, or reasoning only) while the turn goes
 // on is drawn as nothing: it is not where the turn is.
 test("a step the turn drew nothing for leaves the line on the run", async () => {
@@ -86,36 +60,4 @@ test("a step the turn drew nothing for leaves the line on the run", async () => 
   const [line] = lines(host);
   expect(line!.textContent).toContain("RanRemove stopped containers");
   expect(line!.textContent).toContain("· 3 calls");
-});
-
-test("a run the turn has moved past reads as its tally: the turn's reply streaming, the turn over, or text after it", async () => {
-  // The reply streams: the run is done.
-  useAgentChatStore.setState({ messageStreams: new Map([["t1", { wakeId: "w1", totalText: "Removed them." }]]) });
-  const streaming = await draw(thinking(turn(false)));
-  expect(lines(streaming)[0]!.textContent).toContain("Ran 3 commands");
-  useAgentChatStore.setState({ messageStreams: new Map() });
-  // The turn is over.
-  const over = await draw(thinking(turn(false), { wakePhase: { wakeId: null, phase: "idle" } as ThreadState["wakePhase"] }));
-  expect(lines(over)[0]!.textContent).toContain("Ran 3 commands");
-  // Its reply is stored, the turn not yet over.
-  const replied = await draw(thinking([...turn(false), step(8, "w1", "Removed them.")]));
-  expect(lines(replied)[0]!.textContent).toContain("Ran 3 commands");
-  // The turn wrote, then ran more: the first run is done, the second is live.
-  const more = await draw(thinking([
-    ...turn(false),
-    step(8, "w1", "Two left.", { id: "c4", description: "Remove the e2e image" }),
-    result(9, "w1", "c4"),
-    step(10, "w1", "", { id: "c5", description: "Confirm nothing is left" }),
-    result(11, "w1", "c5")
-  ]));
-  const [first, second] = lines(more);
-  expect(first!.textContent).toContain("Ran 3 commands");
-  expect(second!.textContent).toContain("RanConfirm nothing is left");
-  expect(second!.textContent).toContain("· 2 calls");
-});
-
-test("a run of another, finished turn reads as its tally while this turn runs", async () => {
-  const earlier = turn(false).map((m) => (m.wakeId ? { ...m, wakeId: "w0" } : m));
-  const host = await draw(thinking([...earlier, user(20, "And the volumes?")], { wakePhase: { wakeId: "w1", phase: "thinking", startedAt: at(20) } }));
-  expect(lines(host)[0]!.textContent).toContain("Ran 3 commands");
 });

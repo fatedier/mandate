@@ -91,7 +91,8 @@ test("on a desktop: picking from a reply, a Shift range and toggles; the image, 
     // From the first turn's answer: its question, what it said on the way, the answer.
     const answer = rowOf(page, "It skips them");
     await answer.hover();
-    await answer.getByRole("button", { name: "Share as image" }).click();
+    await answer.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("menuitem", { name: "Share as image" }).click();
     await waitFor(bar(page).getByText("3 selected"));
     expect(await chat(page).locator('[data-slot="tool-run"]').count()).toBe(0);
     expect(await chat(page).locator('[data-slot="composer"]').count()).toBe(0);
@@ -133,7 +134,8 @@ test("on a desktop: picking from a reply, a Shift range and toggles; the image, 
     await page.emulateMedia({ colorScheme: "dark" });
     await page.waitForFunction(() => document.documentElement.getAttribute("data-theme") === "dark");
     // The latest answer's line always shows.
-    await rowOf(page, "a safe first step").getByRole("button", { name: "Share as image" }).click();
+    await rowOf(page, "a safe first step").getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("menuitem", { name: "Share as image" }).click();
     await waitFor(bar(page).getByText("2 selected"));
     await page.mouse.move(5, 5);
     await settle(page);
@@ -172,7 +174,8 @@ test("a table wider than the card wraps to fit it: the image holds every column"
     await page.goto(`${fixture.baseUrl}${workerPath("chat")}`);
     const answer = rowOf(page, "side by side");
     await waitFor(answer);
-    await answer.getByRole("button", { name: "Share as image" }).click();
+    await answer.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("menuitem", { name: "Share as image" }).click();
     await bar(page).getByRole("button", { name: "Share" }).click();
     expect((await imageOf(page)).width).toBe(960);
     const fit = await page.locator('[data-slot="share-card"]').evaluate((card) => {
@@ -204,7 +207,8 @@ test("a pick taller than a canvas can be is drawn smaller, whole, never as an em
     await page.goto(`${fixture.baseUrl}${workerPath("chat")}`);
     const answer = rowOf(page, "Step 1700:");
     await waitFor(answer);
-    await answer.getByRole("button", { name: "Share as image" }).click();
+    await answer.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("menuitem", { name: "Share as image" }).click();
     await bar(page).getByRole("button", { name: "Share" }).click();
     const card = (await page.locator('[data-slot="share-card"]').boundingBox())!;
     expect(card.height).toBeGreaterThan(32_767 / 2);
@@ -233,7 +237,8 @@ test("on a phone over http: the sheet saves the image and copies the text, with 
   const errors = trackPageErrors(page);
   try {
     await open(page, fixture.baseUrl);
-    await rowOf(page, "a safe first step").getByRole("button", { name: "Share as image" }).tap();
+    await rowOf(page, "a safe first step").getByRole("button", { name: "More actions" }).tap();
+    await page.getByRole("menuitem", { name: "Share as image" }).tap();
     await waitFor(bar(page).getByText("2 selected"));
     await shareRow(page, "It skips them").tap();
     await waitFor(bar(page).getByText("3 selected"));

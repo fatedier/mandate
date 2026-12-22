@@ -305,10 +305,10 @@ test("a tab closed in a thread's panel comes back from Reopen where it stood, at
         if (phone) await settle(page);
         await closeTab.click();
         await waitFor(panel.locator('[data-worker-tab="other-worker"]'), { state: "detached" });
-        // Before the panel's tool, its maximize, or the sheet's Close.
+        // Before the panel's tools (maximize + hide panel) or the sheet's Close.
         await waitFor(reopen);
         const order = await panel.locator(":scope > div").first().locator("button").evaluateAll((buttons) => buttons.map((b) => b.getAttribute("aria-label")).filter(Boolean));
-        expect(order.slice(-2)).toEqual(phone ? ["Reopen a closed tab", "Close"] : ["Reopen a closed tab", "Maximize panel"]);
+        expect(phone ? order.slice(-2) : order.slice(-3)).toEqual(phone ? ["Reopen a closed tab", "Close"] : ["Reopen a closed tab", "Maximize panel", "Hide panel"]);
         const box = (await reopen.boundingBox())!;
         expect(box.x + box.width).toBeLessThanOrEqual((phone ? 390 : 1440) + 0.5);
         await reopen.click();

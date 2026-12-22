@@ -80,7 +80,7 @@ function snapshotOf(
   cfg: AgentProviderConfig,
   resolvedProxy: ResolvedBunProxyOption | undefined
 ): AgentProviderSnapshot | undefined {
-  if (cfg.fetch || cfg.provider === "codex" || !cfg.provider || !cfg.model) return undefined;
+  if (cfg.fetch || cfg.provider === "codex" || cfg.providerType === "cindy" || !cfg.provider || !cfg.model) return undefined;
   const { fetch: _fetch, ...rest } = cfg;
   const snapshot: AgentProviderSnapshot = {
     ...rest,
@@ -148,6 +148,8 @@ function createAgentProviderFor(
         model:
           createAiSdkLanguageModel({
             provider: "openai",
+            providerType: cfg.providerType,
+            providerName: cfg.providerName,
             model: cfg.model,
             apiKey: cfg.apiKey,
             baseURL: cfg.baseURL,
@@ -250,9 +252,12 @@ function createAgentProviderFor(
         model:
           createAiSdkLanguageModel({
             provider: "google",
+            providerType: cfg.providerType,
+            providerName: cfg.providerName,
             model: cfg.model,
             apiKey: cfg.apiKey,
             baseURL: cfg.baseURL,
+            organizationId: cfg.organizationId,
             serviceTier: cfg.serviceTier,
             ...(resolvedProxy !== undefined ? { proxy: resolvedProxy } : {}),
             ...(cfg.fetch ? { fetch: cfg.fetch } : {})

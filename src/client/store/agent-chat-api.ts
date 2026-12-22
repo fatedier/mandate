@@ -6,6 +6,7 @@ import type {
   AgentContextUsageDto,
   AgentMonitorsRevision,
   AgentPendingMonitorDto,
+  AgentQueuedMessageDto,
   AgentCancelWakeResponse,
   AgentCommandDto,
   AgentCommandsResponse,
@@ -53,7 +54,8 @@ export async function fetchThreadPage(scope: WorkerScope, beforeSeq?: number): P
   activeWake: AgentActiveWakeDto | null;
   monitors: AgentPendingMonitorDto[] | null;
   monitorsRevision: AgentMonitorsRevision | null;
-  /** A compaction started by hand is in flight; absent when the server did not say. */
+  queuedMessages?: AgentQueuedMessageDto[];
+  /** Whether any compaction is in flight; absent when the server did not say. */
   compacting?: boolean;
   readAt: string | null;
 }> {
@@ -75,6 +77,7 @@ export async function fetchThreadPage(scope: WorkerScope, beforeSeq?: number): P
     activeWake: withActiveWakeModel(body.activeWake, toldBefore),
     monitors: body.monitors ?? null,
     monitorsRevision: body.monitorsRevision ?? null,
+    ...(body.queuedMessages !== undefined ? { queuedMessages: body.queuedMessages } : {}),
     compacting: body.compacting,
     readAt: body.readAt ?? null
   };
@@ -85,13 +88,15 @@ export async function postMessage(
   content: string,
   attachments: AgentMessageAttachment[],
   clientRequestId: string,
-  control?: MessageMark["control"]
+  control?: MessageMark["control"],
+  mentions?: Mention[]
 ): Promise<Exclude<AgentPostMessageResponse, { error: string }>> {
   const body: AgentPostMessageRequest = {
     content,
     clientRequestId,
     ...(attachments.length > 0 ? { attachments } : {}),
-    ...(control ? { control } : {})
+    ...(control ? { control } : {}),
+    ...(mentions && mentions.length > 0 ? { mentions } : {})
   };
   const response = await fetch(`${endpointBase(scope)}/messages`, {
     method: "POST",
@@ -138,6 +143,7 @@ export async function fetchThreadById(threadId: string, beforeSeq?: number, sinc
     activeWake: withActiveWakeModel(body.activeWake, toldBefore),
     monitors: body.monitors ?? null,
     monitorsRevision: body.monitorsRevision ?? null,
+    ...(body.queuedMessages !== undefined ? { queuedMessages: body.queuedMessages } : {}),
     compacting: body.compacting,
     readAt: body.readAt ?? null,
     deleted: body.deleted ?? []
@@ -220,7 +226,8 @@ export async function fetchScopeSince(scope: ChatThreadScope, since: number): Pr
   activeWake: AgentActiveWakeDto | null;
   monitors: AgentPendingMonitorDto[] | null;
   monitorsRevision: AgentMonitorsRevision | null;
-  /** A compaction started by hand is in flight; absent when the server did not say. */
+  queuedMessages?: AgentQueuedMessageDto[];
+  /** Whether any compaction is in flight; absent when the server did not say. */
   compacting?: boolean;
   readAt: string | null;
   /** The thread's messages a person deleted, which this page may still hold. */
@@ -232,7 +239,7 @@ export async function fetchScopeSince(scope: ChatThreadScope, since: number): Pr
   if (!response.ok) return null;
   const body = await response.json() as AgentThreadResponse;
   if ("error" in body) return null;
-  return { thread: body.thread, messages: body.messages, contextUsage: body.contextUsage ?? null, activeWake: withActiveWakeModel(body.activeWake, toldBefore), monitors: body.monitors ?? null, monitorsRevision: body.monitorsRevision ?? null, compacting: body.compacting, readAt: body.readAt ?? null, deleted: body.deleted ?? [] };
+  return { thread: body.thread, messages: body.messages, contextUsage: body.contextUsage ?? null, activeWake: withActiveWakeModel(body.activeWake, toldBefore), monitors: body.monitors ?? null, monitorsRevision: body.monitorsRevision ?? null, ...(body.queuedMessages !== undefined ? { queuedMessages: body.queuedMessages } : {}), compacting: body.compacting, readAt: body.readAt ?? null, deleted: body.deleted ?? [] };
 }
 
 export function postScopeMessage(
@@ -245,10 +252,9 @@ export function postScopeMessage(
   pageQuotes?: PageQuote[]
 ) {
   if (scope.type === "subagent") return Promise.reject(new Error(SUBAGENT_READ_ONLY));
-  // A worker's chat names no threads: only a thread's or Personal agent's route takes mentions.
   return scope.type !== "worker"
     ? postThreadMessage(scope.threadId, content, attachments, clientRequestId, mark, mentions, pageQuotes)
-    : postMessage(scope, content, attachments, clientRequestId, mark?.control);
+    : postMessage(scope, content, attachments, clientRequestId, mark?.control, mentions);
 }
 
 export async function deleteScopeQueuedMessage(scope: ChatThreadScope, clientRequestId: string): Promise<void> {

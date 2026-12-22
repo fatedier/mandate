@@ -1,47 +1,77 @@
 import { useRef, useState, type ReactNode } from "react";
-import { Check as CheckIcon, ChevronLeft, MoreHorizontal, Trash2, X } from "lucide-react";
-import { AcpQuotaProviderCard } from "@/components/AcpQuota";
+import { ArrowDown, ArrowUp, Check as CheckIcon, ChevronLeft, MoreHorizontal, Trash2, X } from "lucide-react";
+import { AcpQuotaProviderCard, AcpQuotaRailText } from "@/components/AcpQuota";
+import { useAcpQuotaStore } from "@/store/acp-quotas";
+import { PillTabs } from "@/components/PillTabs";
 import { RelativeTime } from "@/components/RelativeTime";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
-import type { CodexModelProviderOptionDto } from "@shared/api-contracts";
+import type { AcpProviderQuotaEntry, CodexModelProviderOptionDto } from "@shared/api-contracts";
 import { errorText } from "@shared/error-text";
 import { API_KEY_PAGES, markLetter, providerTypeLabel } from "./provider-display";
-import { PROVIDER_PROXY_MODE_OPTIONS, providerDisplayName, type ProviderCard, type ProviderForm } from "./provider-form";
+import {
+  PROVIDER_PROXY_MODE_OPTIONS,
+  PROVIDER_STATUS_CHIP,
+  parseProviderQuotaPausePercent,
+  providerDisplayName,
+  providerFormSupportsQuota,
+  providerQuotaPauseError,
+  providerStatus,
+  resolveProviderProxyUpdate,
+  type ProviderCard,
+  type ProviderForm
+} from "./provider-form";
 import { ProviderMark } from "./ProviderMark";
 import { BillingRow } from "./PriceField";
 import { RemoveBlocked } from "./ProviderModels";
 import { probeProviderModels } from "./settings-api";
+import { CindyAuthBox } from "./settings-cindy-auth";
 import { CodexAuthBox } from "./settings-codex-auth";
 import type { CodexLoginMode, CodexLoginSession } from "./codex-login-flow";
 import { footerHasSomethingToSay, type SectionFooterState } from "./settings-config";
 import { SecretField, SelectField, TextField } from "./settings-fields";
 import { SettingRow } from "./SettingRow";
 import { SectionFooterBar, SettingsSection } from "./SettingsSection";
+import { StatusChip } from "./SettingsStatus";
 import {
+  ACP_CODEX_CLIENT_NAME_MAX,
+  ACP_CODEX_DEFAULT_CLIENT_NAME,
   ACP_CODEX_DEFAULT_MODEL_PROVIDER,
   PROVIDER_SERVICE_TIER_OPTIONS,
   defaultAcpConfigForPreset,
   formatAcpArgs,
+  isOpenCodeProviderType,
+  isValidCodexClientName,
   parseAcpArgs,
   parseAcpEnv,
+  providerSupportsOrganizationId,
   reconcileAgyAppDataDirArgs,
   supportsAcpQuota,
   type AcpPreset
 } from "@shared/settings";
 import type { ProviderCheckState } from "./useProviderChecks";
 
+export type ProviderTab = "models" | "connection";
+
+/** Moving a provider within its group of the list, from its menu. */
+export type ProviderMove = { groupLabel: string; canMoveUp: boolean; canMoveDown: boolean; onMove: (delta: -1 | 1) => void };
+
 /**
- * One provider's page: back to the list, its header (mark, name, type,
- * Check, the actions menu), the last check's answer, its connection, its
- * models (saved as they are changed), and the save bar while its connection,
- * or a provider not saved yet, has something to save.
+ * One provider's page, beside the list (or on its own, with a way back, on
+ * a narrow screen): its header (mark, name, type, status, Check, the actions
+ * menu), then two tabs — its models (saved as they are changed), and its
+ * connection and billing with the last check's answer — and the save bar
+ * while its connection, or a provider not saved yet, has something to save.
+ * A provider not saved yet can be checked before its save: its key or
+ * command lists its models, to pick from, without saving anything.
  */
 export function ProviderPage({
   card,
@@ -52,6 +82,7 @@ export function ProviderPage({
   authNotice,
   codexSession = null,
   canCodexAuth,
+  canCindyAuth = false,
   models,
   onBack,
   onCheck,
@@ -60,9 +91,16 @@ export function ProviderPage({
   onCodexCompleteCallback,
   onCodexCancelLogin,
   onCodexLogout,
+  onCindyPrepareAuth,
+  onCindyAuthenticated,
+  onCindySignedOut,
   onRequestDelete,
   removeBlocked,
-  planSuggested = false
+  planSuggested = false,
+  stacked,
+  tab,
+  onTabChange,
+  move
 }: {
   card: ProviderCard;
   footer: SectionFooterState;
@@ -72,6 +110,7 @@ export function ProviderPage({
   authNotice: string;
   codexSession?: CodexLoginSession | null;
   canCodexAuth: boolean;
+  canCindyAuth?: boolean;
   /** The Models section. */
   models: ReactNode;
   onBack: () => void;
@@ -81,21 +120,55 @@ export function ProviderPage({
   onCodexCompleteCallback?: (callbackUrl: string) => void;
   onCodexCancelLogin?: () => void;
   onCodexLogout: () => void;
+  onCindyPrepareAuth?: () => Promise<string | null>;
+  onCindyAuthenticated?: () => Promise<void> | void;
+  onCindySignedOut?: () => Promise<void> | void;
   onRequestDelete: () => void;
   /** What uses its models, when something does: it cannot be removed then. */
   removeBlocked: string | null;
   /** Its saved address looks like a plan's: Billing suggests it. */
   planSuggested?: boolean;
+  /** On its own (a narrow screen): a way back to the list. */
+  stacked: boolean;
+  tab: ProviderTab;
+  onTabChange: (tab: ProviderTab) => void;
+  /** Moving it in the list; none for a provider not saved yet. */
+  move: ProviderMove | null;
 }) {
   const form = card.form;
   const isCodex = form.type === "codex";
+  const isCindy = form.type === "cindy";
   const isAcp = form.type === "acp";
   const isAcpCodex = isAcp && form.acpPreset === "codex";
+  const supportsQuota = providerFormSupportsQuota(form);
   const providerId = form.originalName;
+  const quotaEntry = useAcpQuotaStore((s) => (providerId ? s.byProvider[providerId] : undefined));
+  const quotaThresholdError = supportsQuota ? providerQuotaPauseError(form.quotaPauseBelowPercent) : "";
+  const parsedQuotaThreshold = supportsQuota && !quotaThresholdError
+    ? parseProviderQuotaPausePercent(form.quotaPauseBelowPercent)
+    : null;
+  let cindyProxyOverride: string | undefined;
+  let cindyProxyError: string | undefined;
+  if (isCindy && card.baseline !== null) {
+    try {
+      cindyProxyOverride = resolveProviderProxyUpdate(form, card.baseline);
+    } catch (err) {
+      cindyProxyError = errorText(err);
+    }
+  }
   const displayName = providerDisplayName(form);
   const checking = check?.phase === "checking";
-  // A check reads the saved settings: changed ones are checked once saved.
-  const checkWaits = card.baseline === null || connectionEdited(card);
+  // A saved provider's check reads its saved settings: changed ones are
+  // checked once saved. One not saved yet is checked with what it has.
+  const checkWaits = card.baseline !== null && connectionEdited(card);
+  const chip = PROVIDER_STATUS_CHIP[providerStatus(card, check)];
+  const [advancedOpenForForm, setAdvancedOpenForForm] = useState<string | null>(null);
+  const advancedOpen = advancedOpenForForm === form.id;
+  const trimmedClientName = form.acpClientName.trim();
+  const clientNameError =
+    isAcpCodex && trimmedClientName && !isValidCodexClientName(trimmedClientName)
+      ? `Client ID must be 1–${ACP_CODEX_CLIENT_NAME_MAX} non-whitespace printable characters.`
+      : "";
   const [codexDetect, setCodexDetect] = useState<{
     formId: string;
     providers: CodexModelProviderOptionDto[];
@@ -115,6 +188,10 @@ export function ProviderPage({
       setCodexDetect({ formId: targetFormId, providers: [], busy: false, error: parsedEnv.error });
       return;
     }
+    if (clientNameError) {
+      setCodexDetect({ formId: targetFormId, providers: [], busy: false, error: clientNameError });
+      return;
+    }
     const seq = ++detectSeqRef.current;
     setCodexDetect((prev) => ({
       formId: targetFormId,
@@ -131,6 +208,7 @@ export function ProviderPage({
           command: form.acpCommand.trim(),
           args: parseAcpArgs(form.acpArgs),
           modelProvider: form.acpModelProvider.trim(),
+          clientName: trimmedClientName,
           env: parsedEnv.env
         }
       });
@@ -153,73 +231,134 @@ export function ProviderPage({
     }
   };
 
+  const checkButton = isCodex || isCindy ? null : (
+    // Waiting for a save, the button says so itself: a title on a
+    // disabled button shows to no pointer and no touch.
+    <Button
+      variant="outline"
+      size="xs"
+      disabled={checking || checkWaits}
+      onClick={onCheck}
+    >
+      {checking ? "Checking…" : checkWaits ? "Save to check" : "Check"}
+    </Button>
+  );
+
+  const actionsMenu = (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          className="text-chrome hover:text-foreground"
+          aria-label="Provider actions"
+          title="Provider actions"
+        >
+          <MoreHorizontal className="size-4" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        {move ? (
+          <>
+            <DropdownMenuLabel className="text-2xs font-normal text-faint">In {move.groupLabel}</DropdownMenuLabel>
+            <DropdownMenuItem disabled={busy || !move.canMoveUp} onSelect={() => move.onMove(-1)}>
+              <ArrowUp className="h-4 w-4" />
+              Move up
+            </DropdownMenuItem>
+            <DropdownMenuItem disabled={busy || !move.canMoveDown} onSelect={() => move.onMove(1)}>
+              <ArrowDown className="h-4 w-4" />
+              Move down
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+          </>
+        ) : null}
+        <DropdownMenuItem
+          variant="destructive"
+          disabled={busy || removeBlocked !== null}
+          onSelect={() => { if (!busy && removeBlocked === null) onRequestDelete(); }}
+        >
+          <Trash2 className="h-4 w-4" />
+          Remove provider…
+        </DropdownMenuItem>
+        {removeBlocked ? <RemoveBlocked>{removeBlocked}</RemoveBlocked> : null}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+
   return (
     <div data-slot="provider-page" className="flex min-w-0 flex-col gap-4">
-      <button
-        type="button"
-        // A 44px line of its own on a touch screen: a touch area grown from
-        // the text reached into the section tabs above.
-        className="inline-flex items-center gap-1 self-start text-xs text-chrome transition-colors hover:text-foreground pointer-coarse:min-h-11"
-        onClick={onBack}
-      >
-        <ChevronLeft className="size-3.5" aria-hidden />
-        Providers
-      </button>
+      {stacked ? (
+        <div data-slot="provider-mobile-bar" className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            className="hit relative -ml-1.5 inline-flex min-h-8 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-chrome transition-colors hover:bg-sel hover:text-foreground"
+            onClick={onBack}
+          >
+            <ChevronLeft className="size-4" aria-hidden />
+            <span>Providers</span>
+          </button>
+          <div className="flex shrink-0 items-center gap-1.5 pointer-coarse:gap-2">
+            {checkButton}
+            {actionsMenu}
+          </div>
+        </div>
+      ) : null}
 
       <div className="flex min-w-0 items-center gap-3">
         <ProviderMark letter={markLetter(displayName)} size="lg" />
         <div className="min-w-0 flex-1">
-          <h2 data-slot="provider-title" className="truncate text-base font-semibold leading-snug">{displayName}</h2>
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
+            <h2 data-slot="provider-title" className="truncate text-base font-semibold leading-snug">{displayName}</h2>
+            <StatusChip tone={chip.tone} label={chip.label} className="shrink-0" />
+            {card.baseline && providerId ? <AcpQuotaRailText providerName={providerId} /> : null}
+          </div>
           <p className="truncate text-2xs text-faint">{providerTypeLabel(form.type, form.acpPreset)}</p>
         </div>
-        {isCodex ? null : (
-          // Waiting for a save, the button says so itself: a title on a
-          // disabled button shows to no pointer and no touch.
-          <Button
-            variant="outline"
-            size="xs"
-            disabled={checking || checkWaits}
-            onClick={onCheck}
-          >
-            {checking ? "Checking…" : checkWaits ? "Save to check" : "Check"}
-          </Button>
-        )}
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              className="text-chrome hover:text-foreground"
-              aria-label="Provider actions"
-              title="Provider actions"
-            >
-              <MoreHorizontal className="size-3.5" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            <DropdownMenuItem
-              variant="destructive"
-              disabled={busy || removeBlocked !== null}
-              onSelect={() => { if (!busy && removeBlocked === null) onRequestDelete(); }}
-            >
-              <Trash2 className="h-4 w-4" />
-              Remove provider…
-            </DropdownMenuItem>
-            {removeBlocked ? <RemoveBlocked>{removeBlocked}</RemoveBlocked> : null}
-          </DropdownMenuContent>
-        </DropdownMenu>
+        {!stacked ? (
+          <>
+            {checkButton}
+            {actionsMenu}
+          </>
+        ) : null}
       </div>
 
-      {isCodex ? null : <CheckLine check={check} isAcp={isAcp} />}
-      {isAcp &&
-      providerId &&
-      supportsAcpQuota({ preset: form.acpPreset, modelProvider: form.acpModelProvider }) &&
-      !checkWaits ? (
-        <AcpQuotaProviderCard providerName={providerId} />
+      <PillTabs
+        items={[
+          {
+            id: "models" as const,
+            label: "Models",
+            count: (() => {
+              const total = form.models.length;
+              const enabled = form.models.filter((model) => model.enabled !== false).length;
+              return enabled < total ? `${enabled}/${total}` : total;
+            })()
+          },
+          { id: "connection" as const, label: "Connection" }
+        ]}
+        value={tab}
+        onChange={onTabChange}
+        aria-label={`${displayName} settings`}
+      />
+
+      <div
+        data-slot="provider-models-panel"
+        hidden={tab !== "models"}
+        className={cn("@container overflow-hidden rounded-lg border border-border-soft bg-panel", tab !== "models" && "hidden")}
+      >
+        {models}
+      </div>
+      {tab === "connection" ? (
+      <div className="flex min-w-0 flex-col gap-4">
+      {isCodex || isCindy ? null : <CheckLine check={check} isAcp={isAcp} />}
+      {providerId &&
+      !checkWaits &&
+      ((isAcp && supportsAcpQuota({ preset: form.acpPreset, modelProvider: form.acpModelProvider })) ||
+        (form.type === "opencode-go" && form.configured)) ? (
+        <AcpQuotaProviderCard providerName={providerId} displayName={displayName} thresholdPercent={parsedQuotaThreshold} />
       ) : null}
 
       <SettingsSection title="Connection" rows>
-        <SettingRow label="Name" description="Display name shown across Settings, routes, and Activity.">
+        <SettingRow label="Name">
           <TextField
             ariaLabel="Provider name"
             value={form.name}
@@ -254,9 +393,30 @@ export function ProviderPage({
               />
             </SettingRow>
           </>
+        ) : isCindy ? (
+          <SettingRow
+            label="Account"
+            description={authNotice || undefined}
+            fit="auto"
+            stacked
+          >
+            <CindyAuthBox
+              key={form.id}
+              providerName={providerId}
+              auth={form.cindyAuth}
+              busy={authBusy}
+              canAuth={canCindyAuth}
+              thresholdPercent={parsedQuotaThreshold}
+              proxyOverride={cindyProxyOverride}
+              proxyError={cindyProxyError}
+              onPrepareAuth={onCindyPrepareAuth}
+              onAuthenticated={() => onCindyAuthenticated?.()}
+              onSignedOut={() => onCindySignedOut?.()}
+            />
+          </SettingRow>
         ) : isAcp ? (
           <>
-            <SettingRow label="Preset" description="Starts an isolated local ACP CLI session for agent threads and background jobs.">
+            <SettingRow label="Preset">
               <SelectField
                 ariaLabel="ACP preset"
                 value={form.acpPreset}
@@ -278,12 +438,13 @@ export function ProviderPage({
                     acpCommand: defaults.command,
                     acpArgs: formatAcpArgs(defaults.args),
                     acpAppDataDir: defaults.appDataDir ?? "",
-                    acpModelProvider: defaults.modelProvider ?? ""
+                    acpModelProvider: defaults.modelProvider ?? "",
+                    acpClientName: defaults.clientName ?? ""
                   });
                 }}
               />
             </SettingRow>
-            <SettingRow label="Command" description="Executable name on PATH or absolute path.">
+            <SettingRow label="Command" description="Executable name or path.">
               <TextField
                 ariaLabel="ACP command"
                 value={form.acpCommand}
@@ -291,7 +452,7 @@ export function ProviderPage({
                 onChange={(acpCommand) => onFormChange({ ...form, acpCommand })}
               />
             </SettingRow>
-            <SettingRow label="Arguments" description="Space-separated flags passed to the ACP command.">
+            <SettingRow label="Arguments" description="Space-separated flags.">
               <TextField
                 ariaLabel="ACP arguments"
                 value={form.acpArgs}
@@ -303,7 +464,7 @@ export function ProviderPage({
               <>
                 <SettingRow
                   label="Codex provider"
-                  description="Provider id from ~/.codex/config.toml (default openai). Add multiple entries to use different Codex providers in routes."
+                  description="Provider ID from ~/.codex/config.toml (default: openai)."
                   stacked
                 >
                   <div className="flex min-w-0 flex-col gap-2">
@@ -375,7 +536,7 @@ export function ProviderPage({
             {form.acpPreset === "agy" ? (
               <SettingRow
                 label="Isolated data dir"
-                description="Relative folder under ~/.gemini/ with strict tool permissions so built-in CLI tools stay blocked."
+                description="Subfolder under ~/.gemini/ (blocks built-in CLI tools)."
               >
                 <TextField
                   ariaLabel="ACP app data directory"
@@ -392,7 +553,7 @@ export function ProviderPage({
             ) : null}
             <SettingRow
               label="Environment"
-              description="Optional non-sensitive KEY=VALUE lines passed to the CLI (do not store API keys or secrets here)."
+              description="KEY=VALUE lines (no secrets)."
               stacked
             >
               <textarea
@@ -428,8 +589,11 @@ export function ProviderPage({
                 onChange={(baseURL) => onFormChange({ ...form, baseURL })}
               />
             </SettingRow>
-            {form.type === "kilo" ? (
-              <SettingRow label="Organization ID">
+            {providerSupportsOrganizationId(form.type) ? (
+              <SettingRow
+                label="Organization ID"
+                description={isOpenCodeProviderType(form.type) ? "Optional workspace or team organization ID." : undefined}
+              >
                 <TextField
                   ariaLabel="Organization ID"
                   value={form.organizationId}
@@ -442,10 +606,7 @@ export function ProviderPage({
         )}
         {!isAcp ? (
           <>
-            <SettingRow
-              label="Proxy"
-              description="Route this provider's requests through a specific proxy, or bypass the system proxy."
-            >
+            <SettingRow label="Proxy">
               <SelectField
                 ariaLabel="Proxy mode"
                 value={form.proxyMode}
@@ -456,7 +617,7 @@ export function ProviderPage({
             {form.proxyMode === "custom" ? (
               <SettingRow
                 label="Proxy URL"
-                description="Supports http://, https://, socks5://, and socks5h:// (optional user:pass@)."
+                description="http://, https://, socks5://, or socks5h:// (optional user:pass@)."
                 hint={
                   form.proxyAuthConfigured &&
                   card.baseline?.proxyMode === "custom" &&
@@ -464,8 +625,8 @@ export function ProviderPage({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span>
                         {form.clearProxyAuth
-                          ? "Saved proxy credentials will be removed when you save."
-                          : "Saved proxy credentials are kept — include user:pass@ in the URL to replace them."}
+                          ? "Saved proxy credentials will be removed on save."
+                          : "Saved credentials kept; include user:pass@ to replace."}
                       </span>
                       <Button
                         type="button"
@@ -493,7 +654,49 @@ export function ProviderPage({
         <BillingRow billing={form.billing} planSuggested={planSuggested} onChange={(billing) => onFormChange({ ...form, billing })} />
       </SettingsSection>
 
-      {models}
+      {supportsQuota ? (
+        <QuotaProtectionSection
+          value={form.quotaPauseBelowPercent}
+          error={quotaThresholdError}
+          parsed={parsedQuotaThreshold}
+          quotaEntry={quotaEntry}
+          disabled={busy}
+          onChange={(quotaPauseBelowPercent) => onFormChange({ ...form, quotaPauseBelowPercent })}
+        />
+      ) : null}
+
+      {isAcpCodex ? (
+        <SettingsSection
+          title="Advanced"
+          collapse={{
+            open: advancedOpen,
+            onToggle: () => setAdvancedOpenForForm((current) => (current === form.id ? null : form.id))
+          }}
+          summary={
+            <span className="font-mono text-2xs text-faint">
+              Client ID: {trimmedClientName || ACP_CODEX_DEFAULT_CLIENT_NAME}
+            </span>
+          }
+          rows
+        >
+          <SettingRow
+            label="Client ID"
+            description={`Sent as clientInfo.name (default: ${ACP_CODEX_DEFAULT_CLIENT_NAME}).`}
+            hint={clientNameError ? <span className="text-destructive">{clientNameError}</span> : undefined}
+          >
+            <TextField
+              ariaLabel="Codex client ID"
+              value={form.acpClientName}
+              placeholder={ACP_CODEX_DEFAULT_CLIENT_NAME}
+              mono
+              onChange={(acpClientName) => onFormChange({ ...form, acpClientName })}
+            />
+          </SettingRow>
+        </SettingsSection>
+      ) : null}
+
+      </div>
+      ) : null}
 
       {footerHasSomethingToSay(footer) ? (
         // Sticks to the bottom of the settings scroller, so Save is in reach
@@ -509,6 +712,112 @@ export function ProviderPage({
         </div>
       ) : null}
     </div>
+  );
+}
+
+/** Default low-quota auto-pause threshold for a quota-capable subscription provider. */
+const QUOTA_PRESET_PERCENTS = [10, 15, 20, 30] as const;
+
+function QuotaProtectionSection({
+  value,
+  error,
+  parsed,
+  quotaEntry,
+  disabled,
+  onChange
+}: {
+  value: string;
+  error: string;
+  parsed: number | null;
+  quotaEntry: AcpProviderQuotaEntry | undefined;
+  disabled: boolean;
+  onChange: (next: string) => void;
+}) {
+  const buckets = quotaEntry?.status === "ok" ? quotaEntry.buckets : [];
+  const lowest = buckets.reduce<(typeof buckets)[number] | null>(
+    (min, bucket) => (!min || bucket.remainingPercent < min.remainingPercent ? bucket : min),
+    null
+  );
+  const triggered = parsed !== null && lowest !== null && lowest.remainingPercent < parsed;
+
+  const statusLine = error ? (
+    <span className="text-destructive">{error}</span>
+  ) : parsed === null ? (
+    <span>Off (per-model overrides still apply).</span>
+  ) : lowest === null ? (
+    quotaEntry?.status === "ok" && quotaEntry.balance?.kind === "personal" ? (
+      <span>Applies only to percentage quota windows (not personal credit balances).</span>
+    ) : (
+      <span>Pauses models below {parsed}% once quota is fetched.</span>
+    )
+  ) : triggered ? (
+    <span className="text-meter-warn-fg">
+      Triggered: {lowest.name} at {lowest.remainingPercent}% (&lt; {parsed}%).
+    </span>
+  ) : (
+    <span>
+      Lowest: {lowest.name} {lowest.remainingPercent}% (≥ {parsed}%).
+    </span>
+  );
+
+  return (
+    <SettingsSection title="Quota protection" rows>
+      <SettingRow
+        label="Auto-pause below"
+        description="Pause models and use fallbacks below this remaining quota %. Overridable per model."
+        hint={statusLine}
+      >
+        <div data-slot="provider-quota-protection" className="flex flex-col items-end gap-1.5 max-sm:items-start">
+          <div className="flex items-center gap-1.5">
+            <div className="w-20">
+              <TextField
+                ariaLabel="Auto-pause below percent"
+                value={value}
+                placeholder="Off"
+                mono
+                disabled={disabled}
+                onChange={(next) => onChange(next.replace(/[^\d]/g, "").slice(0, 2))}
+              />
+            </div>
+            <span className="text-xs text-faint">%</span>
+          </div>
+          <div className="flex flex-wrap gap-1 pointer-coarse:gap-2">
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onChange("")}
+              className={cn(
+                "hit relative inline-flex h-7 items-center justify-center rounded border px-2 text-2xs transition-colors pointer-coarse:min-w-9 pointer-coarse:px-2.5",
+                value.trim() === ""
+                  ? "border-status-review/70 bg-status-review/10 font-medium text-foreground"
+                  : "border-border-soft bg-panel text-muted-foreground hover:bg-sel hover:text-foreground"
+              )}
+            >
+              Off
+            </button>
+            {QUOTA_PRESET_PERCENTS.map((pct) => {
+              const active = parsed === pct;
+              return (
+                <button
+                  key={pct}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onChange(String(pct))}
+                  className={cn(
+                    "hit relative inline-flex h-7 items-center justify-center rounded border px-2 text-2xs tabular-nums transition-colors pointer-coarse:min-w-9 pointer-coarse:px-2.5",
+                    active
+                      ? "border-status-review/70 bg-status-review/10 font-medium text-foreground"
+                      : "border-border-soft bg-panel text-muted-foreground hover:bg-sel hover:text-foreground"
+                  )}
+                >
+                  {pct}%
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </SettingRow>
+    </SettingsSection>
   );
 }
 
@@ -564,6 +873,7 @@ function connectionEdited(card: ProviderCard): boolean {
       form.acpArgs !== baseline.acpArgs ||
       form.acpAppDataDir !== baseline.acpAppDataDir ||
       form.acpModelProvider !== baseline.acpModelProvider ||
+      form.acpClientName !== baseline.acpClientName ||
       form.acpEnv !== baseline.acpEnv
     );
   }
